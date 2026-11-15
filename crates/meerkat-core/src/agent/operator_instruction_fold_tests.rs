@@ -1690,3 +1690,77 @@ async fn operator_instructions_applied_is_published_when_a_fold_commits() {
     assert_eq!(active.as_slice(), snapshot.active());
     assert!(changes.is_empty(), "a snapshot carries no changes");
 }
+
+/// A session of a model that carries System rows only in the leading prefix
+/// holds an own entry after conversation rows. Its compaction asks for a
+/// summary whose request holds no operator-instruction entry row, so the
+/// summary request needs no placement of its own, and the fold leaves the
+/// instruction in effect in one snapshot inside the leading System prefix.
+#[tokio::test]
+async fn the_summary_request_of_a_prefix_only_session_with_a_late_entry_holds_no_entry_row() {
+    let client = Arc::new(FoldClient::default());
+    let compactor = Arc::new(ArmedCompactor::default());
+    let mut session = conversed_session();
+    // The entry of a recorded target, applied where a model that carries
+    // System rows anywhere applies it: after the conversation rows.
+    session
+        .set_session_instruction(activate("tone", 1, "Answer warmly."))
+        .unwrap();
+    assert!(matches!(
+        session
+            .apply_run_start_instructions(
+                InstructionRunStart::FreshRun,
+                InstructionLowering::MidConversation,
+                None,
+            )
+            .unwrap(),
+        RunStartInstructionOutcome::Applied { .. }
+    ));
+    exchange(&mut session, "and now", "still fine");
+    let late_entry = entry_index(session.messages()).expect("the session's own entry");
+    assert!(
+        late_entry > 1,
+        "the entry stands after conversation rows: {late_entry}"
+    );
+    let mut agent = build_agent(
+        session,
+        &client,
+        &compactor,
+        InstructionLowering::LeadingPrefixOnly,
+    )
+    .await;
+    compactor.arm(1);
+    apply_and_run(&mut agent, "next").await;
+    assert_eq!(compactor.rebuilds(), 1, "the run's first request compacts");
+
+    let summaries = client.summaries();
+    assert_eq!(summaries.len(), 1);
+    assert_carries_no_instruction_body("the summary request", &summaries[0]);
+    assert!(
+        summaries[0]
+            .iter()
+            .skip_while(|message| matches!(message, Message::System(_)))
+            .all(|message| !matches!(message, Message::System(_))),
+        "the summary request holds no System row after a conversation row: {:?}",
+        summaries[0]
+    );
+
+    let messages = agent.session().messages().to_vec();
+    let entries = entry_identities(&messages);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind(), InstructionEntryKind::Snapshot);
+    let first_non_system = messages
+        .iter()
+        .position(|message| !matches!(message, Message::System(_)))
+        .unwrap();
+    assert!(entry_index(&messages).unwrap() < first_non_system);
+    assert!(entry_row(&messages).content.contains("Answer warmly."));
+    let request = client.requests().pop().unwrap();
+    assert!(
+        request
+            .iter()
+            .skip_while(|message| matches!(message, Message::System(_)))
+            .all(|message| !matches!(message, Message::System(_))),
+        "the request after the fold holds every System row in its leading prefix"
+    );
+}

@@ -1635,6 +1635,40 @@ fn unavailable_lowering_defers() {
     }
 }
 
+/// A model that carries System rows only inside the leading System prefix
+/// takes the pending changes at a fresh run start after conversation rows
+/// too: the entry is appended like any other, and the model request places
+/// it inside the leading prefix. Only a wire that carries no entry defers.
+#[test]
+fn leading_prefix_only_lowering_applies_after_conversation_rows() {
+    let seed = pending_seed();
+    let mut authority = seeded(&seed);
+    let transition = apply(
+        &mut authority,
+        fresh_run(InstructionLowering::LeadingPrefixOnly, false),
+    );
+    assert_eq!(
+        transition.effects(),
+        [Effect::InstructionEntryAuthorized {
+            entry_sequence: 2,
+            generation: 2
+        }]
+        .as_slice()
+    );
+    assert_eq!(
+        effective(&authority),
+        Slots::empty().active("tone", 2, DIGEST_Y, 6),
+        "the target's Active slots are in effect"
+    );
+    assert_eq!(effective_generation(&authority), Some(2));
+    assert_eq!(target(&authority), seed.target, "applying records nothing");
+    assert_verdict_only(
+        &mut authority,
+        fresh_run(InstructionLowering::LeadingPrefixOnly, false),
+        &[Effect::InstructionEntryNotNeeded],
+    );
+}
+
 // ---------------------------------------------------------------------------
 // AuthorizeInstructionFold
 // ---------------------------------------------------------------------------

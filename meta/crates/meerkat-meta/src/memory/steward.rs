@@ -579,9 +579,12 @@ pub enum StewardWriteScopes {
     #[default]
     All,
     /// The steward changes nothing in a mob or realm scope: no create,
-    /// promotion, supersede, tombstone, retier or rank there. Identity
-    /// scopes are written as without a limit. A person's operator scope has
-    /// its own switch (`operator_scope`) and is not affected.
+    /// promotion, supersede, tombstone, retier or rank there. An identity's
+    /// scope is written as without a limit when the dream covers it; a
+    /// create into a scope the dream does not cover (a member private to a
+    /// person; for a per-mob dream, another mob's member) is dropped. A
+    /// person's operator scope has its own switch (`operator_scope`) and is
+    /// not affected.
     Identity,
     /// As [`Self::Identity`], and a create or supersede in an identity's
     /// scope must name its source records (`derived_from`, or the prior it
@@ -2901,9 +2904,10 @@ impl StewardEngine {
     }
 }
 
-/// Where a consolidate op may write: a create lands only in a scope the
-/// dream covers, and the steward's write limit
-/// ([`StewardWriteScopes`]) applies to every op.
+/// Where a consolidate op may write under the steward's write limit
+/// ([`StewardWriteScopes`]): the limit applies to every op, and a create
+/// lands only in a scope the dream covers. With no limit the mapper drops
+/// nothing on these grounds.
 struct ConsolidateWriteLaw<'a> {
     /// The dream's slice of the realm. `None` covers every scope (the eval
     /// harness, which maps a reply outside any dream).
@@ -2953,9 +2957,11 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
     };
     let limited = law.write_scopes != StewardWriteScopes::All;
     // The scope each op that declares an id writes, for the ops after it,
-    // and the declared ids whose op was dropped: a later op that names one
-    // is dropped on its own, where it would fail the whole group at
-    // validation.
+    // and the declared ids whose op was dropped. Under a limit a later op
+    // that names one is dropped on its own, where it would fail the whole
+    // group at validation: the limit drops ops by design, and one dropped
+    // op must not cost the group. With no limit nothing changes: such an op
+    // is kept and the validator judges the group, as before.
     let mut declared_scopes: HashMap<String, MemoryScope> = HashMap::new();
     let mut dropped: HashSet<String> = HashSet::new();
     let mut declaring: Option<(String, usize)> = None;
@@ -2973,7 +2979,8 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
             declaring = Some((id.to_string(), ops.len()));
         }
         let known = |id: &str| {
-            known_ids.contains(id) || (created_ids.contains_key(id) && !dropped.contains(id))
+            known_ids.contains(id)
+                || (created_ids.contains_key(id) && !(limited && dropped.contains(id)))
         };
         // The scope of a record an op names: the scope an earlier op of
         // this group writes, or an existing record's as the store read it.
@@ -3107,10 +3114,12 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                         );
                         continue;
                     };
-                    // A dream writes only where it reads: never into the
-                    // scope of a member private to a person, and a per-mob
-                    // dream only into its own mob's scope and its members'.
-                    if let Some(partition) = law.partition
+                    // Under a limit a dream writes only where it reads:
+                    // never into the scope of a member private to a person,
+                    // and a per-mob dream only into its own mob's scope and
+                    // its members'. With no limit nothing changes.
+                    if limited
+                        && let Some(partition) = law.partition
                         && !partition.covers(&scope)
                     {
                         drop_op(
@@ -11304,10 +11313,10 @@ mod tests {
         assert_eq!(run.ops_committed, 2, "{:?}", run.skips);
     }
 
-    /// With no setting at all: a dream never reads the memory of a member
-    /// private to a person, and writes none into it either.
+    /// Under a limit: a dream never reads the memory of a member private to
+    /// a person, and writes none into it either.
     #[tokio::test]
-    async fn dream_drops_a_create_into_a_private_members_scope() {
+    async fn write_scopes_identity_drops_a_create_into_a_private_members_scope() {
         let fixture = build_fixture(
             vec![
                 empty_gather(),
@@ -11329,7 +11338,7 @@ mod tests {
         );
         let engine = engine_over(
             &fixture,
-            limited_config(StewardWriteScopes::All),
+            limited_config(StewardWriteScopes::Identity),
             Arc::new(PrivateRosterSource),
         );
         let run = completed_dream(&engine).await;
@@ -11356,21 +11365,10 @@ mod tests {
         );
     }
 
-    /// With no setting at all: a per-mob dream's create lands in its own
-    /// mob's scope or one of its members', nowhere else.
-    #[tokio::test]
-    async fn per_mob_dream_drops_a_create_outside_its_partition() {
-        let fixture = build_fixture(Vec::new(), Vec::new());
-        let engine = engine_over(
-            &fixture,
-            StewardConfig {
-                per_mob: true,
-                ..limited_config(StewardWriteScopes::All)
-            },
-            Arc::new(TwoMobSource),
-        );
-        let partitions = engine.dream_partitions();
-        assert_eq!(partitions.len(), 3, "alpha + beta + remainder");
+    /// The four creates a per-mob dream of mob alpha is given: into another
+    /// mob's member's scope, another mob's scope, its own member's scope and
+    /// its own mob's scope.
+    fn per_mob_creates() -> Vec<RawStewardOp> {
         let create = |kind: &str, key: &str| {
             serde_json::json!({
                 "op": "create", "kind": "fact",
@@ -11378,13 +11376,44 @@ mod tests {
                 "title": format!("Note in {kind} {key}"), "body": "a body"
             })
         };
-        let raw_ops: Vec<RawStewardOp> = serde_json::from_value(serde_json::json!([
+        serde_json::from_value(serde_json::json!([
             create("identity", "b1"),
             create("mob", "beta"),
             create("identity", "a1"),
             create("mob", "alpha"),
         ]))
-        .expect("raw ops");
+        .expect("raw ops")
+    }
+
+    /// The scope kind and key of each create the mapper kept, in order.
+    fn create_targets(ops: &[StagedOp]) -> Vec<(String, String)> {
+        ops.iter()
+            .filter_map(|op| match op {
+                StagedOp::Create { scope, .. } => {
+                    Some((scope.kind_str().to_string(), scope.key().to_string()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The consolidate ops of mob alpha's per-mob dream, mapped under
+    /// `write_scopes`.
+    fn map_for_mob_alpha(
+        raw_ops: Vec<RawStewardOp>,
+        write_scopes: StewardWriteScopes,
+    ) -> (Vec<StagedOp>, DreamRun) {
+        let fixture = build_fixture(Vec::new(), Vec::new());
+        let engine = engine_over(
+            &fixture,
+            StewardConfig {
+                per_mob: true,
+                ..limited_config(write_scopes)
+            },
+            Arc::new(TwoMobSource),
+        );
+        let partitions = engine.dream_partitions();
+        assert_eq!(partitions.len(), 3, "alpha + beta + remainder");
         let mut run = DreamRun::default();
         let (ops, _) = map_consolidate_ops_impl(
             REALM,
@@ -11396,25 +11425,21 @@ mod tests {
             false,
             &ConsolidateWriteLaw {
                 partition: Some(&partitions[0]),
-                write_scopes: StewardWriteScopes::All,
+                write_scopes,
                 record_scopes: &HashMap::new(),
             },
         );
-        let targets: Vec<(String, String)> = ops
-            .iter()
-            .filter_map(|op| match op {
-                StagedOp::Create { scope, .. } => {
-                    Some((scope.kind_str().to_string(), scope.key().to_string()))
-                }
-                _ => None,
-            })
-            .collect();
+        (ops, run)
+    }
+
+    /// Under a limit: a per-mob dream's create lands in a scope the dream
+    /// covers, nowhere else (and the limit keeps it out of the mob's scope).
+    #[tokio::test]
+    async fn write_scopes_identity_drops_a_per_mob_create_outside_its_partition() {
+        let (ops, run) = map_for_mob_alpha(per_mob_creates(), StewardWriteScopes::Identity);
         assert_eq!(
-            targets,
-            vec![
-                ("identity".to_string(), "a1".to_string()),
-                ("mob".to_string(), "alpha".to_string())
-            ],
+            create_targets(&ops),
+            vec![("identity".to_string(), "a1".to_string())],
             "{:?}",
             run.skips
         );
@@ -11424,6 +11449,57 @@ mod tests {
                 .filter(|skip| skip.contains("does not cover"))
                 .count(),
             2,
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(limit_skips(&run), 1, "{:?}", run.skips);
+    }
+
+    /// With no limit nothing changes. A create is kept whatever scope it
+    /// names, in a scope the dream covers or not, as before the setting
+    /// existed; and an op that names an id declared by an op the mapper
+    /// dropped is kept too, so the validator judges the group whole, as
+    /// before.
+    #[tokio::test]
+    async fn with_no_limit_a_create_outside_the_dreams_coverage_is_kept_as_before() {
+        let (ops, run) = map_for_mob_alpha(per_mob_creates(), StewardWriteScopes::All);
+        assert_eq!(
+            create_targets(&ops),
+            vec![
+                ("identity".to_string(), "b1".to_string()),
+                ("mob".to_string(), "beta".to_string()),
+                ("identity".to_string(), "a1".to_string()),
+                ("mob".to_string(), "alpha".to_string())
+            ],
+            "{:?}",
+            run.skips
+        );
+        assert!(run.skips.is_empty(), "{:?}", run.skips);
+
+        // The first op declares `c1` and is dropped for its empty title; the
+        // second names `c1` as its source.
+        let raw_ops: Vec<RawStewardOp> = serde_json::from_value(serde_json::json!([
+            {"op": "create", "id": "c1", "kind": "fact",
+             "scope": {"kind": "identity", "key": "a1"},
+             "title": "  ", "body": "a body"},
+            {"op": "create", "kind": "fact",
+             "scope": {"kind": "identity", "key": "a1"},
+             "title": "Derived note", "body": "built on the first",
+             "derived_from": ["c1"]}
+        ]))
+        .expect("raw ops");
+        let (ops, run) = map_for_mob_alpha(raw_ops, StewardWriteScopes::All);
+        assert_eq!(
+            create_targets(&ops),
+            vec![("identity".to_string(), "a1".to_string())],
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(run.skips.len(), 1, "{:?}", run.skips);
+        assert!(
+            !run.skips
+                .iter()
+                .any(|skip| skip.contains("derives from unknown")),
             "{:?}",
             run.skips
         );

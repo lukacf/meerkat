@@ -10612,6 +10612,8 @@ mod tests {
 
     // -- the steward's write limit (`write_scopes`) -------------------------------
 
+    mod write_limit_doors;
+
     fn limited_config(write_scopes: StewardWriteScopes) -> StewardConfig {
         StewardConfig {
             enabled: true,
@@ -11126,6 +11128,16 @@ mod tests {
                 .is_empty(),
             "the promotion is settled, not left pending"
         );
+        // Settled as expired, which is what an operator reads of it.
+        let status: String = rusqlite::Connection::open(fixture.store.path_for_realm(REALM))
+            .expect("open")
+            .query_row(
+                "SELECT status FROM pending_promotions WHERE pending_id = 'gate-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the promotion's row is kept");
+        assert_eq!(status, "expired");
     }
 
     /// The backstop behind every door: a group that still holds an op for a

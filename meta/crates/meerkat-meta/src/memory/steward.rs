@@ -559,6 +559,61 @@ pub struct StewardConfig {
     /// [`DistillerConfig`]: crate::memory::distiller::DistillerConfig
     /// [`HygienistConfig`]: crate::memory::hygienist::HygienistConfig
     pub max_output_tokens: Option<u32>,
+    /// Where the steward may write (`agent_memory.steward.write_scopes`).
+    /// The default, [`StewardWriteScopes::All`], is the behaviour before the
+    /// key existed.
+    pub write_scopes: StewardWriteScopes,
+}
+
+/// The steward's write limit (`agent_memory.steward.write_scopes`): a
+/// closed set, ordered from loose to strict. Shell law, applied to every op
+/// a dream would commit; an op it stops is a recorded skip or a hold, never
+/// silent.
+///
+/// It is not a privacy boundary between identities: one dream's prompt
+/// still holds the records of every identity the dream covers, and
+/// [`Self::OwnIdentity`] checks only the lineage the model declares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StewardWriteScopes {
+    /// No limit.
+    #[default]
+    All,
+    /// The steward changes nothing in a mob or realm scope: no create,
+    /// promotion, supersede, tombstone, retier or rank there. Identity
+    /// scopes are written as without a limit. A person's operator scope has
+    /// its own switch (`operator_scope`) and is not affected.
+    Identity,
+    /// As [`Self::Identity`], and a create or supersede in an identity's
+    /// scope must name its source records (`derived_from`, or the prior it
+    /// supersedes), all of them in that same scope.
+    OwnIdentity,
+}
+
+impl StewardWriteScopes {
+    /// The configuration value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Identity => "identity",
+            Self::OwnIdentity => "own_identity",
+        }
+    }
+
+    /// Parse a configuration value; `None` for anything outside the set.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "all" => Some(Self::All),
+            "identity" => Some(Self::Identity),
+            "own_identity" => Some(Self::OwnIdentity),
+            _ => None,
+        }
+    }
+
+    /// Whether the limit keeps the steward out of `scope` altogether.
+    pub fn excludes(self, scope: &MemoryScope) -> bool {
+        !matches!(self, Self::All)
+            && matches!(scope, MemoryScope::Mob { .. } | MemoryScope::Realm { .. })
+    }
 }
 
 impl Default for StewardConfig {
@@ -571,6 +626,7 @@ impl Default for StewardConfig {
             runs_per_day: DEFAULT_RUNS_PER_DAY,
             min_signals: DEFAULT_MIN_SIGNALS,
             max_output_tokens: None,
+            write_scopes: StewardWriteScopes::All,
         }
     }
 }
@@ -1840,8 +1896,22 @@ impl StewardEngine {
             .map(|meta| meta.id.clone())
             .chain(signals.quarantine.iter().map(|record| record.id.clone()))
             .collect();
-        let (ops, created_ids) =
-            self.map_consolidate_ops(reply.ops, &known_ids, &signals.operator_ids, run_id, run);
+        let record_scopes = self
+            .consolidate_record_scopes(&reply.ops, &known_ids, run)
+            .await;
+        let law = ConsolidateWriteLaw {
+            partition: Some(partition),
+            write_scopes: self.config.write_scopes,
+            record_scopes: &record_scopes,
+        };
+        let (ops, created_ids) = self.map_consolidate_ops(
+            reply.ops,
+            &known_ids,
+            &signals.operator_ids,
+            &law,
+            run_id,
+            run,
+        );
         let committed = self
             .commit_group(ops, StagedBatchKind::FreshWrite, run_id, "consolidate", run)
             .await;
@@ -1959,6 +2029,8 @@ impl StewardEngine {
             .take(MAX_WORKING_SET)
             .map(|id| created_ids.get(id).cloned().unwrap_or_else(|| id.clone()))
             .collect();
+        // A rank is a write too: the limit keeps it out of an excluded scope.
+        let mut excluded_ranks: HashSet<String> = HashSet::new();
         let live: HashSet<String> = match self
             .store
             .records_by_ids(&self.realm, &rank_candidates)
@@ -1967,6 +2039,13 @@ impl StewardEngine {
             Ok(records) => records
                 .into_iter()
                 .filter(|record| record.status != RecordStatus::Tombstoned)
+                .filter(|record| {
+                    let excluded = self.config.write_scopes.excludes(&record.scope);
+                    if excluded {
+                        excluded_ranks.insert(record.id.clone());
+                    }
+                    !excluded
+                })
                 .map(|record| record.id)
                 .collect(),
             Err(err) => {
@@ -1977,6 +2056,13 @@ impl StewardEngine {
         };
         let mut rank_ops = Vec::new();
         for id in rank_candidates {
+            if excluded_ranks.contains(&id) {
+                run.skips.push(format!(
+                    "rank for '{id}' dropped: steward write_scopes is '{}'",
+                    self.config.write_scopes.as_str()
+                ));
+                continue;
+            }
             if !live.contains(&id) {
                 run.skips
                     .push(format!("rank for '{id}' dropped: not a live record"));
@@ -2798,6 +2884,7 @@ impl StewardEngine {
         raw_ops: Vec<RawStewardOp>,
         known_ids: &HashSet<String>,
         operator_ids: &HashSet<String>,
+        law: &ConsolidateWriteLaw<'_>,
         run_id: &str,
         run: &mut DreamRun,
     ) -> (Vec<StagedOp>, HashMap<String, String>) {
@@ -2809,12 +2896,27 @@ impl StewardEngine {
             run_id,
             run,
             self.operator_routing,
+            law,
         )
     }
 }
 
+/// Where a consolidate op may write: a create lands only in a scope the
+/// dream covers, and the steward's write limit
+/// ([`StewardWriteScopes`]) applies to every op.
+struct ConsolidateWriteLaw<'a> {
+    /// The dream's slice of the realm. `None` covers every scope (the eval
+    /// harness, which maps a reply outside any dream).
+    partition: Option<&'a DreamPartition>,
+    write_scopes: StewardWriteScopes,
+    /// The scope of each existing record the ops name. Read from the store
+    /// only when a limit is set; an id it does not hold has no known scope.
+    record_scopes: &'a HashMap<String, MemoryScope>,
+}
+
 /// Shell-side sanitation of a consolidate op list (free so the eval
 /// harness exercises the exact production mapping).
+#[allow(clippy::too_many_arguments)]
 fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher>(
     realm: &str,
     raw_ops: Vec<RawStewardOp>,
@@ -2823,6 +2925,7 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
     run_id: &str,
     run: &mut DreamRun,
     allow_operator: bool,
+    law: &ConsolidateWriteLaw<'_>,
 ) -> (Vec<StagedOp>, HashMap<String, String>) {
     // First pass: collect declared create ids for namespacing.
     let mut created_ids: HashMap<String, String> = HashMap::new();
@@ -2848,10 +2951,38 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
             .cloned()
             .unwrap_or_else(|| id.to_string())
     };
-    let known = |id: &str| known_ids.contains(id) || created_ids.contains_key(id);
+    let limited = law.write_scopes != StewardWriteScopes::All;
+    // The scope each op that declares an id writes, for the ops after it,
+    // and the declared ids whose op was dropped: a later op that names one
+    // is dropped on its own, where it would fail the whole group at
+    // validation.
+    let mut declared_scopes: HashMap<String, MemoryScope> = HashMap::new();
+    let mut dropped: HashSet<String> = HashSet::new();
+    let mut declaring: Option<(String, usize)> = None;
 
     let mut ops = Vec::new();
     for raw in raw_ops {
+        if let Some((id, len)) = declaring.take()
+            && ops.len() == len
+        {
+            dropped.insert(id);
+        }
+        if (raw.op == "create" || raw.op == "supersede")
+            && let Some(id) = raw.id.as_deref()
+        {
+            declaring = Some((id.to_string(), ops.len()));
+        }
+        let known = |id: &str| {
+            known_ids.contains(id) || (created_ids.contains_key(id) && !dropped.contains(id))
+        };
+        // The scope of a record an op names: the scope an earlier op of
+        // this group writes, or an existing record's as the store read it.
+        let scope_of = |id: &str| -> Option<MemoryScope> {
+            declared_scopes
+                .get(id)
+                .or_else(|| law.record_scopes.get(id))
+                .cloned()
+        };
         let drop_op = |reason: String, run: &mut DreamRun| {
             tracing::warn!(run_id, reason, "agent memory steward: op dropped");
             run.skips.push(reason);
@@ -2976,6 +3107,52 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                         );
                         continue;
                     };
+                    // A dream writes only where it reads: never into the
+                    // scope of a member private to a person, and a per-mob
+                    // dream only into its own mob's scope and its members'.
+                    if let Some(partition) = law.partition
+                        && !partition.covers(&scope)
+                    {
+                        drop_op(
+                            format!(
+                                "create op into {} '{}' dropped: this dream does not cover \
+                                 that scope",
+                                scope.kind_str(),
+                                scope.key()
+                            ),
+                            run,
+                        );
+                        continue;
+                    }
+                    if law.write_scopes.excludes(&scope) {
+                        drop_op(
+                            format!(
+                                "create op targets {} scope, dropped: steward write_scopes is \
+                                 '{}'",
+                                scope.kind_str(),
+                                law.write_scopes.as_str()
+                            ),
+                            run,
+                        );
+                        continue;
+                    }
+                    if law.write_scopes == StewardWriteScopes::OwnIdentity
+                        && let Some(reason) =
+                            own_identity_refusal(&scope, &raw.derived_from, &scope_of, true)
+                    {
+                        drop_op(
+                            format!(
+                                "create op into {} '{}' dropped: {reason}",
+                                scope.kind_str(),
+                                scope.key()
+                            ),
+                            run,
+                        );
+                        continue;
+                    }
+                    if let Some(id) = raw.id.as_deref() {
+                        declared_scopes.insert(id.to_string(), scope.clone());
+                    }
                     ops.push(StagedOp::Create {
                         id: raw.id.as_deref().map(resolve),
                         scope,
@@ -2997,6 +3174,31 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                             run,
                         );
                         continue;
+                    }
+                    // A supersede writes its prior's scope.
+                    let prior_scope = scope_of(prior);
+                    if limited {
+                        let refusal = excluded_target(law.write_scopes, prior_scope.as_ref())
+                            .or_else(|| {
+                                let scope = prior_scope.as_ref()?;
+                                (law.write_scopes == StewardWriteScopes::OwnIdentity)
+                                    .then(|| {
+                                        own_identity_refusal(
+                                            scope,
+                                            &raw.derived_from,
+                                            &scope_of,
+                                            false,
+                                        )
+                                    })
+                                    .flatten()
+                            });
+                        if let Some(reason) = refusal {
+                            drop_op(format!("supersede op on '{prior}' dropped: {reason}"), run);
+                            continue;
+                        }
+                    }
+                    if let (Some(id), Some(scope)) = (raw.id.as_deref(), prior_scope) {
+                        declared_scopes.insert(id.to_string(), scope);
                     }
                     ops.push(StagedOp::Supersede {
                         id: raw.id.as_deref().map(resolve),
@@ -3027,6 +3229,12 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                     drop_op(format!("tombstone op for unknown '{id}', dropped"), run);
                     continue;
                 }
+                if limited
+                    && let Some(reason) = excluded_target(law.write_scopes, scope_of(id).as_ref())
+                {
+                    drop_op(format!("tombstone op on '{id}' dropped: {reason}"), run);
+                    continue;
+                }
                 ops.push(StagedOp::Tombstone {
                     id: resolve(id),
                     rationale: raw.rationale.clone(),
@@ -3049,6 +3257,12 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                 }
                 if !known(id) {
                     drop_op(format!("retier op for unknown '{id}', dropped"), run);
+                    continue;
+                }
+                if limited
+                    && let Some(reason) = excluded_target(law.write_scopes, scope_of(id).as_ref())
+                {
+                    drop_op(format!("retier op on '{id}' dropped: {reason}"), run);
                     continue;
                 }
                 let Some(trust) = raw.trust.as_deref().and_then(TrustTier::parse) else {
@@ -3082,7 +3296,168 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
     (ops, created_ids)
 }
 
+/// Why the write limit stops an op on an existing record whose scope is
+/// `scope`; `None` when it does not. A record whose scope is not known
+/// (`scope` is `None`) is not written under a limit.
+fn excluded_target(
+    write_scopes: StewardWriteScopes,
+    scope: Option<&MemoryScope>,
+) -> Option<String> {
+    match scope {
+        None => Some(format!(
+            "steward write_scopes is '{}' and the record's scope is not known",
+            write_scopes.as_str()
+        )),
+        Some(scope) if write_scopes.excludes(scope) => Some(format!(
+            "the record is in {} scope and steward write_scopes is '{}'",
+            scope.kind_str(),
+            write_scopes.as_str()
+        )),
+        Some(_) => None,
+    }
+}
+
+/// `write_scopes = "own_identity"`: every source a write names must be a
+/// record of the scope it writes (`target`), and a create must name at
+/// least one. `None` when the write passes. The sources are the lineage the
+/// model declares; text taken from a record it does not declare is not seen
+/// here.
+fn own_identity_refusal(
+    target: &MemoryScope,
+    sources: &[String],
+    scope_of: impl Fn(&str) -> Option<MemoryScope>,
+    sources_required: bool,
+) -> Option<String> {
+    if sources_required && sources.is_empty() {
+        return Some(
+            "steward write_scopes is 'own_identity' and the op names no source record".to_string(),
+        );
+    }
+    sources
+        .iter()
+        .find(|source| scope_of(source.as_str()).as_ref() != Some(target))
+        .map(|source| {
+            format!(
+                "steward write_scopes is 'own_identity' and its source '{source}' is not a \
+                 record of that scope"
+            )
+        })
+}
+
 impl StewardEngine {
+    /// The scope of each existing record the consolidate ops name, for the
+    /// write limit. Empty without a limit: nothing is read then. A failed
+    /// read leaves the scopes unknown, and the mapper drops an op on a
+    /// record whose scope it does not know.
+    async fn consolidate_record_scopes(
+        &self,
+        raw_ops: &[RawStewardOp],
+        known_ids: &HashSet<String>,
+        run: &mut DreamRun,
+    ) -> HashMap<String, MemoryScope> {
+        if self.config.write_scopes == StewardWriteScopes::All {
+            return HashMap::new();
+        }
+        let ids: Vec<String> = raw_ops
+            .iter()
+            .flat_map(|raw| {
+                raw.id
+                    .iter()
+                    .chain(raw.prior.iter())
+                    .chain(raw.derived_from.iter())
+            })
+            .filter(|id| known_ids.contains(id.as_str()))
+            .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        match self.store.records_by_ids(&self.realm, &ids).await {
+            Ok(records) => records
+                .into_iter()
+                .map(|record| (record.id, record.scope))
+                .collect(),
+            Err(err) => {
+                run.skips.push(format!(
+                    "write_scopes: the scopes of the records the ops name could not be read \
+                     ({err}); ops on existing records are dropped"
+                ));
+                HashMap::new()
+            }
+        }
+    }
+
+    /// The backstop behind every door of the write limit: the first op of
+    /// `ops` that would write a scope the limit excludes, described; `None`
+    /// when the group may commit, and at once when there is no limit. The
+    /// doors drop or hold such an op before it gets here, so a hit refuses
+    /// the whole group: a group is one unit. An existing record's scope is
+    /// read from the store; a failed read, or a record the store does not
+    /// hold, refuses the group too.
+    async fn excluded_scope_op(&self, ops: &[StagedOp]) -> Option<String> {
+        let write_scopes = self.config.write_scopes;
+        if write_scopes == StewardWriteScopes::All {
+            return None;
+        }
+        let ids: Vec<String> = ops
+            .iter()
+            .filter_map(|op| match op {
+                StagedOp::Create { .. } => None,
+                StagedOp::Supersede { prior, .. } => Some(prior.clone()),
+                StagedOp::Tombstone { id, .. }
+                | StagedOp::Retier { id, .. }
+                | StagedOp::SetRank { id, .. } => Some(id.clone()),
+            })
+            .collect();
+        let mut scopes: HashMap<String, MemoryScope> = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            match self.store.records_by_ids(&self.realm, &ids).await {
+                Ok(records) => records
+                    .into_iter()
+                    .map(|record| (record.id, record.scope))
+                    .collect(),
+                Err(err) => {
+                    return Some(format!(
+                        "steward write_scopes is '{}' and the scopes of its records could not \
+                         be read ({err})",
+                        write_scopes.as_str()
+                    ));
+                }
+            }
+        };
+        for op in ops {
+            let (target, scope) = match op {
+                StagedOp::Create { id, scope, .. } => {
+                    if let Some(id) = id {
+                        scopes.insert(id.clone(), scope.clone());
+                    }
+                    (None, Some(scope.clone()))
+                }
+                StagedOp::Supersede { id, prior, .. } => {
+                    let scope = scopes.get(prior).cloned();
+                    if let (Some(id), Some(scope)) = (id, scope.as_ref()) {
+                        scopes.insert(id.clone(), scope.clone());
+                    }
+                    (Some(prior.as_str()), scope)
+                }
+                StagedOp::Tombstone { id, .. }
+                | StagedOp::Retier { id, .. }
+                | StagedOp::SetRank { id, .. } => (Some(id.as_str()), scopes.get(id).cloned()),
+            };
+            if let Some(reason) = excluded_target(write_scopes, scope.as_ref()) {
+                let kind = op.kind_str();
+                return Some(match target {
+                    Some(id) => format!("{kind} op on '{id}': {reason}"),
+                    None => format!("{kind} op: {reason}"),
+                });
+            }
+        }
+        None
+    }
+
     /// Stage → validate → commit one atomic op group. Validation failures
     /// drop the whole group loudly (the group is a semantic unit; §8.4
     /// crash semantics guarantee nothing partial lands). Returns committed
@@ -3101,6 +3476,16 @@ impl StewardEngine {
         run: &mut DreamRun,
     ) -> usize {
         if ops.is_empty() {
+            return 0;
+        }
+        if let Some(reason) = self.excluded_scope_op(&ops).await {
+            tracing::warn!(
+                run_id,
+                group,
+                reason,
+                "agent memory steward: group refused by the write limit"
+            );
+            run.skips.push(format!("group '{group}' refused: {reason}"));
             return 0;
         }
         let batch = StagedMutationBatch {
@@ -3251,6 +3636,29 @@ impl StewardEngine {
                 continue;
             }
             match verdict.verdict.as_str() {
+                // The write limit (shell law): a proposal into a scope the
+                // limit excludes is neither committed nor staged for an
+                // operator's approval. It is held, so a later dream judges
+                // it again once the setting allows it. Never silent.
+                "accept" | "promote_pending_gate"
+                    if self.config.write_scopes.excludes(&proposal.scope) =>
+                {
+                    run.skips.push(format!(
+                        "proposal '{}' held: it targets {} scope and steward write_scopes is \
+                         '{}'",
+                        proposal.proposal_id,
+                        proposal.scope.kind_str(),
+                        self.config.write_scopes.as_str()
+                    ));
+                    if self
+                        .store
+                        .set_proposal_status(&self.realm, &proposal.proposal_id, "held")
+                        .await
+                        .is_ok()
+                    {
+                        run.verdicts.proposals_held += 1;
+                    }
+                }
                 // §10.1 deterministic law (shell, not LLM judgment): a
                 // proposal that carried taint at propose time can never be
                 // committed by a plain steward accept — the accept
@@ -3497,6 +3905,23 @@ impl StewardEngine {
             // No verdict event here: a judgment is not an applied outcome.
             // A release or tombstone is reported by the store once its review
             // commits, a promotion by its gate, and a hold changes nothing.
+            //
+            // The write limit: a quarantined record of an excluded scope is
+            // neither released nor tombstoned by the dream (both change that
+            // scope in place); an operator reviews it.
+            if self.config.write_scopes.excludes(&record.scope)
+                && matches!(verdict.verdict.as_str(), "release" | "tombstone")
+            {
+                run.skips.push(format!(
+                    "quarantine {} of '{}' skipped: the record is in {} scope and steward \
+                     write_scopes is '{}'",
+                    verdict.verdict,
+                    record.id,
+                    record.scope.kind_str(),
+                    self.config.write_scopes.as_str()
+                ));
+                continue;
+            }
             match verdict.verdict.as_str() {
                 // Release and tombstone run the store's review transaction,
                 // the one an operator's decision runs (memory/review.rs):
@@ -3711,6 +4136,17 @@ impl StewardEngine {
             ));
             return false;
         };
+        // The write limit: no promotion into an excluded scope is staged
+        // for an operator to approve.
+        if self.config.write_scopes.excludes(&scope) {
+            run.skips.push(format!(
+                "gated promotion of '{source_id}' not staged: it targets {} scope and steward \
+                 write_scopes is '{}'",
+                scope.kind_str(),
+                self.config.write_scopes.as_str()
+            ));
+            return false;
+        }
         let title = record.title.clone();
         let mut ops = vec![StagedOp::Create {
             id: None,
@@ -3838,6 +4274,25 @@ impl StewardEngine {
                 realm: self.realm.clone(),
                 token: promotion.stage_token.clone(),
             };
+            // The write limit wins over an approval: a promotion staged
+            // while the steward had no limit is not committed into a scope
+            // the limit now excludes. Its batch is discarded and it is
+            // settled as expired.
+            if self.config.write_scopes != StewardWriteScopes::All
+                && matches!(promotion.scope_kind.as_str(), "mob" | "realm")
+            {
+                tracing::warn!(
+                    pending_id = %notice.pending_id,
+                    record_id = %promotion.record_id,
+                    scope_kind = %promotion.scope_kind,
+                    write_scopes = self.config.write_scopes.as_str(),
+                    "agent memory steward: approved promotion not committed: the steward's \
+                     write_scopes excludes its target scope; marking expired"
+                );
+                let _ = self.store.discard_stage(token).await;
+                self.settle_promotion(&notice.pending_id, "expired").await;
+                return;
+            }
             match self.store.commit(token).await {
                 Ok(receipt) => {
                     self.settle_promotion(&notice.pending_id, "committed").await;
@@ -4173,6 +4628,18 @@ impl StewardEngine {
                             "harvest promote of quarantined '{}' downgraded to keep \
                              (quarantine promotion is gated)",
                             record.id
+                        ));
+                        continue;
+                    }
+                    // The write limit: nothing is promoted into mob scope.
+                    // The verdict becomes a keep, so the source is not
+                    // tombstoned either.
+                    if self.config.write_scopes != StewardWriteScopes::All {
+                        run.skips.push(format!(
+                            "harvest promote of '{}' downgraded to keep: steward write_scopes \
+                             is '{}'",
+                            record.id,
+                            self.config.write_scopes.as_str()
                         ));
                         continue;
                     }
@@ -4604,7 +5071,10 @@ fn now_ms() -> u64 {
 pub mod eval {
     use std::collections::{HashMap, HashSet};
 
-    use super::{ConsolidateReply, DreamRun, map_consolidate_ops_impl, parse_object};
+    use super::{
+        ConsolidateReply, ConsolidateWriteLaw, DreamRun, StewardWriteScopes,
+        map_consolidate_ops_impl, parse_object,
+    };
     use crate::memory::records::{MemoryAuthor, MemoryScope, RecordStatus, TrustTier};
     use crate::memory::staged::{
         DEFAULT_TOMBSTONE_RECREATE_WINDOW_MS, StagedBatchKind, StagedBatchView,
@@ -4642,6 +5112,12 @@ pub mod eval {
             run_id,
             &mut run,
             allow_operator,
+            // A reply mapped outside a dream: no partition, no write limit.
+            &ConsolidateWriteLaw {
+                partition: None,
+                write_scopes: StewardWriteScopes::All,
+                record_scopes: &HashMap::new(),
+            },
         );
         Ok(EvalConsolidateOutcome {
             ops,

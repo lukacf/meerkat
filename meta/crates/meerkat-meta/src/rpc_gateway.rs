@@ -11426,6 +11426,7 @@ fn parse_gateway_steward_config(
         "runs_per_day",
         "min_signals",
         "max_output_tokens",
+        "write_scopes",
     ];
     let unsupported = object
         .keys()
@@ -11437,6 +11438,18 @@ fn parse_gateway_steward_config(
             "unsupported runtime_options.agent_memory.steward fields: {}",
             unsupported.join(", ")
         ));
+    }
+    // Where the steward may write. A closed set: an unknown value is an
+    // error, never read as "no limit".
+    if let Some(value) = object.get("write_scopes") {
+        config.write_scopes = value
+            .as_str()
+            .and_then(crate::memory::steward::StewardWriteScopes::parse)
+            .ok_or_else(|| {
+                "runtime_options.agent_memory.steward.write_scopes must be one of \"all\", \
+                 \"identity\", \"own_identity\""
+                    .to_string()
+            })?;
     }
     if let Some(enabled) = object.get("enabled") {
         config.enabled = enabled.as_bool().ok_or_else(|| {

@@ -3138,7 +3138,7 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                     }
                     if law.write_scopes == StewardWriteScopes::OwnIdentity
                         && let Some(reason) =
-                            own_identity_refusal(&scope, &raw.derived_from, &scope_of, true)
+                            own_identity_refusal(&scope, &raw.derived_from, scope_of, true)
                     {
                         drop_op(
                             format!(
@@ -3186,7 +3186,7 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                                         own_identity_refusal(
                                             scope,
                                             &raw.derived_from,
-                                            &scope_of,
+                                            scope_of,
                                             false,
                                         )
                                     })

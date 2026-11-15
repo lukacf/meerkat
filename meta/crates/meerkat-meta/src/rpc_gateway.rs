@@ -11404,9 +11404,11 @@ fn parse_gateway_distiller_config(
 }
 
 /// Fail-loud parse of `runtime_options.agent_memory.steward` (§8.5):
-/// `{enabled, cadence, model, per_mob, runs_per_day, min_signals}`;
-/// unknown fields and wrong types are errors, never silently ignored. The
-/// cadence uses the scheduling subsystem's interval-marker grammar.
+/// `{enabled, cadence, model, per_mob, runs_per_day, min_signals,
+/// max_output_tokens, write_scopes}`; unknown fields and wrong types are
+/// errors, never silently ignored. The cadence uses the scheduling
+/// subsystem's interval-marker grammar; `write_scopes` is one of `"all"`,
+/// `"identity"` and `"own_identity"`.
 fn parse_gateway_steward_config(
     value: &Value,
 ) -> Result<crate::memory::steward::StewardConfig, String> {

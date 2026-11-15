@@ -234,7 +234,7 @@ async fn write_scopes_identity_drops_an_op_that_names_a_dropped_create_alone() {
     assert!(
         run.skips
             .iter()
-            .any(|skip| skip.contains("derives from unknown 'c1'")),
+            .any(|skip| skip.contains("derives from 'c1', whose own op was dropped")),
         "{:?}",
         run.skips
     );

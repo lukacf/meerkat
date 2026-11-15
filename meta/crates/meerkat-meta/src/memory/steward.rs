@@ -565,15 +565,16 @@ pub struct StewardConfig {
     pub write_scopes: StewardWriteScopes,
 }
 
-/// The steward's write limit (`agent_memory.steward.write_scopes`): a
-/// closed set, ordered from loose to strict. Shell law, applied to every op
-/// a dream would commit; an op it stops is a recorded skip or a hold, never
-/// silent.
+/// The steward's write limit (`agent_memory.steward.write_scopes`): three
+/// values today, ordered from loose to strict; the configuration refuses
+/// any other. Shell law, applied to every op a dream would commit; an op it
+/// stops is a recorded skip or a hold, never silent.
 ///
 /// It is not a privacy boundary between identities: one dream's prompt
 /// still holds the records of every identity the dream covers, and
 /// [`Self::OwnIdentity`] checks only the lineage the model declares.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StewardWriteScopes {
     /// No limit.
     #[default]
@@ -581,10 +582,9 @@ pub enum StewardWriteScopes {
     /// The steward changes nothing in a mob or realm scope: no create,
     /// promotion, supersede, tombstone, retier or rank there. An identity's
     /// scope is written as without a limit when the dream covers it; a
-    /// create into a scope the dream does not cover (a member private to a
-    /// person; for a per-mob dream, another mob's member) is dropped. A
-    /// person's operator scope has its own switch (`operator_scope`) and is
-    /// not affected.
+    /// create into a scope the dream does not cover is dropped. A person's
+    /// operator scope has its own switch (`operator_scope`) and is not
+    /// affected.
     Identity,
     /// As [`Self::Identity`], and a create or supersede in an identity's
     /// scope must name its source records (`derived_from`, or the prior it
@@ -2982,6 +2982,9 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
             known_ids.contains(id)
                 || (created_ids.contains_key(id) && !(limited && dropped.contains(id)))
         };
+        // An id an op may not use because its own op was dropped: the skip
+        // says so, where "unknown" would send a reader looking for a record.
+        let own_op_dropped = |id: &str| limited && dropped.contains(id);
         // The scope of a record an op names: the scope an earlier op of
         // this group writes, or an existing record's as the store read it.
         let scope_of = |id: &str| -> Option<MemoryScope> {
@@ -3063,7 +3066,15 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                 }
                 if let Some(source) = bad_ref {
                     drop_op(
-                        format!("{} op derives from unknown '{source}', dropped", raw.op),
+                        if own_op_dropped(&source) {
+                            format!(
+                                "{} op derives from '{source}', whose own op was dropped; \
+                                 dropped",
+                                raw.op
+                            )
+                        } else {
+                            format!("{} op derives from unknown '{source}', dropped", raw.op)
+                        },
                         run,
                     );
                     continue;
@@ -3114,20 +3125,19 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                         );
                         continue;
                     };
-                    // Under a limit a dream writes only where it reads:
-                    // never into the scope of a member private to a person,
-                    // and a per-mob dream only into its own mob's scope and
-                    // its members'. With no limit nothing changes.
+                    // Under a limit a create into a scope the dream does
+                    // not cover is dropped. The skip names the kind of
+                    // scope, never the key the model wrote.
                     if limited
                         && let Some(partition) = law.partition
                         && !partition.covers(&scope)
                     {
                         drop_op(
                             format!(
-                                "create op into {} '{}' dropped: this dream does not cover \
-                                 that scope",
+                                "create op targets {} scope this dream does not cover, \
+                                 dropped: steward write_scopes is '{}'",
                                 scope.kind_str(),
-                                scope.key()
+                                law.write_scopes.as_str()
                             ),
                             run,
                         );
@@ -3151,9 +3161,8 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                     {
                         drop_op(
                             format!(
-                                "create op into {} '{}' dropped: {reason}",
-                                scope.kind_str(),
-                                scope.key()
+                                "create op into {} scope dropped: {reason}",
+                                scope.kind_str()
                             ),
                             run,
                         );
@@ -3179,7 +3188,14 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                     };
                     if !known(prior) {
                         drop_op(
-                            format!("supersede op with unknown prior '{prior}', dropped"),
+                            if own_op_dropped(prior) {
+                                format!(
+                                    "supersede op on '{prior}', whose own op was dropped; \
+                                     dropped"
+                                )
+                            } else {
+                                format!("supersede op with unknown prior '{prior}', dropped")
+                            },
                             run,
                         );
                         continue;
@@ -3235,7 +3251,14 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                     continue;
                 }
                 if !known(id) {
-                    drop_op(format!("tombstone op for unknown '{id}', dropped"), run);
+                    drop_op(
+                        if own_op_dropped(id) {
+                            format!("tombstone op on '{id}', whose own op was dropped; dropped")
+                        } else {
+                            format!("tombstone op for unknown '{id}', dropped")
+                        },
+                        run,
+                    );
                     continue;
                 }
                 if limited
@@ -3265,7 +3288,14 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                     continue;
                 }
                 if !known(id) {
-                    drop_op(format!("retier op for unknown '{id}', dropped"), run);
+                    drop_op(
+                        if own_op_dropped(id) {
+                            format!("retier op on '{id}', whose own op was dropped; dropped")
+                        } else {
+                            format!("retier op for unknown '{id}', dropped")
+                        },
+                        run,
+                    );
                     continue;
                 }
                 if limited
@@ -11313,10 +11343,10 @@ mod tests {
         assert_eq!(run.ops_committed, 2, "{:?}", run.skips);
     }
 
-    /// Under a limit: a dream never reads the memory of a member private to
-    /// a person, and writes none into it either.
+    /// Under a limit: a create into a scope the dream does not cover is
+    /// dropped, and the skip names the kind of scope, not its key.
     #[tokio::test]
-    async fn write_scopes_identity_drops_a_create_into_a_private_members_scope() {
+    async fn write_scopes_identity_drops_a_create_into_a_scope_the_dream_does_not_cover() {
         let fixture = build_fixture(
             vec![
                 empty_gather(),
@@ -11361,6 +11391,12 @@ mod tests {
                 .iter()
                 .any(|skip| skip.contains("create op") && skip.contains("does not cover")),
             "{:?}",
+            run.skips
+        );
+        assert_eq!(limit_skips(&run), 1, "{:?}", run.skips);
+        assert!(
+            !run.skips.iter().any(|skip| skip.contains("alice-side")),
+            "a skip names no scope key the model wrote: {:?}",
             run.skips
         );
     }
@@ -11452,7 +11488,8 @@ mod tests {
             "{:?}",
             run.skips
         );
-        assert_eq!(limit_skips(&run), 1, "{:?}", run.skips);
+        // Each of the three stopped creates names the setting.
+        assert_eq!(limit_skips(&run), 3, "{:?}", run.skips);
     }
 
     /// With no limit nothing changes. A create is kept whatever scope it

@@ -11,9 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Rust API of `meerkat-meta`: `StewardConfig` gains the public field
   `write_scopes` (see Added). A host that builds `StewardConfig` with a
-  struct literal that names every field must add it; one that ends in
-  `..StewardConfig::default()` compiles as before. The field's default sets
-  no limit, so behaviour does not change for a host that leaves it alone.
+  struct literal that names every field, or takes it apart with a pattern
+  that names every field, must add it; a literal that ends in
+  `..StewardConfig::default()` and a pattern that ends in `..` compile as
+  before. The field's default sets no limit, so behaviour does not change
+  for a host that leaves it alone. Its type, the new enum
+  `StewardWriteScopes`, is `#[non_exhaustive]`.
 
 ### Added
 
@@ -29,8 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   identity's scope must name source records that are all in that scope.
   Under a limit a dream also creates a record only in a scope it covers,
   and an op that names a record whose own op was dropped is dropped alone
-  instead of failing the dream's whole group. Every op the limit stops is
-  named in the dream run's skips. The limit is not a privacy boundary
+  instead of failing the dream's whole group. Every op of a dream that the
+  limit stops is named in that dream run's skips; a promotion the limit
+  stops at its approval, which no dream makes, shows as the promotion's
+  `expired` status and a warning in the gateway's log. The limit is not a
+  privacy boundary
   between the identities of one gateway: a dream's prompt still holds the
   records of every identity it covers, and `"own_identity"` checks only the
   sources the model declares. TypeScript `steward.writeScopes`, Python

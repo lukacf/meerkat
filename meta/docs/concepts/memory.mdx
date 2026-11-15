@@ -233,6 +233,30 @@ Meta.builder().agentMemory({
 })
 ```
 
+## Where the memory steward writes
+
+The memory steward (`agent_memory.steward`, off by default) reads the records of the identities it covers in its periodic dream and commits what its model decides: merged or reworded records in an identity's scope, promotions into the mob's shared scope (an accepted `propose_to_mob` proposal, a retired agent's record, a consolidated record), and tombstones. `agent_memory.steward.write_scopes` limits where it may write. The limit is off by default: with no setting nothing changes. It is one of three values; any other value is refused at init.
+
+| `write_scopes` | The steward |
+|---|---|
+| `"all"` (default) | writes without a limit |
+| `"identity"` | changes nothing in a mob or realm scope: no create, promotion, supersede, tombstone, retier or rank there. An identity's scope is written as without a limit when the dream covers it. A person's operator scope has its own switch (`operator_scope`) and is not affected |
+| `"own_identity"` | as `"identity"`, and a create or supersede in an identity's scope must name its source records (`derived_from`, or the record it supersedes), all of them in that same scope |
+
+Under a limit nothing is dropped silently. An op for an excluded scope is left out and named in the dream run's skips (`meta/memory/panel/dream_runs`). An accepted mob proposal is held, so a later dream judges it again once the setting allows it. A quarantined record of an excluded scope is neither released nor tombstoned by a dream: an operator reviews it. No promotion is staged for approval, and a promotion staged before the limit was set is expired when its approval arrives. A retired agent's record that the steward would promote is kept in the agent's scope instead. A dream under a limit also creates a record only in a scope it covers (a per-mob dream, `per_mob`, only in its own mob's scope and its members' scopes), and an op that names a record whose own op was dropped is dropped alone, so one dropped op does not cost the dream's whole group.
+
+```typescript
+Meta.builder().agentMemory({
+  steward: { enabled: true, writeScopes: "identity" },
+})
+```
+
+```python
+Meta.builder().agent_memory(steward={"enabled": True, "write_scopes": "identity"})
+```
+
+A limit is not a privacy boundary between the identities of one gateway. One dream's prompt still holds the records of every identity the dream covers, whatever the limit, and `"own_identity"` checks the sources the model declares: text the model takes from another identity's record without declaring it is not caught. Identities that must not learn of each other belong on separate gateways, each with its own state directory.
+
 ## Conflict detection
 
 Conflict signals are recorded through `meta/memory/index` with

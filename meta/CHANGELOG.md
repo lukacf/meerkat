@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- Rust API of `meerkat-meta`: `StewardConfig` gains the public field
+  `write_scopes` (see Added). A host that builds `StewardConfig` with a
+  struct literal that names every field must add it; one that ends in
+  `..StewardConfig::default()` compiles as before. The field's default sets
+  no limit, so behaviour does not change for a host that leaves it alone.
+
+### Added
+
+- `agent_memory.steward.write_scopes` limits where the memory steward
+  writes. It is off by default: with no setting nothing changes (`"all"`,
+  the default, sets no limit). With `"identity"` the steward changes
+  nothing in a mob or realm scope: no create, promotion, supersede,
+  tombstone, retier or rank there; an accepted mob proposal is held, no
+  promotion is staged for approval, a promotion staged before the limit is
+  expired when its approval arrives, a quarantined record there is left
+  for an operator's review, and a retired agent's record it would promote
+  is kept. `"own_identity"` adds that a create or supersede in an
+  identity's scope must name source records that are all in that scope.
+  Under a limit a dream also creates a record only in a scope it covers,
+  and an op that names a record whose own op was dropped is dropped alone
+  instead of failing the dream's whole group. Every op the limit stops is
+  named in the dream run's skips. The limit is not a privacy boundary
+  between the identities of one gateway: a dream's prompt still holds the
+  records of every identity it covers, and `"own_identity"` checks only the
+  sources the model declares. TypeScript `steward.writeScopes`, Python
+  `steward={"write_scopes": ...}`. A gateway older than the key refuses it
+  as an unsupported steward field, so remove `write_scopes` from the
+  steward block before a rollback to 0.9.15 or earlier. See "Where the
+  memory steward writes" in the memory concepts page.
+
 ## [0.9.15] - 2026-11-15
 
 A console that can identify a person shows a timeline frame stored without

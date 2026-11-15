@@ -1158,7 +1158,10 @@ Agent memory is configured with `.agent_memory()` and requires
 store. Options include `realm`, `selection`, `max_entries`,
 `recall_timeout_ms`, `recall_failure_policy`, and `instruction_header`; the SDK
 serializes them to the gateway wire contract. Automatic injection defaults to a
-500 ms timeout and skips the memory block if recall fails.
+500 ms timeout and skips the memory block if recall fails. The memory steward's
+write limit is `.agent_memory(steward={"enabled": True, "write_scopes": "identity"})`
+(`"all"`, the default, `"identity"` or `"own_identity"`); see
+[Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes).
 
 **Storage durability declarations.** The gateway is fail-closed about
 durable storage: a store that cannot open is a startup error, never a

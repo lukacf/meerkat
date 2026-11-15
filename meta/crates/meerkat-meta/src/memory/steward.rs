@@ -5344,6 +5344,24 @@ mod tests {
         pending_ids: Vec<&str>,
         gate: Arc<dyn LlmWriteGate>,
     ) -> Fixture {
+        build_fixture_with_config(
+            llm,
+            pending_ids,
+            gate,
+            StewardConfig {
+                enabled: true,
+                min_signals: 1,
+                ..StewardConfig::default()
+            },
+        )
+    }
+
+    fn build_fixture_with_config(
+        llm: ScriptedLlm,
+        pending_ids: Vec<&str>,
+        gate: Arc<dyn LlmWriteGate>,
+        config: StewardConfig,
+    ) -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = SqliteAgentMemoryStore::open(dir.path()).expect("store");
         store.set_llm_write_gate(gate);
@@ -5356,11 +5374,6 @@ mod tests {
         let gating = Arc::new(ScriptedGatingBridge::new(pending_ids));
         let conflicts = Arc::new(CapturingConflictBridge::default());
         let transcripts = Arc::new(ScriptedTranscripts::new());
-        let config = StewardConfig {
-            enabled: true,
-            min_signals: 1,
-            ..StewardConfig::default()
-        };
         let engine = StewardEngine::new(
             StewardProfile::embedded_default(),
             config,
@@ -8680,6 +8693,11 @@ mod tests {
                 "run-1",
                 &mut run,
                 routing,
+                &ConsolidateWriteLaw {
+                    partition: None,
+                    write_scopes: StewardWriteScopes::All,
+                    record_scopes: &HashMap::new(),
+                },
             );
             assert!(
                 ops.is_empty(),
@@ -10114,5 +10132,812 @@ mod tests {
             failure_row.detail
         );
         assert!(failure_row.completed_at_ms > 0);
+    }
+
+    // -- the steward's write limit (`write_scopes`) -------------------------------
+
+    fn limited_config(write_scopes: StewardWriteScopes) -> StewardConfig {
+        StewardConfig {
+            enabled: true,
+            min_signals: 1,
+            write_scopes,
+            ..StewardConfig::default()
+        }
+    }
+
+    fn build_fixture_limited(
+        replies: Vec<String>,
+        pending_ids: Vec<&str>,
+        write_scopes: StewardWriteScopes,
+    ) -> Fixture {
+        build_fixture_with_config(
+            ScriptedLlm::new(replies),
+            pending_ids,
+            Arc::new(TaintedSessionGate),
+            limited_config(write_scopes),
+        )
+    }
+
+    /// A second engine over a fixture's store and model, as a restart with
+    /// another configuration or roster is.
+    fn engine_over(
+        fixture: &Fixture,
+        config: StewardConfig,
+        mobs: Arc<dyn MobPurposeSource>,
+    ) -> Arc<StewardEngine> {
+        Arc::new(
+            StewardEngine::new(
+                StewardProfile::embedded_default(),
+                config,
+                Arc::new(ScriptedHandle {
+                    client: fixture.llm.clone(),
+                }),
+                fixture.store.clone(),
+                fixture.transcripts.clone(),
+                REALM,
+            )
+            .with_mob_context(mobs),
+        )
+    }
+
+    fn consolidate_with(
+        ops: serde_json::Value,
+        proposal_verdicts: serde_json::Value,
+        quarantine_verdicts: serde_json::Value,
+        working_set: serde_json::Value,
+    ) -> String {
+        json_reply(serde_json::json!({
+            "ops": ops,
+            "proposal_verdicts": proposal_verdicts,
+            "quarantine_verdicts": quarantine_verdicts,
+            "open_loop_escalations": [], "contradictions": [],
+            "working_set": working_set
+        }))
+    }
+
+    fn script_consolidate(fixture: &Fixture, reply: String) {
+        let mut replies = fixture.llm.replies.lock().unwrap();
+        let slot = replies
+            .iter_mut()
+            .find(|reply| reply.as_str() == "PLACEHOLDER-CONSOLIDATE")
+            .expect("consolidate slot");
+        *slot = reply;
+    }
+
+    async fn completed_dream(engine: &Arc<StewardEngine>) -> DreamRun {
+        engine.note_session_completed();
+        let outcome = engine.dream_now().await;
+        let DreamOutcome::Completed(run) = outcome else {
+            panic!("dream must complete: {outcome:?}");
+        };
+        run
+    }
+
+    async fn titles_in(fixture: &Fixture, scope: &MemoryScope) -> Vec<String> {
+        fixture
+            .store
+            .manifest(std::slice::from_ref(scope), ManifestTier::Full)
+            .await
+            .expect("manifest")
+            .into_iter()
+            .map(|meta| meta.title)
+            .collect()
+    }
+
+    async fn record_of(fixture: &Fixture, id: &str) -> MemoryRecord {
+        fixture
+            .store
+            .records_by_ids(REALM, &[id.to_string()])
+            .await
+            .expect("read")
+            .remove(0)
+    }
+
+    fn limit_skips(run: &DreamRun) -> usize {
+        run.skips
+            .iter()
+            .filter(|skip| skip.contains("write_scopes"))
+            .count()
+    }
+
+    /// One dream through three doors into mob scope: a consolidate create
+    /// (beside a create in an identity's scope), the plain accept of a mob
+    /// proposal, and a harvest promotion (beside a harvest tombstone).
+    async fn mob_doors_dream(write_scopes: StewardWriteScopes) -> (Fixture, DreamRun) {
+        let fixture = build_fixture_limited(
+            vec![
+                empty_gather(),
+                "PLACEHOLDER-CONSOLIDATE".to_string(),
+                json_reply(serde_json::json!([
+                    {"record_id": "mem-r1", "verdict": "promote", "rationale": "durable"},
+                    {"record_id": "mem-r2", "verdict": "tombstone", "rationale": "stale"}
+                ])),
+            ],
+            vec![],
+            write_scopes,
+        );
+        seed_active(
+            &fixture.store,
+            "mem-r1",
+            &identity_scope("identity:retiree"),
+            "Shared deploy gotcha",
+            "the whole mob needs this",
+        )
+        .await;
+        seed_active(
+            &fixture.store,
+            "mem-r2",
+            &identity_scope("identity:retiree"),
+            "My scratch note",
+            "member-local trivia",
+        )
+        .await;
+        let proposal_id = fixture
+            .store
+            .propose(
+                &mob_scope(),
+                new_record("Refund gotcha", "use finance_approve first"),
+                MemoryAuthor::Agent {
+                    identity: "identity:worker".to_string(),
+                },
+            )
+            .await
+            .expect("propose");
+        fixture
+            .engine
+            .note_identity_retired("identity:retiree", Some("sess-r"), "retire")
+            .await;
+        script_consolidate(
+            &fixture,
+            consolidate_with(
+                serde_json::json!([
+                    {"op": "create", "kind": "fact",
+                     "scope": {"kind": "mob", "key": "mob:main"},
+                     "title": "Shared insight", "body": "everyone should know this"},
+                    {"op": "create", "kind": "fact",
+                     "scope": {"kind": "identity", "key": "identity:worker"},
+                     "title": "Worker-only insight", "body": "the worker should know this"}
+                ]),
+                serde_json::json!([
+                    {"proposal_id": proposal_id, "verdict": "accept", "rationale": "useful"}
+                ]),
+                serde_json::json!([]),
+                serde_json::json!([]),
+            ),
+        );
+        let run = completed_dream(&fixture.engine).await;
+        (fixture, run)
+    }
+
+    /// Without a limit the three doors commit into mob scope, as before the
+    /// key existed.
+    #[tokio::test]
+    async fn write_scopes_all_commits_into_mob_scope_as_before() {
+        let (fixture, run) = mob_doors_dream(StewardWriteScopes::All).await;
+        let mut titles = mob_titles(&fixture).await;
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec!["Refund gotcha", "Shared deploy gotcha", "Shared insight"],
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(limit_skips(&run), 0, "{:?}", run.skips);
+        assert_eq!(
+            record_of(&fixture, "mem-r1").await.status,
+            RecordStatus::Tombstoned
+        );
+    }
+
+    #[tokio::test]
+    async fn write_scopes_identity_drops_a_consolidate_create_into_mob_scope() {
+        let (fixture, run) = mob_doors_dream(StewardWriteScopes::Identity).await;
+        assert!(
+            !mob_titles(&fixture)
+                .await
+                .contains(&"Shared insight".to_string()),
+            "{:?}",
+            run.skips
+        );
+        // One dropped op is not a dropped group: the identity create lands.
+        assert!(
+            titles_in(&fixture, &identity_scope("identity:worker"))
+                .await
+                .contains(&"Worker-only insight".to_string()),
+            "{:?}",
+            run.skips
+        );
+        assert!(
+            run.skips
+                .iter()
+                .any(|skip| skip.contains("create op") && skip.contains("write_scopes")),
+            "{:?}",
+            run.skips
+        );
+    }
+
+    #[tokio::test]
+    async fn write_scopes_identity_holds_the_accept_of_a_mob_proposal() {
+        let (fixture, run) = mob_doors_dream(StewardWriteScopes::Identity).await;
+        assert!(
+            !mob_titles(&fixture)
+                .await
+                .contains(&"Refund gotcha".to_string()),
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(run.verdicts.proposals_accepted, 0, "{:?}", run.skips);
+        assert_eq!(run.verdicts.proposals_held, 1, "{:?}", run.skips);
+        let proposals = fixture
+            .store
+            .pending_proposals(REALM, 8)
+            .await
+            .expect("proposals");
+        assert_eq!(proposals.len(), 1, "the proposal waits for a later dream");
+        assert_eq!(proposals[0].status, "held");
+        assert!(
+            run.skips
+                .iter()
+                .any(|skip| skip.contains("proposal") && skip.contains("write_scopes")),
+            "{:?}",
+            run.skips
+        );
+    }
+
+    #[tokio::test]
+    async fn write_scopes_identity_keeps_a_harvest_promote_and_its_source() {
+        let (fixture, run) = mob_doors_dream(StewardWriteScopes::Identity).await;
+        assert!(mob_titles(&fixture).await.is_empty(), "{:?}", run.skips);
+        // The promotion became a keep: its source is not tombstoned.
+        assert_eq!(
+            record_of(&fixture, "mem-r1").await.status,
+            RecordStatus::Active,
+            "{:?}",
+            run.skips
+        );
+        // The interview's other verdict still applies, and the interview ends.
+        assert_eq!(
+            record_of(&fixture, "mem-r2").await.status,
+            RecordStatus::Tombstoned
+        );
+        assert_eq!(run.verdicts.harvests_completed, 1);
+        assert!(
+            fixture
+                .store
+                .pending_harvests(REALM, 8)
+                .await
+                .expect("harvests")
+                .is_empty()
+        );
+        assert!(
+            run.skips
+                .iter()
+                .any(|skip| skip.contains("harvest promote") && skip.contains("write_scopes")),
+            "{:?}",
+            run.skips
+        );
+    }
+
+    /// In-place changes of a mob record put new text into, or take text out
+    /// of, a scope the limit keeps the steward out of: each is dropped, and
+    /// so is its rank.
+    #[tokio::test]
+    async fn write_scopes_identity_drops_supersede_tombstone_and_retier_of_a_mob_record() {
+        let fixture = build_fixture_limited(
+            vec![
+                empty_gather(),
+                consolidate_with(
+                    serde_json::json!([
+                        {"op": "supersede", "id": "s1", "prior": "mem-m1", "kind": "fact",
+                         "title": "Reworded shared note", "body": "new text for everyone"},
+                        {"op": "tombstone", "id": "mem-m2", "rationale": "stale"},
+                        {"op": "retier", "id": "mem-m3", "trust": "untrusted",
+                         "rationale": "doubtful"},
+                        {"op": "tombstone", "id": "mem-w1", "rationale": "stale"}
+                    ]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                    serde_json::json!(["mem-m1", "mem-w2"]),
+                ),
+            ],
+            vec![],
+            StewardWriteScopes::Identity,
+        );
+        for (id, title) in [
+            ("mem-m1", "Shared note one"),
+            ("mem-m2", "Shared note two"),
+            ("mem-m3", "Shared note three"),
+        ] {
+            seed_active(&fixture.store, id, &mob_scope(), title, "shared body").await;
+        }
+        for (id, title) in [("mem-w1", "Worker note one"), ("mem-w2", "Worker note two")] {
+            seed_active(
+                &fixture.store,
+                id,
+                &identity_scope("identity:worker"),
+                title,
+                "worker body",
+            )
+            .await;
+        }
+        let run = completed_dream(&fixture.engine).await;
+
+        let m1 = record_of(&fixture, "mem-m1").await;
+        assert_eq!(m1.status, RecordStatus::Active, "{:?}", run.skips);
+        assert_eq!(m1.working_set_rank, None, "{:?}", run.skips);
+        assert_eq!(
+            record_of(&fixture, "mem-m2").await.status,
+            RecordStatus::Active,
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(
+            record_of(&fixture, "mem-m3").await.trust,
+            TrustTier::AgentObserved,
+            "{:?}",
+            run.skips
+        );
+        let mut titles = mob_titles(&fixture).await;
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec!["Shared note one", "Shared note three", "Shared note two"]
+        );
+        // The ops on the identity's records apply.
+        assert_eq!(
+            record_of(&fixture, "mem-w1").await.status,
+            RecordStatus::Tombstoned,
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(
+            record_of(&fixture, "mem-w2").await.working_set_rank,
+            Some(1)
+        );
+        assert_eq!(run.ops_committed, 2, "{:?}", run.skips);
+        assert_eq!(limit_skips(&run), 4, "{:?}", run.skips);
+    }
+
+    /// No promotion is staged for an operator to approve: not for a
+    /// quarantined record, not for a proposal, not for the accept of a
+    /// proposal that was tainted when it was made.
+    #[tokio::test]
+    async fn write_scopes_identity_stages_no_promotion_gate() {
+        let fixture = build_fixture_limited(
+            vec![empty_gather(), "PLACEHOLDER-CONSOLIDATE".to_string()],
+            vec!["gate-1", "gate-2", "gate-3"],
+            StewardWriteScopes::Identity,
+        );
+        let quarantined = seed_quarantined(
+            &fixture.store,
+            "identity:worker",
+            "Quarantined fact",
+            "body of the quarantined fact",
+        )
+        .await;
+        let agent = MemoryAuthor::Agent {
+            identity: "identity:worker".to_string(),
+        };
+        let clean = fixture
+            .store
+            .propose(
+                &mob_scope(),
+                new_record("Clean proposal", "a clean body"),
+                agent.clone(),
+            )
+            .await
+            .expect("propose");
+        let mut tainted_record = new_record("Tainted proposal", "a tainted body");
+        tainted_record.evidence = vec![EvidenceRef {
+            session_id: "tainted-sess".to_string(),
+            generation: 0,
+            revision: None,
+            range: None,
+        }];
+        let tainted = fixture
+            .store
+            .propose(&mob_scope(), tainted_record, agent)
+            .await
+            .expect("propose");
+        script_consolidate(
+            &fixture,
+            consolidate_with(
+                serde_json::json!([]),
+                serde_json::json!([
+                    {"proposal_id": clean, "verdict": "promote_pending_gate",
+                     "rationale": "worth sharing"},
+                    {"proposal_id": tainted, "verdict": "accept", "rationale": "worth sharing"}
+                ]),
+                serde_json::json!([
+                    {"record_id": quarantined, "verdict": "promote_pending_gate",
+                     "rationale": "worth sharing", "target_mob": "mob:main"}
+                ]),
+                serde_json::json!([]),
+            ),
+        );
+        let run = completed_dream(&fixture.engine).await;
+
+        assert_eq!(
+            fixture.gating.calls.lock().unwrap().len(),
+            0,
+            "{:?}",
+            run.skips
+        );
+        assert!(
+            fixture
+                .store
+                .pending_promotions(REALM)
+                .await
+                .expect("promotions")
+                .is_empty()
+        );
+        assert!(mob_titles(&fixture).await.is_empty());
+        assert_eq!(run.verdicts.quarantine_gated, 0);
+        assert_eq!(run.verdicts.proposals_gated, 0);
+        assert!(matches!(
+            record_of(&fixture, &quarantined).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+        let proposals = fixture
+            .store
+            .pending_proposals(REALM, 8)
+            .await
+            .expect("proposals");
+        assert_eq!(proposals.len(), 2);
+        assert!(
+            proposals.iter().all(|proposal| proposal.status == "held"),
+            "{proposals:?}"
+        );
+        assert_eq!(limit_skips(&run), 3, "{:?}", run.skips);
+    }
+
+    /// A promotion staged while the steward had no limit is not committed
+    /// by an approval that arrives once it has one: the limit wins.
+    #[tokio::test]
+    async fn write_scopes_identity_expires_a_promotion_staged_before_the_limit() {
+        let fixture = build_fixture(
+            vec![empty_gather(), "PLACEHOLDER-CONSOLIDATE".to_string()],
+            vec!["gate-1"],
+        );
+        let quarantined = seed_quarantined(
+            &fixture.store,
+            "identity:worker",
+            "Quarantined fact",
+            "body of the quarantined fact",
+        )
+        .await;
+        script_consolidate(
+            &fixture,
+            consolidate_with(
+                serde_json::json!([]),
+                serde_json::json!([]),
+                serde_json::json!([
+                    {"record_id": quarantined, "verdict": "promote_pending_gate",
+                     "rationale": "worth sharing", "target_mob": "mob:main"}
+                ]),
+                serde_json::json!([]),
+            ),
+        );
+        let run = completed_dream(&fixture.engine).await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+
+        let limited = engine_over(
+            &fixture,
+            limited_config(StewardWriteScopes::Identity),
+            Arc::new(SingleMobSource),
+        );
+        limited
+            .resolve_gating_notice(GatingResolutionNotice {
+                pending_id: "gate-1".to_string(),
+                action_id: "gate-action-000001".to_string(),
+                approved: true,
+                next_pending_id: None,
+                cause: "approval_decided".to_string(),
+            })
+            .await;
+
+        assert!(mob_titles(&fixture).await.is_empty());
+        assert!(matches!(
+            record_of(&fixture, &quarantined).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+        assert!(
+            fixture
+                .store
+                .pending_promotions(REALM)
+                .await
+                .expect("promotions")
+                .is_empty(),
+            "the promotion is settled, not left pending"
+        );
+    }
+
+    /// The backstop behind every door: a group that still holds an op for a
+    /// scope the limit excludes commits nothing.
+    #[tokio::test]
+    async fn write_scopes_identity_commit_group_refuses_an_excluded_scope_op() {
+        let fixture = build_fixture_limited(Vec::new(), Vec::new(), StewardWriteScopes::Identity);
+        seed_active(
+            &fixture.store,
+            "mem-m1",
+            &mob_scope(),
+            "Shared note one",
+            "shared body",
+        )
+        .await;
+        let mut run = DreamRun::default();
+        let created = fixture
+            .engine
+            .commit_group(
+                vec![
+                    StagedOp::Create {
+                        id: None,
+                        scope: identity_scope("identity:worker"),
+                        record: new_record("Worker note", "worker body"),
+                        trust: TrustTier::AgentObserved,
+                        derived_from: Vec::new(),
+                        rationale: None,
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                    },
+                    StagedOp::Create {
+                        id: None,
+                        scope: mob_scope(),
+                        record: new_record("Shared note", "shared body two"),
+                        trust: TrustTier::AgentObserved,
+                        derived_from: Vec::new(),
+                        rationale: None,
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                    },
+                ],
+                StagedBatchKind::FreshWrite,
+                "run-probe",
+                "probe-create",
+                &mut run,
+            )
+            .await;
+        let tombstoned = fixture
+            .engine
+            .commit_group(
+                vec![StagedOp::Tombstone {
+                    id: "mem-m1".to_string(),
+                    rationale: None,
+                }],
+                StagedBatchKind::FreshWrite,
+                "run-probe",
+                "probe-tombstone",
+                &mut run,
+            )
+            .await;
+
+        assert_eq!((created, tombstoned), (0, 0), "{:?}", run.skips);
+        assert_eq!(mob_titles(&fixture).await, vec!["Shared note one"]);
+        assert!(
+            titles_in(&fixture, &identity_scope("identity:worker"))
+                .await
+                .is_empty(),
+            "the group is one unit: nothing of it commits"
+        );
+        assert_eq!(limit_skips(&run), 2, "{:?}", run.skips);
+    }
+
+    /// One dream under `own_identity`: two creates and a supersede that
+    /// leave the scope of their sources, or name none, beside a merge and a
+    /// supersede that stay inside one identity.
+    async fn own_identity_dream() -> (Fixture, DreamRun) {
+        let fixture = build_fixture_limited(
+            vec![
+                empty_gather(),
+                consolidate_with(
+                    serde_json::json!([
+                        {"op": "create", "id": "c1", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:other"},
+                         "title": "Copied to the other", "body": "what the worker knows",
+                         "derived_from": ["mem-a"]},
+                        {"op": "create", "id": "c2", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:worker"},
+                         "title": "Unsourced note", "body": "text with no declared source"},
+                        {"op": "create", "id": "c3", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:worker"},
+                         "title": "Merged worker fact", "body": "a and b in one",
+                         "derived_from": ["mem-a", "mem-b"]},
+                        {"op": "supersede", "id": "s1", "prior": "mem-o", "kind": "fact",
+                         "title": "Other fact, widened", "body": "now with the worker's text",
+                         "derived_from": ["mem-a"]},
+                        {"op": "supersede", "id": "s2", "prior": "mem-b", "kind": "fact",
+                         "title": "Worker fact B, reworded", "body": "b in better words"}
+                    ]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                ),
+            ],
+            vec![],
+            StewardWriteScopes::OwnIdentity,
+        );
+        for (id, identity, title) in [
+            ("mem-a", "identity:worker", "Worker fact A"),
+            ("mem-b", "identity:worker", "Worker fact B"),
+            ("mem-o", "identity:other", "Other fact"),
+        ] {
+            seed_active(
+                &fixture.store,
+                id,
+                &identity_scope(identity),
+                title,
+                &format!("body of {title}"),
+            )
+            .await;
+        }
+        let run = completed_dream(&fixture.engine).await;
+        (fixture, run)
+    }
+
+    #[tokio::test]
+    async fn own_identity_drops_a_create_into_another_identitys_scope() {
+        let (fixture, run) = own_identity_dream().await;
+        assert_eq!(
+            titles_in(&fixture, &identity_scope("identity:other")).await,
+            vec!["Other fact"],
+            "neither the create nor the supersede with a source of another identity lands: {:?}",
+            run.skips
+        );
+    }
+
+    #[tokio::test]
+    async fn own_identity_drops_a_create_without_sources() {
+        let (fixture, run) = own_identity_dream().await;
+        assert!(
+            !titles_in(&fixture, &identity_scope("identity:worker"))
+                .await
+                .contains(&"Unsourced note".to_string()),
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(limit_skips(&run), 3, "{:?}", run.skips);
+    }
+
+    #[tokio::test]
+    async fn own_identity_keeps_a_merge_inside_one_identity() {
+        let (fixture, run) = own_identity_dream().await;
+        let mut titles = titles_in(&fixture, &identity_scope("identity:worker")).await;
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec![
+                "Merged worker fact",
+                "Worker fact A",
+                "Worker fact B, reworded"
+            ],
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(run.ops_committed, 2, "{:?}", run.skips);
+    }
+
+    /// With no setting at all: a dream never reads the memory of a member
+    /// private to a person, and writes none into it either.
+    #[tokio::test]
+    async fn dream_drops_a_create_into_a_private_members_scope() {
+        let fixture = build_fixture(
+            vec![
+                empty_gather(),
+                consolidate_with(
+                    serde_json::json!([
+                        {"op": "create", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:alice-side"},
+                         "title": "Note for the side chat", "body": "from the shared records"},
+                        {"op": "create", "kind": "fact",
+                         "scope": {"kind": "identity", "key": "identity:worker"},
+                         "title": "Worker note", "body": "for the shared member"}
+                    ]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                ),
+            ],
+            vec![],
+        );
+        let engine = engine_over(
+            &fixture,
+            limited_config(StewardWriteScopes::All),
+            Arc::new(PrivateRosterSource),
+        );
+        let run = completed_dream(&engine).await;
+
+        assert!(
+            titles_in(&fixture, &identity_scope("identity:alice-side"))
+                .await
+                .is_empty(),
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(
+            titles_in(&fixture, &identity_scope("identity:worker")).await,
+            vec!["Worker note"],
+            "{:?}",
+            run.skips
+        );
+        assert!(
+            run.skips
+                .iter()
+                .any(|skip| skip.contains("create op") && skip.contains("does not cover")),
+            "{:?}",
+            run.skips
+        );
+    }
+
+    /// With no setting at all: a per-mob dream's create lands in its own
+    /// mob's scope or one of its members', nowhere else.
+    #[tokio::test]
+    async fn per_mob_dream_drops_a_create_outside_its_partition() {
+        let fixture = build_fixture(Vec::new(), Vec::new());
+        let engine = engine_over(
+            &fixture,
+            StewardConfig {
+                per_mob: true,
+                ..limited_config(StewardWriteScopes::All)
+            },
+            Arc::new(TwoMobSource),
+        );
+        let partitions = engine.dream_partitions();
+        assert_eq!(partitions.len(), 3, "alpha + beta + remainder");
+        let create = |kind: &str, key: &str| {
+            serde_json::json!({
+                "op": "create", "kind": "fact",
+                "scope": {"kind": kind, "key": key},
+                "title": format!("Note in {kind} {key}"), "body": "a body"
+            })
+        };
+        let raw_ops: Vec<RawStewardOp> = serde_json::from_value(serde_json::json!([
+            create("identity", "b1"),
+            create("mob", "beta"),
+            create("identity", "a1"),
+            create("mob", "alpha"),
+        ]))
+        .expect("raw ops");
+        let mut run = DreamRun::default();
+        let (ops, _) = map_consolidate_ops_impl(
+            REALM,
+            raw_ops,
+            &HashSet::<String>::new(),
+            &HashSet::<String>::new(),
+            "run-1",
+            &mut run,
+            false,
+            &ConsolidateWriteLaw {
+                partition: Some(&partitions[0]),
+                write_scopes: StewardWriteScopes::All,
+                record_scopes: &HashMap::new(),
+            },
+        );
+        let targets: Vec<(String, String)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                StagedOp::Create { scope, .. } => {
+                    Some((scope.kind_str().to_string(), scope.key().to_string()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                ("identity".to_string(), "a1".to_string()),
+                ("mob".to_string(), "alpha".to_string())
+            ],
+            "{:?}",
+            run.skips
+        );
+        assert_eq!(
+            run.skips
+                .iter()
+                .filter(|skip| skip.contains("does not cover"))
+                .count(),
+            2,
+            "{:?}",
+            run.skips
+        );
     }
 }

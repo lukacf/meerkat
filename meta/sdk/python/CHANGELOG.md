@@ -4,6 +4,12 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+- `InstructionOutcome`: a gateway after 0.9.16 answers
+  `applies_at_next_run` for an agent on every model that takes a system
+  instruction, and does not answer `applies_after_compaction` any more. The
+  value stays in the vocabulary for a gateway of 0.9.15 or 0.9.16. The
+  docstrings say so; no type changes.
+
 ## 0.9.15
 
 - `MetaRuntime.compact_member(identity, *, floor_tokens=None, timeout=None)`

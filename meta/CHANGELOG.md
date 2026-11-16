@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- A changed instruction reaches an agent at its next run on every model
+  that takes a system instruction, on the same conversation, with nothing
+  to compact, reset or respawn. Until now that held only for a model that
+  takes a system instruction after conversation rows. On a model that takes
+  one only ahead of the conversation (every Gemini model, the Anthropic
+  models up to and including `claude-opus-4-7`, `claude-sonnet-5` and
+  `claude-haiku-4-5`, and a model the catalog does not know) an agent that
+  had a conversation took the change only once a compaction at the start of
+  a run carried it, which a conversation under its compaction threshold
+  never reaches.
+  - An update of such an agent's instructions answers
+    `applies_at_next_run`, and its instruction status reads `pending` with
+    `awaiting_run_start`, then `effective` after the next run.
+    `applies_after_compaction` and `leading_prefix_only_lowering` are no
+    longer answered; both stay in their vocabularies, and the SDKs still
+    read them from a gateway of 0.9.15 or 0.9.16.
+  - The agent's conversation is not rewritten: the change is one entry
+    where the run started, and the gateway asks such a model with the entry
+    ahead of the conversation, after the prompt. The first request after a
+    change is as a rule not served from the provider's prompt cache.
+  - A respawn and an archive followed by an unarchive keep the
+    conversation, and the agent's next run after either follows the change.
+  - An update whose agent's model could not be read (no member session
+    service, a failed read) answers `applies_at_next_session` with the
+    reason `lowering_unavailable`, where it answered
+    `applies_after_compaction`: the one answer that promises nothing the
+    agent may not get. `meta/instruction_status` is the authority.
+  - Unchanged: an OpenAI model served through the ChatGPT backend takes a
+    change only from a new conversation (`applies_at_next_session`,
+    `lowering_unavailable`), and an open voice channel reads the agent's
+    instructions when it is opened.
+  - The agent tool `identity_update` no longer describes
+    `applies_after_compaction`.
+
+### Upgrade
+
+- A change of an agent's instructions that was waiting for a compaction
+  applies at the agent's first run after the upgrade. Nothing stored takes
+  a new form.
+  Going BACK to a gateway of 0.9.16 or earlier with the same state: it
+  reads every agent, and cannot run an agent on a model that takes a
+  system instruction only ahead of the conversation whose instructions
+  changed under this release while it had a conversation, unless a
+  compaction has folded that change into the head of the conversation
+  since. Each of its runs fails before the provider is
+  called, with "this model requires System rows to form a leading prefix"
+  (Anthropic) or "System rows must form a leading prefix" (Gemini). Agents
+  on other models, and agents whose instructions did not change under this
+  release, run as before. What to do: upgrade again, which runs the agent
+  as it is; or reset that agent (`meta/reset`), which starts it on a new
+  conversation built from its current instructions and gives the earlier
+  conversation up.
+
 ## [0.9.15] - 2026-11-15
 
 A console that can identify a person shows a timeline frame stored without

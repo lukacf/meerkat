@@ -35,6 +35,143 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- `meerkat-machine-kernels`, `meerkat-core`, `meerkat-machine-schema`
+  (SessionDocumentMachine, the operator-instruction region): a fresh run
+  start no longer defers a pending operator instruction on a model that
+  lowers System rows only inside the leading System prefix (see Changed),
+  so the machine no longer takes the transcript's shape as an input and no
+  longer has that deferral.
+  - `meerkat_machine_kernels::generated::session_document::inputs::ResolveRunStartInstructions`
+    and `meerkat_core::session_document::SessionDocumentInput::ResolveRunStartInstructions`
+    lose the field `transcript_is_system_prefix`, and
+    `meerkat_core::session_document::SessionDocumentMachineAuthority::resolve_run_start_instructions`
+    loses the parameter of that name.
+  - `InstructionDeferReason::LeadingPrefixOnly` is removed from
+    `meerkat_machine_kernels::generated::session_document::InstructionDeferReason`,
+    `meerkat_core::session_document::InstructionDeferReason`,
+    `meerkat_core::InstructionDeferReason` and
+    `meerkat_machine_schema::catalog::dsl::session_document::InstructionDeferReason`
+    (whose `SessionDocumentInput::ResolveRunStartInstructions` loses the
+    field too). `LoweringUnavailable` is the one reason left and the
+    default.
+  - The transition `ResolveRunStartInstructionsDeferredLeadingPrefix` no
+    longer exists. Its `TransitionId` variant stays in
+    `meerkat_machine_kernels::generated::session_document::TransitionId`
+    as a retired variant that is never fired, at the index it was published
+    at, so no published discriminant moves.
+- Behaviour-only (not measured by the gate): `meerkat-core`:
+  `Session::apply_run_start_instructions` and
+  `Agent::apply_run_start_operator_instructions` answer
+  `RunStartInstructionOutcome::Applied` for
+  `InstructionLowering::LeadingPrefixOnly` whatever the transcript holds,
+  where they answered `Deferred` once it held a conversation row;
+  `Session::messages_for_model_request` moves the session's own
+  operator-instruction entry rows to the end of the leading System prefix
+  for that lowering; and `InstructionEntryPlacement::refusal` answers
+  `None` for that lowering when the placement is a session's own
+  (`Session::own_operator_instruction_entry_placement`). See Changed.
+- Behaviour-only (not measured by the gate): `meerkat-contracts`,
+  `meerkat-mob`: `WireInstructionPendingReason::for_lowering` and the mob's
+  member instruction status answer `awaiting_run_start` for a recorded
+  change on a model that lowers System rows only inside the leading System
+  prefix, where they answered `leading_prefix_only_lowering`. The value
+  stays in both vocabularies.
+- Behaviour-only (not measured by the gate): `meerkat-openai`: a
+  `store: true` request is sent in full, without `previous_response_id`,
+  when a System row of its leading System prefix is not older than the
+  transcript's last assistant step. See Changed.
+
+### Changed
+
+- Operator instructions: a model that lowers System rows only inside the
+  leading System prefix takes a changed instruction at its session's next
+  fresh run start, as a model that lowers them anywhere always has. These
+  are every Gemini model, the Anthropic models up to and including
+  `claude-opus-4-7`, `claude-sonnet-5` and `claude-haiku-4-5`, and a model
+  the catalog does not know. Until now such a session deferred the change
+  once its transcript held a conversation row, until a compaction at a
+  run's first request carried it, and a conversation under its compaction
+  threshold never compacts.
+  - The run start appends the one entry at the transcript tail on every
+    model. The transcript is not rewritten: no row is changed or moved.
+  - The model request places the session's own entry rows at the end of
+    the leading System prefix for such a model, in their order
+    (`Session::messages_for_model_request`). That request shape is the one
+    such a model already received after a fold or a first-run application:
+    several System rows ahead of the conversation.
+  - A run in flight is not touched, a resumed run applies nothing, a run
+    that never starts takes its entry back, and several changes before one
+    run are one entry, as before. A fork child's copied rows are still
+    left out of its request where they stand after a conversation row; its
+    own entry is placed. The compaction summary request never carried an
+    entry row and needs no placement.
+  - The first request after an application is as a rule not served from
+    the provider's prompt cache on such a model, because its system
+    section changed; later requests are.
+  - A model change of a session that holds its own entry after a
+    conversation row is accepted onto such a model (a hot swap, a
+    reconfigure, a build that resumes the session): the session's request
+    places the entry. It was refused "an entry row stands after a
+    conversation row". A wire that carries one leading System row (an
+    OpenAI model through the ChatGPT backend) still takes no entry, and a
+    per-request model fallback, which hands its target the request as it
+    stands, still skips a target that cannot carry an entry after a
+    conversation row.
+  - The pending reason of such a change reads `awaiting_run_start`.
+    `leading_prefix_only_lowering` is no longer reported.
+  - A wire that carries no entry (`lowering_unavailable`) and an open live
+    channel, which reads the System rows when it is opened, are unchanged.
+- OpenAI, `store: true`: a request is replayed in full, once, after a
+  System row entered the leading System prefix behind the transcript's
+  last assistant step. A continuation (`previous_response_id`) sends only
+  the rows after that step, so it never sent such a row, and the provider's
+  stored context never held it: an operator-instruction entry placed there
+  (above), and before this release already the snapshot a compaction folds
+  the instructions in effect into and the new version of a prompt update
+  (`session/update_system_prompt`), which a long-lived process kept
+  continuing past. The client now asks for no continuation when a leading
+  System row is not older than that step: the request carries every row,
+  the step it produces has seen them, and the next request continues from
+  that step. Rows carry no sequence that orders a System row against an
+  assistant step, so their times decide; a System row with the same time
+  as the step, or one stored without its time (it reads as written when the
+  session was loaded), replays in full too. A System row among the
+  conversation rows is ordered by the transcript and changes nothing. The
+  ChatGPT backend's wire sends its one leading System row with every
+  request and is unchanged. The cost is the input tokens of one full
+  request after such a change, where a continuation would have been billed
+  for the new rows alone.
+
+### Upgrade notes
+
+- Operator instructions on a model that lowers System rows only inside
+  the leading System prefix: nothing stored takes a new form. The entry
+  row, its place at the transcript tail and the recorded target are what a
+  model that lowers System rows anywhere has left since 0.9.9, and a
+  change that was waiting for a compaction applies at the session's first
+  fresh run after the upgrade.
+  Going BACK to 0.9.16 or earlier with the same state: such a release
+  reads every session, and cannot serve the sessions of such a model in
+  which this release applied a change while the transcript held a
+  conversation row (the transcript holds an operator-instruction entry row
+  after a conversation row, and no compaction has folded it since), nor a
+  session that this release switched onto such a model with such a row.
+  The earlier release sends the rows as the transcript holds them, and its
+  own request builder refuses each request before the provider is called:
+  "cannot represent System message at transcript index N; this model
+  requires System rows to form a leading prefix" (Anthropic) or "System
+  rows must form a leading prefix" (Gemini). Every run of that session
+  fails so. Sessions of other models, and sessions of such a model whose
+  instructions did not change under this release, are served as before.
+  What to do: upgrade again, which serves the session as it is; or give
+  that session up and start a new one, whose first prompt is built from the
+  current instructions (for a Meta agent, `meta/reset`).
+- OpenAI, `store: true`: nothing to do. Expect one full request after a
+  compaction, a prompt update or an applied operator instruction (see
+  Changed).
+
 ## [0.9.15] - 2026-11-15
 
 ### Breaking

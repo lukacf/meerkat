@@ -1043,6 +1043,37 @@ fn a_prefix_only_request_carries_the_sessions_own_entries_inside_the_leading_pre
     );
 }
 
+/// What a release that does not place answers for such a session. It judges
+/// the rows as the transcript holds them, which is the judgment a request
+/// keeps here ([`crate::InstructionEntryPlacement::of_request`]), and its
+/// build refuses to resume the session with these words before any request
+/// is built. The upgrade notes quote them, so they are pinned.
+#[test]
+fn the_unplaced_rows_of_such_a_session_are_refused_with_the_words_the_upgrade_notes_quote() {
+    let session = session_with_two_late_entries();
+    let unplaced = session.messages_for_model_boundary().unwrap();
+    let refusal = crate::InstructionEntryPlacement::of_request(&unplaced)
+        .refusal(crate::InstructionLowering::LeadingPrefixOnly);
+    assert_eq!(
+        refusal,
+        Some(crate::InstructionEntryLoweringRefusal::AfterConversationRow)
+    );
+    assert_eq!(
+        refusal.unwrap().to_string(),
+        "an entry row stands after a conversation row, and the target carries System rows \
+         only before the first one"
+    );
+    // The session's own judgment, which knows its request places the rows,
+    // refuses nothing.
+    assert_eq!(
+        session
+            .own_operator_instruction_entry_placement()
+            .unwrap()
+            .refusal(crate::InstructionLowering::LeadingPrefixOnly),
+        None
+    );
+}
+
 /// A row a fork copied is history: it is not placed. Where it stands after a
 /// conversation row the request of such a model leaves it out, as before,
 /// and the child's own entry is placed.

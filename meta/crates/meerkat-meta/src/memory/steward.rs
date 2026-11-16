@@ -2920,8 +2920,8 @@ struct ConsolidateWriteLaw<'a> {
 
 /// What a dream run's skips record for a create whose scope the mapper
 /// cannot use: a scope it cannot build, and, under a limit, a scope the
-/// dream does not cover. One wording for both, with no kind and no key, so
-/// the run's sheet says the same of either; the reason is in the log.
+/// dream does not cover. One wording for both, with no kind and no key;
+/// the reason is in the log.
 const UNUSABLE_SCOPE_SKIP: &str = "create op with missing/unknown scope, dropped";
 
 /// Shell-side sanitation of a consolidate op list (free so the eval

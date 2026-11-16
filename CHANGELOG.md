@@ -143,6 +143,22 @@ them.
   request and is unchanged. The cost is the input tokens of one full
   request after such a change, where a continuation would have been billed
   for the new rows alone.
+- `meerkat-machine-codegen`: the retired-variant rule of a kernel's
+  `TransitionId` enum now covers SessionDocumentMachine. 0.9.15 gave the
+  rule to MeerkatMachine alone; the renderer keeps the retired list per
+  machine from this release on (MeerkatMachine and SessionDocumentMachine
+  have one, every other machine has none). Under the rule a transition
+  that a release removes keeps its variant in the enum right after the
+  variant it followed when it was published, so no published discriminant
+  moves; no transition fires it, the generated documentation says so on
+  it, and its name appears in no transition table, spec, model or poster.
+  Rendering refuses a retired name that a schema transition of that
+  machine still has
+  (`MachineKernelRenderError::RetiredTransitionStillLive`) and a retired
+  name whose predecessor the enum does not have
+  (`RetiredTransitionFollowsUnknown`). A list is append-only. This release
+  retires SessionDocumentMachine's
+  `ResolveRunStartInstructionsDeferredLeadingPrefix` (see Breaking).
 
 ### Upgrade notes
 

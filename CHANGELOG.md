@@ -77,7 +77,17 @@ them.
   member instruction status answer `awaiting_run_start` for a recorded
   change on a model that lowers System rows only inside the leading System
   prefix, where they answered `leading_prefix_only_lowering`. The value
-  stays in both vocabularies.
+  stays in both vocabularies. The mob's member instruction status answers
+  `lowering_unavailable` for a recorded change whose session read does not
+  tell how the model lowers an entry, where it answered from the member's
+  resolved capabilities. A read does not tell for a session without
+  metadata and for a session service whose builder cannot tell:
+  `SessionAgentBuilder::instruction_lowering_for_identity` answers "cannot
+  tell" by default, and the stock builder and the Meerkat Meta gateway's
+  builder implement it. A host with a builder of its own, or a wrapper that
+  does not forward the method, therefore reads `lowering_unavailable` for
+  every recorded change that waits for a run, until it implements or
+  forwards the method.
 - Behaviour-only (not measured by the gate): `meerkat-openai`: a
   `store: true` request is sent in full, without `previous_response_id`,
   when a System row of its leading System prefix is not older than the
@@ -120,7 +130,11 @@ them.
     stands, still skips a target that cannot carry an entry after a
     conversation row.
   - The pending reason of such a change reads `awaiting_run_start`.
-    `leading_prefix_only_lowering` is no longer reported.
+    `leading_prefix_only_lowering` is no longer reported. A recorded change
+    whose session read does not tell how its model lowers an entry reads
+    `lowering_unavailable`: the status promises no next run the session
+    may not get, as the answer to the update does (Meerkat Meta's
+    `applies_at_next_session`).
   - A wire that carries no entry (`lowering_unavailable`) and an open live
     channel, which reads the System rows when it is opened, are unchanged.
 - OpenAI, `store: true`: a request is replayed in full, once, after a

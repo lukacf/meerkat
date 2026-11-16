@@ -115,7 +115,9 @@ tolerant_vocabulary! {
         /// and reports `awaiting_run_start`; the value stays in the
         /// vocabulary for a member whose host runs an earlier release.
         LeadingPrefixOnlyLowering => "leading_prefix_only_lowering",
-        /// Recorded; the model's wire carries no System row an entry can take.
+        /// Recorded; the model's wire carries no System row an entry can
+        /// take, or the read of the session did not tell how its model
+        /// lowers one.
         LoweringUnavailable => "lowering_unavailable",
         /// The member's seat has no session yet: its first wake creates the
         /// session with the snapshot.

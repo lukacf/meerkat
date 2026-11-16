@@ -563,7 +563,8 @@ pub enum MemberInstructionPendingReason {
     /// their answers.
     LeadingPrefixOnlyLowering,
     /// Recorded; the member's model wire carries no System row an entry can
-    /// take.
+    /// take, or the read of the member's session did not tell how its model
+    /// lowers one.
     LoweringUnavailable,
     /// The member's seat has no session yet.
     SessionUnborn,

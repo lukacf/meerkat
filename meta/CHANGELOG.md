@@ -35,7 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     service, a failed read) answers `applies_at_next_session` with the
     reason `lowering_unavailable`, where it answered
     `applies_after_compaction`: the one answer that promises nothing the
-    agent may not get. `meta/instruction_status` is the authority.
+    agent may not get. `meta/instruction_status` is the authority, and it
+    answers the same way where it reads the agent's conversation and the
+    read does not tell how the model takes an instruction: the slot reads
+    `pending` with `lowering_unavailable`.
   - Unchanged: an OpenAI model served through the ChatGPT backend takes a
     change only from a new conversation (`applies_at_next_session`,
     `lowering_unavailable`), and an open voice channel reads the agent's

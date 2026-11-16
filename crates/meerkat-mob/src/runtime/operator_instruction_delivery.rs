@@ -2097,9 +2097,9 @@ impl MobHandle {
         // The session's resolved lowering, as its service reads it. Every
         // lowering that carries an entry applies a recorded change at the
         // next fresh run start (a model that lowers System rows only inside
-        // the leading prefix is asked with the entry placed there), so a
-        // lowering that does not read is reported as one of those: only a
-        // wire that is read to carry no entry reports that it waits.
+        // the leading prefix is asked with the entry placed there). A read
+        // that tells no lowering is answered as a wire that carries no
+        // entry (`slot_status_lowering`).
         let lowering = slot_status_lowering(read.as_ref());
         // The records of the member's snapshot: the shared records, its own
         // and, for a fork-derived member, the records written for its fork
@@ -2411,15 +2411,16 @@ fn member_slot_status(
 }
 
 /// The lowering a member's slot status is answered with: the one the
-/// member's session service read, and [`InstructionLowering::MidConversation`]
-/// for a read that tells none.
-///
-/// [`InstructionLowering::MidConversation`]: meerkat_core::InstructionLowering::MidConversation
+/// member's session service read, and for a read that tells none (a
+/// session without metadata, a service that cannot tell) the wire that
+/// carries no entry. A status that answered such a slot "the next run"
+/// would promise what the member may not get; the answer to the update
+/// itself is the same for a lowering that was not read.
 fn slot_status_lowering(
     read: Option<&meerkat_core::service::SessionInstructionRead>,
 ) -> meerkat_core::InstructionLowering {
     read.and_then(|read| read.lowering)
-        .unwrap_or(meerkat_core::InstructionLowering::MidConversation)
+        .unwrap_or(meerkat_core::InstructionLowering::Unavailable)
 }
 
 // ---------------------------------------------------------------------------

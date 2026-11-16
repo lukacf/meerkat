@@ -566,7 +566,8 @@ effect. These are not all the values: Meerkat has more reasons
 (`session_unborn` for an agent that has no conversation yet (its first run
 starts from the current instructions),
 `lowering_unavailable` for a model whose wire carries no system row besides
-its prompt, and `leading_prefix_only_lowering`, which a gateway of
+its prompt, and for a conversation whose read does not tell how its model
+takes one, and `leading_prefix_only_lowering`, which a gateway of
 0.9.15 or 0.9.16 reported for a change that waited for a compaction and this
 release does not report), a slot can read `blocked` with a reason of its own, and the
 list of reasons can grow, so keep a reason you do not know as it is.

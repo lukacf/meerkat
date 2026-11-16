@@ -756,6 +756,40 @@ fn openai_continuation_plan(
         .filter(|plan| plan.replay_from_message_index < request.messages.len())
 }
 
+/// Whether a continuation from the assistant step before
+/// `replay_from_message_index` would leave out a System row that step never
+/// saw. A continuation sends only the rows after the step, so every row
+/// before it must have been in the request the step answered.
+///
+/// A System row among the conversation rows stands where it was appended,
+/// so the transcript's own order says it was. A row inside the leading
+/// System prefix has no order against the conversation: an
+/// operator-instruction entry the request places there, a compaction
+/// fold's snapshot and a prompt update's new version all enter it after
+/// steps that stand behind them. Rows carry no sequence that orders a
+/// System row against a step, so their times decide: the step saw a leading
+/// System row only when that row is strictly older. A tie is not proof, and
+/// neither is a row stored without its time, which reads as written when it
+/// was loaded. A step that cannot be read proves nothing either.
+fn openai_leading_system_row_follows_step(
+    messages: &[Message],
+    replay_from_message_index: usize,
+) -> bool {
+    let step = replay_from_message_index
+        .checked_sub(1)
+        .and_then(|index| messages.get(index));
+    let Some(Message::BlockAssistant(step)) = step else {
+        return true;
+    };
+    messages
+        .iter()
+        .map_while(|message| match message {
+            Message::System(system) => Some(system),
+            _ => None,
+        })
+        .any(|system| system.created_at >= step.created_at)
+}
+
 /// Project one assistant step for an OpenAI-wire target. `admission` says
 /// whether the target is sent the step's continuity material
 /// ([`meerkat_core::ReplayStepAdmission`]). A step that is not admitted
@@ -1925,12 +1959,37 @@ impl OpenAiClient {
         self.build_request_body_with_continuation_for(request, &self.continuity_target())
     }
 
+    /// The continuation this client asks for `request`, if any: the plan of
+    /// [`openai_continuation_plan`], unless it would leave out a leading
+    /// System row the step never saw
+    /// ([`openai_leading_system_row_follows_step`]). Such a request is
+    /// replayed in full; the step it produces has seen the row, and the
+    /// next request continues from that step. The ChatGPT backend's wire
+    /// sends its one leading System row with every request, a continuation
+    /// included, so nothing is left out there.
+    fn continuation_plan(
+        &self,
+        request: &LlmRequest,
+        continuity: &meerkat_core::OpenAiContinuityTarget,
+    ) -> Option<OpenAiContinuationPlan> {
+        let plan = openai_continuation_plan(request, Some(continuity))?;
+        if !self.is_chatgpt_backend_wire()
+            && openai_leading_system_row_follows_step(
+                &request.messages,
+                plan.replay_from_message_index,
+            )
+        {
+            return None;
+        }
+        Some(plan)
+    }
+
     fn build_request_body_with_continuation_for(
         &self,
         request: &LlmRequest,
         continuity: &meerkat_core::OpenAiContinuityTarget,
     ) -> Result<(Value, Option<OpenAiContinuationPlan>), LlmError> {
-        let Some(plan) = openai_continuation_plan(request, Some(continuity)) else {
+        let Some(plan) = self.continuation_plan(request, continuity) else {
             return self
                 .lower_request_body(request, Some(continuity))
                 .map(|body| (body, None));
@@ -4250,7 +4309,7 @@ impl OpenAiClient {
         // A previous_response_id request lowers only a replay suffix and may
         // fall back to full replay after provider rejection. It has no single
         // authored rendered prefix, so cache inheritance is unavailable.
-        if openai_continuation_plan(request, Some(continuity)).is_some() {
+        if self.continuation_plan(request, continuity).is_some() {
             return Ok(Vec::new());
         }
 

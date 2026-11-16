@@ -2094,20 +2094,16 @@ impl MobHandle {
             ),
         };
         let live_channel_open = self.member_live_channel_open(session_id.as_ref()).await;
-        // The session's resolved lowering, as its service reads it; without
-        // one, the model's resolved capabilities (a dormant member's from
-        // the catalog, read-only) tell whether it lowers only inside the
-        // leading System prefix.
-        let lowering = match read.as_ref().and_then(|read| read.lowering) {
-            Some(lowering) => lowering,
-            None => {
-                if !unborn && self.member_lowers_leading_prefix_only(identity).await {
-                    meerkat_core::InstructionLowering::LeadingPrefixOnly
-                } else {
-                    meerkat_core::InstructionLowering::MidConversation
-                }
-            }
-        };
+        // The session's resolved lowering, as its service reads it. Every
+        // lowering that carries an entry applies a recorded change at the
+        // next fresh run start (a model that lowers System rows only inside
+        // the leading prefix is asked with the entry placed there), so a
+        // lowering that does not read is reported as one of those: only a
+        // wire that is read to carry no entry reports that it waits.
+        let lowering = read
+            .as_ref()
+            .and_then(|read| read.lowering)
+            .unwrap_or(meerkat_core::InstructionLowering::MidConversation);
         // The records of the member's snapshot: the shared records, its own
         // and, for a fork-derived member, the records written for its fork
         // lineage root and its forks (the root MobMachine holds for it).
@@ -2176,19 +2172,6 @@ impl MobHandle {
     #[cfg(not(feature = "openai-live"))]
     async fn member_live_channel_open(&self, _session_id: Option<&SessionId>) -> bool {
         false
-    }
-
-    /// Whether a member's model takes System rows only inside the leading
-    /// System prefix, from its resolved capabilities (a live member's
-    /// registration, a dormant member's model from the catalog).
-    async fn member_lowers_leading_prefix_only(&self, identity: &AgentIdentity) -> bool {
-        match self.member_status(identity).await {
-            Ok(snapshot) => snapshot
-                .resolved_capabilities
-                .as_ref()
-                .is_some_and(|capabilities| !capabilities.mid_conversation_system_messages),
-            Err(_) => false,
-        }
     }
 
     /// MobMachine prepares one owed member's delivery.
@@ -2412,10 +2395,10 @@ fn member_slot_status(
                 meerkat_core::InstructionLowering::Unavailable => {
                     MemberInstructionPendingReason::LoweringUnavailable
                 }
-                meerkat_core::InstructionLowering::LeadingPrefixOnly => {
-                    MemberInstructionPendingReason::LeadingPrefixOnlyLowering
-                }
-                meerkat_core::InstructionLowering::MidConversation => {
+                // A model that lowers System rows only inside the leading
+                // prefix takes the change at its next fresh run start too.
+                meerkat_core::InstructionLowering::LeadingPrefixOnly
+                | meerkat_core::InstructionLowering::MidConversation => {
                     MemberInstructionPendingReason::AwaitingRunStart
                 }
             },
@@ -3067,7 +3050,7 @@ mod tests {
             ),
             (
                 meerkat_core::InstructionLowering::LeadingPrefixOnly,
-                MemberInstructionPendingReason::LeadingPrefixOnlyLowering,
+                MemberInstructionPendingReason::AwaitingRunStart,
             ),
             (
                 meerkat_core::InstructionLowering::MidConversation,

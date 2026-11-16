@@ -137,6 +137,20 @@ const TO_LEADING_PREFIX_ONLY_ROUTE: RouteSpec = RouteSpec {
     binding_b: "default_anthropic",
 };
 
+/// A=Anthropic `claude-opus-5`, a model that lowers operator-instruction
+/// entries anywhere, and B=Anthropic `claude-sonnet-4-6`, a model that
+/// lowers them only inside the leading System prefix, on one binding: when
+/// A is unavailable its binding is still configured, so a restart fails on
+/// A's client and not on A's binding.
+const SAME_PROVIDER_TO_LEADING_PREFIX_ONLY_ROUTE: RouteSpec = RouteSpec {
+    model_a: "claude-opus-5",
+    provider_a: Provider::Anthropic,
+    binding_a: "default_anthropic",
+    model_b: "claude-sonnet-4-6",
+    provider_b: Provider::Anthropic,
+    binding_b: "default_anthropic",
+};
+
 const AUTHORING_TEXT: &str = "staged the swap";
 const NEXT_TURN_TEXT: &str = "answered after the swap";
 const SECOND_NEXT_TURN_TEXT: &str = "answered the second queued turn";
@@ -1766,20 +1780,18 @@ fn conversed_seed(route: RouteSpec) -> Session {
     session
 }
 
-/// A seeded harness on [`TO_LEADING_PREFIX_ONLY_ROUTE`] whose authoring run
-/// applied an operator-instruction entry after the conversation and
-/// committed a `brain_swap` request for B.
-async fn harness_with_an_entry_b_cannot_carry(
+/// A seeded harness on `route`, whose B lowers System rows only inside the
+/// leading System prefix. Its authoring run applied an operator-instruction
+/// entry after the conversation and committed a `brain_swap` request for B.
+/// The rows as the transcript holds them are not what B can be asked with;
+/// the session's request places its own entry for B.
+async fn harness_with_a_late_entry_and_a_swap_onto_a_prefix_only_model(
     profile: PersistenceProfile,
+    route: RouteSpec,
 ) -> (AbHarness, CommittedHandoffProof) {
     use meerkat_core::service::SessionServiceInstructionExt as _;
 
-    let harness = build_harness_seeded(
-        profile,
-        TO_LEADING_PREFIX_ONLY_ROUTE,
-        conversed_seed(TO_LEADING_PREFIX_ONLY_ROUTE),
-    )
-    .await;
+    let harness = build_harness_seeded(profile, route, conversed_seed(route)).await;
     Arc::clone(&harness.service)
         .set_session_instruction(
             &harness.session_id,
@@ -1799,96 +1811,107 @@ async fn harness_with_an_entry_b_cannot_carry(
         .await
         .expect("the session records the operator instruction");
     let proof = commit_brain_swap_request(&harness).await;
+    let session = harness.authoritative_session().await;
     assert_eq!(
-        harness
-            .authoritative_session()
-            .await
+        meerkat_core::InstructionEntryPlacement::of_request(
+            &session
+                .messages_for_model_boundary()
+                .expect("the transcript projects")
+        )
+        .refusal(meerkat_core::InstructionLowering::LeadingPrefixOnly),
+        Some(meerkat_core::InstructionEntryLoweringRefusal::AfterConversationRow),
+        "the authoring run applied its entry after the conversation"
+    );
+    assert_eq!(
+        session
             .own_operator_instruction_entry_placement()
             .expect("the transcript projects")
             .refusal(meerkat_core::InstructionLowering::LeadingPrefixOnly),
-        Some(meerkat_core::InstructionEntryLoweringRefusal::AfterConversationRow),
-        "the authoring run applied its entry after the conversation"
+        None,
+        "the session's request places its own entry inside the leading System prefix"
     );
     (harness, proof)
 }
 
-/// A committed `brain_swap` onto a model that cannot carry the session's own
-/// operator-instruction entry where it stands (after the conversation) is
-/// denied by the routing machine, typed, when the next input realizes it:
-/// no client is built for B, the request ends Denied, and the next input
-/// runs on A. A hold would leave that input, and every later one,
-/// unattempted for good.
-async fn a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a(
+/// A committed `brain_swap` onto a model that lowers System rows only inside
+/// the leading System prefix, from a session whose own operator-instruction
+/// entry stands after the conversation, is realized when the next input
+/// arrives: the session's request places the entry inside B's leading
+/// prefix, so B carries it, a client is built for B and B serves that
+/// input. (Such a swap was denied while the entry had to be carried where
+/// it stood.)
+async fn a_swap_onto_a_prefix_only_model_with_a_late_entry_is_realized_and_b_serves_the_next_input(
     profile: PersistenceProfile,
 ) {
-    let (harness, proof) = harness_with_an_entry_b_cannot_carry(profile).await;
+    let (harness, proof) = harness_with_a_late_entry_and_a_swap_onto_a_prefix_only_model(
+        profile,
+        TO_LEADING_PREFIX_ONLY_ROUTE,
+    )
+    .await;
     let route = proof.route;
     harness.clear_client_build_models();
 
-    let next = harness.run_prompt("continue on the current model").await;
+    let next = harness.run_prompt("continue after the swap").await;
     assert!(
         matches!(next, CompletionOutcome::Completed(ref run) if run.text == NEXT_TURN_TEXT),
-        "the next input must run on A once the request is denied: {next:?}"
+        "the next input must complete on B: {next:?}"
     );
     assert_eq!(
         harness.requested_calls().last(),
         Some(&ProviderCall {
-            provider: route.provider_a,
-            model: route.model_a.to_string(),
+            provider: route.provider_b,
+            model: route.model_b.to_string(),
         }),
-        "A serves the next input"
+        "B serves the next input"
     );
     assert!(
-        !harness
+        harness
             .client_build_models()
             .iter()
             .any(|model| model == route.model_b),
-        "no client is built for a target the routing machine denies: {:?}",
+        "a client is built for a target that carries the entry: {:?}",
         harness.client_build_models()
     );
-    let records = harness.durable_routing_records().await;
-    assert_eq!(records.len(), 2, "{records:?}");
-    assert_eq!(records[1].request_id(), &proof.request_id);
-    assert!(
-        matches!(
-            &records[1],
-            SessionModelRoutingControlRecord::ModelRoutingIntentDenied {
-                reason: meerkat_core::image_generation::SwitchTurnDenialReason::CapabilityPolicy,
-                ..
-            }
-        ),
-        "the request ends Denied, typed: {records:?}"
+    assert_eq!(
+        harness.realized_terminal_count().await,
+        1,
+        "the request is realized once"
     );
-    assert_eq!(harness.realized_terminal_count().await, 0);
-    assert_eq!(harness.live_identity().await.model, route.model_a);
-    assert_eq!(harness.durable_identity().await.model, route.model_a);
+    assert_exact_realized_terminal(&harness.durable_routing_records().await, &proof);
+    assert_eq!(harness.live_identity().await.model, route.model_b);
+    assert_eq!(harness.durable_identity().await.model, route.model_b);
 }
 
 #[tokio::test]
-async fn whole_blob_a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a() {
-    a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a(
+async fn whole_blob_a_swap_onto_a_prefix_only_model_with_a_late_entry_is_realized() {
+    a_swap_onto_a_prefix_only_model_with_a_late_entry_is_realized_and_b_serves_the_next_input(
         PersistenceProfile::WholeBlob,
     )
     .await;
 }
 
 #[tokio::test]
-async fn head_canonical_a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a() {
-    a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a(
+async fn head_canonical_a_swap_onto_a_prefix_only_model_with_a_late_entry_is_realized() {
+    a_swap_onto_a_prefix_only_model_with_a_late_entry_is_realized_and_b_serves_the_next_input(
         PersistenceProfile::HeadCanonical,
     )
     .await;
 }
 
-/// A restart that cannot build A bootstraps a client for the committed
-/// request's target only when that target can carry the session's own
-/// operator-instruction entries where they stand. B cannot, so no client is
-/// built for it and the restart fails on A's own error: a bootstrap client
-/// for B would serve a transcript its wire refuses.
-async fn a_restart_bootstraps_no_client_for_a_target_that_cannot_carry_own_entries(
+/// A restart that cannot build A's client bootstraps a client for the
+/// committed request's target when that target can carry the session's own
+/// operator-instruction entries. A model that lowers System rows only
+/// inside the leading System prefix can: the session's request places them
+/// there. So the restart bootstraps from B. A and B share one binding here,
+/// so A's binding still resolves and the restart fails on A's client alone.
+async fn a_restart_bootstraps_a_client_for_a_prefix_only_target_with_a_late_entry(
     profile: PersistenceProfile,
 ) {
-    let (harness, proof) = harness_with_an_entry_b_cannot_carry(profile).await;
+    let (harness, proof) = harness_with_a_late_entry_and_a_swap_onto_a_prefix_only_model(
+        profile,
+        SAME_PROVIDER_TO_LEADING_PREFIX_ONLY_ROUTE,
+    )
+    .await;
     let route = proof.route;
     harness.set_available(route.model_a, false);
     harness.clear_client_build_models();
@@ -1905,27 +1928,27 @@ async fn a_restart_bootstraps_no_client_for_a_target_that_cannot_carry_own_entri
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     assert!(
-        !built.iter().any(|model| model == route.model_b),
-        "no bootstrap client is built for a target that cannot carry the entries: {built:?}"
+        built.iter().any(|model| model == route.model_b),
+        "a bootstrap client is built for a target that carries the entries: {built:?}"
     );
     assert!(
-        restarted.is_err(),
-        "with A unavailable and no bootstrap the restart fails on A's error"
+        restarted.is_ok(),
+        "with A unavailable the restart bootstraps from B: {:?}",
+        restarted.as_ref().err()
     );
 }
 
 #[tokio::test]
-async fn whole_blob_a_restart_bootstraps_no_client_for_a_target_that_cannot_carry_own_entries() {
-    a_restart_bootstraps_no_client_for_a_target_that_cannot_carry_own_entries(
+async fn whole_blob_a_restart_bootstraps_a_client_for_a_prefix_only_target_with_a_late_entry() {
+    a_restart_bootstraps_a_client_for_a_prefix_only_target_with_a_late_entry(
         PersistenceProfile::WholeBlob,
     )
     .await;
 }
 
 #[tokio::test]
-async fn head_canonical_a_restart_bootstraps_no_client_for_a_target_that_cannot_carry_own_entries()
-{
-    a_restart_bootstraps_no_client_for_a_target_that_cannot_carry_own_entries(
+async fn head_canonical_a_restart_bootstraps_a_client_for_a_prefix_only_target_with_a_late_entry() {
+    a_restart_bootstraps_a_client_for_a_prefix_only_target_with_a_late_entry(
         PersistenceProfile::HeadCanonical,
     )
     .await;

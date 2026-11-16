@@ -362,7 +362,7 @@ fn incapable_anthropic_lowering() -> InstructionLowering {
 }
 
 #[tokio::test]
-async fn incapable_anthropic_model_defers_with_leading_prefix_reason() {
+async fn incapable_anthropic_model_takes_the_entry_in_its_leading_prefix() {
     let lowering = incapable_anthropic_lowering();
     assert_eq!(lowering, InstructionLowering::LeadingPrefixOnly);
     let client = Arc::new(RecordingClient::default());
@@ -374,15 +374,21 @@ async fn incapable_anthropic_model_defers_with_leading_prefix_reason() {
     let outcome = agent
         .apply_run_start_operator_instructions(InstructionRunStart::FreshRun, None)
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         outcome,
-        RunStartInstructionOutcome::Deferred(InstructionDeferReason::LeadingPrefixOnly)
-    );
+        RunStartInstructionOutcome::Applied { .. }
+    ));
     agent.run("next".into()).await.unwrap();
     let requests = client.requests();
+    let request = &requests[0];
+    let first_non_system = request
+        .iter()
+        .position(|message| !matches!(message, Message::System(_)))
+        .unwrap();
+    let entry_index = request.iter().position(is_entry).unwrap();
     assert!(
-        entry_rows(&requests[0]).is_empty(),
-        "no entry reaches a model that cannot lower it here"
+        entry_index < first_non_system,
+        "the entry reaches the model inside the leading System prefix: {request:?}"
     );
 }
 
@@ -797,11 +803,14 @@ async fn a_hot_swap_onto_a_chatgpt_backend_binding_defers_operator_instructions(
     );
 }
 
-/// Every request carries the entry rows a session wrote itself where they
-/// stand; a fork child's copied rows are left out wherever its model cannot
-/// lower them. A recorded target is no row; an entry applied after the
-/// conversation is carried only by a model that lowers System rows anywhere;
-/// a fork child that copied it holds none of its own.
+/// The entry rows a session wrote itself are the ones its model change
+/// judges; a fork child's copied rows are left out wherever its model cannot
+/// lower them. A recorded target is no row. An entry applied after the
+/// conversation is carried by a model that lowers System rows anywhere, and
+/// by one that lowers them only inside the leading System prefix, where the
+/// session's request places it; a wire that carries one leading System row
+/// takes none, and a request's rows as they stand are judged unplaced. A
+/// fork child that copied the entry holds none of its own.
 #[tokio::test]
 async fn own_operator_instruction_entries_are_the_rows_the_session_wrote() {
     let client = Arc::new(RecordingClient::default());
@@ -839,14 +848,28 @@ async fn own_operator_instruction_entries_are_the_rows_the_session_wrote() {
         placement.refusal(InstructionLowering::MidConversation),
         None
     );
+    assert_eq!(
+        placement.refusal(InstructionLowering::LeadingPrefixOnly),
+        None,
+        "the session's request places its own entry inside the leading System prefix"
+    );
+    assert_eq!(
+        placement.refusal(InstructionLowering::Unavailable),
+        Some(meerkat_core::InstructionEntryLoweringRefusal::AfterConversationRow),
+        "a wire that carries one leading System row takes no placed entry"
+    );
+    // The same rows as a request holds them, unplaced: a per-request model
+    // fallback hands them to its target as they stand.
+    let request = meerkat_core::InstructionEntryPlacement::of_request(agent.session().messages());
+    assert_eq!(request.refusal(InstructionLowering::MidConversation), None);
     for lowering in [
         InstructionLowering::LeadingPrefixOnly,
         InstructionLowering::Unavailable,
     ] {
         assert_eq!(
-            placement.refusal(lowering),
+            request.refusal(lowering),
             Some(meerkat_core::InstructionEntryLoweringRefusal::AfterConversationRow),
-            "an entry after the conversation is not carried by a {lowering:?} model"
+            "a request's entry after the conversation is not carried by a {lowering:?} model"
         );
     }
 

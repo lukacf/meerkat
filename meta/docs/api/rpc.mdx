@@ -1544,9 +1544,9 @@ change in the agent's `instructions` member: `{"kind": "applies_at_next_run"}`,
 `{"kind": "unchanged"}` (a retry states none). `applies_at_next_run` is
 the answer on every model that takes a system instruction, whether after
 conversation rows or only ahead of the conversation. The vocabulary also
-holds `{"kind": "applies_after_compaction"}`, which a gateway of
-0.9.15 or 0.9.16 answered for a model of the second kind and this release does
-not answer. Whatever the
+holds `{"kind": "applies_after_compaction"}`, which an earlier gateway
+answered for a model of the second kind and which is not answered any
+more. Whatever the
 kind, `meta/instruction_status` is the authority for whether the change is
 in effect: the agent's slot reads `pending` until it is, then
 `effective`. The kinds, the reasons and

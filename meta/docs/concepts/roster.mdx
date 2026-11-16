@@ -455,10 +455,10 @@ What to know:
 - **Every model that takes a system instruction applies the change at the
   agent's next run**, on the same conversation. A model that takes one after
   conversation rows is asked with the entry where the run started. A model
-  that takes one only ahead of the conversation (every Gemini model, the
-  Anthropic models up to and including `claude-opus-4-7`, `claude-sonnet-5`
-  and `claude-haiku-4-5`, the OpenAI models `gpt-live-1` and
-  `gpt-live-1-codex`, and a model the catalog does not know) is asked
+  that takes one only ahead of the conversation (a model whose catalog
+  capability `supports_mid_conversation_system_messages` is `false`,
+  `claude-haiku-4-5` or `gemini-3.5-flash` for instance, and a model the
+  catalog does not know; no provider name decides it) is asked
   with the entry ahead of the conversation, after the prompt: the
   conversation Meerkat keeps is the same on both, with the entry where the
   run started, and nothing in it is rewritten. Nothing has to be compacted,
@@ -481,7 +481,7 @@ What to know:
 - **An open voice channel** reads the agent's instructions when it is
   opened: a change reaches the agent's runs as said above, and the channel
   when it is next opened.
-- **A gateway of 0.9.15 or 0.9.16** applied a change on a model that takes a
+- **An earlier gateway** applied a change on a model that takes a
   system instruction only ahead of the conversation only once a compaction
   at a run's first request carried it, which a conversation under its
   compaction threshold never reaches; its update answered
@@ -531,8 +531,8 @@ answer; a retry of the same request states none. The kinds:
   instructions). For an agent that has no conversation yet,
   nothing is recorded: its first run starts from the current text, unless
   that run was already being started when the update arrived.
-- `applies_after_compaction`: not answered by this release. A gateway of
-  0.9.15 or 0.9.16 answered it for an agent whose model takes a system instruction
+- `applies_after_compaction`: not answered any more. An earlier gateway
+  answered it for an agent whose model takes a system instruction
   only ahead of the conversation; such an agent is now answered
   `applies_at_next_run`. The value stays in the vocabulary.
 - `applies_at_next_session`, with a `reason`: the change is not recorded,
@@ -567,9 +567,9 @@ effect. These are not all the values: Meerkat has more reasons
 starts from the current instructions),
 `lowering_unavailable` for a model whose wire carries no system row besides
 its prompt, and for a conversation whose read does not tell how its model
-takes one, and `leading_prefix_only_lowering`, which a gateway of
-0.9.15 or 0.9.16 reported for a change that waited for a compaction and this
-release does not report), a slot can read `blocked` with a reason of its own, and the
+takes one, and `leading_prefix_only_lowering`, which an earlier gateway
+reported for a change that waited for a compaction and which is not
+reported any more), a slot can read `blocked` with a reason of its own, and the
 list of reasons can grow, so keep a reason you do not know as it is.
 
 The update of the spec itself always stands.

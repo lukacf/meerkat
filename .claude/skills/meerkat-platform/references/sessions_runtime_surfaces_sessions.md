@@ -294,7 +294,7 @@ settings before the turn, so REST can change build settings that RPC refuses.
   leading prompt (`leading_prefix_only`) takes them at its next fresh run
   start too: its request carries the session's own entries ahead of the
   conversation, and the transcript keeps each entry where its run started
-  (through 0.9.16 such a model deferred them until a compaction). A backend
+  (earlier releases deferred them on such a model until a compaction). A backend
   whose wire carries one leading System row keeps them pending
   (`lowering_unavailable`). A mob member's session belongs to its mob
   (`MobHandle::set_operator_instruction`, `mob/set_instruction`), and its own

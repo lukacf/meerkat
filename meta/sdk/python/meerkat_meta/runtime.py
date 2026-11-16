@@ -2528,11 +2528,11 @@ class MetaRuntime:
         destroy a mob it created before the call if it must not be
         left running unmanaged. Call it against a 0.9.15 gateway: on 0.9.9
         through 0.9.14 a call that fails leaves the agent with the call's
-        low compaction threshold. Against a gateway of 0.9.15 or 0.9.16 a
+        low compaction threshold. Against an earlier gateway a
         changed instruction that waits for a compaction takes effect with
         it: an update answered ``applies_after_compaction`` because the
         member's model takes a system instruction only ahead of the
-        conversation. A later gateway applies such a change at the member's
+        conversation. The gateway now applies such a change at the member's
         next run and needs no compaction for it.
 
         ``floor_tokens`` is the member's compaction threshold for that one

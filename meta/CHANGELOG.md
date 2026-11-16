@@ -13,18 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that takes a system instruction, on the same conversation, with nothing
   to compact, reset or respawn. Until now that held only for a model that
   takes a system instruction after conversation rows. On a model that takes
-  one only ahead of the conversation (every Gemini model, the Anthropic
-  models up to and including `claude-opus-4-7`, `claude-sonnet-5` and
-  `claude-haiku-4-5`, and a model the catalog does not know) an agent that
-  had a conversation took the change only once a compaction at the start of
-  a run carried it, which a conversation under its compaction threshold
-  never reaches.
+  one only ahead of the conversation an agent that had a conversation took
+  the change only once a compaction at the start of a run carried it, which
+  a conversation under its compaction threshold never reaches. Which kind a
+  model is, is its catalog capability
+  `supports_mid_conversation_system_messages`: `false` is the second kind,
+  and so is a model the catalog does not know. No provider name and no list
+  of models decides it; `claude-haiku-4-5` and `gemini-3.5-flash` are of
+  the second kind, for instance.
   - An update of such an agent's instructions answers
     `applies_at_next_run`, and its instruction status reads `pending` with
     `awaiting_run_start`, then `effective` after the next run.
     `applies_after_compaction` and `leading_prefix_only_lowering` are no
     longer answered; both stay in their vocabularies, and the SDKs still
-    read them from a gateway of 0.9.15 or 0.9.16.
+    read them from an earlier gateway.
   - The agent's conversation is not rewritten: the change is one entry
     where the run started, and the gateway asks such a model with the entry
     ahead of the conversation, after the prompt. The first request after a
@@ -51,7 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A change of an agent's instructions that was waiting for a compaction
   applies at the agent's first run after the upgrade. Nothing stored takes
   a new form.
-  Going BACK to a gateway of 0.9.16 or earlier with the same state: it
+  Going BACK to an earlier gateway with the same state: it
   reads every agent, and cannot run an agent on a model that takes a
   system instruction only ahead of the conversation whose instructions
   changed under this release while it had a conversation, unless a

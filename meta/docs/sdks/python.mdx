@@ -583,7 +583,7 @@ create's `seat` (`seated` or `owed`) and an update's `instructions`
 `applies_at_next_session` with a `reason`, or `unchanged`).
 `applies_at_next_run` is the answer on every model that takes a system
 instruction. The vocabulary also holds `applies_after_compaction`, which
-only a gateway of 0.9.15 or 0.9.16 answers: there the change of an agent whose
+only an earlier gateway answers: there the change of an agent whose
 model takes a system instruction only ahead of the conversation waits for a
 compaction, which a short conversation may never reach, and
 `rt.reset(name)` brings it into effect and gives the agent's conversation
@@ -762,10 +762,10 @@ result["messages_before"], result["messages_after"]
 await rt.compact_member("triage:main", floor_tokens=256, timeout=180)
 ```
 
-Against a gateway of 0.9.15 or 0.9.16 a changed instruction that waits for a
+Against an earlier gateway a changed instruction that waits for a
 compaction takes effect with it: an update whose `instructions` outcome is
 `applies_after_compaction`, because the member's model takes a system
-instruction only ahead of the conversation. A later gateway applies such a
+instruction only ahead of the conversation. The gateway now applies such a
 change at the member's next run and needs no compaction for it.
 
 `floor_tokens` is the member's compaction threshold for that one turn

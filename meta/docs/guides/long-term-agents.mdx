@@ -306,13 +306,14 @@ there a change applies only from a new conversation, and the update says so
 (`applies_at_next_session`, with the reason `lowering_unavailable`). The
 instruction status tells for a given agent; **Instructions** below has it.
 
-A gateway of 0.9.15 or 0.9.16 did not do this for a model that takes a system
-instruction only ahead of the conversation (every Gemini model, and the
-Anthropic models up to and including `claude-opus-4-7`, `claude-sonnet-5`
-and `claude-haiku-4-5`): there a change waited for a compaction at the start
-of a run, which a short conversation never reaches, and the update answered
-`applies_after_compaction`. Upgrade the gateway; an agent whose change was
-waiting takes it at its first run afterwards.
+An earlier gateway did not do this for a model that takes a system
+instruction only ahead of the conversation: there a change waited for a
+compaction at the start of a run, which a short conversation never reaches,
+and the update answered `applies_after_compaction`. Which kind a model is,
+is its catalog capability `supports_mid_conversation_system_messages`
+(`false` for such a model; `claude-haiku-4-5` and `gemini-3.5-flash` are two,
+for instance), not its provider. Upgrade the gateway; an agent whose change
+was waiting takes it at its first run afterwards.
 
 One thing to know before you archive or remove an agent: an archive and a
 removal of an agent that still owns mobs it created are refused
@@ -453,9 +454,9 @@ is already in the agent's record.
   `lowering_unavailable` it is the limit above, and also the answer when how
   the agent's model takes a system instruction could not be read.
   `unchanged`: the update left the instructions as they were.
-  `applies_after_compaction` is not answered any more: a gateway of
-  0.9.15 or 0.9.16 answered it on a model that takes a system instruction only
-  ahead of the conversation. The instruction status
+  `applies_after_compaction` is not answered any more: an earlier gateway
+  answered it on a model that takes a system instruction only ahead of the
+  conversation. The instruction status
   (`runtime.instruction_status(namespace="meerkat.identity.instructions", key="editor", identity="editor")`)
   shows where a change stands, in `status["members"][0]["slots"][0]["state"]`:
   `{"state": "pending", "reason": "awaiting_run_start"}` is recorded and

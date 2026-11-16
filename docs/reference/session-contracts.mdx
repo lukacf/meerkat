@@ -206,8 +206,8 @@ it. What differs is the model request: a model that lowers System rows only
 in its leading prompt (`leading_prefix_only`) is asked with the session's
 own entries placed at the end of the leading System prefix, in their order,
 so it takes a change at its next fresh run start like any other model
-(through 0.9.16 such a model deferred the change until a compaction at a
-run's first request carried it in its snapshot). A backend whose
+(earlier releases deferred the change on such a model until a compaction
+at a run's first request carried it in its snapshot). A backend whose
 wire carries only one leading System row keeps the changes pending
 (`lowering_unavailable`). A model change of such a session is judged
 accordingly: a target that lowers System rows only in its leading prompt

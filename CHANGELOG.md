@@ -97,10 +97,13 @@ them.
 
 - Operator instructions: a model that lowers System rows only inside the
   leading System prefix takes a changed instruction at its session's next
-  fresh run start, as a model that lowers them anywhere always has. These
-  are every Gemini model, the Anthropic models up to and including
-  `claude-opus-4-7`, `claude-sonnet-5` and `claude-haiku-4-5`, and a model
-  the catalog does not know. Until now such a session deferred the change
+  fresh run start, as a model that lowers them anywhere always has. Which
+  of the two a model is, is its capability row
+  `supports_mid_conversation_system_messages` as the session's backend
+  serves it: `false` is such a model, and so is a model the catalog does
+  not know. No provider name and no list of models decides it;
+  `claude-haiku-4-5` and `gemini-3.5-flash` are such models, for instance.
+  Until now such a session deferred the change
   once its transcript held a conversation row, until a compaction at a
   run's first request carried it, and a conversation under its compaction
   threshold never compacts.
@@ -207,7 +210,7 @@ them.
   model that lowers System rows anywhere has left since 0.9.9, and a
   change that was waiting for a compaction applies at the session's first
   fresh run after the upgrade.
-  Going BACK to 0.9.16 or earlier with the same state: such a release
+  Going BACK to an earlier release with the same state: such a release
   reads every session, and cannot serve the sessions of such a model in
   which this release applied a change while the transcript held a
   conversation row (the transcript holds an operator-instruction entry row

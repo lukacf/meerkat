@@ -2100,10 +2100,7 @@ impl MobHandle {
         // the leading prefix is asked with the entry placed there), so a
         // lowering that does not read is reported as one of those: only a
         // wire that is read to carry no entry reports that it waits.
-        let lowering = read
-            .as_ref()
-            .and_then(|read| read.lowering)
-            .unwrap_or(meerkat_core::InstructionLowering::MidConversation);
+        let lowering = slot_status_lowering(read.as_ref());
         // The records of the member's snapshot: the shared records, its own
         // and, for a fork-derived member, the records written for its fork
         // lineage root and its forks (the root MobMachine holds for it).
@@ -2411,6 +2408,18 @@ fn member_slot_status(
         effective,
         state: state_of_slot,
     }
+}
+
+/// The lowering a member's slot status is answered with: the one the
+/// member's session service read, and [`InstructionLowering::MidConversation`]
+/// for a read that tells none.
+///
+/// [`InstructionLowering::MidConversation`]: meerkat_core::InstructionLowering::MidConversation
+fn slot_status_lowering(
+    read: Option<&meerkat_core::service::SessionInstructionRead>,
+) -> meerkat_core::InstructionLowering {
+    read.and_then(|read| read.lowering)
+        .unwrap_or(meerkat_core::InstructionLowering::MidConversation)
 }
 
 // ---------------------------------------------------------------------------
@@ -3071,6 +3080,80 @@ mod tests {
                 status.state,
                 MemberInstructionSlotState::Pending { reason },
                 "{lowering:?}"
+            );
+        }
+    }
+
+    /// A session read that tells no lowering (a session without metadata, a
+    /// service that cannot tell) is answered as a wire that carries no
+    /// entry: the status promises no next run the member may not get, as the
+    /// answer to the update itself does. A read lowering is answered as it
+    /// reads.
+    #[test]
+    fn a_recorded_slot_whose_lowering_was_not_read_promises_no_next_run() {
+        let identity = AgentIdentity::from("member");
+        let mut session = Session::new();
+        session
+            .record_instruction_target(InstructionTargetRecord {
+                mob_id: "mob".to_string(),
+                agent_identity: "member".to_string(),
+                generation: 1,
+                slots: vec![InstructionTargetRecordSlot {
+                    slot: tone(),
+                    revision: InstructionRevision::new(1).unwrap(),
+                    body: Some("Be brief.".to_string()),
+                }],
+            })
+            .expect("the snapshot records");
+        let read_with = |lowering| SessionInstructionRead {
+            target: session
+                .instruction_target_state()
+                .expect("the target reads"),
+            effective: meerkat_core::effective_operator_instructions(
+                session.id(),
+                session.messages(),
+            )
+            .expect("nothing is in effect yet"),
+            lowering,
+        };
+        let record = OperatorInstructionRecordStatus {
+            slot: tone(),
+            revision: InstructionRevision::new(1).unwrap(),
+            effect: meerkat_core::InstructionEffect::Active,
+            target: OperatorInstructionTarget::Mob,
+            content_sha256: None,
+            body_bytes: Some(9),
+        };
+        for (lowering, reason) in [
+            (None, MemberInstructionPendingReason::LoweringUnavailable),
+            (
+                Some(meerkat_core::InstructionLowering::Unavailable),
+                MemberInstructionPendingReason::LoweringUnavailable,
+            ),
+            (
+                Some(meerkat_core::InstructionLowering::LeadingPrefixOnly),
+                MemberInstructionPendingReason::AwaitingRunStart,
+            ),
+            (
+                Some(meerkat_core::InstructionLowering::MidConversation),
+                MemberInstructionPendingReason::AwaitingRunStart,
+            ),
+        ] {
+            let read = read_with(lowering);
+            let status = member_slot_status(
+                &record,
+                &identity,
+                "worker",
+                None,
+                Some(&read),
+                &MemberInstructionDeliveryState::Current,
+                false,
+                slot_status_lowering(Some(&read)),
+            );
+            assert_eq!(
+                status.state,
+                MemberInstructionSlotState::Pending { reason },
+                "a read whose lowering is {lowering:?}"
             );
         }
     }

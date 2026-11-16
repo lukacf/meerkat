@@ -1016,7 +1016,7 @@ fn a_prefix_only_request_carries_the_sessions_own_entries_inside_the_leading_pre
          rows keep theirs"
     );
     // Every row is carried, with its stored bytes.
-    let mut carried = request.clone();
+    let mut carried = request;
     let mut held = session.messages_for_model_boundary().unwrap();
     let key = |message: &Message| serde_json::to_string(message).unwrap();
     carried.sort_by_key(key);

@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Under a limit a dream also creates a record only in a scope it covers,
   and an op that names a record whose own op was dropped is dropped alone
   instead of failing the dream's whole group. Every op of a dream that the
-  limit stops is named in that dream run's skips; a promotion the limit
+  limit stops is recorded in that dream run's skips; a promotion the limit
   stops at its approval, which no dream makes, shows as the promotion's
   `expired` status and a warning in the gateway's log. The limit is not a
   privacy boundary
@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sources the model declares. TypeScript `steward.writeScopes`, Python
   `steward={"write_scopes": ...}`. A gateway older than the key refuses it
   as an unsupported steward field, so remove `write_scopes` from the
-  steward block before a rollback to 0.9.15 or earlier. See "Where the
+  steward block before a rollback to 0.9.16 or earlier. See "Where the
   memory steward writes" in the memory concepts page.
 
 ## [0.9.15] - 2026-11-15

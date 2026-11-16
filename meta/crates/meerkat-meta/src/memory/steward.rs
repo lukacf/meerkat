@@ -2918,6 +2918,12 @@ struct ConsolidateWriteLaw<'a> {
     record_scopes: &'a HashMap<String, MemoryScope>,
 }
 
+/// What a dream run's skips record for a create whose scope the mapper
+/// cannot use: a scope it cannot build, and, under a limit, a scope the
+/// dream does not cover. One wording for both, with no kind and no key, so
+/// the run's sheet says the same of either; the reason is in the log.
+const UNUSABLE_SCOPE_SKIP: &str = "create op with missing/unknown scope, dropped";
+
 /// Shell-side sanitation of a consolidate op list (free so the eval
 /// harness exercises the exact production mapping).
 #[allow(clippy::too_many_arguments)]
@@ -3119,28 +3125,25 @@ fn map_consolidate_ops_impl<S: std::hash::BuildHasher, O: std::hash::BuildHasher
                         .as_ref()
                         .and_then(|scope| scope_for_realm(realm, &scope.kind, &scope.key))
                     else {
-                        drop_op(
-                            "create op with missing/unknown scope, dropped".to_string(),
-                            run,
-                        );
+                        drop_op(UNUSABLE_SCOPE_SKIP.to_string(), run);
                         continue;
                     };
                     // Under a limit a create into a scope the dream does
-                    // not cover is dropped. The skip names the kind of
-                    // scope, never the key the model wrote.
+                    // not cover is dropped. The run's skips record it as a
+                    // create whose scope cannot be used; the reason goes to
+                    // the log only, and never the key the model wrote.
                     if limited
                         && let Some(partition) = law.partition
                         && !partition.covers(&scope)
                     {
-                        drop_op(
-                            format!(
-                                "create op targets {} scope this dream does not cover, \
-                                 dropped: steward write_scopes is '{}'",
-                                scope.kind_str(),
-                                law.write_scopes.as_str()
-                            ),
-                            run,
+                        tracing::warn!(
+                            run_id,
+                            scope_kind = scope.kind_str(),
+                            write_scopes = law.write_scopes.as_str(),
+                            "agent memory steward: create op dropped: the dream does not cover \
+                             its scope"
                         );
+                        run.skips.push(UNUSABLE_SCOPE_SKIP.to_string());
                         continue;
                     }
                     if law.write_scopes.excludes(&scope) {
@@ -11344,7 +11347,8 @@ mod tests {
     }
 
     /// Under a limit: a create into a scope the dream does not cover is
-    /// dropped, and the skip names the kind of scope, not its key.
+    /// dropped, and the run's skips record it in the words of a create whose
+    /// scope cannot be used: no key, no kind, no reason.
     #[tokio::test]
     async fn write_scopes_identity_drops_a_create_into_a_scope_the_dream_does_not_cover() {
         let fixture = build_fixture(
@@ -11386,17 +11390,20 @@ mod tests {
             "{:?}",
             run.skips
         );
-        assert!(
+        assert_eq!(
             run.skips
                 .iter()
-                .any(|skip| skip.contains("create op") && skip.contains("does not cover")),
+                .filter(|skip| skip.as_str() == UNUSABLE_SCOPE_SKIP)
+                .count(),
+            1,
             "{:?}",
             run.skips
         );
-        assert_eq!(limit_skips(&run), 1, "{:?}", run.skips);
         assert!(
-            !run.skips.iter().any(|skip| skip.contains("alice-side")),
-            "a skip names no scope key the model wrote: {:?}",
+            !run.skips.iter().any(|skip| skip.contains("alice-side")
+                || skip.contains("does not cover")
+                || skip.contains("write_scopes")),
+            "no skip names a key, the cover or the setting: {:?}",
             run.skips
         );
     }
@@ -11482,14 +11489,21 @@ mod tests {
         assert_eq!(
             run.skips
                 .iter()
-                .filter(|skip| skip.contains("does not cover"))
+                .filter(|skip| skip.as_str() == UNUSABLE_SCOPE_SKIP)
                 .count(),
             2,
             "{:?}",
             run.skips
         );
-        // Each of the three stopped creates names the setting.
-        assert_eq!(limit_skips(&run), 3, "{:?}", run.skips);
+        assert!(
+            !run.skips
+                .iter()
+                .any(|skip| skip.contains("does not cover") || skip.contains("b1")),
+            "{:?}",
+            run.skips
+        );
+        // The create into the mob's own scope is the limit's, and says so.
+        assert_eq!(limit_skips(&run), 1, "{:?}", run.skips);
     }
 
     /// With no limit nothing changes. A create is kept whatever scope it

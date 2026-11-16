@@ -115,8 +115,13 @@ them.
     that never starts takes its entry back, and several changes before one
     run are one entry, as before. A fork child's copied rows are still
     left out of its request where they stand after a conversation row; its
-    own entry is placed. The compaction summary request never carried an
-    entry row and needs no placement.
+    own entry is placed. So a fork child on such a model does not follow a
+    change its parent took after its conversation began, until the
+    instruction is recorded in the child itself: a mob member's fork gets
+    its own delivery, a fork whose instructions are set on the session gets
+    none by itself. A child on a model that lowers System rows anywhere
+    reads the copied row as history. The compaction summary request never
+    carried an entry row and needs no placement.
   - The first request after an application is as a rule not served from
     the provider's prompt cache on such a model, because its system
     section changed; later requests are.
@@ -128,15 +133,28 @@ them.
     OpenAI model through the ChatGPT backend) still takes no entry, and a
     per-request model fallback, which hands its target the request as it
     stands, still skips a target that cannot carry an entry after a
-    conversation row.
+    conversation row. More sessions meet the refusal that stays, because
+    every session of such a model that took a change now holds an entry
+    after a conversation row: in a realm that holds a ChatGPT backend
+    binding beside another OpenAI binding, a model change or a resumed
+    build onto an OpenAI model that names no binding is judged by the
+    weakest binding it may be served through, and is refused for such a
+    session even where the other binding would serve. Naming the binding
+    decides exactly.
   - The pending reason of such a change reads `awaiting_run_start`.
     `leading_prefix_only_lowering` is no longer reported. A recorded change
     whose session read does not tell how its model lowers an entry reads
     `lowering_unavailable`: the status promises no next run the session
     may not get, as the answer to the update does (Meerkat Meta's
     `applies_at_next_session`).
-  - A wire that carries no entry (`lowering_unavailable`) and an open live
-    channel, which reads the System rows when it is opened, are unchanged.
+  - A wire that carries no entry (`lowering_unavailable`) is unchanged.
+    An open live channel still reads the System rows when it is opened, and
+    its voice model hears a change when the channel is next opened. New for
+    a live session whose turns run on such a model: a run now appends an
+    entry while the channel is open, so a caller's next `live/refresh` of
+    that channel is refused and the channel has to be closed and opened
+    again, as it already was for a session whose turns run on a model that
+    lowers System rows anywhere.
 - OpenAI, `store: true`: a request is replayed in full, once, after a
   System row entered the leading System prefix behind the transcript's
   last assistant step. A continuation (`previous_response_id`) sends only
@@ -156,7 +174,14 @@ them.
   ChatGPT backend's wire sends its one leading System row with every
   request and is unchanged. The cost is the input tokens of one full
   request after such a change, where a continuation would have been billed
-  for the new rows alone.
+  for the new rows alone. Two limits come with deciding by time. A leading
+  System row that the request itself authors is stamped when the request
+  is built: a session without a system prompt whose requests carry a
+  projected output-schema section is replayed in full at each of those
+  requests (a continuation would leave the section out). And a host clock
+  that steps back between a step and a later System row makes that row
+  read older than the step; the continuation then leaves it out, as it did
+  for every such row before this change.
 - `meerkat-machine-codegen`: the retired-variant rule of a kernel's
   `TransitionId` enum now covers SessionDocumentMachine. 0.9.15 gave the
   rule to MeerkatMachine alone; the renderer keeps the retired list per

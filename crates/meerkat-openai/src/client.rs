@@ -8916,6 +8916,40 @@ mod tests {
         assert_eq!(input[0]["content"], "new question");
     }
 
+    /// The rule's cost for a leading System row the request itself authors.
+    /// A session without a system prompt whose request carries a projected
+    /// output-schema section gets that section as a new leading System row
+    /// when the request is built (`project_output_schema_instructions`), so
+    /// the row is never older than the last step and every such request is
+    /// replayed in full. A continuation would leave the section out.
+    #[test]
+    fn openai_continuation_is_not_asked_for_a_leading_system_row_the_request_authors() {
+        let mut messages = vec![
+            Message::User(UserMessage::text("old question".to_string())),
+            stored_step_at("old answer", "resp_previous", 10),
+            Message::User(UserMessage::text("new question".to_string())),
+        ];
+        meerkat_core::structured_output::project_output_schema_instructions(
+            &mut messages,
+            "answer as the output schema says",
+        );
+        assert!(
+            matches!(messages.first(), Some(Message::System(_))),
+            "the projection authors a leading System row for a session without a prompt"
+        );
+        let (body, plan) = stored_continuation(OpenAiClient::new("test-key".to_string()), messages);
+        assert_replayed_in_full(
+            "a leading System row the request authors",
+            &body,
+            plan.as_ref(),
+            &[
+                "answer as the output schema says",
+                "old question",
+                "new question",
+            ],
+        );
+    }
+
     #[test]
     fn openai_continuation_orders_a_system_row_among_the_conversation_by_the_transcript() {
         // A System row among the conversation rows stands where it was

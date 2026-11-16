@@ -151,6 +151,29 @@ const SAME_PROVIDER_TO_LEADING_PREFIX_ONLY_ROUTE: RouteSpec = RouteSpec {
     binding_b: "default_anthropic",
 };
 
+/// The binding the test configuration writes as the ChatGPT backend: its
+/// Responses wire carries one leading System row, the session's prompt, and
+/// so no operator-instruction entry. Every other binding of these rows is a
+/// Copilot backend. A ChatGPT sign-in is no credential a binding of another
+/// provider can share, so a route onto this binding has no credential
+/// account: a model-only swap then names no binding, and its target is
+/// judged by the weakest binding its provider may be served through in the
+/// realm, which is this one.
+const CHATGPT_BINDING: &str = "chatgpt_openai";
+
+/// A=Anthropic `claude-opus-5`, a model that lowers operator-instruction
+/// entries anywhere, and B=OpenAI `gpt-5.5` served through the ChatGPT
+/// backend, the realm's one OpenAI binding, whose wire takes no entry. The
+/// bindings share no credential account.
+const TO_ONE_SYSTEM_ROW_WIRE_ROUTE: RouteSpec = RouteSpec {
+    model_a: "claude-opus-5",
+    provider_a: Provider::Anthropic,
+    binding_a: "default_anthropic",
+    model_b: MODEL_B,
+    provider_b: Provider::OpenAI,
+    binding_b: CHATGPT_BINDING,
+};
+
 const AUTHORING_TEXT: &str = "staged the swap";
 const NEXT_TURN_TEXT: &str = "answered after the swap";
 const SECOND_NEXT_TURN_TEXT: &str = "answered the second queued turn";
@@ -458,11 +481,16 @@ fn ab_test_config(route: RouteSpec, availability: &ModelAvailability) -> Config 
         } else {
             route.binding_b
         };
+        let (backend_kind, auth_method) = if binding == CHATGPT_BINDING {
+            ("chatgpt_backend", "managed_chatgpt_oauth")
+        } else {
+            ("copilot", "github_copilot_oauth")
+        };
         section.backend.insert(
             binding.to_string(),
             meerkat_core::BackendProfileConfig {
                 provider: provider.as_str().to_string(),
-                backend_kind: "copilot".to_string(),
+                backend_kind: backend_kind.to_string(),
                 base_url: None,
                 options: serde_json::Value::Null,
                 server: None,
@@ -472,7 +500,7 @@ fn ab_test_config(route: RouteSpec, availability: &ModelAvailability) -> Config 
             binding.to_string(),
             meerkat_core::AuthProfileConfig {
                 provider: provider.as_str().to_string(),
-                auth_method: "github_copilot_oauth".to_string(),
+                auth_method: auth_method.to_string(),
                 source: meerkat_core::CredentialSourceSpec::ManagedStore,
                 constraints: Default::default(),
                 metadata_defaults: Default::default(),
@@ -483,7 +511,7 @@ fn ab_test_config(route: RouteSpec, availability: &ModelAvailability) -> Config 
             meerkat_core::ProviderBindingConfig {
                 backend_profile: binding.to_string(),
                 auth_profile: binding.to_string(),
-                credential_account: Some(account.clone()),
+                credential_account: (route.binding_b != CHATGPT_BINDING).then(|| account.clone()),
                 default_model: None,
                 policy: Default::default(),
                 provider_default: false,
@@ -1780,12 +1808,14 @@ fn conversed_seed(route: RouteSpec) -> Session {
     session
 }
 
-/// A seeded harness on `route`, whose B lowers System rows only inside the
-/// leading System prefix. Its authoring run applied an operator-instruction
-/// entry after the conversation and committed a `brain_swap` request for B.
-/// The rows as the transcript holds them are not what B can be asked with;
-/// the session's request places its own entry for B.
-async fn harness_with_a_late_entry_and_a_swap_onto_a_prefix_only_model(
+/// A seeded harness on `route`. Its authoring run applied an
+/// operator-instruction entry after the conversation and committed a
+/// `brain_swap` request for B. The rows as the transcript holds them are
+/// not what a B that lowers System rows only inside the leading System
+/// prefix can be asked with; the session's request places its own entry for
+/// such a B. A B whose wire carries one leading System row takes no entry
+/// at all.
+async fn harness_with_a_late_entry_and_a_swap_request(
     profile: PersistenceProfile,
     route: RouteSpec,
 ) -> (AbHarness, CommittedHandoffProof) {
@@ -1843,11 +1873,8 @@ async fn harness_with_a_late_entry_and_a_swap_onto_a_prefix_only_model(
 async fn a_swap_onto_a_prefix_only_model_with_a_late_entry_is_realized_and_b_serves_the_next_input(
     profile: PersistenceProfile,
 ) {
-    let (harness, proof) = harness_with_a_late_entry_and_a_swap_onto_a_prefix_only_model(
-        profile,
-        TO_LEADING_PREFIX_ONLY_ROUTE,
-    )
-    .await;
+    let (harness, proof) =
+        harness_with_a_late_entry_and_a_swap_request(profile, TO_LEADING_PREFIX_ONLY_ROUTE).await;
     let route = proof.route;
     harness.clear_client_build_models();
 
@@ -1898,6 +1925,87 @@ async fn head_canonical_a_swap_onto_a_prefix_only_model_with_a_late_entry_is_rea
     .await;
 }
 
+/// A committed `brain_swap` onto a target that cannot carry the session's own
+/// operator-instruction entry is denied by the routing machine, typed, when
+/// the next input realizes it: no client is built for B, the request ends
+/// Denied, and the next input runs on A. A hold would leave that input, and
+/// every later one, unattempted for good. B is an OpenAI model served
+/// through the ChatGPT backend, whose wire carries one leading System row
+/// and takes no entry; a model that lowers System rows only inside the
+/// leading prefix is not such a target any more (the rows above).
+async fn a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a(
+    profile: PersistenceProfile,
+) {
+    let (harness, proof) =
+        harness_with_a_late_entry_and_a_swap_request(profile, TO_ONE_SYSTEM_ROW_WIRE_ROUTE).await;
+    let route = proof.route;
+    assert_eq!(
+        harness
+            .authoritative_session()
+            .await
+            .own_operator_instruction_entry_placement()
+            .expect("the transcript projects")
+            .refusal(meerkat_core::InstructionLowering::Unavailable),
+        Some(meerkat_core::InstructionEntryLoweringRefusal::AfterConversationRow),
+        "a wire that carries one leading System row takes no entry of the session"
+    );
+    harness.clear_client_build_models();
+
+    let next = harness.run_prompt("continue on the current model").await;
+    assert!(
+        matches!(next, CompletionOutcome::Completed(ref run) if run.text == NEXT_TURN_TEXT),
+        "the next input must run on A once the request is denied: {next:?}"
+    );
+    assert_eq!(
+        harness.requested_calls().last(),
+        Some(&ProviderCall {
+            provider: route.provider_a,
+            model: route.model_a.to_string(),
+        }),
+        "A serves the next input"
+    );
+    assert!(
+        !harness
+            .client_build_models()
+            .iter()
+            .any(|model| model == route.model_b),
+        "no client is built for a target the routing machine denies: {:?}",
+        harness.client_build_models()
+    );
+    let records = harness.durable_routing_records().await;
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[1].request_id(), &proof.request_id);
+    assert!(
+        matches!(
+            &records[1],
+            SessionModelRoutingControlRecord::ModelRoutingIntentDenied {
+                reason: meerkat_core::image_generation::SwitchTurnDenialReason::CapabilityPolicy,
+                ..
+            }
+        ),
+        "the request ends Denied, typed: {records:?}"
+    );
+    assert_eq!(harness.realized_terminal_count().await, 0);
+    assert_eq!(harness.live_identity().await.model, route.model_a);
+    assert_eq!(harness.durable_identity().await.model, route.model_a);
+}
+
+#[tokio::test]
+async fn whole_blob_a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a() {
+    a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a(
+        PersistenceProfile::WholeBlob,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn head_canonical_a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a() {
+    a_swap_the_target_cannot_carry_is_denied_and_the_next_input_runs_on_a(
+        PersistenceProfile::HeadCanonical,
+    )
+    .await;
+}
+
 /// A restart that cannot build A's client bootstraps a client for the
 /// committed request's target when that target can carry the session's own
 /// operator-instruction entries. A model that lowers System rows only
@@ -1907,7 +2015,7 @@ async fn head_canonical_a_swap_onto_a_prefix_only_model_with_a_late_entry_is_rea
 async fn a_restart_bootstraps_a_client_for_a_prefix_only_target_with_a_late_entry(
     profile: PersistenceProfile,
 ) {
-    let (harness, proof) = harness_with_a_late_entry_and_a_swap_onto_a_prefix_only_model(
+    let (harness, proof) = harness_with_a_late_entry_and_a_swap_request(
         profile,
         SAME_PROVIDER_TO_LEADING_PREFIX_ONLY_ROUTE,
     )

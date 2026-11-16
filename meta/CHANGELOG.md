@@ -56,11 +56,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   system instruction only ahead of the conversation whose instructions
   changed under this release while it had a conversation, unless a
   compaction has folded that change into the head of the conversation
-  since. Each of its runs fails before the provider is
-  called, with "this model requires System rows to form a leading prefix"
-  (Anthropic) or "System rows must form a leading prefix" (Gemini). Agents
-  on other models, and agents whose instructions did not change under this
-  release, run as before. What to do: upgrade again, which runs the agent
+  since. It refuses to resume that agent's conversation, so the agent does
+  not run. The refusal to look for reads "model '<model>' cannot represent
+  the operator-instruction entries already applied in session <id>: an
+  entry row stands after a conversation row, and the target carries System
+  rows only before the first one". (Where a request of such a conversation
+  is reached all the same, it is refused before the provider is called,
+  with "this model requires System rows to form a leading prefix" for an
+  Anthropic model or "System rows must form a leading prefix" for a Gemini
+  model.) Agents on other models, and agents whose instructions did not
+  change under this release, run as before. What to do: upgrade again,
+  which runs the agent
   as it is; or reset that agent (`meta/reset`), which starts it on a new
   conversation built from its current instructions and gives the earlier
   conversation up.

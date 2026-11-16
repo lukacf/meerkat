@@ -188,13 +188,20 @@ them.
   conversation row (the transcript holds an operator-instruction entry row
   after a conversation row, and no compaction has folded it since), nor a
   session that this release switched onto such a model with such a row.
-  The earlier release sends the rows as the transcript holds them, and its
-  own request builder refuses each request before the provider is called:
-  "cannot represent System message at transcript index N; this model
-  requires System rows to form a leading prefix" (Anthropic) or "System
-  rows must form a leading prefix" (Gemini). Every run of that session
-  fails so. Sessions of other models, and sessions of such a model whose
-  instructions did not change under this release, are served as before.
+  The earlier release does not place the rows, and it refuses to resume
+  such a session: after the restart of a rollback every session is resumed
+  by a build, and that build answers, before any client or request exists,
+  "model '<model>' cannot represent the operator-instruction entries
+  already applied in session <id>: an entry row stands after a conversation
+  row, and the target carries System rows only before the first one". That
+  is the failure to look for. Where a host reaches a request of such a
+  session without that build, the earlier release's request builder
+  refuses the request before the provider is called: "cannot represent
+  System message at transcript index N; this model requires System rows to
+  form a leading prefix" (Anthropic) or "System rows must form a leading
+  prefix" (Gemini). Either way the session does not run there. Sessions of
+  other models, and sessions of such a model whose instructions did not
+  change under this release, are served as before.
   What to do: upgrade again, which serves the session as it is; or give
   that session up and start a new one, whose first prompt is built from the
   current instructions (for a Meta agent, `meta/reset`).

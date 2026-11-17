@@ -81,6 +81,13 @@ request is built:
 model '<model>' cannot represent the operator-instruction entries already applied in session <id>: an entry row stands after a conversation row, and the target carries System rows only before the first one
 ```
 
+**Before going back, count them.** `rkat storage doctor` reports, per
+database, the sessions that hold their own operator-instruction entry after
+a conversation row (`operator-instruction-entry-after-conversation`), each
+with the model its document records. The store records no model capability:
+of the listed sessions an earlier release refuses those whose model takes
+System rows only ahead of the conversation, and serves the others.
+
 Sessions of other models, and sessions of such a model whose instructions
 did not change under this release, are served as before. **Do:** upgrade
 again, which serves the session as it is; or give that session up and start

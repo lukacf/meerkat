@@ -93,6 +93,23 @@ them.
   when a System row of its leading System prefix is not older than the
   transcript's last assistant step. See Changed.
 
+### Added
+
+- `rkat storage doctor`: the informational finding
+  `operator-instruction-entry-after-conversation` counts, per database, the
+  sessions whose stored transcript holds the session's own
+  operator-instruction entry after a conversation row, each with the model
+  its head row or document records. They are the sessions an earlier
+  release refuses to resume when their model lowers System rows only
+  inside the leading System prefix (see Changed and the Upgrade notes); the
+  store records no model capability, so the finding names the models and
+  cannot tell which of the sessions such a release refuses. It reads the
+  realms whose documents are on disk (SQLite realms, and JSONL realms
+  through `runtime.sqlite3`).
+  `meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions`
+  is the census, over a read-only connection, and
+  `FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION` the code.
+
 ### Changed
 
 - Operator instructions: a model that lowers System rows only inside the
@@ -210,6 +227,8 @@ them.
   model that lowers System rows anywhere has left since 0.9.9, and a
   change that was waiting for a compaction applies at the session's first
   fresh run after the upgrade.
+  Before going back, `rkat storage doctor` counts the sessions concerned
+  (`operator-instruction-entry-after-conversation`; see Added).
   Going BACK to an earlier release with the same state: such a release
   reads every session, and cannot serve the sessions of such a model in
   which this release applied a change while the transcript held a

@@ -5321,6 +5321,16 @@ the total, 0 included, and one more for each file that counts above 0 or
 could not be counted (its `path` is the file). The census never fails the
 doctor, and `identity` does not narrow it.
 
+Before going back to any earlier release, the doctor also counts the
+sessions such a release may refuse to resume
+(`operator-instruction-entry-after-conversation`, Info, on `runtime.sqlite`,
+only when it holds any): the sessions whose stored conversation holds their
+own operator-instruction entry after a conversation row, with the models
+their documents record and the count per model, never a session id. An
+earlier release refuses to resume those whose model takes a system
+instruction only ahead of the conversation, and serves the others; the store
+records no model capability, so the count cannot tell which.
+
 Available on the module-only, unified, and console (`POST /console/rpc`,
 read method, `runtime.admin` grant) surfaces. Additive method — no
 `contract_version` bump. On the console, a finding or inventory row that

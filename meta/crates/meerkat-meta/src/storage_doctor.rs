@@ -69,6 +69,18 @@
 //!   version 2 and later in the same mob stores
 //!   (`meerkat_mob::MobStorage::read_identity_record_rows`).
 //!
+//! And what a host counts before going back to any earlier release:
+//!
+//! - [`FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION`]: the sessions
+//!   of `runtime.sqlite` whose stored transcript holds the session's own
+//!   operator-instruction entry after a conversation row
+//!   (`meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions`),
+//!   with the models their documents record. An earlier release refuses to
+//!   resume such a session when its model takes a system instruction only
+//!   ahead of the conversation. The store records no model capability, so
+//!   the count names the models and cannot tell which of the sessions such
+//!   a release refuses.
+//!
 //! Each census reports one finding for the state directory (its `path`) with
 //! the total, 0 included, and one more for each file that counts above 0 or
 //! could not be counted (its `path` is that file). Every finding is Info and
@@ -2211,6 +2223,7 @@ const ROLLBACK_TARGET_SENTENCE: &str = "A release on Core 0.9.8 or earlier (Meta
 /// schema version 2 and later. Read-only, Info, counts only.
 fn census_rollback(state_dir: &Path, out: &mut StorageDiagnosis) {
     census_operator_instruction_envelope(state_dir, out);
+    census_operator_instruction_late_entries(state_dir, out);
     let stores = RollbackCensusStores::of(state_dir);
     census_operator_instruction_mob_events(state_dir, &stores, out);
     census_identity_store_rows(state_dir, &stores, out);
@@ -2346,6 +2359,70 @@ fn count_operator_instruction_sessions(db_path: &Path) -> Result<usize, String> 
     meerkat_store::doctor::operator_instruction_envelope_sessions(&snapshot)
         .map(|sessions| sessions.len())
         .map_err(|error| error.to_string())
+}
+
+/// The count of the sessions in `runtime.sqlite` that hold their own
+/// operator-instruction entry after a conversation row, by Core's census
+/// rule: one finding on the runtime store when it holds any, with the
+/// count and the count per recorded model, and one when the store could not
+/// be read. A directory without such a session, or without a runtime store,
+/// gets no finding.
+fn census_operator_instruction_late_entries(state_dir: &Path, out: &mut StorageDiagnosis) {
+    let runtime = state_dir.join(crate::storage_layout::RUNTIME_DB_FILE_NAME);
+    if !runtime.is_file() {
+        return;
+    }
+    let message = match late_entry_sessions_by_model(&runtime) {
+        Ok(models) if models.is_empty() => return,
+        Ok(models) => {
+            let sessions: usize = models.values().sum();
+            format!(
+                "{sessions} session(s) of this runtime store hold their own \
+                 operator-instruction entry after a conversation row ({}): an earlier release, \
+                 one that does not place such an entry ahead of the conversation in the model \
+                 request, refuses to resume each of them whose model takes a system \
+                 instruction only ahead of the conversation (the model's capability \
+                 `supports_mid_conversation_system_messages` is false, or the catalog does \
+                 not know the model), so its identity does not run there; it serves the \
+                 others. The store records no model capability, so this count cannot tell \
+                 which of them such a release refuses",
+                census_map_display(&models)
+            )
+        }
+        Err(error) => format!(
+            "the sessions of this runtime store that hold their own operator-instruction entry \
+             after a conversation row could not be counted: {error}"
+        ),
+    };
+    out.findings.push(
+        StorageFinding::new(
+            FindingSeverity::Info,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+            message,
+        )
+        .with_path(runtime),
+    );
+}
+
+/// The sessions of the runtime store at `db_path` that hold their own
+/// operator-instruction entry after a conversation row, counted per model
+/// their documents record, in one read snapshot.
+fn late_entry_sessions_by_model(db_path: &Path) -> Result<BTreeMap<String, usize>, String> {
+    let conn = meerkat_sqlite::open(db_path, meerkat_sqlite::ConnectionProfile::ReadOnly)
+        .map_err(|error| error.to_string())?;
+    let snapshot = conn
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let sessions =
+        meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions(&snapshot)
+            .map_err(|error| error.to_string())?;
+    let mut models = BTreeMap::new();
+    for model in sessions.into_values() {
+        *models
+            .entry(model.unwrap_or_else(|| "model not recorded".to_string()))
+            .or_insert(0) += 1;
+    }
+    Ok(models)
 }
 
 /// The census of the mob events at the operator-instruction mob event

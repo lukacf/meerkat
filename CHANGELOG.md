@@ -98,8 +98,9 @@ them.
 - `rkat storage doctor`: the informational finding
   `operator-instruction-entry-after-conversation` counts, per database, the
   sessions whose stored transcript holds the session's own
-  operator-instruction entry after a conversation row, each with the model
-  its head row or document records. They are the sessions an earlier
+  operator-instruction entry after a conversation row, with the count per
+  model over all of them and, for the first fifty, each session with the
+  model its head row or document records. They are the sessions an earlier
   release refuses to resume when their model lowers System rows only
   inside the leading System prefix (see Changed and the Upgrade notes); the
   store records no model capability, so the finding names the models and

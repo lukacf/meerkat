@@ -193,8 +193,9 @@ pub const FINDING_OPERATOR_INSTRUCTION_ENVELOPE: &str = "operator-instruction-en
 /// refuses to resume such a session of such a model ("cannot represent the
 /// operator-instruction entries already applied in session"); it serves the
 /// session on a model that takes System rows anywhere. An operator counts
-/// them before a rollback. Informational, with the count and, per session,
-/// the model its document or its head row records. The store records no
+/// them before a rollback. Informational, with the count, the count per
+/// model over all of them and, for the first fifty sessions by id, the
+/// model its document or its head row records. The store records no
 /// model capability, so the finding cannot tell which of the listed
 /// sessions an earlier release refuses: that is decided by the model's
 /// `supports_mid_conversation_system_messages`. The census covers the realms
@@ -2602,21 +2603,37 @@ fn census_operator_instruction_late_entries(
     } else {
         String::new()
     };
+    // The count per model over every session, not only the listed ones: the
+    // list is capped and ordered by session id, so its models alone could
+    // leave out a model that only later sessions run on.
+    let mut by_model = BTreeMap::<&str, usize>::new();
+    for model in sessions.values() {
+        *by_model
+            .entry(model.as_deref().unwrap_or("model not recorded"))
+            .or_insert(0) += 1;
+    }
+    let by_model = by_model
+        .iter()
+        .map(|(model, count)| format!("{model}: {count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     diagnosis.findings.push(
         StorageFinding::new(
             FindingSeverity::Info,
             FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
             format!(
                 "{} session(s) hold their own operator-instruction entry after a conversation \
-                 row: {listed}{overflow_note}. An earlier release, one that does not place such \
+                 row ({by_model}): {listed}{overflow_note}. An earlier release, one that does \
+                 not place such \
                  an entry ahead of the conversation in the model request, refuses to resume \
                  such a session when its model takes System rows only ahead of the conversation \
                  (the model's capability `supports_mid_conversation_system_messages` is false, \
                  or the catalog does not know the model), with \"cannot represent the \
                  operator-instruction entries already applied in session\"; it serves the \
                  session on a model that takes System rows anywhere. The store records no model \
-                 capability, so this census cannot tell which of the listed sessions such a \
-                 release refuses: look at each listed model before a rollback. The census reads \
+                 capability, so this census cannot tell which of the sessions such a \
+                 release refuses: the counts per model cover every session it counts, listed \
+                 or not, so look at each model before a rollback. The census reads \
                  the realms whose documents are on disk (SQLite realms, and JSONL realms \
                  through runtime.sqlite3); host-store realms keep their documents in the \
                  host's store and are not counted",

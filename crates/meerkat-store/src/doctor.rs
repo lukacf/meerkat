@@ -5745,6 +5745,74 @@ mod tests {
         }
     }
 
+    /// The finding lists at most fifty sessions, the first by id, which are
+    /// the oldest. An operator who reads only the listed models could miss
+    /// every model an earlier release refuses, so the finding carries the
+    /// count per model over ALL the sessions it counts: here fifty-five
+    /// sessions, the fifty oldest on one model and the five newest on
+    /// another, none of which is listed.
+    #[tokio::test]
+    async fn the_late_entry_finding_counts_every_model_past_the_sessions_it_lists() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "many-late-entries", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let mut ids: Vec<SessionId> = (0..55).map(|_| Session::new().id().clone()).collect();
+        ids.sort_by_key(ToString::to_string);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            for (index, id) in ids.iter().enumerate() {
+                let metadata = if index < 50 {
+                    metadata_naming("openai", "gpt-5.5")
+                } else {
+                    metadata_naming("gemini", "gemini-3.5-flash")
+                };
+                let document = serde_json::json!({
+                    "version": 5,
+                    "messages": [prompt_row(), question_row(), instruction_entry_row(id)],
+                    "metadata": metadata,
+                });
+                conn.execute(
+                    "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms, \
+                     message_count, total_tokens, metadata_json, session_json) \
+                     VALUES (?1, 0, 0, 3, 0, '{}', ?2)",
+                    rusqlite::params![id.to_string(), document.to_string().into_bytes()],
+                )
+                .unwrap();
+            }
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        let listed = finding(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        )
+        .expect("the finding for an own entry after a conversation row");
+        assert!(
+            listed.message.contains("55 session(s)"),
+            "{}",
+            listed.message
+        );
+        assert!(
+            listed
+                .message
+                .contains("(gemini/gemini-3.5-flash: 5, openai/gpt-5.5: 50)"),
+            "the finding counts every model over all the sessions: {}",
+            listed.message
+        );
+        assert!(listed.message.contains("and 5 more"), "{}", listed.message);
+        assert!(listed.message.contains(&ids[0].to_string()));
+        for unlisted in &ids[50..] {
+            assert!(
+                !listed.message.contains(&unlisted.to_string()),
+                "a session past the fifty listed is counted, not listed: {}",
+                listed.message
+            );
+        }
+    }
+
     /// A JSONL realm keeps its session documents in its WholeBlob runtime
     /// store: the doctor counts there the documents with their own late
     /// entry, a committed body and a run's provisional candidate body, and a

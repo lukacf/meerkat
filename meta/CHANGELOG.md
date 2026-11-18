@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Upgrade
+
+- A change of an agent's instructions that was waiting for a compaction
+  applies at the agent's first run after the upgrade. Nothing stored takes
+  a new form.
+  Before going back, `meta/storage/doctor` counts the sessions concerned
+  (`operator-instruction-entry-after-conversation`; see Added).
+  Going BACK to an earlier gateway with the same state: it
+  reads every agent, and cannot run an agent on a model that takes a
+  system instruction only ahead of the conversation whose instructions
+  changed under this release while it had a conversation, unless a
+  compaction has folded that change into the head of the conversation
+  since. It refuses to resume that agent's conversation, so the agent does
+  not run. The refusal to look for reads "model '<model>' cannot represent
+  the operator-instruction entries already applied in session <id>: an
+  entry row stands after a conversation row, and the target carries System
+  rows only before the first one". (Where a request of such a conversation
+  is reached all the same, it is refused before the provider is called,
+  with "this model requires System rows to form a leading prefix" for an
+  Anthropic model or "System rows must form a leading prefix" for a Gemini
+  model.) Agents on other models, and agents whose instructions did not
+  change under this release, run as before. What to do: upgrade again,
+  which runs the agent
+  as it is; or reset that agent (`meta/reset`), which starts it on a new
+  conversation built from its current instructions and gives the earlier
+  conversation up.
+
 ### Added
 
 - `meta/storage/doctor` counts, before a host goes back to an earlier
@@ -60,33 +87,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     instructions when it is opened.
   - The agent tool `identity_update` no longer describes
     `applies_after_compaction`.
-
-### Upgrade
-
-- A change of an agent's instructions that was waiting for a compaction
-  applies at the agent's first run after the upgrade. Nothing stored takes
-  a new form.
-  Before going back, `meta/storage/doctor` counts the sessions concerned
-  (`operator-instruction-entry-after-conversation`; see Added).
-  Going BACK to an earlier gateway with the same state: it
-  reads every agent, and cannot run an agent on a model that takes a
-  system instruction only ahead of the conversation whose instructions
-  changed under this release while it had a conversation, unless a
-  compaction has folded that change into the head of the conversation
-  since. It refuses to resume that agent's conversation, so the agent does
-  not run. The refusal to look for reads "model '<model>' cannot represent
-  the operator-instruction entries already applied in session <id>: an
-  entry row stands after a conversation row, and the target carries System
-  rows only before the first one". (Where a request of such a conversation
-  is reached all the same, it is refused before the provider is called,
-  with "this model requires System rows to form a leading prefix" for an
-  Anthropic model or "System rows must form a leading prefix" for a Gemini
-  model.) Agents on other models, and agents whose instructions did not
-  change under this release, run as before. What to do: upgrade again,
-  which runs the agent
-  as it is; or reset that agent (`meta/reset`), which starts it on a new
-  conversation built from its current instructions and gives the earlier
-  conversation up.
 
 ## [0.9.15] - 2026-11-15
 

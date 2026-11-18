@@ -100,7 +100,10 @@ them.
   sessions whose stored transcript holds the session's own
   operator-instruction entry after a conversation row, with the count per
   model over all of them and, for the first fifty, each session with the
-  model its head row or document records. They are the sessions an earlier
+  model its stored metadata names: `model not recorded` where it names
+  none, and `model unreadable` where a session's metadata rows are not the
+  metadata its head commits to (the finding does not guess; the count and
+  the sessions stay whole). They are the sessions an earlier
   release refuses to resume when their model lowers System rows only
   inside the leading System prefix (see Changed and the Upgrade notes); the
   store records no model capability, so the finding names the models and
@@ -108,7 +111,8 @@ them.
   realms whose documents are on disk (SQLite realms, and JSONL realms
   through `runtime.sqlite3`).
   `meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions`
-  is the census, over a read-only connection, and
+  is the census, over a read-only connection (each session with a
+  `LateEntrySessionModel`), and
   `FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION` the code.
 
 ### Changed

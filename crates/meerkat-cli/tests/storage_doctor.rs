@@ -927,3 +927,75 @@ async fn a_session_written_through_the_head_path_is_counted_with_its_model() {
         "the count, and the model read from the head's out-of-line metadata: {message}"
     );
 }
+
+/// The model the finding names is the one the head holds now. A session is
+/// written through the store's head path on one model; a later write through
+/// the same path moves it to another model, as a change of model on a live
+/// session does, and appends a row. The head then commits to a metadata map
+/// that holds the later value, and the doctor names that model: the head's
+/// current metadata follows every write, and an earlier value of the key
+/// names nothing.
+#[tokio::test]
+async fn the_model_named_is_the_one_the_head_holds_after_a_later_write() {
+    use meerkat_core::session_store::{IncrementalSessionStore, PreparedHeadCanonicalMutation};
+
+    let temp = TempDir::new().unwrap();
+    let state_root = temp.path().join("realms");
+    let paths = write_manifest(&state_root, "written-twice");
+    let mut late = session_after_a_run_start_change("claude-haiku-4-5", true);
+    {
+        let store = meerkat_store::SqliteSessionStore::open(&paths.sessions_sqlite_path).unwrap();
+        let root = PreparedHeadCanonicalMutation::prepare_root(&late).unwrap();
+        let token = store
+            .apply_prepared_head_canonical_mutation(&root)
+            .await
+            .unwrap();
+        root.acknowledge_session(&mut late, &token).unwrap();
+
+        let mut metadata = late
+            .session_metadata()
+            .expect("the session's metadata names its model");
+        metadata.model = "claude-haiku-5-5".to_string();
+        late.set_session_metadata(metadata).unwrap();
+        late.push(Message::User(UserMessage::text(
+            "after the change of model",
+        )));
+        let later =
+            PreparedHeadCanonicalMutation::prepare(&late, Some(root.successor_head().clone()))
+                .unwrap();
+        store
+            .apply_prepared_head_canonical_mutation(&later)
+            .await
+            .unwrap();
+    }
+
+    let output = run_doctor(
+        &temp,
+        &[
+            "--state-root",
+            state_root.to_str().unwrap(),
+            "storage",
+            "doctor",
+            "--json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "an Info finding never fails the doctor\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = parse_json(&output);
+    let rows = findings_with_code(&report, "operator-instruction-entry-after-conversation");
+    assert_eq!(rows.len(), 1, "one finding for the database: {report:#}");
+    let message = rows[0]["message"].as_str().unwrap();
+    let expected = format!(
+        "1 session(s) hold their own operator-instruction entry after a conversation row \
+         (anthropic/claude-haiku-5-5: 1): {} (model anthropic/claude-haiku-5-5).",
+        late.id()
+    );
+    assert!(
+        message.starts_with(&expected),
+        "the model the head holds after the later write: {message}"
+    );
+}

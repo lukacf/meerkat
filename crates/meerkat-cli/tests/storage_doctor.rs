@@ -699,3 +699,140 @@ fn identity_store_rows_are_counted_per_mob_database() {
         "the doctor changes no file of the realm"
     );
 }
+
+/// The count of sessions that hold their own operator-instruction entry
+/// after a conversation row, on a store the session store itself wrote and
+/// through the binary. Two sessions are saved through `SqliteSessionStore`
+/// after a real run start applied an instruction change: one behind a
+/// conversation row, one while its transcript was still the leading System
+/// rows. The doctor counts the first, with the model its metadata names, and
+/// not the second. Info alone, so the doctor exits 0.
+#[tokio::test]
+async fn sessions_the_store_saved_after_a_late_run_start_entry_are_counted() {
+    use meerkat_core::types::{InstructionKey, InstructionNamespace};
+    use meerkat_store::SessionStore;
+
+    let temp = TempDir::new().unwrap();
+    let state_root = temp.path().join("realms");
+    let paths = write_manifest(&state_root, "saved-by-the-store");
+    let session_on = |model: &str, conversed: bool| {
+        let mut session = Session::new();
+        session
+            .set_session_metadata(meerkat_core::SessionMetadata {
+                model_fallback: None,
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: model.to_string(),
+                max_tokens: 8_192,
+                structured_output_retries: 2,
+                provider: meerkat_core::Provider::Anthropic,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: None,
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: None,
+            })
+            .unwrap();
+        session.append_system_message("You are a careful assistant.");
+        if conversed {
+            session.push(Message::User(UserMessage::text("hello")));
+        }
+        session
+            .set_session_instruction(meerkat_core::SessionInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: InstructionNamespace::new("app.example").unwrap(),
+                    key: InstructionKey::new("tone").unwrap(),
+                },
+                revision: meerkat_core::InstructionRevision::new(1).unwrap(),
+                change: meerkat_core::SessionInstructionChange::Activate {
+                    body: "Answer formally.".to_string(),
+                    content_sha256: None,
+                },
+            })
+            .unwrap();
+        let outcome = session
+            .apply_run_start_instructions(
+                meerkat_core::InstructionRunStart::FreshRun,
+                meerkat_core::InstructionLowering::LeadingPrefixOnly,
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                meerkat_core::RunStartInstructionOutcome::Applied { .. }
+            ),
+            "the run start applies the change: {outcome:?}"
+        );
+        session.push(Message::User(UserMessage::text("next")));
+        session
+    };
+    let late = session_on("claude-haiku-4-5", true);
+    let leading = session_on("claude-haiku-4-5", false);
+    {
+        let store = meerkat_store::SqliteSessionStore::open(&paths.sessions_sqlite_path).unwrap();
+        store.save(&late).await.unwrap();
+        store.save(&leading).await.unwrap();
+    }
+
+    let output = run_doctor(
+        &temp,
+        &[
+            "--state-root",
+            state_root.to_str().unwrap(),
+            "storage",
+            "doctor",
+            "--json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "an Info finding never fails the doctor\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = parse_json(&output);
+    let rows = findings_with_code(&report, "operator-instruction-entry-after-conversation");
+    assert_eq!(rows.len(), 1, "one finding for the database: {report:#}");
+    assert_eq!(rows[0]["severity"], "info");
+    assert_eq!(rows[0]["realm"], "saved-by-the-store");
+    assert_eq!(
+        rows[0]["path"],
+        paths.sessions_sqlite_path.to_str().unwrap()
+    );
+    let message = rows[0]["message"].as_str().unwrap();
+    let expected = format!(
+        "1 session(s) hold their own operator-instruction entry after a conversation row \
+         (anthropic/claude-haiku-4-5: 1): {} (model anthropic/claude-haiku-4-5).",
+        late.id()
+    );
+    assert!(
+        message.starts_with(&expected),
+        "the count, the count per model from the metadata the store wrote, and the session: \
+         {message}"
+    );
+    assert!(
+        !message.contains(&leading.id().to_string()),
+        "an entry applied ahead of the conversation is not counted: {message}"
+    );
+
+    // Human-readable mode: the same line, exit 0.
+    let text = run_doctor(
+        &temp,
+        &[
+            "--state-root",
+            state_root.to_str().unwrap(),
+            "storage",
+            "doctor",
+        ],
+    );
+    assert!(text.status.success());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains(&expected), "the line is printed:\n{stdout}");
+}

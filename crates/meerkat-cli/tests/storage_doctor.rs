@@ -700,81 +700,89 @@ fn identity_store_rows_are_counted_per_mob_database() {
     );
 }
 
+/// A session of `model` on Anthropic that took an instruction change at a
+/// real fresh run start, lowered as for a model that takes System rows only
+/// ahead of the conversation: behind a conversation row when `conversed`,
+/// else while its transcript was still the leading System rows.
+fn session_after_a_run_start_change(model: &str, conversed: bool) -> Session {
+    use meerkat_core::types::{InstructionKey, InstructionNamespace};
+
+    let mut session = Session::new();
+    session
+        .set_session_metadata(meerkat_core::SessionMetadata {
+            model_fallback: None,
+            schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+            model: model.to_string(),
+            max_tokens: 8_192,
+            structured_output_retries: 2,
+            provider: meerkat_core::Provider::Anthropic,
+            self_hosted_server_id: None,
+            provider_params: None,
+            tooling: meerkat_core::SessionTooling::default(),
+            keep_alive: false,
+            comms_name: None,
+            peer_meta: None,
+            realm_id: None,
+            instance_id: None,
+            backend: None,
+            config_generation: None,
+            auth_binding: None,
+            mob_member_binding: None,
+        })
+        .unwrap();
+    session.append_system_message("You are a careful assistant.");
+    if conversed {
+        session.push(Message::User(UserMessage::text("hello")));
+    }
+    session
+        .set_session_instruction(meerkat_core::SessionInstructionWrite {
+            slot: meerkat_core::InstructionSlot {
+                namespace: InstructionNamespace::new("app.example").unwrap(),
+                key: InstructionKey::new("tone").unwrap(),
+            },
+            revision: meerkat_core::InstructionRevision::new(1).unwrap(),
+            change: meerkat_core::SessionInstructionChange::Activate {
+                body: "Answer formally.".to_string(),
+                content_sha256: None,
+            },
+        })
+        .unwrap();
+    let outcome = session
+        .apply_run_start_instructions(
+            meerkat_core::InstructionRunStart::FreshRun,
+            meerkat_core::InstructionLowering::LeadingPrefixOnly,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            meerkat_core::RunStartInstructionOutcome::Applied { .. }
+        ),
+        "the run start applies the change: {outcome:?}"
+    );
+    session.push(Message::User(UserMessage::text("next")));
+    session
+}
+
 /// The count of sessions that hold their own operator-instruction entry
 /// after a conversation row, on a store the session store itself wrote and
 /// through the binary. Two sessions are saved through `SqliteSessionStore`
 /// after a real run start applied an instruction change: one behind a
 /// conversation row, one while its transcript was still the leading System
 /// rows. The doctor counts the first, with the model its metadata names, and
-/// not the second. Info alone, so the doctor exits 0.
+/// not the second. Info alone, so the doctor exits 0. The plain save of a
+/// session the store does not hold yet writes a whole document; the form a
+/// runtime-backed surface writes is the row below.
 #[tokio::test]
 async fn sessions_the_store_saved_after_a_late_run_start_entry_are_counted() {
-    use meerkat_core::types::{InstructionKey, InstructionNamespace};
     use meerkat_store::SessionStore;
 
     let temp = TempDir::new().unwrap();
     let state_root = temp.path().join("realms");
     let paths = write_manifest(&state_root, "saved-by-the-store");
-    let session_on = |model: &str, conversed: bool| {
-        let mut session = Session::new();
-        session
-            .set_session_metadata(meerkat_core::SessionMetadata {
-                model_fallback: None,
-                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
-                model: model.to_string(),
-                max_tokens: 8_192,
-                structured_output_retries: 2,
-                provider: meerkat_core::Provider::Anthropic,
-                self_hosted_server_id: None,
-                provider_params: None,
-                tooling: meerkat_core::SessionTooling::default(),
-                keep_alive: false,
-                comms_name: None,
-                peer_meta: None,
-                realm_id: None,
-                instance_id: None,
-                backend: None,
-                config_generation: None,
-                auth_binding: None,
-                mob_member_binding: None,
-            })
-            .unwrap();
-        session.append_system_message("You are a careful assistant.");
-        if conversed {
-            session.push(Message::User(UserMessage::text("hello")));
-        }
-        session
-            .set_session_instruction(meerkat_core::SessionInstructionWrite {
-                slot: meerkat_core::InstructionSlot {
-                    namespace: InstructionNamespace::new("app.example").unwrap(),
-                    key: InstructionKey::new("tone").unwrap(),
-                },
-                revision: meerkat_core::InstructionRevision::new(1).unwrap(),
-                change: meerkat_core::SessionInstructionChange::Activate {
-                    body: "Answer formally.".to_string(),
-                    content_sha256: None,
-                },
-            })
-            .unwrap();
-        let outcome = session
-            .apply_run_start_instructions(
-                meerkat_core::InstructionRunStart::FreshRun,
-                meerkat_core::InstructionLowering::LeadingPrefixOnly,
-                None,
-            )
-            .unwrap();
-        assert!(
-            matches!(
-                outcome,
-                meerkat_core::RunStartInstructionOutcome::Applied { .. }
-            ),
-            "the run start applies the change: {outcome:?}"
-        );
-        session.push(Message::User(UserMessage::text("next")));
-        session
-    };
-    let late = session_on("claude-haiku-4-5", true);
-    let leading = session_on("claude-haiku-4-5", false);
+    let late = session_after_a_run_start_change("claude-haiku-4-5", true);
+    let leading = session_after_a_run_start_change("claude-haiku-4-5", false);
     {
         let store = meerkat_store::SqliteSessionStore::open(&paths.sessions_sqlite_path).unwrap();
         store.save(&late).await.unwrap();
@@ -835,4 +843,87 @@ async fn sessions_the_store_saved_after_a_late_run_start_entry_are_counted() {
     assert!(text.status.success());
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains(&expected), "the line is printed:\n{stdout}");
+}
+
+/// The same count on the stored form every runtime-backed surface writes: a
+/// session written through the store's head path. Its head row is compact:
+/// the row's own metadata map names no model, and the session's metadata
+/// (its model among it) stands out of line in the head's metadata cells. The
+/// doctor counts the session and names its model from there.
+#[tokio::test]
+async fn a_session_written_through_the_head_path_is_counted_with_its_model() {
+    use meerkat_core::session_store::{IncrementalSessionStore, PreparedHeadCanonicalMutation};
+
+    let temp = TempDir::new().unwrap();
+    let state_root = temp.path().join("realms");
+    let paths = write_manifest(&state_root, "written-through-the-head-path");
+    let late = session_after_a_run_start_change("claude-haiku-4-5", true);
+    {
+        let store = meerkat_store::SqliteSessionStore::open(&paths.sessions_sqlite_path).unwrap();
+        let root = PreparedHeadCanonicalMutation::prepare_root(&late).unwrap();
+        store
+            .apply_prepared_head_canonical_mutation(&root)
+            .await
+            .unwrap();
+    }
+    {
+        let conn = Connection::open(&paths.sessions_sqlite_path).unwrap();
+        let inline: String = conn
+            .query_row(
+                "SELECT metadata_json FROM session_heads WHERE session_id = ?1",
+                [late.id().to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !inline.contains("session_metadata"),
+            "the head row's own map names no model, so the label is read out of line: {inline}"
+        );
+        let cells: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_head_metadata_current \
+                 WHERE session_id = ?1 AND metadata_key = 'session_metadata'",
+                [late.id().to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            cells, 1,
+            "the head's current metadata holds the model's key"
+        );
+    }
+
+    let output = run_doctor(
+        &temp,
+        &[
+            "--state-root",
+            state_root.to_str().unwrap(),
+            "storage",
+            "doctor",
+            "--json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "an Info finding never fails the doctor\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = parse_json(&output);
+    let rows = findings_with_code(&report, "operator-instruction-entry-after-conversation");
+    assert_eq!(rows.len(), 1, "one finding for the database: {report:#}");
+    assert_eq!(
+        rows[0]["path"],
+        paths.sessions_sqlite_path.to_str().unwrap()
+    );
+    let message = rows[0]["message"].as_str().unwrap();
+    let expected = format!(
+        "1 session(s) hold their own operator-instruction entry after a conversation row \
+         (anthropic/claude-haiku-4-5: 1): {} (model anthropic/claude-haiku-4-5).",
+        late.id()
+    );
+    assert!(
+        message.starts_with(&expected),
+        "the count, and the model read from the head's out-of-line metadata: {message}"
+    );
 }

@@ -4152,6 +4152,109 @@ mod tests {
         );
     }
 
+    /// On a gateway a member's session stands in runtime.sqlite as a head of
+    /// the co-tenant session store: `open_native_session_pair` opens the
+    /// session store on that file and the runtime store head-canonical on the
+    /// same file, so such a session is neither a head-less document nor a
+    /// WholeBlob body (the forms the row above writes by hand). A head keeps
+    /// its row's own metadata map empty and holds the session's metadata out
+    /// of line, so the model is read from the head's metadata cells. This row
+    /// writes one session through the store's head path after a real run
+    /// start applied a change behind a conversation row, and the doctor
+    /// counts it under its model, without its session id.
+    #[tokio::test]
+    async fn the_doctor_names_the_model_of_a_session_written_through_the_head_path() {
+        use meerkat_core::session_store::{IncrementalSessionStore, PreparedHeadCanonicalMutation};
+        use meerkat_core::types::{InstructionKey, InstructionNamespace};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("gateway");
+        std::fs::create_dir_all(&state).unwrap();
+        let runtime = state.join(crate::storage_layout::RUNTIME_DB_FILE_NAME);
+        let mut session = Session::new();
+        session
+            .set_session_metadata(meerkat_core::SessionMetadata {
+                model_fallback: None,
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: "claude-haiku-4-5".to_string(),
+                max_tokens: 8_192,
+                structured_output_retries: 2,
+                provider: meerkat_core::Provider::Anthropic,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: None,
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: None,
+            })
+            .unwrap();
+        session.append_system_message("You are a careful assistant.");
+        session.push(Message::User(UserMessage::text("hello")));
+        session
+            .set_session_instruction(meerkat_core::SessionInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: InstructionNamespace::new("app.example").unwrap(),
+                    key: InstructionKey::new("tone").unwrap(),
+                },
+                revision: meerkat_core::InstructionRevision::new(1).unwrap(),
+                change: meerkat_core::SessionInstructionChange::Activate {
+                    body: "Answer formally.".to_string(),
+                    content_sha256: None,
+                },
+            })
+            .unwrap();
+        let outcome = session
+            .apply_run_start_instructions(
+                meerkat_core::InstructionRunStart::FreshRun,
+                meerkat_core::InstructionLowering::LeadingPrefixOnly,
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                meerkat_core::RunStartInstructionOutcome::Applied { .. }
+            ),
+            "the run start applies the change: {outcome:?}"
+        );
+        session.push(Message::User(UserMessage::text("next")));
+        {
+            let store = meerkat_store::SqliteSessionStore::open(runtime.clone()).unwrap();
+            let root = PreparedHeadCanonicalMutation::prepare_root(&session).unwrap();
+            store
+                .apply_prepared_head_canonical_mutation(&root)
+                .await
+                .unwrap();
+        }
+
+        let diagnosis = diagnose_state_dir(&scope(&[&state])).await;
+
+        let findings = census_findings(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        );
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].0, runtime);
+        let message = &findings[0].1;
+        assert!(
+            message.starts_with(
+                "1 session(s) of this runtime store hold their own operator-instruction entry \
+                 after a conversation row (anthropic/claude-haiku-4-5: 1): "
+            ),
+            "the count, and the model read from the head's out-of-line metadata: {message}"
+        );
+        assert!(
+            !message.contains(&session.id().to_string()),
+            "the finding names no session: {message}"
+        );
+    }
+
     /// Row (RED): the rollback census of a state directory counts, by Core's
     /// rules, what a release on Core 0.9.8 or earlier does not read: the 5
     /// sessions of runtime.sqlite at the operator-instruction envelope (one in

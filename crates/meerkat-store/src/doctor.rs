@@ -5762,6 +5762,265 @@ mod tests {
         }
     }
 
+    /// A current head keeps its row's own metadata map empty and commits to
+    /// a metadata map that stands out of line: the head names the map's
+    /// identity, `session_head_metadata_current` names, per key, the value
+    /// the physical head holds, and `session_head_metadata_cells` holds the
+    /// values. Every session a runtime-backed surface writes has this form,
+    /// so the finding reads the model there, and only from cells that are
+    /// the map the head commits to: each cell must be the value its digest
+    /// and its key's route name, and together they must give the identity
+    /// the head names. The heads and cells here are the core's own, written
+    /// into tables built by hand. The head whose cells name a model is
+    /// listed with it; a head whose map holds no session metadata records no
+    /// model; and a head is listed as unreadable when the cell of the model's
+    /// key is missing, when its bytes are not the value its digest names,
+    /// when its current row carries another route, or when its current row
+    /// names another well-formed value than the one the head commits to. The
+    /// finding does not guess, and the count and the sessions stay whole.
+    #[tokio::test]
+    async fn a_current_heads_model_is_read_from_the_metadata_the_head_commits_to() {
+        use meerkat_core::session_store::{PreparedHeadCanonicalMutation, SessionHead};
+
+        const METADATA_CELLS_DDL: &str = "CREATE TABLE session_head_metadata_cells (
+            session_id TEXT NOT NULL,
+            metadata_key TEXT NOT NULL,
+            key_route BLOB NOT NULL CHECK (length(key_route) = 32),
+            exact_value_digest TEXT NOT NULL,
+            metadata_json BLOB NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (session_id, metadata_key, exact_value_digest)
+        )";
+        const METADATA_CURRENT_DDL: &str = "CREATE TABLE session_head_metadata_current (
+            session_id TEXT NOT NULL,
+            metadata_key TEXT NOT NULL,
+            key_route BLOB NOT NULL CHECK (length(key_route) = 32),
+            exact_value_digest TEXT NOT NULL,
+            PRIMARY KEY (session_id, metadata_key)
+        )";
+        const KEY: &str = meerkat_core::session::SESSION_METADATA_KEY;
+
+        // A root head of the core's own making, for a session on `model`
+        // (none: a session whose metadata names no model), with its cells:
+        // key, route, digest and canonical bytes of each.
+        type Cell = (String, Vec<u8>, String, Vec<u8>);
+        let head_of = |model: Option<&str>| -> (SessionHead, Vec<Cell>) {
+            let mut session = Session::new();
+            if let Some(model) = model {
+                session
+                    .set_session_metadata(meerkat_core::SessionMetadata {
+                        model_fallback: None,
+                        schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                        model: model.to_string(),
+                        max_tokens: 8_192,
+                        structured_output_retries: 2,
+                        provider: meerkat_core::Provider::Anthropic,
+                        self_hosted_server_id: None,
+                        provider_params: None,
+                        tooling: meerkat_core::SessionTooling::default(),
+                        keep_alive: false,
+                        comms_name: None,
+                        peer_meta: None,
+                        realm_id: None,
+                        instance_id: None,
+                        backend: None,
+                        config_generation: None,
+                        auth_binding: None,
+                        mob_member_binding: None,
+                    })
+                    .unwrap();
+            }
+            let root = PreparedHeadCanonicalMutation::prepare_root(&session).unwrap();
+            let cells = root
+                .metadata_projection()
+                .mutations()
+                .iter()
+                .filter_map(|mutation| mutation.successor())
+                .map(|cell| {
+                    (
+                        cell.key().to_string(),
+                        cell.key_route().to_vec(),
+                        cell.identity().exact_value_digest().as_str().to_string(),
+                        cell.canonical_json().to_vec(),
+                    )
+                })
+                .collect();
+            (root.successor_head().clone(), cells)
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "current-heads", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let (named, named_cells) = head_of(Some("claude-haiku-4-5"));
+        let (unnamed, unnamed_cells) = head_of(None);
+        let (missing, missing_cells) = head_of(Some("claude-haiku-4-5"));
+        let (altered, altered_cells) = head_of(Some("claude-haiku-4-5"));
+        let (rerouted, rerouted_cells) = head_of(Some("claude-haiku-4-5"));
+        let (swapped, swapped_cells) = head_of(Some("claude-haiku-4-5"));
+        // Another model's value of the key: well formed, and no part of the
+        // maps the heads above commit to.
+        let (_, other_cells) = head_of(Some("claude-haiku-5-5"));
+        let (_, other_route, other_digest, other_json) = other_cells
+            .iter()
+            .find(|(key, ..)| key == KEY)
+            .cloned()
+            .expect("a session's metadata is carried in a cell");
+        assert!(
+            named.metadata_identity.is_some() && !named.metadata.contains_key(KEY),
+            "a current head commits to an out-of-line map and its own map names no model"
+        );
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            conn.execute_batch(METADATA_CELLS_DDL).unwrap();
+            conn.execute_batch(METADATA_CURRENT_DDL).unwrap();
+            for (head, cells) in [
+                (&named, &named_cells),
+                (&unnamed, &unnamed_cells),
+                (&missing, &missing_cells),
+                (&altered, &altered_cells),
+                (&rerouted, &rerouted_cells),
+                (&swapped, &swapped_cells),
+            ] {
+                let id = head.id.to_string();
+                // The head's own map and bytes as the core made them, in a row
+                // at the operator-instruction envelope (as the rows above),
+                // over three live rows: the session's own entry after a
+                // conversation row.
+                conn.execute(
+                    "INSERT INTO session_heads (session_id, version, strand, head_revision, \
+                     message_count, rewrite_count, total_tokens, created_at_ms, updated_at_ms, \
+                     metadata_json, head_json, cas_token) \
+                     VALUES (?1, 5, 'root', 'digest', 3, 0, 0, 0, 0, ?2, ?3, 'cas')",
+                    rusqlite::params![
+                        id,
+                        serde_json::to_string(&head.metadata).unwrap(),
+                        serde_json::to_vec(head).unwrap(),
+                    ],
+                )
+                .unwrap();
+                for (seq, row) in [
+                    prompt_row(),
+                    question_row(),
+                    instruction_entry_row(&head.id),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    conn.execute(
+                        "INSERT INTO session_strand_messages (session_id, strand, seq, \
+                         message_json, created_at_ms) VALUES (?1, 'root', ?2, ?3, 0)",
+                        rusqlite::params![id, seq as i64, row.to_string().into_bytes()],
+                    )
+                    .unwrap();
+                }
+                for (key, route, digest, json) in cells {
+                    conn.execute(
+                        "INSERT INTO session_head_metadata_cells (session_id, metadata_key, \
+                         key_route, exact_value_digest, metadata_json, created_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                        rusqlite::params![id, key, route, digest, json],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO session_head_metadata_current (session_id, metadata_key, \
+                         key_route, exact_value_digest) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![id, key, route, digest],
+                    )
+                    .unwrap();
+                }
+            }
+            // The cell of the model's key is gone.
+            let changed = conn
+                .execute(
+                    "DELETE FROM session_head_metadata_cells \
+                     WHERE session_id = ?1 AND metadata_key = ?2",
+                    rusqlite::params![missing.id.to_string(), KEY],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            // The cell's bytes are another value than its digest names.
+            let changed = conn
+                .execute(
+                    "UPDATE session_head_metadata_cells SET metadata_json = ?3 \
+                     WHERE session_id = ?1 AND metadata_key = ?2",
+                    rusqlite::params![altered.id.to_string(), KEY, other_json],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            // The current row of the key carries another route than the key's.
+            let changed = conn
+                .execute(
+                    "UPDATE session_head_metadata_current SET key_route = zeroblob(32) \
+                     WHERE session_id = ?1 AND metadata_key = ?2",
+                    rusqlite::params![rerouted.id.to_string(), KEY],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            // The current row of the key names another well-formed value, whose
+            // cell stands beside the one the head commits to.
+            conn.execute(
+                "INSERT INTO session_head_metadata_cells (session_id, metadata_key, \
+                 key_route, exact_value_digest, metadata_json, created_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                rusqlite::params![
+                    swapped.id.to_string(),
+                    KEY,
+                    other_route,
+                    other_digest,
+                    other_json
+                ],
+            )
+            .unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE session_head_metadata_current SET exact_value_digest = ?3 \
+                     WHERE session_id = ?1 AND metadata_key = ?2",
+                    rusqlite::params![swapped.id.to_string(), KEY, other_digest],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        let listed = finding(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        )
+        .expect("the finding for an own entry after a conversation row");
+        assert!(
+            listed.message.contains(
+                "6 session(s) hold their own operator-instruction entry after a conversation \
+                 row (anthropic/claude-haiku-4-5: 1, model not recorded: 1, model unreadable: 4): "
+            ),
+            "the count, and the count per model read from the maps the heads commit to: {}",
+            listed.message
+        );
+        for named in [
+            format!("{} (model anthropic/claude-haiku-4-5)", named.id),
+            format!("{} (model not recorded)", unnamed.id),
+            format!("{} (model unreadable)", missing.id),
+            format!("{} (model unreadable)", altered.id),
+            format!("{} (model unreadable)", rerouted.id),
+            format!("{} (model unreadable)", swapped.id),
+        ] {
+            assert!(
+                listed.message.contains(&named),
+                "the finding names {named:?}: {}",
+                listed.message
+            );
+        }
+        assert!(
+            !listed.message.contains("claude-haiku-5-5"),
+            "a value the head does not commit to names no model: {}",
+            listed.message
+        );
+    }
+
     /// The finding lists at most fifty sessions, the first by id, which are
     /// the oldest. An operator who reads only the listed models could miss
     /// every model an earlier release refuses, so the finding carries the

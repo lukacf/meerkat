@@ -2406,7 +2406,9 @@ fn census_operator_instruction_late_entries(state_dir: &Path, out: &mut StorageD
 
 /// The sessions of the runtime store at `db_path` that hold their own
 /// operator-instruction entry after a conversation row, counted per model
-/// their documents record, in one read snapshot.
+/// their heads or documents record (a gateway's sessions are heads of the
+/// co-tenant session store, with their metadata out of line), in one read
+/// snapshot.
 fn late_entry_sessions_by_model(db_path: &Path) -> Result<BTreeMap<String, usize>, String> {
     let conn = meerkat_sqlite::open(db_path, meerkat_sqlite::ConnectionProfile::ReadOnly)
         .map_err(|error| error.to_string())?;
@@ -2418,9 +2420,7 @@ fn late_entry_sessions_by_model(db_path: &Path) -> Result<BTreeMap<String, usize
             .map_err(|error| error.to_string())?;
     let mut models = BTreeMap::new();
     for model in sessions.into_values() {
-        *models
-            .entry(model.unwrap_or_else(|| "model not recorded".to_string()))
-            .or_insert(0) += 1;
+        *models.entry(model.label().to_string()).or_insert(0) += 1;
     }
     Ok(models)
 }

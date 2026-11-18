@@ -2377,14 +2377,41 @@ fn census_operator_instruction_envelopes(
 /// after a conversation row names.
 const OPERATOR_INSTRUCTION_LATE_ENTRY_REPORT_CAP: usize = 50;
 
-/// Metadata lens of a session document or a head row: the model its session
-/// metadata names.
+/// What the store records of the model of a session that
+/// [`operator_instruction_entry_after_conversation_sessions`] counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LateEntrySessionModel {
+    /// `provider/model`, or the model alone, as the session's metadata names
+    /// it.
+    Named(String),
+    /// The session's metadata names no model.
+    NotRecorded,
+    /// The head holds its metadata out of line and the rows found for it are
+    /// not the map the head commits to, or that map's session metadata names
+    /// no model. The census does not guess one.
+    Unreadable,
+}
+
+impl LateEntrySessionModel {
+    /// The label a finding prints for it.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Named(model) => model,
+            Self::NotRecorded => "model not recorded",
+            Self::Unreadable => "model unreadable",
+        }
+    }
+}
+
+/// Metadata lens of a session document or of a head row's own map: the model
+/// its session metadata names.
 #[derive(Deserialize, Default)]
 struct SessionModelMetadataLens {
     #[serde(default)]
     session_metadata: Option<SessionModelLens>,
 }
 
+/// The value under the session metadata key.
 #[derive(Deserialize)]
 struct SessionModelLens {
     #[serde(default)]
@@ -2393,16 +2420,111 @@ struct SessionModelLens {
     model: Option<String>,
 }
 
-impl SessionModelMetadataLens {
-    /// `provider/model`, or the model alone, where the metadata names one.
+impl SessionModelLens {
+    /// `provider/model`, or the model alone, where it names one.
     fn label(self) -> Option<String> {
-        let named = self.session_metadata?;
-        let model = named.model?;
-        Some(match named.provider {
+        let model = self.model?;
+        Some(match self.provider {
             Some(provider) => format!("{provider}/{model}"),
             None => model,
         })
     }
+}
+
+impl SessionModelMetadataLens {
+    /// `provider/model`, or the model alone, where the metadata names one.
+    fn label(self) -> Option<String> {
+        self.session_metadata?.label()
+    }
+}
+
+/// Head lens: the identity of the out-of-line metadata map the head commits
+/// to. A released inline head names none: its row's own map holds its
+/// metadata.
+#[derive(Deserialize)]
+struct HeadMetadataIdentityLens {
+    #[serde(default)]
+    metadata_identity: Option<meerkat_core::SessionHeadMetadataIdentity>,
+}
+
+/// The model a head records.
+///
+/// A head that names no metadata identity is a released inline head: the
+/// model is the one its row's own map names. A head that names one holds
+/// its metadata out of line, and the model is read only from the map the
+/// head commits to: `current_cells` selects, for a session, each key the
+/// physical head holds with its route and value digest and the cell of that
+/// value; each cell is admitted through the core's own check (its bytes are
+/// canonical and are the value its digest names) and must carry its key's
+/// route; and the cells together must rebuild the identity the head names
+/// (`SessionHeadMetadataProjection::from_snapshot`, the check the store's
+/// own cold load makes). Anything else is [`LateEntrySessionModel::Unreadable`].
+fn head_session_model(
+    current_cells: Option<&mut rusqlite::Statement<'_>>,
+    session_id: &str,
+    own_map: &[u8],
+    head_json: &[u8],
+) -> Result<LateEntrySessionModel, rusqlite::Error> {
+    let Ok(head) = serde_json::from_slice::<HeadMetadataIdentityLens>(head_json) else {
+        return Ok(LateEntrySessionModel::Unreadable);
+    };
+    let Some(identity) = head.metadata_identity else {
+        return Ok(serde_json::from_slice::<SessionModelMetadataLens>(own_map)
+            .ok()
+            .and_then(SessionModelMetadataLens::label)
+            .map_or(
+                LateEntrySessionModel::NotRecorded,
+                LateEntrySessionModel::Named,
+            ));
+    };
+    let Some(current_cells) = current_cells else {
+        return Ok(LateEntrySessionModel::Unreadable);
+    };
+    let mut cells = Vec::new();
+    let mut rows = current_cells.query(rusqlite::params![session_id])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let held_route: Vec<u8> = row.get(1)?;
+        let digest: String = row.get(2)?;
+        let cell_route: Option<Vec<u8>> = row.get(3)?;
+        let cell_json: Option<JsonColumnBytes> = row.get(4)?;
+        let (Some(cell_route), Some(cell_json)) = (cell_route, cell_json) else {
+            return Ok(LateEntrySessionModel::Unreadable);
+        };
+        let Ok(digest) = meerkat_core::SessionHeadMetadataValueDigest::parse(digest) else {
+            return Ok(LateEntrySessionModel::Unreadable);
+        };
+        let Ok(cell) = meerkat_core::SessionHeadMetadataCell::from_canonical_json(
+            key,
+            meerkat_core::SessionHeadMetadataCellIdentity::new(digest),
+            std::sync::Arc::from(cell_json.into_bytes()),
+        ) else {
+            return Ok(LateEntrySessionModel::Unreadable);
+        };
+        if cell.key_route().as_slice() != held_route.as_slice()
+            || cell.key_route().as_slice() != cell_route.as_slice()
+        {
+            return Ok(LateEntrySessionModel::Unreadable);
+        }
+        cells.push(std::sync::Arc::new(cell));
+    }
+    let Ok(values) = meerkat_core::SessionHeadMetadataProjection::from_snapshot(identity, cells)
+        .and_then(|snapshot| snapshot.materialized_values())
+    else {
+        return Ok(LateEntrySessionModel::Unreadable);
+    };
+    Ok(
+        match values.get(meerkat_core::session::SESSION_METADATA_KEY) {
+            None => LateEntrySessionModel::NotRecorded,
+            Some(value) => serde_json::from_value::<SessionModelLens>(value.clone())
+                .ok()
+                .and_then(SessionModelLens::label)
+                .map_or(
+                    LateEntrySessionModel::Unreadable,
+                    LateEntrySessionModel::Named,
+                ),
+        },
+    )
 }
 
 /// Document lens: its messages and its metadata's model.
@@ -2448,8 +2570,9 @@ impl LateEntryWalk {
 
 /// The sessions of one database whose stored transcript holds the session's
 /// own operator-instruction entry row after a conversation row, each with
-/// the model its head row or document records (`provider/model`) where it
-/// records one: the census behind
+/// the model its head or document records ([`LateEntrySessionModel`]; for a
+/// head, the map the head commits to and no other): the
+/// census behind
 /// [`FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION`], over a
 /// connection the caller opened read-only (inside one read transaction, so
 /// the sources below are read from one snapshot). It reads a session
@@ -2460,7 +2583,7 @@ impl LateEntryWalk {
 /// whose table the database does not hold is skipped. It only reads.
 pub fn operator_instruction_entry_after_conversation_sessions(
     conn: &Connection,
-) -> Result<BTreeMap<String, Option<String>>, rusqlite::Error> {
+) -> Result<BTreeMap<String, LateEntrySessionModel>, rusqlite::Error> {
     let envelope =
         meerkat_core::generated::session_persistence_version_authority::session_envelope_version_for_document(
             true,
@@ -2469,9 +2592,28 @@ pub fn operator_instruction_entry_after_conversation_sessions(
     let heads = table_exists(conn, "session_heads")?;
     if heads && table_exists(conn, "session_strand_messages")? {
         let mut head_rows = conn.prepare(
-            "SELECT session_id, strand, message_count, metadata_json FROM session_heads \
-             WHERE version >= ?1 ORDER BY session_id",
+            "SELECT session_id, strand, message_count, metadata_json, head_json \
+             FROM session_heads WHERE version >= ?1 ORDER BY session_id",
         )?;
+        // The keys the physical head holds, each with its route, its value's
+        // digest and the cell of that value (NULL where no cell holds it). A
+        // database from before these tables holds inline heads only.
+        let mut current_cells = if table_exists(conn, "session_head_metadata_current")?
+            && table_exists(conn, "session_head_metadata_cells")?
+        {
+            Some(conn.prepare(
+                "SELECT held.metadata_key, held.key_route, held.exact_value_digest, \
+                 cell.key_route, cell.metadata_json \
+                 FROM session_head_metadata_current AS held \
+                 LEFT JOIN session_head_metadata_cells AS cell \
+                 ON cell.session_id = held.session_id \
+                 AND cell.metadata_key = held.metadata_key \
+                 AND cell.exact_value_digest = held.exact_value_digest \
+                 WHERE held.session_id = ?1 ORDER BY held.metadata_key",
+            )?)
+        } else {
+            None
+        };
         let mut live_rows = conn.prepare(
             "SELECT message_json FROM session_strand_messages \
              WHERE session_id = ?1 AND strand = ?2 AND seq < ?3 ORDER BY seq",
@@ -2482,6 +2624,7 @@ pub fn operator_instruction_entry_after_conversation_sessions(
             let strand: String = row.get(1)?;
             let message_count: i64 = row.get(2)?;
             let metadata: JsonColumnBytes = row.get(3)?;
+            let head_json: JsonColumnBytes = row.get(4)?;
             let mut walk = LateEntryWalk::default();
             let mut messages =
                 live_rows.query(rusqlite::params![session_id, strand, message_count])?;
@@ -2490,10 +2633,12 @@ pub fn operator_instruction_entry_after_conversation_sessions(
                 walk.row(&session_id, &message_json.into_bytes());
             }
             if walk.late {
-                let model =
-                    serde_json::from_slice::<SessionModelMetadataLens>(&metadata.into_bytes())
-                        .ok()
-                        .and_then(SessionModelMetadataLens::label);
+                let model = head_session_model(
+                    current_cells.as_mut(),
+                    &session_id,
+                    &metadata.into_bytes(),
+                    &head_json.into_bytes(),
+                )?;
                 sessions.insert(session_id, model);
             }
         }
@@ -2542,11 +2687,14 @@ pub fn operator_instruction_entry_after_conversation_sessions(
                 walk.row(&session_id, message.get().as_bytes());
             }
             if walk.late {
-                let model = lens.metadata.label();
+                let model = lens.metadata.label().map_or(
+                    LateEntrySessionModel::NotRecorded,
+                    LateEntrySessionModel::Named,
+                );
                 sessions
                     .entry(session_id)
-                    .and_modify(|known: &mut Option<String>| {
-                        if known.is_none() {
+                    .and_modify(|known: &mut LateEntrySessionModel| {
+                        if !matches!(known, LateEntrySessionModel::Named(_)) {
                             known.clone_from(&model);
                         }
                     })
@@ -2590,8 +2738,8 @@ fn census_operator_instruction_late_entries(
         .iter()
         .take(OPERATOR_INSTRUCTION_LATE_ENTRY_REPORT_CAP)
         .map(|(session_id, model)| match model {
-            Some(model) => format!("{session_id} (model {model})"),
-            None => format!("{session_id} (model not recorded)"),
+            LateEntrySessionModel::Named(model) => format!("{session_id} (model {model})"),
+            unnamed => format!("{session_id} ({})", unnamed.label()),
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -2608,9 +2756,7 @@ fn census_operator_instruction_late_entries(
     // leave out a model that only later sessions run on.
     let mut by_model = BTreeMap::<&str, usize>::new();
     for model in sessions.values() {
-        *by_model
-            .entry(model.as_deref().unwrap_or("model not recorded"))
-            .or_insert(0) += 1;
+        *by_model.entry(model.label()).or_insert(0) += 1;
     }
     let by_model = by_model
         .iter()

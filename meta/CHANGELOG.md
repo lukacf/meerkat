@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `meta/storage/doctor` counts, before a host goes back to an earlier
+  release, the sessions such a release may refuse to resume: the finding
+  `operator-instruction-entry-after-conversation` (Info, on `runtime.sqlite`,
+  only when it holds any) reports the sessions whose stored conversation
+  holds their own operator-instruction entry after a conversation row, with
+  the models their documents record and the count per model, never a
+  session id. An earlier release refuses to resume those whose model takes
+  a system instruction only ahead of the conversation (see Changed and
+  Upgrade); the store records no model capability, so the count cannot tell
+  which. Core's census rule, shared with `rkat storage doctor`.
+
 ### Changed
 
 - A changed instruction reaches an agent at its next run on every model
@@ -53,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A change of an agent's instructions that was waiting for a compaction
   applies at the agent's first run after the upgrade. Nothing stored takes
   a new form.
+  Before going back, `meta/storage/doctor` counts the sessions concerned
+  (`operator-instruction-entry-after-conversation`; see Added).
   Going BACK to an earlier gateway with the same state: it
   reads every agent, and cannot run an agent on a model that takes a
   system instruction only ahead of the conversation whose instructions

@@ -44085,6 +44085,256 @@ mod tests {
         assert_no_inline_images_in_session(&persisted);
     }
 
+    /// A store that keeps the blobs of the mob `apart` in a store of that
+    /// mob's own, refuses the mob `refused` a store, and keeps every other
+    /// mob's blobs itself.
+    struct MobRoutingBlobStore {
+        own: Arc<MemoryBlobStore>,
+        of_the_mob_apart: Arc<MemoryBlobStore>,
+    }
+
+    impl MobRoutingBlobStore {
+        const APART: &'static str = "apart";
+        const REFUSED: &'static str = "refused";
+
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                own: Arc::new(MemoryBlobStore::new()),
+                of_the_mob_apart: Arc::new(MemoryBlobStore::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for MobRoutingBlobStore {
+        async fn put_image(
+            &self,
+            media_type: &str,
+            data: &str,
+        ) -> Result<meerkat_core::BlobRef, meerkat_core::BlobStoreError> {
+            self.own.put_image(media_type, data).await
+        }
+
+        async fn get(
+            &self,
+            blob_id: &meerkat_core::BlobId,
+        ) -> Result<meerkat_core::BlobPayload, meerkat_core::BlobStoreError> {
+            self.own.get(blob_id).await
+        }
+
+        async fn delete(
+            &self,
+            blob_id: &meerkat_core::BlobId,
+        ) -> Result<(), meerkat_core::BlobStoreError> {
+            self.own.delete(blob_id).await
+        }
+
+        fn is_persistent(&self) -> bool {
+            false
+        }
+
+        fn store_of_mob(
+            &self,
+            mob_id: &str,
+        ) -> Result<Option<Arc<dyn BlobStore>>, meerkat_core::BlobStoreError> {
+            match mob_id {
+                Self::APART => {
+                    let store: Arc<dyn BlobStore> = self.of_the_mob_apart.clone();
+                    Ok(Some(store))
+                }
+                Self::REFUSED => Err(meerkat_core::BlobStoreError::Unsupported(
+                    "this store keeps no blobs for that mob".to_string(),
+                )),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    /// A create request for a session of the member `member` of the mob
+    /// `mob_id`: the build carries the member binding, and the session it
+    /// resumes holds it in its metadata, as a mob's member build does.
+    fn create_request_of_a_mob_member(mob_id: &str) -> CreateSessionRequest {
+        let binding = meerkat_core::MobMemberBinding {
+            mob_id: mob_id.to_string(),
+            role: "worker".to_string(),
+            member: "member-1".to_string(),
+        };
+        let mut req = create_request_with_metadata("seed", InitialTurnPolicy::Defer);
+        let build = req.build.as_mut().expect("the request carries a build");
+        let session = build
+            .resume_session
+            .as_mut()
+            .expect("the build resumes a session");
+        let mut metadata = session
+            .session_metadata()
+            .expect("the session holds metadata");
+        metadata.mob_member_binding = Some(binding.clone());
+        session
+            .set_session_metadata(metadata)
+            .expect("the binding is stamped");
+        build.mob_member_binding = Some(binding);
+        req
+    }
+
+    /// The address of the image [`image_prompt`] carries under `label`.
+    fn image_prompt_blob_id(label: &str) -> meerkat_core::BlobId {
+        meerkat_core::blob::content_blob_id("image/png", &format!("base64-{label}"))
+    }
+
+    async fn run_one_image_turn(
+        service: &PersistentSessionService<ImagePreservingBuilder>,
+        req: CreateSessionRequest,
+        label: &str,
+    ) -> SessionId {
+        let created = service
+            .create_session(req)
+            .await
+            .expect("create_session should succeed");
+        let mut turn = runtime_content_turn_request("ignored");
+        turn.prompt = image_prompt(label);
+        service
+            .apply_runtime_turn(
+                &created.session_id,
+                RunId::new(),
+                turn,
+                RunApplyBoundary::RunStart,
+                vec![],
+            )
+            .await
+            .expect("apply_runtime_turn should succeed");
+        created.session_id
+    }
+
+    /// A member of a mob whose blobs the service's store keeps apart writes
+    /// its turn's image to that mob's store, and nothing to the service's
+    /// own store: a read of the service's store by the image's address finds
+    /// no blob.
+    #[tokio::test]
+    async fn a_mob_members_turn_image_is_kept_in_its_mobs_own_blob_store() {
+        let blobs = MobRoutingBlobStore::new();
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            blobs.clone(),
+        );
+        run_one_image_turn(
+            &service,
+            create_request_of_a_mob_member(MobRoutingBlobStore::APART),
+            "apart",
+        )
+        .await;
+
+        let blob_id = image_prompt_blob_id("apart");
+        assert!(
+            blobs
+                .of_the_mob_apart
+                .exists(&blob_id)
+                .await
+                .expect("read the mob's own store"),
+            "the member's image must be in its mob's own store"
+        );
+        assert!(
+            !blobs
+                .own
+                .exists(&blob_id)
+                .await
+                .expect("read the service's store"),
+            "the member's image must not be in the service's own store"
+        );
+    }
+
+    /// Control: a member of a mob the service's store keeps itself writes
+    /// the service's own store, as before.
+    #[tokio::test]
+    async fn a_member_of_a_mob_the_store_keeps_itself_writes_the_services_own_blob_store() {
+        let blobs = MobRoutingBlobStore::new();
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            blobs.clone(),
+        );
+        run_one_image_turn(&service, create_request_of_a_mob_member("launch"), "kept").await;
+
+        let blob_id = image_prompt_blob_id("kept");
+        assert!(
+            blobs
+                .own
+                .exists(&blob_id)
+                .await
+                .expect("read the service's store")
+        );
+        assert!(
+            !blobs
+                .of_the_mob_apart
+                .exists(&blob_id)
+                .await
+                .expect("read the other mob's store")
+        );
+    }
+
+    /// Control: a session that is no mob member's writes the service's own
+    /// store, as before.
+    #[tokio::test]
+    async fn a_session_of_no_mob_member_writes_the_services_own_blob_store() {
+        let blobs = MobRoutingBlobStore::new();
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            blobs.clone(),
+        );
+        run_one_image_turn(
+            &service,
+            create_request("seed", InitialTurnPolicy::Defer),
+            "unbound",
+        )
+        .await;
+
+        let blob_id = image_prompt_blob_id("unbound");
+        assert!(
+            blobs
+                .own
+                .exists(&blob_id)
+                .await
+                .expect("read the service's store")
+        );
+        assert!(
+            !blobs
+                .of_the_mob_apart
+                .exists(&blob_id)
+                .await
+                .expect("read the other mob's store")
+        );
+    }
+
+    /// A mob the service's store refuses a store gets no session: the create
+    /// is refused before anything is built, and nothing falls back to the
+    /// service's own store.
+    #[tokio::test]
+    async fn a_member_of_a_mob_the_store_refuses_gets_no_session() {
+        let blobs = MobRoutingBlobStore::new();
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            blobs.clone(),
+        );
+        let refused = service
+            .create_session(create_request_of_a_mob_member(MobRoutingBlobStore::REFUSED))
+            .await
+            .err();
+        assert!(
+            matches!(refused, Some(SessionError::Store(_))),
+            "the create must be refused with the store's own error: {refused:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_apply_runtime_turn_resume_pending_without_boundary_is_not_run_result() {
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());

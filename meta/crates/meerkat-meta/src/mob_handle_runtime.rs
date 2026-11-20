@@ -8205,6 +8205,11 @@ pub struct MobBootstrapSpec {
     /// static model catalog alone answers then.
     pub(crate) member_model_config: Option<Arc<meerkat::Config>>,
     pub binary_blob_store: Option<Arc<dyn BinaryBlobStore>>,
+    /// The host's blob stores by mob, when the composition keeps the blobs
+    /// of a mob it creates beside its launch mob in a store of that mob's
+    /// own ([`Self::with_host_blob_stores`]). `binary_blob_store` is then
+    /// the launch mob's face of them.
+    pub(crate) host_blob_stores: Option<crate::host_blob_stores::HostBlobStores>,
     pub(crate) agent_mob_mcp_state: Option<Arc<meerkat_mob_mcp::MobMcpState>>,
     runtime_delivery: Option<MobRuntimeDelivery>,
     pub(crate) implicit_delegate_retirement_overrides: Option<ImplicitDelegateRetirementOverrides>,
@@ -8646,6 +8651,7 @@ impl MobBootstrapSpec {
             session_service,
             member_model_config: None,
             binary_blob_store: None,
+            host_blob_stores: None,
             agent_mob_mcp_state: None,
             runtime_delivery: None,
             implicit_delegate_retirement_overrides: None,
@@ -8853,6 +8859,22 @@ impl MobBootstrapSpec {
     #[must_use]
     pub fn with_member_model_config(mut self, config: Arc<meerkat::Config>) -> Self {
         self.member_model_config = Some(config);
+        self
+    }
+
+    /// Give the launch the host's blob stores by mob
+    /// ([`crate::host_blob_stores::HostBlobStores`]): the set whose Core
+    /// face the composition already gave its session service and runtime
+    /// machine. The stores are told this launch's record of its mobs here,
+    /// before the launch builds any mob, and a mob the host creates beside
+    /// its launch mob then reads and writes a store of its own.
+    #[must_use]
+    pub(crate) fn with_host_blob_stores(
+        mut self,
+        stores: crate::host_blob_stores::HostBlobStores,
+    ) -> Self {
+        stores.follow(self.private_owners.clone());
+        self.host_blob_stores = Some(stores);
         self
     }
 
@@ -10391,8 +10413,12 @@ impl MobBootstrapSpec {
     ) -> Result<Self, StorageResolutionError> {
         caps.image_generation |= mob_definition_may_use_image_generation(&definition);
         let binary_blob_store: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
-        let blob_store: Arc<dyn meerkat_core::BlobStore> =
-            Arc::new(Base64BlobStoreAdapter::new(binary_blob_store.clone()));
+        // The launch's store, and a store in memory for each mob this host
+        // creates beside its launch mob.
+        let host_blob_stores = crate::host_blob_stores::HostBlobStores::in_memory(Arc::new(
+            Base64BlobStoreAdapter::new(binary_blob_store.clone()),
+        ));
+        let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();
         // Image tools use the builder's blob store; their machine authority
         // can remain ephemeral like the session service that adopts it.
         let runtime_adapter = caps
@@ -10533,6 +10559,7 @@ impl MobBootstrapSpec {
         spec.runtime_adapter = effective_runtime_adapter;
         spec.controller_pin_source = Some(controller_pin_source);
         spec.binary_blob_store = Some(binary_blob_store);
+        spec = spec.with_host_blob_stores(host_blob_stores);
         spec.workgraph_service = Some(workgraph_service);
         spec.workgraph_admission_slots
             .push(workgraph_admission_slot);
@@ -10869,6 +10896,25 @@ impl MobBootstrapSpec {
         if !binary_blob_store.is_persistent() && !ephemeral_blobs {
             return Err(BlobStoreResolutionError::NonPersistentUndeclared.into());
         }
+        // The launch's store, and beside it one store for each mob this
+        // host creates: below the state directory, in memory, or none where
+        // the embedder gave the store (such a mob is refused blob storage,
+        // never given the launch's). Every holder below is given this face.
+        let host_blob_stores = match blob_durability {
+            BlobDurability::PersistentDisk => {
+                crate::host_blob_stores::HostBlobStores::over_directory(
+                    blob_store,
+                    store_path.join(crate::memory::sqlite_store::HOSTED_MOBS_DIR),
+                )
+            }
+            BlobDurability::DeclaredEphemeral => {
+                crate::host_blob_stores::HostBlobStores::in_memory(blob_store)
+            }
+            BlobDurability::Custom { .. } => {
+                crate::host_blob_stores::HostBlobStores::over_injected(blob_store)
+            }
+        };
+        let blob_store = host_blob_stores.core();
         // Core's HeadCanonical pair on ONE database (`runtime.sqlite`): the
         // session store and the runtime store share it, as Core's own realm
         // composes them. A composite storage provider supplies its realm's
@@ -11223,6 +11269,7 @@ impl MobBootstrapSpec {
         spec.agent_mob_tools_install = Some(agent_mob_tools_install);
         spec.runtime_adapter = Some(runtime_adapter);
         spec.binary_blob_store = Some(binary_blob_store);
+        spec = spec.with_host_blob_stores(host_blob_stores);
         spec.workgraph_service = workgraph_service;
         if let Some(slot) = workgraph_admission_slot {
             // SQLite- or provider-backed store: the backend is shareable
@@ -11396,6 +11443,18 @@ impl MobBootstrapSpec {
                 BlobDurability::DeclaredEphemeral,
             )
         };
+        // The launch's store, and beside it a store in memory for each mob
+        // this host creates; none where the embedder gave the store (such
+        // a mob is refused blob storage, never given the launch's).
+        let host_blob_stores = match blob_durability {
+            BlobDurability::Custom { .. } => {
+                crate::host_blob_stores::HostBlobStores::over_injected(blob_store)
+            }
+            BlobDurability::DeclaredEphemeral | BlobDurability::PersistentDisk => {
+                crate::host_blob_stores::HostBlobStores::in_memory(blob_store)
+            }
+        };
+        let blob_store = host_blob_stores.core();
         // Only a provider-supplied session store needs a persistence capability
         // probe. The default MemoryStore is an explicit process-local choice.
         let session_store_incremental = provider_session_store
@@ -11676,6 +11735,7 @@ impl MobBootstrapSpec {
         spec.durable_session_store = provider_session_store;
         spec.live_compose_inputs = live_compose_inputs;
         spec.binary_blob_store = Some(binary_blob_store);
+        spec = spec.with_host_blob_stores(host_blob_stores);
         spec.workgraph_service = Some(workgraph_service);
         spec.workgraph_admission_slots
             .push(workgraph_admission_slot);
@@ -12301,6 +12361,11 @@ struct MobRuntimeProcessPart {
     agent_mob_mcp_state: Option<Arc<meerkat_mob_mcp::MobMcpState>>,
     implicit_delegate_retirement_overrides: Option<ImplicitDelegateRetirementOverrides>,
     binary_blob_store: Option<Arc<dyn BinaryBlobStore>>,
+    /// The host's blob stores by mob (see [`MobBootstrapSpec`]'s field of
+    /// the same name): what the wrapper of a mob the host created takes its
+    /// own store from ([`MobRuntime::of_hosted_mob`]), and what removes it
+    /// with the mob.
+    host_blob_stores: Option<crate::host_blob_stores::HostBlobStores>,
     /// Slot shared with the agent mob-tool dispatchers. A console-bearing
     /// runtime fills it so agent-tool spawns project into the console.
     console_spawn_sink_slot: Option<SharedConsoleSpawnSinkSlot>,
@@ -13426,6 +13491,7 @@ impl MobRuntime {
         let session_service = spec.session_service.clone();
         let member_model_config = spec.member_model_config.clone();
         let binary_blob_store = spec.binary_blob_store.clone();
+        let host_blob_stores = spec.host_blob_stores.clone();
         let agent_mob_mcp_state = spec.agent_mob_mcp_state.clone();
         let implicit_delegate_retirement_overrides =
             spec.implicit_delegate_retirement_overrides.clone();
@@ -13937,6 +14003,7 @@ impl MobRuntime {
                 agent_mob_mcp_state,
                 implicit_delegate_retirement_overrides,
                 binary_blob_store,
+                host_blob_stores,
                 console_spawn_sink_slot,
                 composition_release: Some(spec.composition_release),
                 resolved_storage: spec.resolved_storage.map(|mut summary| {
@@ -14035,6 +14102,7 @@ impl MobRuntime {
                 agent_mob_mcp_state: None,
                 implicit_delegate_retirement_overrides: None,
                 binary_blob_store: None,
+                host_blob_stores: None,
                 console_spawn_sink_slot: None,
                 composition_release: None,
                 resolved_storage: None,
@@ -14683,6 +14751,10 @@ impl MobRuntime {
     /// ([`WorkGraphAdmission::of_hosted_mob`](crate::workgraph_admission::WorkGraphAdmission::of_hosted_mob)).
     /// No attention binding of that mob predates the realm rule, so it has
     /// no migration to report.
+    ///
+    /// One member of the process part is that mob's own: its upload store,
+    /// where the host keeps a mob's blobs apart
+    /// ([`crate::host_blob_stores::HostBlobStores::binary_of_mob`]).
     pub(crate) fn of_hosted_mob(&self, handle: &MobHandle) -> Self {
         let handle = handle.observer();
         let workgraph_admission =
@@ -14702,6 +14774,17 @@ impl MobRuntime {
                 }
             }
         });
+        // The mob's own upload store. Where the host keeps the blobs of a
+        // mob it created apart, this wrapper answers the store that mob's
+        // members write, never the launch's: a mob whose store the host's
+        // record does not decide has none here.
+        let mut process = self.process.clone();
+        if let Some(stores) = &process.host_blob_stores {
+            process.binary_blob_store = stores.binary_of_mob(
+                handle.mob_id().as_str(),
+                self.process.binary_blob_store.as_ref(),
+            );
+        }
         Self {
             mob: MobRuntimeMobPart {
                 identity_plane: MobIdentityPlane::detached(handle.mob_id().clone()),
@@ -14714,8 +14797,14 @@ impl MobRuntime {
                 console_mob_records: Arc::default(),
                 run_members: Arc::default(),
             },
-            process: self.process.clone(),
+            process,
         }
+    }
+
+    /// The host's blob stores by mob, where the composition keeps a mob's
+    /// blobs apart (see [`MobBootstrapSpec`]'s field of the same name).
+    pub(crate) fn host_blob_stores(&self) -> Option<&crate::host_blob_stores::HostBlobStores> {
+        self.process.host_blob_stores.as_ref()
     }
 
     pub fn agent_mob_mcp_state(&self) -> Option<Arc<meerkat_mob_mcp::MobMcpState>> {

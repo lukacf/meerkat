@@ -2191,6 +2191,26 @@ impl HostMobEntryWiring for MobEntries {
                  left with the host could not be released"
             )));
         }
+        // The blobs the host keeps for the mob of this id, in a store of
+        // that mob's own beside the launch's: an earlier mob's, every one
+        // of them. The release opens nothing, and a mob that stored no
+        // blob left nothing to remove.
+        if let Some(stores) = host.launch_mob.host_blob_stores()
+            && let Err(error) = stores.release_mob(mob_id.as_str())
+        {
+            // The release's own words stay with the host: they can name a
+            // path of the state directory.
+            tracing::warn!(
+                mob_id = %mob_id,
+                error = %error,
+                "the blobs an earlier mob of this id left with the host could not be \
+                 released; the create is refused"
+            );
+            return Err(MobError::WiringError(format!(
+                "the mob '{mob_id}' cannot be created: the blobs an earlier mob of that id \
+                 left with the host could not be released"
+            )));
+        }
         // What the launch's announcements keep under the mob's id: its
         // sources, its announcements, the subscriptions that name it. The
         // announcements' owner says in its own log what it released.

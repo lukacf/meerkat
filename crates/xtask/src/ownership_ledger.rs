@@ -2180,6 +2180,16 @@ fn boundary_manifest() -> BoundaryDiscoveryManifest {
             },
             PublicInherentBoundary {
                 family_name: "runtime-session-adapter".into(),
+                path_suffix: "crates/meerkat-runtime/src/meerkat_machine/session_blob_store.rs"
+                    .into(),
+                type_name: "MeerkatMachine".into(),
+                method_names: vec!["bind_session_blob_store"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            },
+            PublicInherentBoundary {
+                family_name: "runtime-session-adapter".into(),
                 path_suffix: "crates/meerkat-runtime/src/user_interrupt.rs".into(),
                 type_name: "MeerkatMachine".into(),
                 method_names: vec!["hard_cancel_current_run"]
@@ -2850,6 +2860,21 @@ fn semantic_operations() -> Vec<SemanticOperationEntry> {
                 "silent comms intent policy updates are applied only to the canonical driver runtime for that registered session",
             ],
             &["session-scoped policy overrides cannot outlive session registration truth"],
+            EntryStatus::Closed,
+        ),
+        semantic_operation_entry!(
+            "crates/meerkat-runtime/src/meerkat_machine/session_blob_store.rs",
+            "bind_session_blob_store",
+            BoundaryKind::PublicInherent,
+            "MeerkatMachine",
+            &["RuntimeSessionEntry.driver"],
+            "MeerkatMachine admission/control policy truth",
+            &[
+                "the blob store a session's owner resolved from the session's member binding is the one the session's canonical driver keeps admitted input images in, for its current registration and every later one",
+            ],
+            &[
+                "a session's blob store is a handle its owner resolves again at every build, never a recorded lifecycle fact; a session no owner gave one keeps the machine's own store",
+            ],
             EntryStatus::Closed,
         ),
         semantic_operation_entry!(

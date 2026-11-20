@@ -5,14 +5,16 @@
 //! apart ([`meerkat_core::BlobStore::store_of_mob`]) has a store of its own:
 //! its agent reads its inputs' images back from that store, so the driver
 //! must write them there. The machine registers a session by its id alone
-//! and so cannot tell; the owner that builds the session can, and binds the
-//! store here, on the session's current registration, before the session's
-//! actor exists.
+//! and so cannot tell; the owner that builds the session can, and gives the
+//! store here before the session's actor exists.
 //!
-//! Nothing is recorded beside the driver: the store is a function of the
-//! session's member binding, resolved by the owner each time it builds the
-//! session. A replaced registration starts with the machine's store again
-//! and is bound again by the build that follows it.
+//! The machine keeps what the owner gave by the session's runtime id, so a
+//! later registration of the session makes its driver with the same store.
+//! It is a handle, not a fact: the store is a function of the session's
+//! member binding, and the owner resolves it again each time it builds the
+//! session. A session no owner gave a store keeps the machine's own: a host
+//! that must not let such a session write its own store makes the machine
+//! with a store that refuses.
 
 use std::sync::Arc;
 
@@ -21,20 +23,29 @@ use meerkat_core::types::SessionId;
 use super::MeerkatMachine;
 
 impl MeerkatMachine {
-    /// Give the driver of `session_id`'s current registration the blob
-    /// store of its session, and answer whether a registration was there to
-    /// be given one. A session this machine has no registration for has no
-    /// driver, and so nothing that stores an input's images: `false`.
+    /// Give the session `session_id` its blob store: the driver of its
+    /// current registration, and of every later one, keeps the images of
+    /// the inputs it admits there. Answers whether a registration was there
+    /// to be given it now; the store is kept for a later one either way.
     ///
     /// The caller resolves `blob_store` from the session's own member
-    /// binding ([`meerkat_core::blob_store_of_member`]) over the store this
-    /// machine was made with. An input the driver admits before this call
-    /// keeps its images in the machine's own store.
+    /// binding ([`meerkat_core::blob_store_of_member`]). An input a driver
+    /// of the session admitted before this call keeps its images in the
+    /// store that driver had then.
     pub async fn bind_session_blob_store(
         &self,
         session_id: &SessionId,
         blob_store: Arc<dyn meerkat_core::BlobStore>,
     ) -> bool {
+        // Kept first: a registration made from here on makes its driver
+        // with it, and the registration that stands now is given it below.
+        self.session_blob_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                Self::logical_runtime_id(session_id),
+                Arc::clone(&blob_store),
+            );
         let driver = {
             let sessions = self.sessions.read().await;
             sessions

@@ -855,6 +855,104 @@ async fn persistent_adapter_accept() {
     assert!(outcome.is_accepted());
 }
 
+/// `make_prompt` with one inline image whose address is
+/// `image_prompt_blob_id(label)`.
+fn make_image_prompt(label: &str) -> Input {
+    let Input::Prompt(mut prompt) = make_prompt("look") else {
+        unreachable!("make_prompt makes a prompt input");
+    };
+    prompt.content = meerkat_core::types::ContentInput::Blocks(vec![
+        meerkat_core::types::ContentBlock::Text {
+            text: "look".to_string(),
+        },
+        meerkat_core::types::ContentBlock::Image {
+            media_type: "image/png".to_string(),
+            data: meerkat_core::types::ImageData::Inline {
+                data: format!("base64-{label}"),
+            },
+        },
+    ]);
+    Input::Prompt(prompt)
+}
+
+fn image_prompt_blob_id(label: &str) -> meerkat_core::BlobId {
+    meerkat_core::blob::content_blob_id("image/png", &format!("base64-{label}"))
+}
+
+/// A session whose owner gave its registration the session's own blob
+/// store keeps the images of the inputs its driver admits in that store,
+/// and nothing of them in the store the machine was made with.
+#[tokio::test]
+async fn a_session_given_its_own_blob_store_keeps_its_admitted_images_there() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    assert!(
+        adapter
+            .bind_session_blob_store(&sid, of_the_session.clone())
+            .await,
+        "the registered session has a driver to give the store to"
+    );
+
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("bound"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+
+    let blob_id = image_prompt_blob_id("bound");
+    assert!(
+        of_the_session.exists(&blob_id).await.unwrap(),
+        "the admitted input's image must be in the session's own store"
+    );
+    assert!(
+        !of_the_machine.exists(&blob_id).await.unwrap(),
+        "the admitted input's image must not be in the machine's store"
+    );
+}
+
+/// Control: a session nobody gave a store keeps its admitted images in the
+/// store the machine was made with, as before; and a session the machine
+/// has no registration for has no driver to be given one.
+#[tokio::test]
+async fn a_session_given_no_blob_store_keeps_its_admitted_images_in_the_machines() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_another_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    assert!(
+        !adapter
+            .bind_session_blob_store(&SessionId::new(), of_another_session.clone())
+            .await,
+        "a session with no registration has no driver"
+    );
+
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("unbound"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+
+    let blob_id = image_prompt_blob_id("unbound");
+    assert!(of_the_machine.exists(&blob_id).await.unwrap());
+    assert!(!of_another_session.exists(&blob_id).await.unwrap());
+}
+
 #[tokio::test]
 async fn lifecycle_commit_failure_restores_pre_retire_authority() {
     let store = Arc::new(HarnessRuntimeStore::failing_lifecycle_commit());

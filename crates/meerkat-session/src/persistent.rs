@@ -18758,6 +18758,25 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .as_ref()
                 .map(|session| session.id().clone())
         };
+        // The session's runtime driver keeps a durable copy of every input
+        // it admits, with the input's images in a blob store, and the
+        // session's agent reads them back from the session's own store.
+        // The machine registers a session by its id and so gave the driver
+        // its own store: give it the session's, on the registration this
+        // build serves, before the session's actor exists. A session the
+        // machine has no registration for has no driver to give it to.
+        if let Some(session_id) = known_session_id.as_ref() {
+            let adapter = self
+                .runtime_adapter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(adapter) = adapter {
+                let _registered = adapter
+                    .bind_session_blob_store(session_id, Arc::clone(&session_blob_store))
+                    .await;
+            }
+        }
         let runtime_binding_session_id =
             req.build
                 .as_ref()

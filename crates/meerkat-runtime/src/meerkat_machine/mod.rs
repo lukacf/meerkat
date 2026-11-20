@@ -1428,6 +1428,7 @@ pub(crate) mod scoped_context;
 mod service_call;
 pub use service_call::{ServiceCall, ServiceCallAuditError, ServiceCallOutcome};
 mod predecessor_settlement;
+mod session_blob_store;
 mod session_management;
 mod session_mutation_gate;
 mod terminal_receipt;

@@ -5205,6 +5205,16 @@ impl DriverEntry {
         }
     }
 
+    /// Give the driver the blob store of its session
+    /// ([`PersistentRuntimeDriver::bind_blob_store`]). A storeless driver
+    /// keeps no durable copy of an input, so it has no store to be given.
+    pub(crate) fn bind_blob_store(&mut self, blob_store: Arc<dyn meerkat_core::BlobStore>) {
+        match self {
+            DriverEntry::Ephemeral(_) => {}
+            DriverEntry::Persistent(d) => d.bind_blob_store(blob_store),
+        }
+    }
+
     pub(crate) fn batch_work_authorization(
         &self,
         run_id: &RunId,

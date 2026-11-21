@@ -14207,6 +14207,33 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
     }
 
+    /// The store the session `id` reads and writes its blobs in, for a
+    /// holder of this service's store that knows a session by its id alone
+    /// (a job runtime that keeps a call's arguments or a job's results for
+    /// the session): the live session's store, and for a session that is
+    /// not live the one its committed metadata names
+    /// ([`meerkat_core::blob_store_of_member`]).
+    ///
+    /// # Errors
+    /// [`SessionError::NotFound`] for a session this service does not hold,
+    /// live or committed; a read failure; and the store's own refusal of
+    /// the session's mob. The holder must not fall back to the service's
+    /// own store on any of them.
+    pub async fn blob_store_of_session_id(
+        &self,
+        id: &SessionId,
+    ) -> Result<Arc<dyn BlobStore>, SessionError> {
+        match self.blob_store_of_live_session(id).await {
+            Err(SessionError::NotFound { .. }) => {}
+            resolved => return resolved,
+        }
+        let session = self
+            .load_authoritative_session_base_for_observation(id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
+        self.blob_store_of_session(&session)
+    }
+
     async fn install_create_time_event_projection(
         &self,
         req: &mut CreateSessionRequest,
@@ -44452,6 +44479,76 @@ mod tests {
         assert!(
             matches!(refused, Some(SessionError::Store(_))),
             "the create must be refused with the store's own error: {refused:?}"
+        );
+    }
+
+    /// A holder that knows a session by its id alone is answered the store
+    /// of that session's mob, the service's own store for a session of no
+    /// member, and no store for a session the service does not hold.
+    #[tokio::test]
+    async fn a_sessions_blob_store_is_answered_by_its_id() {
+        let blobs = MobRoutingBlobStore::new();
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            blobs.clone(),
+        );
+        let of_a_member = run_one_image_turn(
+            &service,
+            create_request_of_a_mob_member(MobRoutingBlobStore::APART),
+            "member",
+        )
+        .await;
+        let of_no_member = run_one_image_turn(
+            &service,
+            create_request("seed", InitialTurnPolicy::Defer),
+            "no-member",
+        )
+        .await;
+
+        let members = service
+            .blob_store_of_session_id(&of_a_member)
+            .await
+            .expect("the member's session has a store");
+        assert!(
+            members
+                .exists(&image_prompt_blob_id("member"))
+                .await
+                .expect("read the answered store"),
+            "the answered store must be the one the member's session wrote"
+        );
+        assert!(
+            !members
+                .exists(&image_prompt_blob_id("no-member"))
+                .await
+                .expect("read the answered store")
+        );
+        let plain = service
+            .blob_store_of_session_id(&of_no_member)
+            .await
+            .expect("the session has a store");
+        assert!(
+            plain
+                .exists(&image_prompt_blob_id("no-member"))
+                .await
+                .expect("read the answered store")
+        );
+        assert!(
+            !plain
+                .exists(&image_prompt_blob_id("member"))
+                .await
+                .expect("read the answered store")
+        );
+
+        let unknown = service
+            .blob_store_of_session_id(&SessionId::new())
+            .await
+            .err();
+        assert!(
+            matches!(unknown, Some(SessionError::NotFound { .. })),
+            "a session the service does not hold has no store: {unknown:?}"
         );
     }
 

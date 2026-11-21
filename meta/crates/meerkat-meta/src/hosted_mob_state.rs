@@ -23,15 +23,12 @@
 //!   destroy" go ([`HostedMobState::release_at_destroy`],
 //!   [`AtDestroy::Removed`]); the others stay until a mob is created under
 //!   the id.
-
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the pieces that keep a store in a hosted mob's directory are merged after \
-                  this module; until each calls its part, only the layout's accessor does"
-    )
-)]
+//!
+//! The release is called at one place for each form, for every piece: the
+//! table of the host's other mobs calls the first as the last step of its
+//! release before a create that can refuse it, before anything the host
+//! keeps in memory under the id is forgotten, and the second after the mob
+//! set destroyed a mob, beside the release of that mob's agent memory.
 
 use std::path::{Path, PathBuf};
 
@@ -165,12 +162,37 @@ impl HostedMobState {
         }
     }
 
+    /// Where a launch keeps the directories of the mobs it creates beside
+    /// its launch mob: the one rule every piece follows.
+    ///
+    /// - `state_dir`, the state directory the deployment claims, when the
+    ///   launch has one;
+    /// - else `workgraph_dir`, the directory the launch's own WorkGraph
+    ///   store file stands in, for a launch that keeps no state directory
+    ///   and gave its WorkGraph one;
+    /// - else nowhere (`None`): the launch keeps its stores in memory, and
+    ///   so does each such mob.
+    pub(crate) fn of_launch(
+        state_dir: Option<&Path>,
+        workgraph_dir: Option<&Path>,
+    ) -> Option<Self> {
+        state_dir.or(workgraph_dir).map(Self::under)
+    }
+
     /// The directory of the mob `mob_id`. `None` for an empty id.
     pub(crate) fn dir_of(&self, mob_id: &meerkat_mob::MobId) -> Option<PathBuf> {
         hosted_mob_dir(&self.base, mob_id.as_str())
     }
 
     /// Where `piece` of the mob `mob_id` lies. `None` for an empty id.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "asked by each piece that keeps a store in the mob's directory; the pieces \
+                      are merged after this module"
+        )
+    )]
     pub(crate) fn path_of(
         &self,
         mob_id: &meerkat_mob::MobId,
@@ -191,20 +213,20 @@ impl HostedMobState {
     /// piece of the new mob starts empty. Call it once nothing writes for
     /// the earlier mob any more.
     ///
-    /// The directory is first taken out of the mob's name by one rename (to
-    /// a name no mob id has) and then removed: a mob created under the id
-    /// finds nothing from the rename on. A mob with no directory has
-    /// nothing to release, and a second call finds nothing: neither is a
-    /// failure. Nothing is opened and no link is followed.
+    /// The directory is taken out of the mob's name by one rename (to a
+    /// name no mob id has), and that rename is the release: from it on a
+    /// mob created under the id finds nothing. What the rename took is then
+    /// removed; what cannot be removed at once is logged and stays under
+    /// the released name, which no mob opens, until the next release of
+    /// the mob or [`Self::finish_releases`] removes it. A mob with no
+    /// directory has nothing to release, and a second call finds nothing:
+    /// neither is a failure. Nothing is opened and no link is followed.
     ///
     /// # Errors
     /// When what stands at the mob's path is no directory (it is not
     /// removed); when what an earlier release of this mob left cannot be
-    /// removed, or the rename cannot be made (the mob's directory is then
-    /// whole, as it was); and when what the rename took out of the mob's
-    /// name is still on disk at the end (the next release of the mob, and
-    /// [`Self::finish_releases`], remove it). The create is refused on
-    /// each.
+    /// removed; and when the rename cannot be made. On each the mob's
+    /// directory is whole, as it was, and the create is refused.
     pub(crate) fn release_before_create(&self, mob_id: &meerkat_mob::MobId) -> std::io::Result<()> {
         let dir = self.required_dir_of(mob_id)?;
         let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
@@ -228,7 +250,15 @@ impl HostedMobState {
             Ok(_) => {}
         }
         std::fs::rename(&dir, &released)?;
-        remove(&released)
+        if let Err(error) = remove(&released) {
+            tracing::warn!(
+                path = %released.display(),
+                %error,
+                "what a release took out of a hosted mob's name could not be removed at once; \
+                 no mob opens it, and the next release or the next finish removes it"
+            );
+        }
+        Ok(())
     }
 
     /// The mob `mob_id` was destroyed and no mob stands under its id: the

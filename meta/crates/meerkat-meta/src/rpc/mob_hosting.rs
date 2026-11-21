@@ -1193,6 +1193,23 @@ impl HostOfMobs {
                 "a release owed after a mob's destroy failed; the destroy's answer stands"
             );
         }
+        // The stores that go with a mob, in the mob's own directory. As the
+        // topology state's: a release that fails is logged and does not
+        // change the destroy's answer. What it left is no other mob's to
+        // read: a create under the id releases the whole directory first
+        // and is refused until that succeeds.
+        if let Err(error) = self
+            .resolver
+            .release_stores_of_a_destroyed_mob(mob_id)
+            .await
+        {
+            tracing::warn!(
+                mob_id = %mob_id,
+                release = "stores",
+                error = %error,
+                "a release owed after a mob's destroy failed; the destroy's answer stands"
+            );
+        }
         match self
             .resolver
             .release_memory_of_a_destroyed_mob(mob_id)

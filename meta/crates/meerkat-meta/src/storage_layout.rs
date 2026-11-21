@@ -848,6 +848,14 @@ impl MetaStorageLayout {
     /// directory when its mob first needs it. It is not the directory of
     /// the same name below the agent memory root, which is the memory
     /// store's own.
+    ///
+    /// Where a launch keeps these directories is one rule, the same for
+    /// every store of such a mob: below the state directory the deployment
+    /// claims, which is this layout's when the launch was composed over a
+    /// layout that is not declared ephemeral; where the launch has no such
+    /// state directory and gave its WorkGraph a directory of its own, below
+    /// that directory; otherwise nowhere, and each such mob's stores are in
+    /// memory like the launch's.
     pub fn hosted_mob_dir(&self, mob_id: &str) -> Option<PathBuf> {
         crate::hosted_mob_state::hosted_mob_dir(&self.state_dir, mob_id)
     }

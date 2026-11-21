@@ -9105,6 +9105,27 @@ impl MobBootstrapSpec {
             ))
     }
 
+    /// Where this launch keeps the directories of the mobs it creates
+    /// beside its launch mob, by the one rule every store of such a mob
+    /// follows
+    /// ([`HostedMobState::of_launch`](crate::hosted_mob_state::HostedMobState::of_launch)):
+    /// the state directory of the layout the launch was composed over
+    /// ([`Self::with_meta_storage_layout`]) when that layout is not declared
+    /// ephemeral; else the directory the launch declared for its WorkGraph
+    /// store ([`Self::with_workgraph_admission_sidecar`]); else nowhere.
+    pub(crate) fn hosted_mob_state(&self) -> Option<crate::hosted_mob_state::HostedMobState> {
+        let state_dir = self
+            .meta_storage_layout
+            .as_ref()
+            .filter(|layout| !layout.is_declared_ephemeral())
+            .map(crate::storage_layout::MetaStorageLayout::state_dir);
+        let workgraph_dir = self
+            .workgraph_admission_sidecar
+            .as_deref()
+            .and_then(Path::parent);
+        crate::hosted_mob_state::HostedMobState::of_launch(state_dir, workgraph_dir)
+    }
+
     /// Choose whether bootstrap migrates member-bound WorkGraph attention
     /// bindings that predate meerkat's mob-realm rescoping into the realm
     /// their owner key names (default: apply). The report lands on
@@ -12433,6 +12454,12 @@ struct MobRuntimeProcessPart {
     /// by a clean stand-down (see [`MobRuntime::stand_down_child_mobs`]) or when
     /// the last clone drops.
     state_dir_claims: Arc<std::sync::Mutex<Vec<Arc<crate::state_dir_claim::StateDirClaim>>>>,
+    /// Where this launch keeps the directories of the mobs it creates
+    /// beside its launch mob, settled once from the bootstrap spec
+    /// ([`MobBootstrapSpec::hosted_mob_state`]); `None` for a launch that
+    /// keeps its stores in memory. The table of those mobs' entries
+    /// releases a mob's directory through it.
+    hosted_mob_state: Option<crate::hosted_mob_state::HostedMobState>,
     /// Whether this launch speaks for the durable composition. Retained past
     /// bootstrap because it gates more than the pin: a launch that does not
     /// speak for the composition must not AUTHOR durable state either.
@@ -13523,6 +13550,7 @@ impl MobRuntime {
             .is_some_and(|machine| machine.has_native_work_authorization_host());
         auto_mark_declared_resume_overrides(&mut spec.definition);
         let ephemeral_dir = spec._ephemeral_dir.clone();
+        let hosted_mob_state = spec.hosted_mob_state();
         let state_dir_claims = std::mem::take(&mut spec.state_dir_claims);
         let child_mob_root_claim = spec.child_mob_root_claim.clone();
         let session_service = spec.session_service.clone();
@@ -14058,6 +14086,7 @@ impl MobRuntime {
                 native_work_governed,
                 _ephemeral_dir: ephemeral_dir,
                 state_dir_claims: Arc::new(std::sync::Mutex::new(state_dir_claims)),
+                hosted_mob_state,
                 composition_authority: spec.composition_authority,
                 member_auth_binding: spec.member_auth_binding,
                 member_auth_binding_recorded: spec.member_auth_binding_recorded,
@@ -14151,6 +14180,7 @@ impl MobRuntime {
                 native_work_governed: false,
                 _ephemeral_dir: None,
                 state_dir_claims: Arc::default(),
+                hosted_mob_state: None,
                 member_auth_binding: None,
                 member_auth_binding_recorded: None,
                 child_mob_root: crate::child_mob_storage::ChildMobRootOwnership::default(),
@@ -14697,6 +14727,15 @@ impl MobRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Where this launch keeps the directories of the mobs it creates
+    /// beside its launch mob, and their one release
+    /// ([`crate::hosted_mob_state::HostedMobState`]); `None` for a launch
+    /// that keeps its stores in memory. It is the same for every mob of the
+    /// launch.
+    pub(crate) fn hosted_mob_state(&self) -> Option<&crate::hosted_mob_state::HostedMobState> {
+        self.process.hosted_mob_state.as_ref()
     }
 
     /// Whether this runtime still holds a state-directory claim: it has one

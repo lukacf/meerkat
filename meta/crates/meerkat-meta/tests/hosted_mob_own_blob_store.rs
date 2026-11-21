@@ -388,7 +388,7 @@ impl Gateway {
 
     /// The result of a request that must succeed.
     fn result(&mut self, method: &str, params: Value) -> Value {
-        let answer = self.answer_to(method, params.clone(), ANSWER_WAIT);
+        let answer = self.answer_to(method, params, ANSWER_WAIT);
         assert!(
             answer.get("error").is_none(),
             "{method} succeeds: {answer}\n{}",

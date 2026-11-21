@@ -49,6 +49,10 @@ const OF_THE_SECOND_MOB: &str = "second-clerk";
 
 const TURN_OF_THE_LAUNCH_MOB: &str = "LAUNCH-TURN say what you see";
 const TURN_OF_THE_SECOND_MOB: &str = "SECOND-TURN say what you see";
+/// A turn of the launch mob's agent that names its own mob's image by its
+/// address, and one that names the second mob's image by its address.
+const TURN_BY_ITS_OWN_ADDRESS: &str = "OWN-ADDRESS-TURN say what you see";
+const TURN_BY_THE_OTHER_ADDRESS: &str = "OTHER-ADDRESS-TURN say what you see";
 
 /// Two PNG files of one pixel each, base64: two contents, so two addresses.
 const IMAGE_OF_THE_LAUNCH_MOB: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -197,6 +201,18 @@ impl Model {
             base_url: format!("http://{address}"),
             requests,
         }
+    }
+
+    /// Every request the model was sent that holds `turn_text`, each as one
+    /// JSON text.
+    fn requests_of(&self, turn_text: &str) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .filter(|request| request.contains(turn_text))
+            .collect()
     }
 
     /// The first request the model was sent that holds `turn_text`, as one
@@ -429,6 +445,45 @@ impl Gateway {
         );
     }
 
+    /// One tracked turn of the launch mob's agent with the text `text` and
+    /// a reference to the blob at `address`, waited until it ends: what
+    /// the send or the wait answered, as one text.
+    fn reference_turn(&mut self, text: &str, address: &str) -> String {
+        let sent = self.answer_to(
+            "meta/send",
+            json!({
+                "identity": OF_THE_LAUNCH_MOB,
+                "content": [
+                    { "type": "text", "text": text },
+                    {
+                        "type": "image",
+                        "media_type": "image/png",
+                        "source": "blob",
+                        "blob_id": address,
+                    },
+                ],
+                "track_turn": true,
+            }),
+            ANSWER_WAIT,
+        );
+        let Some(ticket) = sent["result"]["turn"]["ticket"].as_str() else {
+            return format!("the send answered {sent}");
+        };
+        let waited = self.answer_to(
+            "meta/wait_for_turn",
+            json!({
+                "identity": OF_THE_LAUNCH_MOB,
+                "ticket": ticket,
+                "timeout_ms": 90_000,
+            }),
+            ANSWER_WAIT,
+        );
+        match waited["result"]["state"].as_str() {
+            Some(state) => state.to_string(),
+            None => format!("the wait answered {waited}"),
+        }
+    }
+
     /// The shutdown handshake, which must complete its cleanup, then the
     /// exit: no process holds the state directory afterwards.
     fn shut_down(mut self, context: &str) {
@@ -474,11 +529,16 @@ impl Drop for Gateway {
 // The stores, read on disk
 // ---------------------------------------------------------------------------
 
+/// The address of the image `image`: its content's.
+fn address_of(image: &str) -> meerkat_core::BlobId {
+    meerkat_core::blob::content_blob_id("image/png", image)
+}
+
 /// The file a blob store rooted at `root` keeps the bytes of the image
 /// `image` in: its address is its content's, so it is known without the
 /// store.
 fn object_of(root: &Path, image: &str) -> PathBuf {
-    let address = meerkat_core::blob::content_blob_id("image/png", image);
+    let address = address_of(image);
     let key = address
         .as_str()
         .strip_prefix("sha256:")
@@ -564,7 +624,42 @@ fn a_mob_created_beside_the_launch_mob_keeps_its_images_out_of_the_launchs_blob_
         TURN_OF_THE_LAUNCH_MOB,
         IMAGE_OF_THE_LAUNCH_MOB,
     );
+    // A blob is read by its address, and an address is its content's. The
+    // launch mob's agent is sent a reference to its own mob's image: the
+    // turn completes, and the model is sent the image again. Then it is
+    // sent a reference to the second mob's image: its session reads its
+    // own mob's store, where that address names nothing.
+    let by_its_own_address = gateway.reference_turn(
+        TURN_BY_ITS_OWN_ADDRESS,
+        address_of(IMAGE_OF_THE_LAUNCH_MOB).as_str(),
+    );
+    let by_the_other_address = gateway.reference_turn(
+        TURN_BY_THE_OTHER_ADDRESS,
+        address_of(IMAGE_OF_THE_SECOND_MOB).as_str(),
+    );
     gateway.shut_down("the launch in which an agent of each mob took a turn with an image");
+
+    assert_eq!(
+        by_its_own_address, "completed",
+        "a reference to an image of the agent's own mob is read"
+    );
+    let of_its_own_address = model.first_request_of(TURN_BY_ITS_OWN_ADDRESS);
+    assert!(
+        of_its_own_address.matches(IMAGE_OF_THE_LAUNCH_MOB).count() >= 2,
+        "the model is sent the launch mob's image again, for the reference: once from the \
+         first turn, once for the reference"
+    );
+    assert_ne!(
+        by_the_other_address, "completed",
+        "a reference to another mob's image names nothing in the agent's own mob's store"
+    );
+    for request in model.requests_of(TURN_BY_THE_OTHER_ADDRESS) {
+        assert!(
+            !request.contains(IMAGE_OF_THE_SECOND_MOB),
+            "the launch mob's agent's model request carries nothing of the second mob's \
+             image, though the request named its address ({by_the_other_address})"
+        );
+    }
 
     let in_the_launch_store = files_below(&of_the_launch);
     let in_the_second_mobs_store = files_below(&of_the_second_mob);

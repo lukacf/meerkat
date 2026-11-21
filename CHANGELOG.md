@@ -642,6 +642,10 @@ them.
   Existing session models and explicit/configured session pins retain their
   precedence. The global and image defaults are unchanged. No wire/schema
   break is introduced.
+- Rust `WorkItem`, `CreateWorkItemRequest`, `GoalCreateRequest`,
+  `PublicGoalCreateRequest` and `UpdateWorkItemRequest` gain a `finish_by` field;
+  direct struct constructors must supply it. `WorkFinishByUpdate` provides tagged
+  Set/Clear updates; omission and null retain the current value.
 
 - `meerkat-machine-kernels`: the generated input struct `generated::meerkat::inputs::RecoverInputLifecycle` gains the public field `live_boundary_delivery: Option<LiveBoundaryDelivery>`. `meerkat-runtime`: the variant `RecoverInputLifecycle` of the public generated input enum `meerkat_machine::dsl::MeerkatMachineInput` gains the same field, and so does its expansion in `meerkat-machine-schema`. Code that builds any of these with a struct literal adds the field; `None` keeps the earlier behaviour. No variant is added and no enum order moves. No wire form and no stored form changes.
 
@@ -1133,6 +1137,23 @@ them.
   `reasoning_effort` validation; an unsupported turn reasoning preference is
   instead not applied, preserving the existing level or provider default.
   Long decode is not added.
+- Optional, nonoperative `finish_by` item data is preserved by create, read,
+  event replay, realm copying and the generated SDK types. It is not a
+  readiness, claim, ordering, attention-authority or wake rule. Setting or
+  clearing it advances the item revision, so an older attention projection
+  becomes stale. The existing `due_at` remains activation eligibility; its
+  omitted/null update semantics are unchanged and existing dates cannot be
+  cleared today.
+- `rkat workgraph goal-create --finish-by <RFC3339>` sets the target; item output
+  displays it. Update APIs/tools accept `{ "op": "set", "value": "<RFC3339>" }`
+  or `{ "op": "clear" }`. Old writers/rebuilders can drop this new data and old
+  servers may ignore it. No ledger version fence is added for this nonoperative
+  field.
+- Keyed create includes the encoded `finish_by` in its request identity: an
+  equal value replays, while a changed, added or removed value conflicts without
+  a write. When an older server ignored this field and admitted the key without
+  it, replaying the same field-bearing request to a newer server conflicts;
+  the reverse also conflicts after rollback.
 
 - `meerkat-core`: `CoreBoundaryStageOutput::attach_durable_delivery` and
   `CoreBoundaryStageOutput::withdraw_durable_delivery`. The holder of a

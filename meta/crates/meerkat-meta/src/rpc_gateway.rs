@@ -3407,6 +3407,61 @@ default_binding = "local"
         .with_runtime_delivery(&delivery)
     }
 
+    /// A session's jobs keep their blobs in the store the launch answers for
+    /// the session, on every clone of the runtime, and in the runtime's one
+    /// store where the launch said nothing. A session the launch answers no
+    /// store for has none: nothing of it is kept in the runtime's own.
+    #[tokio::test]
+    async fn a_sessions_jobs_keep_their_blobs_in_the_sessions_own_store() {
+        let runtime = detached_runtime_over(Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()));
+        let of_a_member = meerkat_core::SessionId::new();
+        let of_no_store = meerkat_core::SessionId::new();
+
+        let unsaid = runtime
+            .blob_store_of(&of_a_member)
+            .await
+            .expect("the runtime's one store");
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(&unsaid),
+            Arc::as_ptr(&runtime.blob_store)
+        ));
+
+        let of_the_mob: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(meerkat_store::MemoryBlobStore::new());
+        let answered = Arc::clone(&of_the_mob);
+        let member = of_a_member.clone();
+        let clone = runtime.clone();
+        runtime.resolve_session_blob_stores_with(Arc::new(move |session_id| {
+            let answered = Arc::clone(&answered);
+            let member = member.clone();
+            Box::pin(async move {
+                if session_id == member {
+                    Ok(answered)
+                } else {
+                    Err("the session has no store".to_string())
+                }
+            })
+        }));
+
+        let store = clone
+            .blob_store_of(&of_a_member)
+            .await
+            .expect("the session's own store");
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(&store),
+            Arc::as_ptr(&of_the_mob)
+        ));
+        let kept = store
+            .put_artifact(CALLBACK_ARGUMENTS_MEDIA_TYPE, "e30=")
+            .await
+            .expect("the session's store keeps the artifact");
+        assert!(matches!(
+            runtime.blob_store.get(&kept.blob_id).await,
+            Err(meerkat_core::BlobStoreError::NotFound(_))
+        ));
+        assert!(clone.blob_store_of(&of_no_store).await.is_err());
+    }
+
     /// One request on the job door, with the jobs runtime of the fixture.
     /// `None` when the door did not take the line.
     async fn job_door(
@@ -14208,12 +14263,29 @@ impl GatewayRuntimeDelivery {
     }
 }
 
+/// Answers the blob store of a session by its id: the store of the
+/// session's mob, as the launch's session service resolves it.
+type SessionBlobStoreResolver = Arc<
+    dyn Fn(
+            meerkat_core::SessionId,
+        )
+            -> futures::future::BoxFuture<'static, Result<Arc<dyn meerkat_core::BlobStore>, String>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 struct DetachedCallbackJobRuntime {
     realm_id: String,
     store: Arc<dyn meerkat::DetachedJobStore>,
     service: meerkat::DetachedJobService,
     blob_store: Arc<dyn meerkat_core::BlobStore>,
+    /// How the store of a session is found, once the launch that owns
+    /// this runtime said ([`Self::resolve_session_blob_stores_with`]):
+    /// what a session's jobs keep (a detached call's arguments, a
+    /// monitor's results) is kept in the session's own store, never in
+    /// another mob's. Shared by every clone.
+    session_blob_stores: Arc<std::sync::OnceLock<SessionBlobStoreResolver>>,
     runtime_inbox: Option<meerkat_runtime::RuntimeDeliveryInbox>,
     /// Latched on the first typed `Unsupported` answer to the runtime-inbox
     /// backlog read; the WARN naming the operation fires on that transition
@@ -14246,6 +14318,7 @@ impl DetachedCallbackJobRuntime {
             service: meerkat::DetachedJobService::new(Arc::clone(&store)),
             store,
             blob_store,
+            session_blob_stores: Arc::new(std::sync::OnceLock::new()),
             runtime_inbox: None,
             runtime_inbox_unsupported_announced: Arc::new(AtomicBool::new(false)),
             runtime_delivery: None,
@@ -14307,6 +14380,27 @@ impl DetachedCallbackJobRuntime {
         )))
     }
 
+    /// The launch says how the store of a session is found. The first
+    /// word stands.
+    fn resolve_session_blob_stores_with(&self, resolver: SessionBlobStoreResolver) {
+        let _ = self.session_blob_stores.set(resolver);
+    }
+
+    /// The store the jobs of the session `session_id` keep their blobs
+    /// in: the session's own where the launch said how it is found, and
+    /// this runtime's one store on a launch that keeps one for every
+    /// session. An error is the resolver's: the session has no store,
+    /// and nothing of it is kept in this runtime's own.
+    async fn blob_store_of(
+        &self,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<Arc<dyn meerkat_core::BlobStore>, String> {
+        match self.session_blob_stores.get() {
+            Some(resolve) => resolve(session_id.clone()).await,
+            None => Ok(Arc::clone(&self.blob_store)),
+        }
+    }
+
     async fn monitor_manager(
         &self,
         session_id: &meerkat_core::SessionId,
@@ -14323,11 +14417,12 @@ impl DetachedCallbackJobRuntime {
         // tools: the most operations of one session at once, and the limits
         // of the durable job runtime.
         config.max_concurrent_processes = self.monitor_limits.max_concurrent_processes;
+        let blob_store = self.blob_store_of(session_id).await?;
         let durable = meerkat_tools::builtin::shell::DurableShellJobRuntime::new(
             self.realm_id.clone(),
             session_id.clone(),
             Arc::clone(&self.store),
-            Arc::clone(&self.blob_store),
+            blob_store,
             self.shell_delivery_projector()?,
         )
         .map_err(|error| error.to_string())?
@@ -14913,7 +15008,14 @@ impl CallbackToolDispatcher {
         // The blob contract carries base64-encoded bytes: store the base64 of
         // the exact argument bytes the call carried.
         let specification = runtime
-            .blob_store
+            .blob_store_of(&spec.origin_session_id)
+            .await
+            .map_err(|error| {
+                ToolError::execution_failed(format!(
+                    "the calling session has no store for a detached callback specification: \
+                     {error}"
+                ))
+            })?
             .put_artifact(
                 CALLBACK_ARGUMENTS_MEDIA_TYPE,
                 &base64::engine::general_purpose::STANDARD.encode(call.args.get().as_bytes()),
@@ -15546,7 +15648,7 @@ async fn resubmit_under_recorded_arguments(
             meerkat::DetachedJobError::SubmissionConflict.to_string(),
         ));
     };
-    if read_callback_arguments(runtime, &recorded_ref)
+    if read_callback_arguments(runtime, &admitted.spec.origin_session_id, &recorded_ref)
         .await
         .map_err(ToolError::execution_failed)?
         != *arguments
@@ -15567,10 +15669,12 @@ async fn resubmit_under_recorded_arguments(
 /// Read the retained arguments of a detached callback job.
 async fn read_callback_arguments(
     runtime: &DetachedCallbackJobRuntime,
+    session_id: &meerkat_core::SessionId,
     reference: &meerkat::RunnerSpecificationRef,
 ) -> Result<Value, String> {
     let payload = runtime
-        .blob_store
+        .blob_store_of(session_id)
+        .await?
         .get(&meerkat_core::BlobId::new(reference.as_str()))
         .await
         .map_err(|error| error.to_string())?;
@@ -15730,7 +15834,9 @@ async fn start_detached_callback_attempt(
         .runner_specification_ref
         .as_ref()
         .ok_or_else(|| format!("detached callback job {job_id} has no runner specification"))?;
-    let arguments = read_callback_arguments(&runtime, specification_ref).await?;
+    let arguments =
+        read_callback_arguments(&runtime, &stored.spec.origin_session_id, specification_ref)
+            .await?;
     let credential_scopes = stored
         .spec
         .credential_context_refs
@@ -20060,7 +20166,9 @@ external_addressable = true
         let adapter = Arc::new(
             crate::mob_handle_runtime::persistent_runtime_machine(
                 Arc::clone(&runtime_store),
-                Arc::clone(&blob_store),
+                // A session's driver is given its session's own store by
+                // the session service; until then it takes no image.
+                crate::host_blob_stores::HostBlobStores::for_unbound_drivers(),
                 grant_configuration,
             )
             .map_err(|error| {
@@ -20339,6 +20447,29 @@ external_addressable = true
             Arc::clone(&runtime_store),
             blob_store,
         ));
+        // The job runtime keeps a detached call's arguments and a
+        // monitor's results for the session they belong to: in that
+        // session's own store, which the session service answers by the
+        // session's id. The service is held weakly: it holds the builder
+        // that holds this runtime.
+        if let Some(jobs) = detached_jobs.as_ref() {
+            let sessions = Arc::downgrade(&concrete_service);
+            jobs.resolve_session_blob_stores_with(Arc::new(move |session_id| {
+                let sessions = sessions.clone();
+                Box::pin(async move {
+                    let Some(sessions) = sessions.upgrade() else {
+                        return Err(
+                            "the session service that answers a session's blob store has ended"
+                                .to_string(),
+                        );
+                    };
+                    sessions
+                        .blob_store_of_session_id(&session_id)
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+            }));
+        }
         concrete_service
             .acquire_canonical_runtime_adapter(Some(Arc::clone(&adapter)))
             .map_err(|error| {
@@ -20592,7 +20723,9 @@ external_addressable = true
         let adapter = Arc::new(
             crate::mob_handle_runtime::persistent_runtime_machine(
                 Arc::clone(&runtime_store),
-                Arc::clone(&blob_store),
+                // A session's driver is given its session's own store by
+                // the session service; until then it takes no image.
+                crate::host_blob_stores::HostBlobStores::for_unbound_drivers(),
                 grant_configuration,
             )
             .map_err(|error| {

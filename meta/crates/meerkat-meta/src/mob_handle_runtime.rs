@@ -10967,7 +10967,9 @@ impl MobBootstrapSpec {
         let runtime_adapter = Arc::new(
             persistent_runtime_machine(
                 Arc::clone(&runtime_store),
-                Arc::clone(&blob_store),
+                // A session's driver is given its session's own store by
+                // the session service; until then it takes no image.
+                crate::host_blob_stores::HostBlobStores::for_unbound_drivers(),
                 grant_configuration,
             )
             .map_err(StorageResolutionError::Runtime)?,
@@ -11476,7 +11478,9 @@ impl MobBootstrapSpec {
         let runtime_adapter = Arc::new(
             persistent_runtime_machine(
                 Arc::clone(&runtime_store),
-                Arc::clone(&blob_store),
+                // A session's driver is given its session's own store by
+                // the session service; until then it takes no image.
+                crate::host_blob_stores::HostBlobStores::for_unbound_drivers(),
                 grant_configuration,
             )
             .map_err(StorageResolutionError::Runtime)?,

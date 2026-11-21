@@ -43,7 +43,8 @@ use meerkat_core::{
 };
 
 use crate::blob_store::{
-    Base64BlobStoreAdapter, BinaryBlobPayload, BinaryBlobStore, ObjectStoreBlobStore,
+    Base64BlobStoreAdapter, BinaryBlobPayload, BinaryBlobStore, BinaryBlobStoreAdapter,
+    ObjectStoreBlobStore,
 };
 use crate::private_owners::{PrivateOwners, StoreHome};
 
@@ -58,8 +59,11 @@ enum HostedRoot {
     Dir(PathBuf),
     /// In this process's memory: the launch's store is in memory.
     Memory,
-    /// Nowhere: the launch's store was given by the embedder, and a place
-    /// beside it cannot be derived. A mob the host created has no store.
+    /// Nowhere of the host's: the launch's store was given by the
+    /// embedder, and a place beside it cannot be derived. A mob the host
+    /// created uses the store the embedder's answers for it
+    /// ([`BlobStore::store_of_mob`]), and where it answers none, a store
+    /// that refuses every write and finds no blob: never the launch's.
     None,
 }
 
@@ -114,7 +118,8 @@ impl HostBlobStores {
     }
 
     /// The stores of a host whose launch store the embedder gave: a mob the
-    /// host creates has no store of its own, and is refused one.
+    /// host creates uses the store the embedder's answers for that mob, and
+    /// where it answers none is refused its writes and its reads.
     pub(crate) fn over_injected(launch: Arc<dyn BlobStore>) -> Self {
         Self::new(launch, HostedRoot::None)
     }
@@ -130,6 +135,23 @@ impl HostBlobStores {
         Arc::new(HostBlobStore {
             stores: self.clone(),
         })
+    }
+
+    /// The store the launch's runtime machine is made with: what the
+    /// driver of a session has until the session's owner gives it the
+    /// session's own store
+    /// ([`meerkat_runtime::MeerkatMachine::bind_session_blob_store`]).
+    ///
+    /// A driver keeps the images of each input it admits, and the
+    /// machine cannot tell whose a session is. The session service
+    /// gives every session it builds its store before the session's
+    /// actor exists, so only an input admitted for a session this
+    /// process has not built meets this store. It takes nothing: such
+    /// an input is refused when it carries an image, and admitted as
+    /// ever when it carries none, so a session that may be a member of
+    /// a mob with a store of its own never writes the launch's.
+    pub(crate) fn for_unbound_drivers() -> Arc<dyn BlobStore> {
+        Arc::new(UnboundDriverBlobStore)
     }
 
     /// The raw-bytes store a door of the mob `mob_id` reads and writes: the
@@ -199,22 +221,28 @@ impl HostBlobStores {
         if let Some(blobs) = hosted.get(mob_id) {
             return Ok(blobs.clone());
         }
-        let binary: Arc<dyn BinaryBlobStore> = match &self.inner.hosted_root {
-            HostedRoot::Dir(dir) => {
-                Arc::new(HostedMobBlobStore::at(hosted_mob_blob_dir(dir, mob_id)?))
-            }
-            HostedRoot::Memory => Arc::new(ObjectStoreBlobStore::memory()),
-            HostedRoot::None => {
-                return Err(BlobStoreError::Unsupported(
-                    "the host's blob store was given by its embedder, which keeps no store for \
-                     a mob the host created"
-                        .to_string(),
-                ));
-            }
-        };
-        let blobs = HostedMobBlobs {
+        let of_raw_bytes = |binary: Arc<dyn BinaryBlobStore>| HostedMobBlobs {
             core: Arc::new(Base64BlobStoreAdapter::new(Arc::clone(&binary))),
             binary,
+        };
+        let blobs = match &self.inner.hosted_root {
+            HostedRoot::Dir(dir) => of_raw_bytes(Arc::new(HostedMobBlobStore::at(
+                hosted_mob_blob_dir(dir, mob_id)?,
+            ))),
+            HostedRoot::Memory => of_raw_bytes(Arc::new(ObjectStoreBlobStore::memory())),
+            HostedRoot::None => {
+                // The embedder's store is asked for the mob's own. One
+                // that answers none keeps every mob's blobs itself, and
+                // this mob's are then kept nowhere.
+                let core: Arc<dyn BlobStore> = match self.inner.launch.store_of_mob(mob_id)? {
+                    Some(of_the_mob) => of_the_mob,
+                    None => Arc::new(NoStoreOfTheMob),
+                };
+                HostedMobBlobs {
+                    binary: Arc::new(BinaryBlobStoreAdapter::new(Arc::clone(&core))),
+                    core,
+                }
+            }
         };
         hosted.insert(mob_id.to_string(), blobs.clone());
         Ok(blobs)
@@ -323,6 +351,63 @@ impl BlobStore for HostBlobStore {
 
     fn store_of_mob(&self, mob_id: &str) -> Result<Option<Arc<dyn BlobStore>>, BlobStoreError> {
         self.stores.store_of_mob(mob_id)
+    }
+}
+
+/// The store of a host-created mob on a launch whose blob store the
+/// embedder gave, where that store keeps no store of the mob's own: it
+/// refuses every write and finds no blob, so the mob's members' sessions
+/// are built and nothing of theirs is kept in the launch's store.
+struct NoStoreOfTheMob;
+
+#[async_trait]
+impl BlobStore for NoStoreOfTheMob {
+    async fn put_image(&self, _media_type: &str, _data: &str) -> Result<BlobRef, BlobStoreError> {
+        Err(BlobStoreError::Unsupported(
+            "the host's blob store was given by its embedder, which keeps no store for a mob \
+             the host created"
+                .to_string(),
+        ))
+    }
+
+    async fn get(&self, blob_id: &BlobId) -> Result<BlobPayload, BlobStoreError> {
+        Err(BlobStoreError::NotFound(blob_id.clone()))
+    }
+
+    async fn delete(&self, _blob_id: &BlobId) -> Result<(), BlobStoreError> {
+        Ok(())
+    }
+
+    fn is_persistent(&self) -> bool {
+        false
+    }
+}
+
+/// The store of a session's driver before the session's owner gave it one
+/// ([`HostBlobStores::for_unbound_drivers`]): it takes nothing and holds
+/// nothing.
+struct UnboundDriverBlobStore;
+
+#[async_trait]
+impl BlobStore for UnboundDriverBlobStore {
+    async fn put_image(&self, _media_type: &str, _data: &str) -> Result<BlobRef, BlobStoreError> {
+        Err(BlobStoreError::Unsupported(
+            "this session has no blob store yet: the host keeps a mob's blobs apart, and \
+             the session has not been built in this process"
+                .to_string(),
+        ))
+    }
+
+    async fn get(&self, blob_id: &BlobId) -> Result<BlobPayload, BlobStoreError> {
+        Err(BlobStoreError::NotFound(blob_id.clone()))
+    }
+
+    async fn delete(&self, _blob_id: &BlobId) -> Result<(), BlobStoreError> {
+        Ok(())
+    }
+
+    fn is_persistent(&self) -> bool {
+        false
     }
 }
 
@@ -763,12 +848,14 @@ mod tests {
         assert!(launch_binary.get_bytes(&address).await.is_ok());
     }
 
-    /// Stores no launch has named its mobs to give no mob a store, and an
-    /// embedder's launch store has none for a mob the host created: both
-    /// refuse, and neither falls back to the launch's store.
+    /// Stores no launch has named its mobs to give no mob a store. An
+    /// embedder's launch store that keeps no store of a mob's own gives a
+    /// mob the host created one that refuses its writes and finds none of
+    /// its reads, at its sessions and at its door, and the embedder's
+    /// store takes nothing of it.
     #[tokio::test]
     async fn stores_with_no_record_and_an_embedders_store_refuse_a_mob() {
-        let (_binary, launch) = launch_store();
+        let (launch_binary, launch) = launch_store();
         let unnamed = HostBlobStores::in_memory(Arc::clone(&launch));
         assert!(matches!(
             unnamed.core().store_of_mob("second"),
@@ -777,12 +864,65 @@ mod tests {
 
         let injected = HostBlobStores::over_injected(launch);
         injected.follow(owners_of_a_host());
+        let address = content_blob_id("image/png", PNG);
+        let of_second = injected
+            .core()
+            .store_of_mob("second")
+            .expect("the mob's sessions are built")
+            .expect("over a store that is not the launch's");
         assert!(matches!(
-            injected.core().store_of_mob("second"),
+            of_second.put_image("image/png", PNG).await,
             Err(BlobStoreError::Unsupported(_))
         ));
+        assert!(matches!(
+            of_second.get(&address).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
+        let door = injected
+            .binary_of_mob("second", Some(&launch_binary))
+            .expect("the mob's door has a store to ask");
+        assert!(
+            door.put_bytes("image/png", Bytes::from_static(b"bytes"))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            door.get_bytes(&address).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            launch_binary.get_bytes(&address).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
         assert!(injected.core().store_of_mob("launch").unwrap().is_none());
-        assert!(injected.binary_of_mob("second", None).is_none());
+    }
+
+    /// The store the launch's runtime machine is made with takes nothing
+    /// and holds nothing, and the launch's store is not written through
+    /// it.
+    #[tokio::test]
+    async fn the_store_of_an_unbound_driver_takes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_stores, launch_binary) = stores_of_a_host(dir.path());
+        let unbound = HostBlobStores::for_unbound_drivers();
+        let address = content_blob_id("image/png", PNG);
+
+        assert!(matches!(
+            unbound.put_image("image/png", PNG).await,
+            Err(BlobStoreError::Unsupported(_))
+        ));
+        assert!(matches!(
+            unbound.put_artifact("text/plain", PNG).await,
+            Err(BlobStoreError::Unsupported(_))
+        ));
+        assert!(matches!(
+            unbound.get(&address).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            launch_binary.get_bytes(&address).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
     }
 
     /// The door of a mob reads the store its members write: the launch's

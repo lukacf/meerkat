@@ -1174,7 +1174,12 @@ impl HostOfMobs {
     /// the release's own words. The mob is destroyed either way. A
     /// topology release that fails does not change the destroy's answer
     /// (it refuses, and removes nothing, when the mob set hosts a mob
-    /// under the id again by now). A memory release that fails is returned
+    /// under the id again by now). Neither does a release of the mob's
+    /// stores that fails: it is logged with the mob and the path it could
+    /// not remove, and the destroy's answer is what it was, because what
+    /// it left is no other mob's to read: a create under the id releases
+    /// the mob's whole directory first and is refused until that
+    /// succeeds. A memory release that fails is returned
     /// and shown in the destroy's answer: memory that is left would be
     /// another mob's to read, were it not released before a create under
     /// the id, which that create does. Nothing is retried here.

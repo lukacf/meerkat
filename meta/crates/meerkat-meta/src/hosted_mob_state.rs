@@ -52,14 +52,23 @@ pub(crate) enum AtDestroy {
 /// How a piece lies in a mob's directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PieceForm {
-    /// A SQLite database file, with what SQLite keeps beside it (`-wal`,
-    /// `-shm`).
+    /// A SQLite database file, with what lies beside it under its name
+    /// ([`SQLITE_COMPANIONS`]).
     SqliteDatabase,
     /// One file.
     File,
     /// A directory and everything below it.
     Directory,
 }
+
+/// What lies beside a SQLite database file, each under the file's own name
+/// with one of these endings: SQLite's write-ahead log and that log's
+/// index, its rollback journal, and the two lock files a Meerkat store
+/// keeps beside its database (the maintenance fence and its presence
+/// lock). A release of the database removes them with it: one that stayed
+/// would keep the mob's directory, and would stand beside the database of
+/// a later mob.
+const SQLITE_COMPANIONS: [&str; 5] = ["-wal", "-shm", "-journal", ".mfence", ".mpresence"];
 
 /// One piece a host keeps in the directory of a mob it created beside its
 /// launch mob: its name there, how it lies there, and what becomes of it
@@ -78,12 +87,13 @@ impl HostedMobPiece {
     }
 
     /// Everything of this piece in the mob directory `dir`: the piece
-    /// itself and, for a SQLite database, what SQLite keeps beside it.
-    fn paths_in(&self, dir: &Path) -> Vec<PathBuf> {
+    /// itself and, for a SQLite database, what lies beside it
+    /// ([`SQLITE_COMPANIONS`]).
+    pub(crate) fn paths_in(&self, dir: &Path) -> Vec<PathBuf> {
         match self.form {
-            PieceForm::SqliteDatabase => ["", "-wal", "-shm"]
-                .iter()
-                .map(|suffix| dir.join(format!("{}{suffix}", self.name)))
+            PieceForm::SqliteDatabase => std::iter::once("")
+                .chain(SQLITE_COMPANIONS)
+                .map(|ending| dir.join(format!("{}{ending}", self.name)))
                 .collect(),
             PieceForm::File | PieceForm::Directory => vec![self.path_in(dir)],
         }
@@ -132,18 +142,23 @@ pub(crate) fn hosted_mob_dir(base: &Path, mob_id: &str) -> Option<PathBuf> {
 
 /// Remove what stands at `path`, a directory with everything below it or
 /// one file. A link is removed and not followed, and nothing there is no
-/// failure.
+/// failure. A failure names the path: it is for the host's log, which
+/// carries it with the mob.
 fn remove(path: &Path) -> std::io::Result<()> {
+    let at_the_path = |error: std::io::Error| {
+        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    };
     let metadata = match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+        Err(error) => return Err(at_the_path(error)),
         Ok(metadata) => metadata,
     };
-    if metadata.is_dir() {
+    let removed = if metadata.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
         std::fs::remove_file(path)
-    }
+    };
+    removed.map_err(at_the_path)
 }
 
 /// The directories of the mobs a host created beside its launch mob, below
@@ -249,7 +264,9 @@ impl HostedMobState {
             }
             Ok(_) => {}
         }
-        std::fs::rename(&dir, &released)?;
+        std::fs::rename(&dir, &released).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", dir.display()))
+        })?;
         if let Err(error) = remove(&released) {
             tracing::warn!(
                 path = %released.display(),
@@ -505,12 +522,16 @@ mod tests {
             names_in(&of_the_second),
             [
                 "console-log.sqlite3",
+                "console-log.sqlite3-journal",
                 "console-log.sqlite3-shm",
                 "console-log.sqlite3-wal",
+                "console-log.sqlite3.mfence",
+                "console-log.sqlite3.mpresence",
                 "gating.json",
                 "not-a-listed-piece",
             ],
-            "the WorkGraph files and the blobs are gone, the rest stays"
+            "the WorkGraph database with everything beside it and the blobs are gone, the \
+             rest stays"
         );
         assert_eq!(
             names_in(&of_the_third),

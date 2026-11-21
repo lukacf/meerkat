@@ -20,7 +20,7 @@ use serde_json::json;
 use super::UnifiedRuntime;
 use super::mob_entries::lazy_start_tests::StoredHost;
 use super::mob_entries_tests::{definition, second_mob, set_of, shut_down};
-use crate::hosted_mob_state::{HostedMobState, PIECES, PieceForm};
+use crate::hosted_mob_state::{HostedMobPiece, HostedMobState, PIECES, PieceForm};
 use crate::mob_handle_runtime::MobBootstrapSpec;
 use crate::mob_memory_release::MobMemoryRelease;
 use crate::storage_layout::MetaStorageLayout;
@@ -62,14 +62,17 @@ fn fill(stored: &StoredHost, id: &MobId) -> PathBuf {
     let dir = dir_of(stored, id);
     std::fs::create_dir_all(&dir).expect("the mob's directory");
     for piece in PIECES {
-        let path = piece.path_in(&dir);
         match piece.form {
             PieceForm::Directory => {
+                let path = piece.path_in(&dir);
                 std::fs::create_dir_all(&path).expect("the piece's directory");
                 std::fs::write(path.join("one"), b"bytes").expect("a file of the piece");
             }
+            // A database lies with its log, its journal and its lock files.
             PieceForm::SqliteDatabase | PieceForm::File => {
-                std::fs::write(path, b"rows").expect("the piece's file");
+                for path in piece.paths_in(&dir) {
+                    std::fs::write(path, b"rows").expect("a file of the piece");
+                }
             }
         }
     }
@@ -90,15 +93,24 @@ fn names_in(dir: &Path) -> Vec<String> {
     names
 }
 
-/// The names `fill` puts directly into a mob's directory, sorted.
-fn every_name() -> Vec<String> {
+/// The names `fill` puts directly into a mob's directory for the listed
+/// pieces `keep` selects (a database with everything beside it), with the
+/// name no piece lists, sorted.
+fn names_of(keep: impl Fn(&HostedMobPiece) -> bool) -> Vec<String> {
     let mut names: Vec<String> = PIECES
         .iter()
-        .map(|piece| piece.name.to_string())
+        .filter(|piece| keep(piece))
+        .flat_map(|piece| piece.paths_in(Path::new("")))
+        .map(|path| path.to_string_lossy().into_owned())
         .chain(["not-a-listed-piece".to_string()])
         .collect();
     names.sort();
     names
+}
+
+/// The names `fill` puts directly into a mob's directory, sorted.
+fn every_name() -> Vec<String> {
+    names_of(|_| true)
 }
 
 /// Destroy the mob `id` through `host`'s mob set and wait until the runtime
@@ -256,19 +268,14 @@ async fn a_destroy_removes_the_stores_that_go_with_a_mob_and_keeps_the_others() 
     )
     .await;
     assert!(destroyed.is_object(), "the destroy answers: {destroyed}");
-    let mut kept: Vec<String> = PIECES
-        .iter()
-        .filter(|piece| {
-            piece.at_destroy == crate::hosted_mob_state::AtDestroy::KeptUntilACreateUnderTheId
-        })
-        .map(|piece| piece.name.to_string())
-        .chain(["not-a-listed-piece".to_string()])
-        .collect();
-    kept.sort();
+    let kept = names_of(|piece| {
+        piece.at_destroy == crate::hosted_mob_state::AtDestroy::KeptUntilACreateUnderTheId
+    });
     assert_eq!(
         names_in(&dir),
         kept,
-        "the stores that go with a mob are gone and the others are kept"
+        "the stores that go with a mob are gone, a database with its log, its journal and \
+         its lock files, and the others are kept"
     );
     assert!(
         kept.len() < every_name().len(),

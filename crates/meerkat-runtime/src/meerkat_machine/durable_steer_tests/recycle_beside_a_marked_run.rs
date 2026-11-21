@@ -1,4 +1,4 @@
-//! A recycle asked for while a run is marked resumable and has not begun.
+//! A recycle asked for while a run is marked resumable.
 //!
 //! A durable session that is loaded again from its store marks the run its
 //! last round commit left open as resumable; the run begins again once an
@@ -7,9 +7,10 @@
 //! run's bound inputs to the queue while the mark still stands: the marked
 //! run can no longer begin and no other run may start beside it.
 //!
-//! The machine therefore refuses a recycle while a run is marked resumable.
-//! The rows here load a session with no executor, so the restart they stand
-//! on is reconstructed in one test process.
+//! The machine therefore refuses a recycle while a run is marked resumable,
+//! with no executor (phase Idle) and with one attached (phase Attached).
+//! Every row here loads a session from a store in one test process, so the
+//! restart it stands on is reconstructed.
 
 use super::*;
 use crate::SessionServiceRuntimeExt as _;
@@ -75,23 +76,31 @@ fn deliveries(rig: &DurableSteerRig, input_id: &InputId) -> usize {
             .count()
 }
 
+/// A session whose machine marks a run resumable, loaded with no executor.
+struct Marked {
+    store: Arc<dyn crate::store::RuntimeStore>,
+    adapter: Arc<MeerkatMachine>,
+    session_id: SessionId,
+    /// The run the first runtime left open; the fresh one marks it resumable.
+    marked_run: RunId,
+    /// The marked run's own bound input.
+    batch: InputId,
+    /// A steer that waited beside the run.
+    steer_id: InputId,
+}
+
 /// A persistent run is busy with its batch input and a steer waits beside
 /// it; the store holds what the run's round commit leaves, so the run is
 /// resumable. The first runtime is abandoned, as when its process dies, and
 /// a fresh one loads the session with NO executor: the run is marked
-/// resumable and has not begun.
-///
-/// A recycle asked for now is refused, with a text that names the cause, and
-/// changes nothing: once an executor attaches the SAME run resumes with its
-/// own input, and the steer is delivered exactly once.
-#[tokio::test]
-async fn recycle_while_a_run_is_marked_resumable_is_refused_and_the_run_resumes() {
+/// resumable.
+async fn load_a_session_with_a_marked_run() -> Marked {
     let store: Arc<dyn crate::store::RuntimeStore> =
         Arc::new(crate::store::InMemoryRuntimeStore::new());
     let crashed = DurableSteerRig::persistent(Arc::clone(&store)).await;
     let session_id = crashed.session_id.clone();
     let batch = crashed.start_busy_turn().await;
-    let crashed_run = crashed
+    let marked_run = crashed
         .script
         .active_run
         .lock()
@@ -101,7 +110,7 @@ async fn recycle_while_a_run_is_marked_resumable_is_refused_and_the_run_resumes(
     stand_resumable_run_tail(
         &store,
         &session_id,
-        &crashed_run,
+        &marked_run,
         std::slice::from_ref(&batch),
     )
     .await;
@@ -121,43 +130,81 @@ async fn recycle_while_a_run_is_marked_resumable_is_refused_and_the_run_resumes(
         .register_session(session_id.clone())
         .await
         .expect("load the session with no executor");
+    Marked {
+        store,
+        adapter,
+        session_id,
+        marked_run,
+        batch,
+        steer_id,
+    }
+}
 
-    let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
-    let refusal = crate::traits::RuntimeControlPlane::recycle(adapter.as_ref(), &runtime_id)
+/// The machine's phase and the run it marks resumable, read from the
+/// session's driver.
+async fn phase_and_marked_run(
+    adapter: &MeerkatMachine,
+    session_id: &SessionId,
+) -> (crate::runtime_state::RuntimeState, Option<RunId>) {
+    let driver = {
+        let sessions = adapter.sessions.read().await;
+        Arc::clone(&sessions.get(session_id).expect("registered session").driver)
+    };
+    let entry = driver.lock().await;
+    (entry.runtime_state(), entry.resumable_run_id())
+}
+
+/// Ask for a recycle and require the refusal that names the marked run.
+async fn assert_the_recycle_is_refused_for_the_marked_run(marked: &Marked) {
+    let runtime_id = MeerkatMachine::logical_runtime_id(&marked.session_id);
+    let refusal = crate::traits::RuntimeControlPlane::recycle(marked.adapter.as_ref(), &runtime_id)
         .await
-        .expect_err("a recycle is refused while a run is marked resumable and has not begun");
+        .expect_err("a recycle is refused while a run is marked resumable");
     let crate::traits::RuntimeControlPlaneError::Internal(text) = &refusal else {
         panic!("a refused recycle answers the internal form, with its text: {refusal:?}");
     };
     assert!(
-        text.contains("marked resumable") && text.contains(&crashed_run.to_string()),
+        text.contains("is marked resumable") && text.contains(&marked.marked_run.to_string()),
         "the refusal names its cause and the run: {text}"
     );
+    assert_eq!(
+        phase_and_marked_run(&marked.adapter, &marked.session_id)
+            .await
+            .1,
+        Some(marked.marked_run.clone()),
+        "the refused recycle left the run marked"
+    );
+}
 
-    // The refusal changed nothing: an executor attaches and the SAME run
-    // resumes with its own bound input.
-    let rig = DurableSteerRig::with_adapter_for_session(adapter, session_id).await;
-    rig.wait_for_apply_calls(1).await;
+/// The marked run has resumed under `rig`: it carries its own bound input,
+/// and once every run the runtime starts is finished, the run's input and
+/// the steer that waited beside it were each delivered exactly once.
+async fn assert_the_marked_run_resumed_and_each_input_is_delivered_once(
+    rig: &DurableSteerRig,
+    marked: &Marked,
+) {
     assert_eq!(
         rig.script.applied_runs.lock().unwrap().clone(),
-        vec![crashed_run.clone()],
+        vec![marked.marked_run.clone()],
         "the marked run resumes under its own id"
     );
     assert_eq!(
         rig.script.primitives(),
-        vec![vec![batch.clone()]],
+        vec![vec![marked.batch.clone()]],
         "the resumed run carries its own bound input"
     );
 
     // One boundary of the resumed run, then every run the runtime starts is
-    // finished until the steer is consumed. The scripted runner commits no
+    // finished until both inputs are consumed. The scripted runner commits no
     // session document, so the hand-stood tail leaves the store before the
     // run's terminal.
     tokio::time::sleep(Duration::from_millis(300)).await;
     rig.script
         .step_and_wait(RunnerStep::BoundaryThenToolCalls)
         .await;
-    let tail = store
+    let runtime_id = MeerkatMachine::logical_runtime_id(&marked.session_id);
+    let tail = marked
+        .store
         .load_whole_blob_provisional_tail(&runtime_id)
         .await
         .expect("read the provisional tail")
@@ -165,7 +212,8 @@ async fn recycle_while_a_run_is_marked_resumable_is_refused_and_the_run_resumes(
         .authority()
         .clone();
     assert!(
-        store
+        marked
+            .store
             .discard_whole_blob_provisional_tail(&runtime_id, &tail)
             .await
             .expect("discard the tail")
@@ -173,8 +221,8 @@ async fn recycle_while_a_run_is_marked_resumable_is_refused_and_the_run_resumes(
     let mut finished = 0;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if rig.phase(&steer_id).await == Some(InputLifecycleState::Consumed)
-                && rig.phase(&batch).await == Some(InputLifecycleState::Consumed)
+            if rig.phase(&marked.steer_id).await == Some(InputLifecycleState::Consumed)
+                && rig.phase(&marked.batch).await == Some(InputLifecycleState::Consumed)
             {
                 return;
             }
@@ -189,14 +237,188 @@ async fn recycle_while_a_run_is_marked_resumable_is_refused_and_the_run_resumes(
     .expect("the runtime consumes the run's input and the steer");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
-        deliveries(&rig, &steer_id),
+        deliveries(rig, &marked.steer_id),
         1,
         "the steer is delivered exactly once"
     );
     assert_eq!(
-        deliveries(&rig, &batch),
+        deliveries(rig, &marked.batch),
         1,
         "the run's own input is delivered exactly once"
+    );
+}
+
+/// Phase Idle: the session is loaded with no executor and its run is marked
+/// resumable. A recycle asked for now is refused, with a text that names the
+/// cause and the run, and changes nothing: once an executor attaches the SAME
+/// run resumes with its own input, and the steer is delivered exactly once.
+#[tokio::test]
+async fn recycle_while_a_run_is_marked_resumable_is_refused_and_the_run_resumes() {
+    let marked = load_a_session_with_a_marked_run().await;
+    assert_eq!(
+        phase_and_marked_run(&marked.adapter, &marked.session_id).await,
+        (
+            crate::runtime_state::RuntimeState::Idle,
+            Some(marked.marked_run.clone())
+        ),
+        "no executor: the machine is idle and marks the run resumable"
+    );
+
+    assert_the_recycle_is_refused_for_the_marked_run(&marked).await;
+
+    let rig = DurableSteerRig::with_adapter_for_session(
+        Arc::clone(&marked.adapter),
+        marked.session_id.clone(),
+    )
+    .await;
+    rig.wait_for_apply_calls(1).await;
+    assert_the_marked_run_resumed_and_each_input_is_delivered_once(&rig, &marked).await;
+}
+
+/// A resumed-run admission that answers only once the row lets it.
+#[derive(Default)]
+struct HeldAdmission {
+    asked: Notify,
+    release: Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::resumed_run_admission::ResumedRunAdmission for HeldAdmission {
+    async fn admit_resumed_run(
+        &self,
+        _request: &crate::resumed_run_admission::ResumedRunAdmissionRequest,
+    ) -> crate::resumed_run_admission::ResumedRunAdmissionDecision {
+        self.asked.notify_one();
+        self.release.notified().await;
+        crate::resumed_run_admission::ResumedRunAdmissionDecision::Continue
+    }
+}
+
+/// Phase Attached: an executor is attached and the run is still marked
+/// resumable, because the registration's resumed-run admission has not
+/// answered yet. A recycle asked for now is refused the same way and changes
+/// nothing: once the admission answers, the SAME run resumes and both inputs
+/// are delivered exactly once.
+#[tokio::test]
+async fn recycle_with_an_attached_executor_beside_a_marked_run_is_refused_and_the_run_resumes() {
+    let marked = load_a_session_with_a_marked_run().await;
+    let admission = Arc::new(HeldAdmission::default());
+    let registration = marked
+        .adapter
+        .current_session_registration_witness(&marked.session_id)
+        .await
+        .expect("the session is registered");
+    marked
+        .adapter
+        .bind_resumed_run_admission(&registration, admission.clone())
+        .await
+        .expect("bind the admission before the executor attaches");
+
+    let rig = DurableSteerRig::with_adapter_for_session(
+        Arc::clone(&marked.adapter),
+        marked.session_id.clone(),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), admission.asked.notified())
+        .await
+        .expect("the loop asks the admission before it resumes the run");
+    assert_eq!(
+        phase_and_marked_run(&marked.adapter, &marked.session_id).await,
+        (
+            crate::runtime_state::RuntimeState::Attached,
+            Some(marked.marked_run.clone())
+        ),
+        "an executor is attached and the run is still marked resumable"
+    );
+    assert_eq!(
+        rig.script.apply_calls.load(Ordering::SeqCst),
+        0,
+        "the run has not resumed while its admission is asked"
+    );
+
+    assert_the_recycle_is_refused_for_the_marked_run(&marked).await;
+
+    admission.release.notify_one();
+    rig.wait_for_apply_calls(1).await;
+    assert_the_marked_run_resumed_and_each_input_is_delivered_once(&rig, &marked).await;
+}
+
+/// The handler names the marked run only for the machine's own refusal of
+/// the recycle. With a run marked resumable, the machine's refusal text is
+/// attributed to the mark (the machine takes the recycle once the run is
+/// released, asked on a fork); any other failure text is not, though the
+/// mark stands, so the caller reads that failure's own text.
+#[tokio::test]
+async fn only_the_machines_own_refusal_of_a_recycle_is_attributed_to_the_marked_run() {
+    let marked = load_a_session_with_a_marked_run().await;
+    let authority = {
+        let sessions = marked.adapter.sessions.read().await;
+        let driver = Arc::clone(
+            &sessions
+                .get(&marked.session_id)
+                .expect("registered session")
+                .driver,
+        );
+        drop(sessions);
+        driver.lock().await.shared_dsl_authority()
+    };
+    let machine_refusal = MeerkatMachine::preview_dsl_input_on_shared_authority(
+        &authority,
+        crate::meerkat_machine::dsl::MeerkatMachineInput::Recycle,
+        "Recycle",
+    )
+    .expect_err("the machine refuses the recycle beside the marked run");
+
+    assert_eq!(
+        MeerkatMachine::recycle_refused_for_marked_run(&authority, &machine_refusal),
+        Some(marked.marked_run.clone()),
+        "the machine's own refusal is the mark's: it names the run"
+    );
+    assert_eq!(
+        MeerkatMachine::recycle_refused_for_marked_run(
+            &authority,
+            "the session's registration is being unregistered"
+        ),
+        None,
+        "another failure is not attributed to the mark while the mark stands"
+    );
+    assert_eq!(
+        phase_and_marked_run(&marked.adapter, &marked.session_id)
+            .await
+            .1,
+        Some(marked.marked_run.clone()),
+        "asking changed nothing: the run is still marked"
+    );
+}
+
+/// A recycle the machine refuses for its phase keeps the machine's own text.
+/// A stop of the session with no executor settles the marked run and leaves
+/// the machine stopped, where it takes no recycle: the answer is the
+/// machine's refusal, with no sentence about a marked run.
+#[tokio::test]
+async fn recycle_refused_for_its_phase_answers_the_machines_own_text() {
+    let marked = load_a_session_with_a_marked_run().await;
+    marked
+        .adapter
+        .stop_runtime_executor(&marked.session_id, "stop before the recycle")
+        .await
+        .expect("stop the session with no executor");
+    assert_eq!(
+        phase_and_marked_run(&marked.adapter, &marked.session_id).await,
+        (crate::runtime_state::RuntimeState::Stopped, None),
+        "the stop settled the marked run and left the machine stopped"
+    );
+
+    let runtime_id = MeerkatMachine::logical_runtime_id(&marked.session_id);
+    let refusal = crate::traits::RuntimeControlPlane::recycle(marked.adapter.as_ref(), &runtime_id)
+        .await
+        .expect_err("a stopped machine takes no recycle");
+    let crate::traits::RuntimeControlPlaneError::Internal(text) = &refusal else {
+        panic!("a refused recycle answers the internal form, with its text: {refusal:?}");
+    };
+    assert!(
+        text.starts_with("DSL authority (Recycle)") && !text.contains("marked resumable"),
+        "the answer is the machine's own text: {text}"
     );
 }
 

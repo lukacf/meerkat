@@ -1265,12 +1265,22 @@ impl MeerkatMachine {
                         // The machine decides: it takes no recycle while it
                         // holds a run marked resumable. This only words that
                         // refusal, naming the run, so the caller can act on
-                        // it; the machine's own text follows.
-                        let marked_run = driver.lock().await.resumable_run_id();
+                        // it; the machine's own text follows. The run is
+                        // named only when the machine itself says the mark is
+                        // what it refuses for (it would take the recycle with
+                        // the run released); every other failure keeps its
+                        // own text.
+                        let marked_run = {
+                            let drv = driver.lock().await;
+                            Self::recycle_refused_for_marked_run(
+                                &drv.shared_dsl_authority(),
+                                &refusal,
+                            )
+                        };
                         return Err(RuntimeControlPlaneError::Internal(match marked_run {
                             Some(run_id) => format!(
-                                "recycle refused: run {run_id} is marked resumable and has not \
-                                 begun; resume, release or stop it before a recycle ({refusal})"
+                                "recycle refused: run {run_id} is marked resumable; resume, \
+                                 release or stop it before a recycle ({refusal})"
                             ),
                             None => refusal,
                         }));

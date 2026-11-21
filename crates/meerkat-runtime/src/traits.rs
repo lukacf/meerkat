@@ -511,6 +511,10 @@ pub trait RuntimeControlPlane: Send + Sync {
     ) -> Result<RetireReport, RuntimeControlPlaneError>;
 
     /// Recycle a runtime (reset driver and recover state).
+    ///
+    /// Refused while the runtime holds a run marked resumable: resume that
+    /// run, release it or stop it first. The refusal is
+    /// [`RuntimeControlPlaneError::Internal`] with a text that names the run.
     async fn recycle(
         &self,
         runtime_id: &LogicalRuntimeId,

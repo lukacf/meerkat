@@ -47,7 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   session id. A session is counted from its current record: a WholeBlob
   document the store kept when the session moved to head storage counts
   only for a session that has no head and whose runtime holds no head
-  authority. An earlier release refuses to resume those whose model takes
+  authority. Where the rows of a session cannot be read as the session
+  store serves them, the finding says that the sessions could not be
+  counted, without that session's id. An earlier release refuses to resume
+  those whose model takes
   a system instruction only ahead of the conversation (see Changed and
   Upgrade); the store records no model capability, so the count cannot tell
   which. Core's census rule, shared with `rkat storage doctor`.

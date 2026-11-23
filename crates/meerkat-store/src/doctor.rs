@@ -2583,6 +2583,203 @@ impl LateEntryWalk {
     }
 }
 
+/// Why [`operator_instruction_entry_after_conversation_sessions`] could not
+/// count a database's sessions.
+#[derive(Debug)]
+pub enum LateEntryCensusError {
+    /// The database could not be read.
+    Sql(rusqlite::Error),
+    /// The live rows of one head-canonical session cannot be read as the
+    /// session store serves them: a strand does not hold a row its head or
+    /// its link names, or a link of the session is one the store itself
+    /// refuses. Whether that session holds its own entry after a
+    /// conversation row is then not known, so the census counts nothing for
+    /// the database: it neither leaves the session out silently nor reads
+    /// another record in its place.
+    UnresolvedLiveRows {
+        /// The session whose live rows do not resolve.
+        session_id: String,
+        /// What does not resolve.
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for LateEntryCensusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sql(error) => error.fmt(f),
+            Self::UnresolvedLiveRows { session_id, reason } => write!(
+                f,
+                "the live rows of session {session_id} cannot be read as the session store \
+                 serves them ({reason})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LateEntryCensusError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sql(error) => Some(error),
+            Self::UnresolvedLiveRows { .. } => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for LateEntryCensusError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+/// Why a head's live rows do not resolve, before the session is named.
+enum LiveRowsError {
+    Sql(rusqlite::Error),
+    Unresolved(String),
+}
+
+impl From<rusqlite::Error> for LiveRowsError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+/// One supersession edge of a session's strands, as the session store
+/// persists it: the strand holds its splice span and any rows appended past
+/// the link's length, and every other row of it is a row of `successor`.
+/// `splice` is none for a descriptor the store itself refuses (a negative
+/// number, or spans that are not in order).
+struct StrandLink {
+    successor: String,
+    splice: Option<meerkat_core::session_store::StrandSplice>,
+}
+
+/// The supersession edges of one session, keyed by the strand that links.
+fn session_strand_links(
+    links: &mut rusqlite::Statement<'_>,
+    session_id: &str,
+) -> Result<HashMap<String, StrandLink>, rusqlite::Error> {
+    let mut found = HashMap::new();
+    let mut rows = links.query(rusqlite::params![session_id])?;
+    while let Some(row) = rows.next()? {
+        let strand: String = row.get(0)?;
+        let successor: String = row.get(1)?;
+        let numbers: [i64; 4] = [row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?];
+        let splice = match numbers.map(u64::try_from) {
+            [
+                Ok(strand_len),
+                Ok(splice_start),
+                Ok(splice_end),
+                Ok(successor_end),
+            ] => Some(meerkat_core::session_store::StrandSplice {
+                strand_len,
+                splice_start,
+                splice_end,
+                successor_end,
+            })
+            .filter(meerkat_core::session_store::StrandSplice::is_well_formed),
+            _ => None,
+        };
+        found.insert(strand, StrandLink { successor, splice });
+    }
+    Ok(found)
+}
+
+/// Walks the rows `range` that `strand` itself holds, in order, and refuses
+/// when the strand does not hold every one of them.
+fn walk_own_rows(
+    physical: &mut rusqlite::Statement<'_>,
+    session_id: &str,
+    strand: &str,
+    range: std::ops::Range<u64>,
+    walk: &mut LateEntryWalk,
+) -> Result<(), LiveRowsError> {
+    let missing = |found: u64| {
+        LiveRowsError::Unresolved(format!(
+            "strand {strand} holds {found} of its rows {}..{}",
+            range.start, range.end
+        ))
+    };
+    let (Ok(start), Ok(end)) = (i64::try_from(range.start), i64::try_from(range.end)) else {
+        return Err(missing(0));
+    };
+    let mut found = 0_u64;
+    let mut rows = physical.query(rusqlite::params![session_id, strand, start, end])?;
+    while let Some(row) = rows.next()? {
+        let message_json: JsonColumnBytes = row.get(0)?;
+        walk.row(session_id, &message_json.into_bytes());
+        found += 1;
+    }
+    if found == range.end.saturating_sub(range.start) {
+        Ok(())
+    } else {
+        Err(missing(found))
+    }
+}
+
+/// Walks the live rows `range` of `strand` as the session store serves
+/// them. After a same-session rewrite the head's strand is a linked strand:
+/// it holds only its splice span and the rows appended past the link's
+/// length, and every other row is a row of the strand it links to
+/// (`meerkat_core::session_store::StrandSplice`), so the walk follows the
+/// session's edges for the rows the strand does not hold. A session's own
+/// entry row that stands outside the last rewrite's splice is read there:
+/// from the session's head, never from a kept document. A row a strand
+/// should hold and does not, a link the store itself refuses and a chain of
+/// more hops than the session has links are not passed over: the walk
+/// refuses, and the census then counts nothing for the database and names
+/// the session. A row that is there and does not decode is passed over as
+/// before ([`LateEntryWalk`]).
+fn walk_live_rows(
+    physical: &mut rusqlite::Statement<'_>,
+    session_id: &str,
+    strand: &str,
+    range: std::ops::Range<u64>,
+    links: &HashMap<String, StrandLink>,
+    hops: usize,
+    walk: &mut LateEntryWalk,
+) -> Result<(), LiveRowsError> {
+    let Some(link) = links.get(strand) else {
+        return walk_own_rows(physical, session_id, strand, range, walk);
+    };
+    let Some(splice) = link.splice else {
+        return Err(LiveRowsError::Unresolved(format!(
+            "the link of strand {strand} is not one the store reads"
+        )));
+    };
+    if hops == 0 {
+        return Err(LiveRowsError::Unresolved(format!(
+            "the links from strand {strand} run through more strands than the session links"
+        )));
+    }
+    let linked_end = range.end.min(splice.strand_len);
+    if range.start < linked_end {
+        for segment in splice.segments(range.start..linked_end) {
+            match segment {
+                meerkat_core::session_store::StrandSegment::Retained(span) => {
+                    walk_own_rows(physical, session_id, strand, span, walk)?;
+                }
+                meerkat_core::session_store::StrandSegment::Successor(span) => {
+                    walk_live_rows(
+                        physical,
+                        session_id,
+                        &link.successor,
+                        span,
+                        links,
+                        hops - 1,
+                        walk,
+                    )?;
+                }
+            }
+        }
+    }
+    let tail_start = range.start.max(splice.strand_len);
+    if tail_start < range.end {
+        walk_own_rows(physical, session_id, strand, tail_start..range.end, walk)?;
+    }
+    Ok(())
+}
+
 /// The sessions of one database whose stored transcript holds the session's
 /// own operator-instruction entry row after a conversation row, each with
 /// the model its head or document records ([`LateEntrySessionModel`]; for a
@@ -2592,7 +2789,9 @@ impl LateEntryWalk {
 /// connection the caller opened read-only (inside one read transaction, so
 /// the sources below are read from one snapshot). It reads a session
 /// store's head-canonical sessions at the operator-instruction envelope or
-/// later by the live rows of their head strand, its head-less documents,
+/// later by their live rows as the session store serves them (the head's
+/// strand, through the session's strand links for the rows a rewrite left
+/// on another strand), its head-less documents,
 /// and a runtime store's WholeBlob documents (each session's committed
 /// body, and the candidate body of a run's provisional tail); a source
 /// whose table the database does not hold is skipped. A session is counted
@@ -2600,10 +2799,12 @@ impl LateEntryWalk {
 /// that has no current record and no authority row (a session with a head
 /// is counted, and its model read, by its head alone, and a WholeBlob
 /// document of a runtime that holds head-canonical authority is the copy
-/// kept from its activation). It only reads.
+/// kept from its activation). A head whose live rows do not resolve is not
+/// left out: the census answers [`LateEntryCensusError::UnresolvedLiveRows`]
+/// for the database and names the session. It only reads.
 pub fn operator_instruction_entry_after_conversation_sessions(
     conn: &Connection,
-) -> Result<BTreeMap<String, LateEntrySessionModel>, rusqlite::Error> {
+) -> Result<BTreeMap<String, LateEntrySessionModel>, LateEntryCensusError> {
     let envelope =
         meerkat_core::generated::session_persistence_version_authority::session_envelope_version_for_document(
             true,
@@ -2634,10 +2835,21 @@ pub fn operator_instruction_entry_after_conversation_sessions(
         } else {
             None
         };
-        let mut live_rows = conn.prepare(
+        // The rows a strand itself holds in a span, and the session's strand
+        // links: a head's live rows are read as the session store serves
+        // them, not only where the head's own strand holds them.
+        let mut own_rows = conn.prepare(
             "SELECT message_json FROM session_strand_messages \
-             WHERE session_id = ?1 AND strand = ?2 AND seq < ?3 ORDER BY seq",
+             WHERE session_id = ?1 AND strand = ?2 AND seq >= ?3 AND seq < ?4 ORDER BY seq",
         )?;
+        let mut strand_links = if table_exists(conn, "session_strand_links")? {
+            Some(conn.prepare(
+                "SELECT strand, successor, strand_len, splice_start, splice_end, successor_end \
+                 FROM session_strand_links WHERE session_id = ?1",
+            )?)
+        } else {
+            None
+        };
         let mut rows = head_rows.query(rusqlite::params![i64::from(envelope)])?;
         while let Some(row) = rows.next()? {
             let session_id: String = row.get(0)?;
@@ -2645,12 +2857,25 @@ pub fn operator_instruction_entry_after_conversation_sessions(
             let message_count: i64 = row.get(2)?;
             let metadata: JsonColumnBytes = row.get(3)?;
             let head_json: JsonColumnBytes = row.get(4)?;
+            let links = match strand_links.as_mut() {
+                Some(links) => session_strand_links(links, &session_id)?,
+                None => HashMap::new(),
+            };
             let mut walk = LateEntryWalk::default();
-            let mut messages =
-                live_rows.query(rusqlite::params![session_id, strand, message_count])?;
-            while let Some(message) = messages.next()? {
-                let message_json: JsonColumnBytes = message.get(0)?;
-                walk.row(&session_id, &message_json.into_bytes());
+            match walk_live_rows(
+                &mut own_rows,
+                &session_id,
+                &strand,
+                0..u64::try_from(message_count).unwrap_or(0),
+                &links,
+                links.len(),
+                &mut walk,
+            ) {
+                Ok(()) => {}
+                Err(LiveRowsError::Sql(error)) => return Err(error.into()),
+                Err(LiveRowsError::Unresolved(reason)) => {
+                    return Err(LateEntryCensusError::UnresolvedLiveRows { session_id, reason });
+                }
             }
             if walk.late {
                 let model = head_session_model(
@@ -6856,6 +7081,83 @@ mod tests {
             !listed.message.contains("gpt-5.5"),
             "a model that only a kept document names is not printed: {}",
             listed.message
+        );
+    }
+
+    /// A head counts three live rows and its strand holds two: the third is
+    /// a row the head names and the store does not hold, so whether the
+    /// session holds its own late entry is not known. The census does not
+    /// leave the session out silently and reads no other record in its
+    /// place: it counts nothing for the database and names the session whose
+    /// rows do not resolve, as a warning. The finding for late entries is
+    /// absent, although another session of the file holds a late entry.
+    #[tokio::test]
+    async fn a_head_whose_live_rows_do_not_resolve_is_named_not_left_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "missing-row", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let short_id = Session::new().id().clone();
+        let late_id = Session::new().id().clone();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            // A head that counts three live rows over a strand that holds two.
+            conn.execute(
+                "INSERT INTO session_heads (session_id, version, strand, head_revision, \
+                 message_count, rewrite_count, total_tokens, created_at_ms, updated_at_ms, \
+                 metadata_json, head_json, cas_token) \
+                 VALUES (?1, 5, 'root', 'digest', 3, 0, 0, 0, 0, '{}', '{}', 'cas')",
+                rusqlite::params![short_id.to_string()],
+            )
+            .unwrap();
+            for (seq, row) in [prompt_row(), question_row()].into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO session_strand_messages (session_id, strand, seq, \
+                     message_json, created_at_ms) VALUES (?1, 'root', ?2, ?3, 0)",
+                    rusqlite::params![
+                        short_id.to_string(),
+                        seq as i64,
+                        row.to_string().into_bytes()
+                    ],
+                )
+                .unwrap();
+            }
+            // A sound head with its own late entry.
+            late_entry_head(&conn, &late_id, "{}", b"{}");
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        assert!(
+            finding(
+                &diagnosis,
+                FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION
+            )
+            .is_none(),
+            "no count is given for a database with a head whose rows do not resolve: {:#?}",
+            diagnosis.findings
+        );
+        let unmeasured = diagnosis
+            .findings
+            .iter()
+            .find(|finding| {
+                finding.code == FINDING_STORAGE_CENSUS_UNMEASURED
+                    && finding.message.contains(&short_id.to_string())
+            })
+            .expect("the census says which session it could not read");
+        assert_eq!(unmeasured.severity, FindingSeverity::Warning);
+        assert!(
+            unmeasured.message.contains(
+                "could not count the sessions that hold their own operator-instruction entry \
+                 after a conversation row"
+            ) && unmeasured
+                .message
+                .contains("strand root holds 2 of its rows 0..3"),
+            "the census names what does not resolve: {}",
+            unmeasured.message
         );
     }
 

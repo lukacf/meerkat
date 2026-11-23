@@ -2794,7 +2794,11 @@ fn census_operator_instruction_late_entries(state_dir: &Path, out: &mut StorageD
 /// co-tenant session store, with their metadata out of line), in one read
 /// snapshot. By Core's census rule a session is counted from its current
 /// record: a kept document is counted only for a session that has no
-/// current record and no authority row.
+/// current record and no authority row. Where the live rows of a session
+/// cannot be read as the session store serves them, Core's census counts
+/// nothing for the store and names the session; this finding names no
+/// session, so the error says that a session could not be read and keeps
+/// its id and its strand out.
 fn late_entry_sessions_by_model(db_path: &Path) -> Result<BTreeMap<String, usize>, String> {
     let conn = meerkat_sqlite::open(db_path, meerkat_sqlite::ConnectionProfile::ReadOnly)
         .map_err(|error| error.to_string())?;
@@ -2803,7 +2807,14 @@ fn late_entry_sessions_by_model(db_path: &Path) -> Result<BTreeMap<String, usize
         .map_err(|error| error.to_string())?;
     let sessions =
         meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions(&snapshot)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                meerkat_store::doctor::LateEntryCensusError::Sql(error) => error.to_string(),
+                meerkat_store::doctor::LateEntryCensusError::UnresolvedLiveRows { .. } => {
+                    "the live rows of one session cannot be read as the session store serves \
+                     them, so no session of the store is counted"
+                        .to_string()
+                }
+            })?;
     let mut models = BTreeMap::new();
     for model in sessions.into_values() {
         *models.entry(model.label().to_string()).or_insert(0) += 1;
@@ -5171,6 +5182,77 @@ mod tests {
         );
         assert!(
             !message.contains(&session.id().to_string()),
+            "the finding names no session: {message}"
+        );
+    }
+
+    /// A head of the runtime store counts three live rows and its strand holds
+    /// two, so whether the session holds its own late entry is not known.
+    /// Core's census counts nothing for the store and names the session;
+    /// this finding names no session, so it says that the sessions could not
+    /// be counted because one session's rows cannot be read, and keeps that
+    /// session's id out.
+    #[test]
+    fn the_doctor_says_a_session_could_not_be_read_without_naming_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("gateway");
+        std::fs::create_dir_all(&state).unwrap();
+        let runtime = state.join(crate::storage_layout::RUNTIME_DB_FILE_NAME);
+        let id = Session::new().id().to_string();
+        {
+            let conn = Connection::open(&runtime).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_heads (
+                     session_id TEXT PRIMARY KEY, version INTEGER, strand TEXT,
+                     message_count INTEGER, metadata_json TEXT, head_json BLOB);
+                 CREATE TABLE session_strand_messages (
+                     session_id TEXT, strand TEXT, seq INTEGER, message_json BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_heads (session_id, version, strand, message_count, \
+                 metadata_json, head_json) VALUES (?1, ?2, 'root', 3, '{}', '{}')",
+                rusqlite::params![id, census_envelope()],
+            )
+            .unwrap();
+            for (seq, row) in [
+                serde_json::json!({"role": "system", "content": "You are a careful assistant."}),
+                serde_json::json!({"role": "user", "content": "hello"}),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO session_strand_messages (session_id, strand, seq, message_json) \
+                     VALUES (?1, 'root', ?2, ?3)",
+                    rusqlite::params![
+                        id,
+                        i64::try_from(seq).unwrap(),
+                        row.to_string().into_bytes()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let diagnosis = diagnose_state_dir_blocking(&scope(&[&state]), None);
+
+        let findings = census_findings(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        );
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].0, runtime);
+        let message = &findings[0].1;
+        assert!(
+            message.contains(
+                "could not be counted: the live rows of one session cannot be read as the \
+                 session store serves them"
+            ),
+            "the finding says that a session could not be read: {message}"
+        );
+        assert!(
+            !message.contains(&id),
             "the finding names no session: {message}"
         );
     }

@@ -6182,6 +6182,312 @@ mod tests {
         );
     }
 
+    /// A head row at the operator-instruction envelope, with `own_map` as its
+    /// row's own metadata map and `head_json` as its bytes, over three live
+    /// rows on the root strand: the session's own operator-instruction entry
+    /// after a conversation row.
+    fn late_entry_head(conn: &Connection, id: &SessionId, own_map: &str, head_json: &[u8]) {
+        conn.execute(
+            "INSERT INTO session_heads (session_id, version, strand, head_revision, \
+             message_count, rewrite_count, total_tokens, created_at_ms, updated_at_ms, \
+             metadata_json, head_json, cas_token) \
+             VALUES (?1, 5, 'root', 'digest', 3, 0, 0, 0, 0, ?2, ?3, 'cas')",
+            rusqlite::params![id.to_string(), own_map, head_json],
+        )
+        .unwrap();
+        for (seq, row) in [prompt_row(), question_row(), instruction_entry_row(id)]
+            .into_iter()
+            .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO session_strand_messages (session_id, strand, seq, \
+                 message_json, created_at_ms) VALUES (?1, 'root', ?2, ?3, 0)",
+                rusqlite::params![id.to_string(), seq as i64, row.to_string().into_bytes()],
+            )
+            .unwrap();
+        }
+    }
+
+    /// A session whose metadata names `model` on Anthropic, as a surface
+    /// writes it.
+    fn session_on(model: &str) -> Session {
+        let mut session = Session::new();
+        session
+            .set_session_metadata(meerkat_core::SessionMetadata {
+                model_fallback: None,
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: model.to_string(),
+                max_tokens: 8_192,
+                structured_output_retries: 2,
+                provider: meerkat_core::Provider::Anthropic,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: None,
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: None,
+            })
+            .unwrap();
+        session
+    }
+
+    /// The finding of a store whose only counted session is `id`, listed as
+    /// unreadable: the count, the count per model and the session, and no
+    /// word of `model`.
+    fn assert_listed_alone_as_unreadable(
+        diagnosis: &StorageDiagnosis,
+        id: &SessionId,
+        model: &str,
+    ) {
+        let listed = finding(
+            diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        )
+        .expect("the finding for an own entry after a conversation row");
+        assert!(
+            listed.message.contains(
+                "1 session(s) hold their own operator-instruction entry after a conversation \
+                 row (model unreadable: 1): "
+            ),
+            "the count, and the count per model: {}",
+            listed.message
+        );
+        assert!(
+            listed.message.contains(&format!("{id} (model unreadable)")),
+            "the finding lists the session as unreadable: {}",
+            listed.message
+        );
+        assert!(
+            !listed.message.contains(model),
+            "the finding does not guess a model: {}",
+            listed.message
+        );
+    }
+
+    /// A head row whose own bytes do not parse says nothing about where its
+    /// metadata stands, so the census does not read the row's own map
+    /// either: the session is counted and listed as unreadable, although
+    /// the row's own map names a model.
+    #[tokio::test]
+    async fn a_head_row_that_does_not_parse_is_listed_as_unreadable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "unparsed-head", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let id = Session::new().id().clone();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            late_entry_head(
+                &conn,
+                &id,
+                &metadata_naming("gemini", "gemini-3.5-flash").to_string(),
+                b"not a head",
+            );
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        assert_listed_alone_as_unreadable(&diagnosis, &id, "gemini-3.5-flash");
+    }
+
+    /// A head that commits to an out-of-line metadata map, in a database
+    /// that holds neither of the two metadata tables: there are no rows to
+    /// read the map from, so the session is counted and listed as
+    /// unreadable. The head is the core's own.
+    #[tokio::test]
+    async fn a_current_head_in_a_database_without_the_metadata_tables_is_listed_as_unreadable() {
+        use meerkat_core::session_store::PreparedHeadCanonicalMutation;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "current-head-without-tables", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let prepared =
+            PreparedHeadCanonicalMutation::prepare_root(&session_on("claude-haiku-4-5")).unwrap();
+        let head = prepared.successor_head().clone();
+        assert!(
+            head.metadata_identity.is_some()
+                && !head
+                    .metadata
+                    .contains_key(meerkat_core::session::SESSION_METADATA_KEY),
+            "a current head commits to an out-of-line map and its own map names no model"
+        );
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            late_entry_head(
+                &conn,
+                &head.id,
+                &serde_json::to_string(&head.metadata).unwrap(),
+                &serde_json::to_vec(&head).unwrap(),
+            );
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        assert_listed_alone_as_unreadable(&diagnosis, &head.id, "claude-haiku-4-5");
+    }
+
+    /// A head that commits to an out-of-line metadata map whose session
+    /// metadata value names no model. The rows are sound: they are the map
+    /// the head commits to. The value is not one a surface writes (a
+    /// session's metadata always names a model), so the census lists the
+    /// session as unreadable and does not call the model "not recorded". A
+    /// second session in the same tables, whose value names its model, is
+    /// listed with it: the rows are read. Both heads and their cells are the
+    /// core's own; the first is prepared from a session document with the
+    /// model taken out of its session metadata value.
+    #[tokio::test]
+    async fn a_current_head_whose_session_metadata_names_no_model_is_listed_as_unreadable() {
+        use meerkat_core::session_store::{PreparedHeadCanonicalMutation, SessionHead};
+
+        const METADATA_CELLS_DDL: &str = "CREATE TABLE session_head_metadata_cells (
+            session_id TEXT NOT NULL,
+            metadata_key TEXT NOT NULL,
+            key_route BLOB NOT NULL CHECK (length(key_route) = 32),
+            exact_value_digest TEXT NOT NULL,
+            metadata_json BLOB NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (session_id, metadata_key, exact_value_digest)
+        )";
+        const METADATA_CURRENT_DDL: &str = "CREATE TABLE session_head_metadata_current (
+            session_id TEXT NOT NULL,
+            metadata_key TEXT NOT NULL,
+            key_route BLOB NOT NULL CHECK (length(key_route) = 32),
+            exact_value_digest TEXT NOT NULL,
+            PRIMARY KEY (session_id, metadata_key)
+        )";
+        const KEY: &str = meerkat_core::session::SESSION_METADATA_KEY;
+
+        // The core's own root head of `session`, with its cells: key, route,
+        // digest and canonical bytes of each.
+        type Cell = (String, Vec<u8>, String, Vec<u8>);
+        let head_of = |session: &Session| -> (SessionHead, Vec<Cell>) {
+            let root = PreparedHeadCanonicalMutation::prepare_root(session).unwrap();
+            let cells = root
+                .metadata_projection()
+                .mutations()
+                .iter()
+                .filter_map(|mutation| mutation.successor())
+                .map(|cell| {
+                    (
+                        cell.key().to_string(),
+                        cell.key_route().to_vec(),
+                        cell.identity().exact_value_digest().as_str().to_string(),
+                        cell.canonical_json().to_vec(),
+                    )
+                })
+                .collect();
+            (root.successor_head().clone(), cells)
+        };
+
+        // A session document as the core writes it, with the model taken out
+        // of its session metadata value, read back as a session.
+        let mut document = serde_json::to_value(session_on("claude-haiku-4-5")).unwrap();
+        let taken_out = document
+            .get_mut("metadata")
+            .and_then(|metadata| metadata.get_mut(KEY))
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|value| value.remove("model"));
+        assert!(
+            taken_out.is_some(),
+            "a session document holds the model under its session metadata"
+        );
+        let modelless: Session = serde_json::from_value(document).unwrap();
+        let (unnamed, unnamed_cells) = head_of(&modelless);
+        let (named, named_cells) = head_of(&session_on("claude-haiku-4-5"));
+        let held: serde_json::Value = unnamed_cells
+            .iter()
+            .find(|(key, ..)| key == KEY)
+            .map(|(_, _, _, json)| serde_json::from_slice(json).unwrap())
+            .expect("the session metadata value is carried in a cell");
+        assert!(
+            unnamed.metadata_identity.is_some()
+                && held.get("provider").is_some()
+                && held.get("model").is_none(),
+            "the head commits to a map whose session metadata value names no model: {held}"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "current-head-without-a-model", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            conn.execute_batch(METADATA_CELLS_DDL).unwrap();
+            conn.execute_batch(METADATA_CURRENT_DDL).unwrap();
+            for (head, cells) in [(&unnamed, &unnamed_cells), (&named, &named_cells)] {
+                let id = head.id.to_string();
+                late_entry_head(
+                    &conn,
+                    &head.id,
+                    &serde_json::to_string(&head.metadata).unwrap(),
+                    &serde_json::to_vec(head).unwrap(),
+                );
+                for (key, route, digest, json) in cells {
+                    conn.execute(
+                        "INSERT INTO session_head_metadata_cells (session_id, metadata_key, \
+                         key_route, exact_value_digest, metadata_json, created_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                        rusqlite::params![id, key, route, digest, json],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO session_head_metadata_current (session_id, metadata_key, \
+                         key_route, exact_value_digest) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![id, key, route, digest],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        let listed = finding(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        )
+        .expect("the finding for an own entry after a conversation row");
+        assert!(
+            listed.message.contains(
+                "2 session(s) hold their own operator-instruction entry after a conversation \
+                 row (anthropic/claude-haiku-4-5: 1, model unreadable: 1): "
+            ),
+            "the count, and the count per model: {}",
+            listed.message
+        );
+        for said in [
+            format!("{} (model unreadable)", unnamed.id),
+            format!("{} (model anthropic/claude-haiku-4-5)", named.id),
+        ] {
+            assert!(
+                listed.message.contains(&said),
+                "the finding names {said:?}: {}",
+                listed.message
+            );
+        }
+        assert!(
+            !listed.message.contains("model not recorded"),
+            "a value without a model in the map a head commits to is not \"not recorded\": {}",
+            listed.message
+        );
+    }
+
     /// The finding lists at most fifty sessions, the first by id, which are
     /// the oldest. An operator who reads only the listed models could miss
     /// every model an earlier release refuses, so the finding carries the

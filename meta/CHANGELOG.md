@@ -44,7 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the models their stored metadata names and the count per model
   (`model not recorded` where it names none, `model unreadable` where it
   cannot be read as the metadata the session's head commits to), never a
-  session id. An earlier release refuses to resume those whose model takes
+  session id. A session the store holds both as a head and as the WholeBlob
+  document it kept when the session moved to head storage counts once,
+  under its head's answer; a model that only the kept document names is not
+  counted. An earlier release refuses to resume those whose model takes
   a system instruction only ahead of the conversation (see Changed and
   Upgrade); the store records no model capability, so the count cannot tell
   which. Core's census rule, shared with `rkat storage doctor`.

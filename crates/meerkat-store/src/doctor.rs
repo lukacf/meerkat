@@ -2586,7 +2586,9 @@ impl LateEntryWalk {
 /// The sessions of one database whose stored transcript holds the session's
 /// own operator-instruction entry row after a conversation row, each with
 /// the model its head or document records ([`LateEntrySessionModel`]; for a
-/// head, the map the head commits to and no other): the
+/// head, the map the head commits to and no other; a session counted by its
+/// head keeps the head's answer, whatever a whole document of the same
+/// session names): the
 /// census behind
 /// [`FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION`], over a
 /// connection the caller opened read-only (inside one read transaction, so
@@ -2658,6 +2660,11 @@ pub fn operator_instruction_entry_after_conversation_sessions(
             }
         }
     }
+    // A session its head answered keeps the head's answer. After a runtime's
+    // activation its WholeBlob body stays beside the head as the copy of the
+    // moment of activation, not the session's current record, so a model
+    // that only such a body names is not read in the head's place.
+    let answered_by_head: BTreeSet<String> = sessions.keys().cloned().collect();
     // The whole documents the envelope census reads, without a runtime
     // store's boundary heads: a head holds no row.
     let mut documents = Vec::new();
@@ -2692,6 +2699,9 @@ pub fn operator_instruction_entry_after_conversation_sessions(
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let session_id: String = row.get(0)?;
+            if answered_by_head.contains(&session_id) {
+                continue;
+            }
             let document: JsonColumnBytes = row.get(1)?;
             let document = document.into_bytes();
             let Ok(lens) = serde_json::from_slice::<LateEntryDocumentLens<'_>>(&document) else {

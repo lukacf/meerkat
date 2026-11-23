@@ -185,6 +185,26 @@ pub const FINDING_HEAD_METADATA_SIDECAR: &str = "head-metadata-sidecar";
 /// `runtime.sqlite3`). A host-store realm keeps its documents in the host's
 /// store, not on disk, so the disk sweep cannot list them.
 pub const FINDING_OPERATOR_INSTRUCTION_ENVELOPE: &str = "operator-instruction-envelope";
+/// Sessions whose stored transcript holds the session's own
+/// operator-instruction entry row after a conversation row. This release
+/// writes such a row also in a session of a model that takes System rows
+/// only ahead of the conversation, where its model request places the row
+/// ahead of the conversation. An earlier release does not place it and
+/// refuses to resume such a session of such a model ("cannot represent the
+/// operator-instruction entries already applied in session"); it serves the
+/// session on a model that takes System rows anywhere. An operator counts
+/// them before a rollback. Informational, with the count, the count per
+/// model over all of them and, for the first fifty sessions by id, the
+/// model its document or its head row records. The store records no
+/// model capability, so the finding cannot tell which of the listed
+/// sessions an earlier release refuses: that is decided by the model's
+/// `supports_mid_conversation_system_messages`. The census covers the realms
+/// whose documents are on disk, as
+/// [`FINDING_OPERATOR_INSTRUCTION_ENVELOPE`] does: a SQLite realm's
+/// head-canonical sessions by the live rows of their head strand and its
+/// head-less documents, and a JSONL realm's WholeBlob documents.
+pub const FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION: &str =
+    "operator-instruction-entry-after-conversation";
 /// Mob journals that hold operator-instruction events (the records a mob
 /// committed and the member targets its members' sessions recorded),
 /// written at mob event schema
@@ -935,6 +955,12 @@ fn diagnose_realm_dir(
                             sweep_dangling_blobs(&tx, realm_dir, &sessions_db, realm, diagnosis);
                             census_storage_footprint(&tx, &sessions_db, realm, diagnosis);
                             census_operator_instruction_envelopes(
+                                &tx,
+                                &sessions_db,
+                                realm,
+                                diagnosis,
+                            );
+                            census_operator_instruction_late_entries(
                                 &tx,
                                 &sessions_db,
                                 realm,
@@ -2260,7 +2286,10 @@ fn census_runtime_store_instruction_envelopes(
         return;
     };
     match conn.unchecked_transaction() {
-        Ok(tx) => census_operator_instruction_envelopes(&tx, db_path, realm, diagnosis),
+        Ok(tx) => {
+            census_operator_instruction_envelopes(&tx, db_path, realm, diagnosis);
+            census_operator_instruction_late_entries(&tx, db_path, realm, diagnosis);
+        }
         Err(err) => {
             diagnosis.findings.push(
                 StorageFinding::new(
@@ -2336,6 +2365,424 @@ fn census_operator_instruction_envelopes(
                  census reads the realms whose documents are on disk (SQLite realms, and JSONL \
                  realms through runtime.sqlite3); host-store realms keep their documents in \
                  the host's store and are not listed",
+                sessions.len()
+            ),
+        )
+        .with_path(db_path.to_path_buf())
+        .with_realm(realm),
+    );
+}
+
+/// The most sessions the finding for an own operator-instruction entry
+/// after a conversation row names.
+const OPERATOR_INSTRUCTION_LATE_ENTRY_REPORT_CAP: usize = 50;
+
+/// What the store records of the model of a session that
+/// [`operator_instruction_entry_after_conversation_sessions`] counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LateEntrySessionModel {
+    /// `provider/model`, or the model alone, as the session's metadata names
+    /// it.
+    Named(String),
+    /// The session's metadata names no model.
+    NotRecorded,
+    /// The head holds its metadata out of line and the rows found for it are
+    /// not the map the head commits to, or that map's session metadata names
+    /// no model. The census does not guess one.
+    Unreadable,
+}
+
+impl LateEntrySessionModel {
+    /// The label a finding prints for it.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Named(model) => model,
+            Self::NotRecorded => "model not recorded",
+            Self::Unreadable => "model unreadable",
+        }
+    }
+}
+
+/// Metadata lens of a session document or of a head row's own map: the model
+/// its session metadata names.
+#[derive(Deserialize, Default)]
+struct SessionModelMetadataLens {
+    #[serde(default)]
+    session_metadata: Option<SessionModelLens>,
+}
+
+/// The value under the session metadata key.
+#[derive(Deserialize)]
+struct SessionModelLens {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+impl SessionModelLens {
+    /// `provider/model`, or the model alone, where it names one.
+    fn label(self) -> Option<String> {
+        let model = self.model?;
+        Some(match self.provider {
+            Some(provider) => format!("{provider}/{model}"),
+            None => model,
+        })
+    }
+}
+
+impl SessionModelMetadataLens {
+    /// `provider/model`, or the model alone, where the metadata names one.
+    fn label(self) -> Option<String> {
+        self.session_metadata?.label()
+    }
+}
+
+/// Head lens: the identity of the out-of-line metadata map the head commits
+/// to. A released inline head names none: its row's own map holds its
+/// metadata.
+#[derive(Deserialize)]
+struct HeadMetadataIdentityLens {
+    #[serde(default)]
+    metadata_identity: Option<meerkat_core::SessionHeadMetadataIdentity>,
+}
+
+/// The model a head records.
+///
+/// A head that names no metadata identity is a released inline head: the
+/// model is the one its row's own map names. A head that names one holds
+/// its metadata out of line, and the model is read only from the map the
+/// head commits to: `current_cells` selects, for a session, each key the
+/// physical head holds with its route and value digest and the cell of that
+/// value; each cell is admitted through the core's own check (its bytes are
+/// canonical and are the value its digest names) and must carry its key's
+/// route; and the cells together must rebuild the identity the head names
+/// (`SessionHeadMetadataProjection::from_snapshot`, the check the store's
+/// own cold load makes). Anything else is [`LateEntrySessionModel::Unreadable`].
+fn head_session_model(
+    current_cells: Option<&mut rusqlite::Statement<'_>>,
+    session_id: &str,
+    own_map: &[u8],
+    head_json: &[u8],
+) -> Result<LateEntrySessionModel, rusqlite::Error> {
+    let Ok(head) = serde_json::from_slice::<HeadMetadataIdentityLens>(head_json) else {
+        return Ok(LateEntrySessionModel::Unreadable);
+    };
+    let Some(identity) = head.metadata_identity else {
+        return Ok(serde_json::from_slice::<SessionModelMetadataLens>(own_map)
+            .ok()
+            .and_then(SessionModelMetadataLens::label)
+            .map_or(
+                LateEntrySessionModel::NotRecorded,
+                LateEntrySessionModel::Named,
+            ));
+    };
+    let Some(current_cells) = current_cells else {
+        return Ok(LateEntrySessionModel::Unreadable);
+    };
+    let mut cells = Vec::new();
+    let mut rows = current_cells.query(rusqlite::params![session_id])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let held_route: Vec<u8> = row.get(1)?;
+        let digest: String = row.get(2)?;
+        let cell_route: Option<Vec<u8>> = row.get(3)?;
+        let cell_json: Option<JsonColumnBytes> = row.get(4)?;
+        let (Some(cell_route), Some(cell_json)) = (cell_route, cell_json) else {
+            return Ok(LateEntrySessionModel::Unreadable);
+        };
+        let Ok(digest) = meerkat_core::SessionHeadMetadataValueDigest::parse(digest) else {
+            return Ok(LateEntrySessionModel::Unreadable);
+        };
+        let Ok(cell) = meerkat_core::SessionHeadMetadataCell::from_canonical_json(
+            key,
+            meerkat_core::SessionHeadMetadataCellIdentity::new(digest),
+            std::sync::Arc::from(cell_json.into_bytes()),
+        ) else {
+            return Ok(LateEntrySessionModel::Unreadable);
+        };
+        if cell.key_route().as_slice() != held_route.as_slice()
+            || cell.key_route().as_slice() != cell_route.as_slice()
+        {
+            return Ok(LateEntrySessionModel::Unreadable);
+        }
+        cells.push(std::sync::Arc::new(cell));
+    }
+    let Ok(values) = meerkat_core::SessionHeadMetadataProjection::from_snapshot(identity, cells)
+        .and_then(|snapshot| snapshot.materialized_values())
+    else {
+        return Ok(LateEntrySessionModel::Unreadable);
+    };
+    Ok(
+        match values.get(meerkat_core::session::SESSION_METADATA_KEY) {
+            None => LateEntrySessionModel::NotRecorded,
+            Some(value) => serde_json::from_value::<SessionModelLens>(value.clone())
+                .ok()
+                .and_then(SessionModelLens::label)
+                .map_or(
+                    LateEntrySessionModel::Unreadable,
+                    LateEntrySessionModel::Named,
+                ),
+        },
+    )
+}
+
+/// Document lens: its messages and its metadata's model.
+#[derive(Deserialize)]
+struct LateEntryDocumentLens<'a> {
+    #[serde(borrow, default)]
+    messages: Vec<&'a serde_json::value::RawValue>,
+    #[serde(default)]
+    metadata: SessionModelMetadataLens,
+}
+
+/// Walks one session's rows in order and says whether the session's own
+/// operator-instruction entry row stands after a conversation row: the
+/// rule `meerkat_core` judges a session's own entry rows by. A conversation
+/// row is any row that is not a System row; an entry another session wrote
+/// (a fork's copy) is not the session's own. A row that does not decode is
+/// passed over; the blob sweep reports it.
+#[derive(Default)]
+struct LateEntryWalk {
+    conversation_seen: bool,
+    late: bool,
+}
+
+impl LateEntryWalk {
+    fn row(&mut self, session_id: &str, message_json: &[u8]) {
+        let Ok(message) = serde_json::from_slice::<Message>(message_json) else {
+            return;
+        };
+        let Message::System(system) = message else {
+            self.conversation_seen = true;
+            return;
+        };
+        if self.conversation_seen
+            && system
+                .instruction_entry
+                .as_ref()
+                .is_some_and(|entry| entry.origin_session_id().to_string() == session_id)
+        {
+            self.late = true;
+        }
+    }
+}
+
+/// The sessions of one database whose stored transcript holds the session's
+/// own operator-instruction entry row after a conversation row, each with
+/// the model its head or document records ([`LateEntrySessionModel`]; for a
+/// head, the map the head commits to and no other): the
+/// census behind
+/// [`FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION`], over a
+/// connection the caller opened read-only (inside one read transaction, so
+/// the sources below are read from one snapshot). It reads a session
+/// store's head-canonical sessions at the operator-instruction envelope or
+/// later by the live rows of their head strand, its head-less documents,
+/// and a runtime store's WholeBlob documents (each session's committed
+/// body, and the candidate body of a run's provisional tail); a source
+/// whose table the database does not hold is skipped. It only reads.
+pub fn operator_instruction_entry_after_conversation_sessions(
+    conn: &Connection,
+) -> Result<BTreeMap<String, LateEntrySessionModel>, rusqlite::Error> {
+    let envelope =
+        meerkat_core::generated::session_persistence_version_authority::session_envelope_version_for_document(
+            true,
+        );
+    let mut sessions = BTreeMap::new();
+    let heads = table_exists(conn, "session_heads")?;
+    if heads && table_exists(conn, "session_strand_messages")? {
+        let mut head_rows = conn.prepare(
+            "SELECT session_id, strand, message_count, metadata_json, head_json \
+             FROM session_heads WHERE version >= ?1 ORDER BY session_id",
+        )?;
+        // The keys the physical head holds, each with its route, its value's
+        // digest and the cell of that value (NULL where no cell holds it). A
+        // database from before these tables holds inline heads only.
+        let mut current_cells = if table_exists(conn, "session_head_metadata_current")?
+            && table_exists(conn, "session_head_metadata_cells")?
+        {
+            Some(conn.prepare(
+                "SELECT held.metadata_key, held.key_route, held.exact_value_digest, \
+                 cell.key_route, cell.metadata_json \
+                 FROM session_head_metadata_current AS held \
+                 LEFT JOIN session_head_metadata_cells AS cell \
+                 ON cell.session_id = held.session_id \
+                 AND cell.metadata_key = held.metadata_key \
+                 AND cell.exact_value_digest = held.exact_value_digest \
+                 WHERE held.session_id = ?1 ORDER BY held.metadata_key",
+            )?)
+        } else {
+            None
+        };
+        let mut live_rows = conn.prepare(
+            "SELECT message_json FROM session_strand_messages \
+             WHERE session_id = ?1 AND strand = ?2 AND seq < ?3 ORDER BY seq",
+        )?;
+        let mut rows = head_rows.query(rusqlite::params![i64::from(envelope)])?;
+        while let Some(row) = rows.next()? {
+            let session_id: String = row.get(0)?;
+            let strand: String = row.get(1)?;
+            let message_count: i64 = row.get(2)?;
+            let metadata: JsonColumnBytes = row.get(3)?;
+            let head_json: JsonColumnBytes = row.get(4)?;
+            let mut walk = LateEntryWalk::default();
+            let mut messages =
+                live_rows.query(rusqlite::params![session_id, strand, message_count])?;
+            while let Some(message) = messages.next()? {
+                let message_json: JsonColumnBytes = message.get(0)?;
+                walk.row(&session_id, &message_json.into_bytes());
+            }
+            if walk.late {
+                let model = head_session_model(
+                    current_cells.as_mut(),
+                    &session_id,
+                    &metadata.into_bytes(),
+                    &head_json.into_bytes(),
+                )?;
+                sessions.insert(session_id, model);
+            }
+        }
+    }
+    // The whole documents the envelope census reads, without a runtime
+    // store's boundary heads: a head holds no row.
+    let mut documents = Vec::new();
+    if table_exists(conn, "sessions")? {
+        documents.push(if heads {
+            "SELECT session_id, session_json FROM sessions \
+             WHERE session_id NOT IN (SELECT session_id FROM session_heads) ORDER BY session_id"
+        } else {
+            "SELECT session_id, session_json FROM sessions ORDER BY session_id"
+        });
+    }
+    if table_exists(conn, "runtime_whole_blob_bodies")? {
+        if table_exists(conn, "runtime_whole_blob_authority")? {
+            documents.push(
+                "SELECT authority.session_id, body.session_snapshot \
+                 FROM runtime_whole_blob_authority AS authority \
+                 JOIN runtime_whole_blob_bodies AS body \
+                 ON body.blob_sha256 = authority.blob_sha256",
+            );
+        }
+        if table_exists(conn, "runtime_whole_blob_provisional_tails")? {
+            documents.push(
+                "SELECT tail.session_id, body.session_snapshot \
+                 FROM runtime_whole_blob_provisional_tails AS tail \
+                 JOIN runtime_whole_blob_bodies AS body \
+                 ON body.blob_sha256 = tail.candidate_blob_sha256",
+            );
+        }
+    }
+    for sql in documents {
+        let mut statement = conn.prepare(sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let session_id: String = row.get(0)?;
+            let document: JsonColumnBytes = row.get(1)?;
+            let document = document.into_bytes();
+            let Ok(lens) = serde_json::from_slice::<LateEntryDocumentLens<'_>>(&document) else {
+                continue;
+            };
+            let mut walk = LateEntryWalk::default();
+            for message in &lens.messages {
+                walk.row(&session_id, message.get().as_bytes());
+            }
+            if walk.late {
+                let model = lens.metadata.label().map_or(
+                    LateEntrySessionModel::NotRecorded,
+                    LateEntrySessionModel::Named,
+                );
+                sessions
+                    .entry(session_id)
+                    .and_modify(|known: &mut LateEntrySessionModel| {
+                        if !matches!(known, LateEntrySessionModel::Named(_)) {
+                            known.clone_from(&model);
+                        }
+                    })
+                    .or_insert(model);
+            }
+        }
+    }
+    Ok(sessions)
+}
+
+/// One Info finding counting the sessions of this database that hold their
+/// own operator-instruction entry after a conversation row.
+fn census_operator_instruction_late_entries(
+    conn: &Connection,
+    db_path: &Path,
+    realm: &str,
+    diagnosis: &mut StorageDiagnosis,
+) {
+    let sessions = match operator_instruction_entry_after_conversation_sessions(conn) {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            diagnosis.findings.push(
+                StorageFinding::new(
+                    FindingSeverity::Warning,
+                    FINDING_STORAGE_CENSUS_UNMEASURED,
+                    format!(
+                        "could not count the sessions that hold their own operator-instruction \
+                         entry after a conversation row: {error}"
+                    ),
+                )
+                .with_path(db_path.to_path_buf())
+                .with_realm(realm),
+            );
+            return;
+        }
+    };
+    if sessions.is_empty() {
+        return;
+    }
+    let listed = sessions
+        .iter()
+        .take(OPERATOR_INSTRUCTION_LATE_ENTRY_REPORT_CAP)
+        .map(|(session_id, model)| match model {
+            LateEntrySessionModel::Named(model) => format!("{session_id} (model {model})"),
+            unnamed => format!("{session_id} ({})", unnamed.label()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let overflow = sessions
+        .len()
+        .saturating_sub(OPERATOR_INSTRUCTION_LATE_ENTRY_REPORT_CAP);
+    let overflow_note = if overflow > 0 {
+        format!(" and {overflow} more")
+    } else {
+        String::new()
+    };
+    // The count per model over every session, not only the listed ones: the
+    // list is capped and ordered by session id, so its models alone could
+    // leave out a model that only later sessions run on.
+    let mut by_model = BTreeMap::<&str, usize>::new();
+    for model in sessions.values() {
+        *by_model.entry(model.label()).or_insert(0) += 1;
+    }
+    let by_model = by_model
+        .iter()
+        .map(|(model, count)| format!("{model}: {count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    diagnosis.findings.push(
+        StorageFinding::new(
+            FindingSeverity::Info,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+            format!(
+                "{} session(s) hold their own operator-instruction entry after a conversation \
+                 row ({by_model}): {listed}{overflow_note}. An earlier release, one that does \
+                 not place such \
+                 an entry ahead of the conversation in the model request, refuses to resume \
+                 such a session when its model takes System rows only ahead of the conversation \
+                 (the model's capability `supports_mid_conversation_system_messages` is false, \
+                 or the catalog does not know the model), with \"cannot represent the \
+                 operator-instruction entries already applied in session\"; it serves the \
+                 session on a model that takes System rows anywhere. The store records no model \
+                 capability, so this census cannot tell which of the sessions such a \
+                 release refuses: the counts per model cover every session it counts, listed \
+                 or not, so look at each model before a rollback. The census reads \
+                 the realms whose documents are on disk (SQLite realms, and JSONL realms \
+                 through runtime.sqlite3); host-store realms keep their documents in the \
+                 host's store and are not counted",
                 sessions.len()
             ),
         )
@@ -5259,6 +5706,668 @@ mod tests {
         assert!(
             !listed.message.contains("carry operator instructions"),
             "a session at the envelope need not carry operator instructions: {}",
+            listed.message
+        );
+    }
+
+    /// A stored operator-instruction entry row written in session `origin`.
+    fn instruction_entry_row(origin: &SessionId) -> serde_json::Value {
+        serde_json::json!({
+            "role": "system",
+            "content": "[meerkat-operator-instructions-v1]",
+            "instruction_entry": {
+                "render_version": 1,
+                "origin_session_id": origin.to_string(),
+                "entry_sequence": 1,
+                "kind": "delta",
+                "target_generation": 1,
+            },
+        })
+    }
+
+    fn prompt_row() -> serde_json::Value {
+        serde_json::json!({"role": "system", "content": "You are a careful assistant."})
+    }
+
+    fn question_row() -> serde_json::Value {
+        serde_json::json!({"role": "user", "content": "hello"})
+    }
+
+    /// The metadata a document or a head row records for a session of `model`.
+    fn metadata_naming(provider: &str, model: &str) -> serde_json::Value {
+        serde_json::json!({"session_metadata": {"provider": provider, "model": model}})
+    }
+
+    /// Before a rollback an operator needs the sessions an earlier release
+    /// may refuse to resume: the doctor counts the sessions whose stored
+    /// transcript holds the session's OWN operator-instruction entry row
+    /// after a conversation row, a head-canonical session by the live rows
+    /// of its head strand and a head-less document by its messages. It names
+    /// each with the model its head row or document records, and says that
+    /// the store cannot tell which of them such a release refuses. Not
+    /// counted: an entry that stands ahead of the conversation, an entry
+    /// another session wrote (a fork's copy), and a late entry on a strand
+    /// row past the head's live rows.
+    #[tokio::test]
+    async fn sessions_with_their_own_instruction_entry_after_a_conversation_row_are_counted() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "late-entries", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let late_id = Session::new().id().clone();
+        let unnamed_late_id = Session::new().id().clone();
+        let leading_id = Session::new().id().clone();
+        let copied_id = Session::new().id().clone();
+        let retained_id = Session::new().id().clone();
+        let headless_id = Session::new().id().clone();
+        let other_id = Session::new().id().clone();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            let head = |id: &SessionId, live_rows: usize, metadata: serde_json::Value| {
+                conn.execute(
+                    "INSERT INTO session_heads (session_id, version, strand, head_revision, \
+                     message_count, rewrite_count, total_tokens, created_at_ms, updated_at_ms, \
+                     metadata_json, head_json, cas_token) \
+                     VALUES (?1, 5, 'root', 'digest', ?2, 0, 0, 0, 0, ?3, '{}', 'cas')",
+                    rusqlite::params![id.to_string(), live_rows as i64, metadata.to_string()],
+                )
+                .unwrap();
+            };
+            let strand = |id: &SessionId, rows: Vec<serde_json::Value>| {
+                for (seq, row) in rows.into_iter().enumerate() {
+                    conn.execute(
+                        "INSERT INTO session_strand_messages (session_id, strand, seq, \
+                         message_json, created_at_ms) VALUES (?1, 'root', ?2, ?3, 0)",
+                        rusqlite::params![id.to_string(), seq as i64, row.to_string().into_bytes()],
+                    )
+                    .unwrap();
+                }
+            };
+            // Its own entry after a conversation row; the head names a model.
+            head(&late_id, 3, metadata_naming("gemini", "gemini-3.5-flash"));
+            strand(
+                &late_id,
+                vec![
+                    prompt_row(),
+                    question_row(),
+                    instruction_entry_row(&late_id),
+                ],
+            );
+            // The same, and the head records no model.
+            head(&unnamed_late_id, 3, serde_json::json!({}));
+            strand(
+                &unnamed_late_id,
+                vec![
+                    prompt_row(),
+                    question_row(),
+                    instruction_entry_row(&unnamed_late_id),
+                ],
+            );
+            // Its own entry ahead of the conversation.
+            head(
+                &leading_id,
+                3,
+                metadata_naming("gemini", "gemini-3.5-flash"),
+            );
+            strand(
+                &leading_id,
+                vec![
+                    prompt_row(),
+                    instruction_entry_row(&leading_id),
+                    question_row(),
+                ],
+            );
+            // An entry another session wrote, after a conversation row.
+            head(&copied_id, 3, metadata_naming("gemini", "gemini-3.5-flash"));
+            strand(
+                &copied_id,
+                vec![
+                    prompt_row(),
+                    question_row(),
+                    instruction_entry_row(&other_id),
+                ],
+            );
+            // Its own late entry on a strand row past the head's live rows.
+            head(
+                &retained_id,
+                2,
+                metadata_naming("gemini", "gemini-3.5-flash"),
+            );
+            strand(
+                &retained_id,
+                vec![
+                    prompt_row(),
+                    question_row(),
+                    instruction_entry_row(&retained_id),
+                ],
+            );
+            // A head-less document with its own late entry.
+            let document = serde_json::json!({
+                "version": 5,
+                "messages": [prompt_row(), question_row(), instruction_entry_row(&headless_id)],
+                "metadata": metadata_naming("anthropic", "claude-haiku-4-5"),
+            });
+            conn.execute(
+                "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms, message_count, \
+                 total_tokens, metadata_json, session_json) VALUES (?1, 0, 0, 3, 0, '{}', ?2)",
+                rusqlite::params![headless_id.to_string(), document.to_string().into_bytes()],
+            )
+            .unwrap();
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        let listed = finding(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        )
+        .expect("the finding for an own entry after a conversation row");
+        assert_eq!(listed.severity, FindingSeverity::Info);
+        assert_eq!(listed.realm.as_deref(), Some("late-entries"));
+        assert_eq!(listed.path.as_deref(), Some(db_path.as_path()));
+        assert!(
+            listed.message.contains("3 session(s)"),
+            "{}",
+            listed.message
+        );
+        for named in [
+            format!("{late_id} (model gemini/gemini-3.5-flash)"),
+            format!("{unnamed_late_id} (model not recorded)"),
+            format!("{headless_id} (model anthropic/claude-haiku-4-5)"),
+        ] {
+            assert!(
+                listed.message.contains(&named),
+                "the finding names {named:?}: {}",
+                listed.message
+            );
+        }
+        for (id, why) in [
+            (&leading_id, "an entry ahead of the conversation"),
+            (&copied_id, "an entry another session wrote"),
+            (&retained_id, "a row past the head's live rows"),
+        ] {
+            assert!(
+                !listed.message.contains(&id.to_string()),
+                "{why} is not counted: {}",
+                listed.message
+            );
+        }
+        for said in [
+            "cannot represent the operator-instruction entries already applied in session",
+            "supports_mid_conversation_system_messages",
+            "cannot tell",
+        ] {
+            assert!(
+                listed.message.contains(said),
+                "the finding says {said:?}: {}",
+                listed.message
+            );
+        }
+    }
+
+    /// A current head keeps its row's own metadata map empty and commits to
+    /// a metadata map that stands out of line: the head names the map's
+    /// identity, `session_head_metadata_current` names, per key, the value
+    /// the physical head holds, and `session_head_metadata_cells` holds the
+    /// values. Every session a runtime-backed surface writes has this form,
+    /// so the finding reads the model there, and only from cells that are
+    /// the map the head commits to: each cell must be the value its digest
+    /// and its key's route name, and together they must give the identity
+    /// the head names. The heads and cells here are the core's own, written
+    /// into tables built by hand. The head whose cells name a model is
+    /// listed with it; a head whose map holds no session metadata records no
+    /// model; and a head is listed as unreadable when the cell of the model's
+    /// key is missing, when its bytes are not the value its digest names,
+    /// when its current row carries another route, or when its current row
+    /// names another well-formed value than the one the head commits to. The
+    /// finding does not guess, and the count and the sessions stay whole.
+    #[tokio::test]
+    async fn a_current_heads_model_is_read_from_the_metadata_the_head_commits_to() {
+        use meerkat_core::session_store::{PreparedHeadCanonicalMutation, SessionHead};
+
+        const METADATA_CELLS_DDL: &str = "CREATE TABLE session_head_metadata_cells (
+            session_id TEXT NOT NULL,
+            metadata_key TEXT NOT NULL,
+            key_route BLOB NOT NULL CHECK (length(key_route) = 32),
+            exact_value_digest TEXT NOT NULL,
+            metadata_json BLOB NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (session_id, metadata_key, exact_value_digest)
+        )";
+        const METADATA_CURRENT_DDL: &str = "CREATE TABLE session_head_metadata_current (
+            session_id TEXT NOT NULL,
+            metadata_key TEXT NOT NULL,
+            key_route BLOB NOT NULL CHECK (length(key_route) = 32),
+            exact_value_digest TEXT NOT NULL,
+            PRIMARY KEY (session_id, metadata_key)
+        )";
+        const KEY: &str = meerkat_core::session::SESSION_METADATA_KEY;
+
+        // A root head of the core's own making, for a session on `model`
+        // (none: a session whose metadata names no model), with its cells:
+        // key, route, digest and canonical bytes of each.
+        type Cell = (String, Vec<u8>, String, Vec<u8>);
+        let head_of = |model: Option<&str>| -> (SessionHead, Vec<Cell>) {
+            let mut session = Session::new();
+            if let Some(model) = model {
+                session
+                    .set_session_metadata(meerkat_core::SessionMetadata {
+                        model_fallback: None,
+                        schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                        model: model.to_string(),
+                        max_tokens: 8_192,
+                        structured_output_retries: 2,
+                        provider: meerkat_core::Provider::Anthropic,
+                        self_hosted_server_id: None,
+                        provider_params: None,
+                        tooling: meerkat_core::SessionTooling::default(),
+                        keep_alive: false,
+                        comms_name: None,
+                        peer_meta: None,
+                        realm_id: None,
+                        instance_id: None,
+                        backend: None,
+                        config_generation: None,
+                        auth_binding: None,
+                        mob_member_binding: None,
+                    })
+                    .unwrap();
+            }
+            let root = PreparedHeadCanonicalMutation::prepare_root(&session).unwrap();
+            let cells = root
+                .metadata_projection()
+                .mutations()
+                .iter()
+                .filter_map(|mutation| mutation.successor())
+                .map(|cell| {
+                    (
+                        cell.key().to_string(),
+                        cell.key_route().to_vec(),
+                        cell.identity().exact_value_digest().as_str().to_string(),
+                        cell.canonical_json().to_vec(),
+                    )
+                })
+                .collect();
+            (root.successor_head().clone(), cells)
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "current-heads", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let (named, named_cells) = head_of(Some("claude-haiku-4-5"));
+        let (unnamed, unnamed_cells) = head_of(None);
+        let (missing, missing_cells) = head_of(Some("claude-haiku-4-5"));
+        let (altered, altered_cells) = head_of(Some("claude-haiku-4-5"));
+        let (rerouted, rerouted_cells) = head_of(Some("claude-haiku-4-5"));
+        let (swapped, swapped_cells) = head_of(Some("claude-haiku-4-5"));
+        // Another model's value of the key: well formed, and no part of the
+        // maps the heads above commit to.
+        let (_, other_cells) = head_of(Some("claude-haiku-5-5"));
+        let (_, other_route, other_digest, other_json) = other_cells
+            .iter()
+            .find(|(key, ..)| key == KEY)
+            .cloned()
+            .expect("a session's metadata is carried in a cell");
+        assert!(
+            named.metadata_identity.is_some() && !named.metadata.contains_key(KEY),
+            "a current head commits to an out-of-line map and its own map names no model"
+        );
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            conn.execute_batch(METADATA_CELLS_DDL).unwrap();
+            conn.execute_batch(METADATA_CURRENT_DDL).unwrap();
+            for (head, cells) in [
+                (&named, &named_cells),
+                (&unnamed, &unnamed_cells),
+                (&missing, &missing_cells),
+                (&altered, &altered_cells),
+                (&rerouted, &rerouted_cells),
+                (&swapped, &swapped_cells),
+            ] {
+                let id = head.id.to_string();
+                // The head's own map and bytes as the core made them, in a row
+                // at the operator-instruction envelope (as the rows above),
+                // over three live rows: the session's own entry after a
+                // conversation row.
+                conn.execute(
+                    "INSERT INTO session_heads (session_id, version, strand, head_revision, \
+                     message_count, rewrite_count, total_tokens, created_at_ms, updated_at_ms, \
+                     metadata_json, head_json, cas_token) \
+                     VALUES (?1, 5, 'root', 'digest', 3, 0, 0, 0, 0, ?2, ?3, 'cas')",
+                    rusqlite::params![
+                        id,
+                        serde_json::to_string(&head.metadata).unwrap(),
+                        serde_json::to_vec(head).unwrap(),
+                    ],
+                )
+                .unwrap();
+                for (seq, row) in [
+                    prompt_row(),
+                    question_row(),
+                    instruction_entry_row(&head.id),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    conn.execute(
+                        "INSERT INTO session_strand_messages (session_id, strand, seq, \
+                         message_json, created_at_ms) VALUES (?1, 'root', ?2, ?3, 0)",
+                        rusqlite::params![id, seq as i64, row.to_string().into_bytes()],
+                    )
+                    .unwrap();
+                }
+                for (key, route, digest, json) in cells {
+                    conn.execute(
+                        "INSERT INTO session_head_metadata_cells (session_id, metadata_key, \
+                         key_route, exact_value_digest, metadata_json, created_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                        rusqlite::params![id, key, route, digest, json],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO session_head_metadata_current (session_id, metadata_key, \
+                         key_route, exact_value_digest) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![id, key, route, digest],
+                    )
+                    .unwrap();
+                }
+            }
+            // The cell of the model's key is gone.
+            let changed = conn
+                .execute(
+                    "DELETE FROM session_head_metadata_cells \
+                     WHERE session_id = ?1 AND metadata_key = ?2",
+                    rusqlite::params![missing.id.to_string(), KEY],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            // The cell's bytes are another value than its digest names.
+            let changed = conn
+                .execute(
+                    "UPDATE session_head_metadata_cells SET metadata_json = ?3 \
+                     WHERE session_id = ?1 AND metadata_key = ?2",
+                    rusqlite::params![altered.id.to_string(), KEY, other_json],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            // The current row of the key carries another route than the key's.
+            let changed = conn
+                .execute(
+                    "UPDATE session_head_metadata_current SET key_route = zeroblob(32) \
+                     WHERE session_id = ?1 AND metadata_key = ?2",
+                    rusqlite::params![rerouted.id.to_string(), KEY],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            // The current row of the key names another well-formed value, whose
+            // cell stands beside the one the head commits to.
+            conn.execute(
+                "INSERT INTO session_head_metadata_cells (session_id, metadata_key, \
+                 key_route, exact_value_digest, metadata_json, created_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                rusqlite::params![
+                    swapped.id.to_string(),
+                    KEY,
+                    other_route,
+                    other_digest,
+                    other_json
+                ],
+            )
+            .unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE session_head_metadata_current SET exact_value_digest = ?3 \
+                     WHERE session_id = ?1 AND metadata_key = ?2",
+                    rusqlite::params![swapped.id.to_string(), KEY, other_digest],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        let listed = finding(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        )
+        .expect("the finding for an own entry after a conversation row");
+        assert!(
+            listed.message.contains(
+                "6 session(s) hold their own operator-instruction entry after a conversation \
+                 row (anthropic/claude-haiku-4-5: 1, model not recorded: 1, model unreadable: 4): "
+            ),
+            "the count, and the count per model read from the maps the heads commit to: {}",
+            listed.message
+        );
+        for named in [
+            format!("{} (model anthropic/claude-haiku-4-5)", named.id),
+            format!("{} (model not recorded)", unnamed.id),
+            format!("{} (model unreadable)", missing.id),
+            format!("{} (model unreadable)", altered.id),
+            format!("{} (model unreadable)", rerouted.id),
+            format!("{} (model unreadable)", swapped.id),
+        ] {
+            assert!(
+                listed.message.contains(&named),
+                "the finding names {named:?}: {}",
+                listed.message
+            );
+        }
+        assert!(
+            !listed.message.contains("claude-haiku-5-5"),
+            "a value the head does not commit to names no model: {}",
+            listed.message
+        );
+    }
+
+    /// The finding lists at most fifty sessions, the first by id, which are
+    /// the oldest. An operator who reads only the listed models could miss
+    /// every model an earlier release refuses, so the finding carries the
+    /// count per model over ALL the sessions it counts: here fifty-five
+    /// sessions, the fifty oldest on one model and the five newest on
+    /// another, none of which is listed.
+    #[tokio::test]
+    async fn the_late_entry_finding_counts_every_model_past_the_sessions_it_lists() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "many-late-entries", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let mut ids: Vec<SessionId> = (0..55).map(|_| Session::new().id().clone()).collect();
+        ids.sort_by_key(ToString::to_string);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            for (index, id) in ids.iter().enumerate() {
+                let metadata = if index < 50 {
+                    metadata_naming("openai", "gpt-5.5")
+                } else {
+                    metadata_naming("gemini", "gemini-3.5-flash")
+                };
+                let document = serde_json::json!({
+                    "version": 5,
+                    "messages": [prompt_row(), question_row(), instruction_entry_row(id)],
+                    "metadata": metadata,
+                });
+                conn.execute(
+                    "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms, \
+                     message_count, total_tokens, metadata_json, session_json) \
+                     VALUES (?1, 0, 0, 3, 0, '{}', ?2)",
+                    rusqlite::params![id.to_string(), document.to_string().into_bytes()],
+                )
+                .unwrap();
+            }
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        let listed = finding(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        )
+        .expect("the finding for an own entry after a conversation row");
+        assert!(
+            listed.message.contains("55 session(s)"),
+            "{}",
+            listed.message
+        );
+        assert!(
+            listed
+                .message
+                .contains("(gemini/gemini-3.5-flash: 5, openai/gpt-5.5: 50)"),
+            "the finding counts every model over all the sessions: {}",
+            listed.message
+        );
+        assert!(listed.message.contains("and 5 more"), "{}", listed.message);
+        assert!(listed.message.contains(&ids[0].to_string()));
+        for unlisted in &ids[50..] {
+            assert!(
+                !listed.message.contains(&unlisted.to_string()),
+                "a session past the fifty listed is counted, not listed: {}",
+                listed.message
+            );
+        }
+    }
+
+    /// A JSONL realm keeps its session documents in its WholeBlob runtime
+    /// store: the doctor counts there the documents with their own late
+    /// entry, a committed body and a run's provisional candidate body, and a
+    /// realm without one has no such finding.
+    #[tokio::test]
+    async fn runtime_store_documents_with_their_own_late_instruction_entry_are_counted() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "jsonl-late-entries", "jsonl");
+        let db_path = realm_dir.join("runtime.sqlite3");
+        let plain_id = Session::new().id().clone();
+        let late_id = Session::new().id().clone();
+        let candidate_id = Session::new().id().clone();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE runtime_whole_blob_authority (
+                    runtime_id TEXT PRIMARY KEY, authority_version INTEGER, session_id TEXT,
+                    store_revision INTEGER, blob_sha256 TEXT);
+                 CREATE TABLE runtime_whole_blob_bodies (
+                    blob_sha256 TEXT PRIMARY KEY, session_snapshot BLOB);
+                 CREATE TABLE runtime_whole_blob_provisional_tails (
+                    runtime_id TEXT PRIMARY KEY, session_id TEXT, candidate_blob_sha256 TEXT);",
+            )
+            .unwrap();
+            let body = |blob: &str, rows: Vec<serde_json::Value>| {
+                let document = serde_json::json!({
+                    "version": 5,
+                    "messages": rows,
+                    "metadata": metadata_naming("gemini", "gemini-3.5-flash"),
+                });
+                conn.execute(
+                    "INSERT INTO runtime_whole_blob_bodies (blob_sha256, session_snapshot) \
+                     VALUES (?1, ?2)",
+                    rusqlite::params![blob, document.to_string().into_bytes()],
+                )
+                .unwrap();
+            };
+            let committed = |id: &SessionId, blob: &str| {
+                conn.execute(
+                    "INSERT INTO runtime_whole_blob_authority (runtime_id, authority_version, \
+                     session_id, store_revision, blob_sha256) VALUES (?1, 1, ?2, 1, ?3)",
+                    rusqlite::params![format!("rt:session:{id}"), id.to_string(), blob],
+                )
+                .unwrap();
+            };
+            // A committed body with the entry ahead of the conversation.
+            body(
+                "row-sha256:plain",
+                vec![
+                    prompt_row(),
+                    instruction_entry_row(&plain_id),
+                    question_row(),
+                ],
+            );
+            committed(&plain_id, "row-sha256:plain");
+            // A committed body with its own late entry.
+            body(
+                "row-sha256:late",
+                vec![
+                    prompt_row(),
+                    question_row(),
+                    instruction_entry_row(&late_id),
+                ],
+            );
+            committed(&late_id, "row-sha256:late");
+            // A committed body without an entry whose run left a candidate
+            // body with its own late entry.
+            body(
+                "row-sha256:candidate-base",
+                vec![prompt_row(), question_row()],
+            );
+            committed(&candidate_id, "row-sha256:candidate-base");
+            body(
+                "row-sha256:candidate",
+                vec![
+                    prompt_row(),
+                    question_row(),
+                    instruction_entry_row(&candidate_id),
+                ],
+            );
+            conn.execute(
+                "INSERT INTO runtime_whole_blob_provisional_tails (runtime_id, session_id, \
+                 candidate_blob_sha256) VALUES (?1, ?2, 'row-sha256:candidate')",
+                rusqlite::params![
+                    format!("rt:session:{candidate_id}"),
+                    candidate_id.to_string()
+                ],
+            )
+            .unwrap();
+        }
+        // A realm whose only session holds no late entry.
+        let quiet_dir = write_manifest(&root, "no-late-entries", "sqlite");
+        {
+            let conn = Connection::open(quiet_dir.join("sessions.sqlite3")).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            let document = serde_json::json!({
+                "version": 5,
+                "messages": [prompt_row(), instruction_entry_row(&plain_id), question_row()],
+            });
+            conn.execute(
+                "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms, message_count, \
+                 total_tokens, metadata_json, session_json) VALUES (?1, 0, 0, 3, 0, '{}', ?2)",
+                rusqlite::params![plain_id.to_string(), document.to_string().into_bytes()],
+            )
+            .unwrap();
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        let found: Vec<_> = diagnosis
+            .findings
+            .iter()
+            .filter(|finding| finding.code == FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION)
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "one finding, for the realm that holds late entries"
+        );
+        let listed = found[0];
+        assert_eq!(listed.realm.as_deref(), Some("jsonl-late-entries"));
+        assert_eq!(listed.path.as_deref(), Some(db_path.as_path()));
+        assert!(
+            listed.message.contains("2 session(s)"),
+            "{}",
+            listed.message
+        );
+        assert!(listed.message.contains(&late_id.to_string()));
+        assert!(listed.message.contains(&candidate_id.to_string()));
+        assert!(
+            !listed.message.contains(&plain_id.to_string()),
+            "an entry ahead of the conversation is not counted: {}",
             listed.message
         );
     }

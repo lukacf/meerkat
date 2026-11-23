@@ -6663,6 +6663,177 @@ mod tests {
         );
     }
 
+    /// The finding counts the sessions an earlier release may refuse to
+    /// resume, and the record a release resumes from is the session's current
+    /// one: its head, where the file holds one. A WholeBlob document kept
+    /// beside a head is the copy of the moment of the runtime's activation:
+    /// after a compaction's fold the head holds no entry after a conversation
+    /// row, while that copy still holds the late entry it had then. So a kept
+    /// document is counted only for a session that has no current record and
+    /// no authority row: a session with a head is counted by its head alone,
+    /// and a document whose runtime holds head-canonical authority is a kept
+    /// copy even where the session's head is gone. Here one file holds a head
+    /// without a late entry beside a late kept document (not counted), a
+    /// head with a late entry (counted, by the head), a late document with
+    /// neither a head nor an authority row (counted: a store not yet
+    /// converted) and a late kept document whose runtime holds authority and
+    /// whose head is gone (not counted). The model that only the two kept
+    /// documents name is printed nowhere.
+    #[tokio::test]
+    async fn a_kept_document_is_counted_only_without_a_head_and_an_authority_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "kept-documents", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let folded_id = Session::new().id().clone();
+        let late_head_id = Session::new().id().clone();
+        let body_only_id = Session::new().id().clone();
+        let headless_kept_id = Session::new().id().clone();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE runtime_whole_blob_authority (
+                    runtime_id TEXT PRIMARY KEY, authority_version INTEGER, session_id TEXT,
+                    store_revision INTEGER, blob_sha256 TEXT);
+                 CREATE TABLE runtime_whole_blob_bodies (
+                    blob_sha256 TEXT PRIMARY KEY, session_snapshot BLOB);
+                 CREATE TABLE runtime_session_authority (
+                    runtime_id TEXT PRIMARY KEY, authority_version INTEGER, session_id TEXT,
+                    store_revision INTEGER, boundary_head_json BLOB,
+                    committed_head_token TEXT);",
+            )
+            .unwrap();
+            // A committed WholeBlob body of `id` that holds the session's own
+            // late entry and names `model`.
+            let late_body = |id: &SessionId, provider: &str, model: &str| {
+                let blob = format!("row-sha256:{id}");
+                let document = serde_json::json!({
+                    "version": 5,
+                    "messages": [prompt_row(), question_row(), instruction_entry_row(id)],
+                    "metadata": metadata_naming(provider, model),
+                });
+                conn.execute(
+                    "INSERT INTO runtime_whole_blob_bodies (blob_sha256, session_snapshot) \
+                     VALUES (?1, ?2)",
+                    rusqlite::params![blob, document.to_string().into_bytes()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO runtime_whole_blob_authority (runtime_id, authority_version, \
+                     session_id, store_revision, blob_sha256) VALUES (?1, 1, ?2, 1, ?3)",
+                    rusqlite::params![format!("rt:session:{id}"), id.to_string(), blob],
+                )
+                .unwrap();
+            };
+            // The runtime of `id` holds head-canonical authority: its WholeBlob
+            // document is a kept copy.
+            let head_authority = |id: &SessionId| {
+                let head = format!(r#"{{"id":"{id}","version":5,"message_count":3}}"#);
+                conn.execute(
+                    "INSERT INTO runtime_session_authority (runtime_id, authority_version, \
+                     session_id, store_revision, boundary_head_json, committed_head_token) \
+                     VALUES (?1, 1, ?2, 1, ?3, 'token')",
+                    rusqlite::params![format!("rt:session:{id}"), id.to_string(), head.as_bytes()],
+                )
+                .unwrap();
+            };
+            // Activated, then compacted: the head's one entry stands ahead of
+            // the conversation; the kept document still holds the late one.
+            conn.execute(
+                "INSERT INTO session_heads (session_id, version, strand, head_revision, \
+                 message_count, rewrite_count, total_tokens, created_at_ms, updated_at_ms, \
+                 metadata_json, head_json, cas_token) \
+                 VALUES (?1, 5, 'root', 'digest', 3, 0, 0, 0, 0, '{}', '{}', 'cas')",
+                rusqlite::params![folded_id.to_string()],
+            )
+            .unwrap();
+            for (seq, row) in [
+                prompt_row(),
+                instruction_entry_row(&folded_id),
+                question_row(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO session_strand_messages (session_id, strand, seq, \
+                     message_json, created_at_ms) VALUES (?1, 'root', ?2, ?3, 0)",
+                    rusqlite::params![
+                        folded_id.to_string(),
+                        seq as i64,
+                        row.to_string().into_bytes()
+                    ],
+                )
+                .unwrap();
+            }
+            late_body(&folded_id, "openai", "gpt-5.5");
+            head_authority(&folded_id);
+            // Activated, its head holds a late entry: counted by the head.
+            late_entry_head(
+                &conn,
+                &late_head_id,
+                &metadata_naming("gemini", "gemini-3.5-flash").to_string(),
+                b"{}",
+            );
+            head_authority(&late_head_id);
+            // A store not yet converted: the document is the current record.
+            late_body(&body_only_id, "anthropic", "claude-haiku-4-5");
+            // Activated, and its head is gone: the document is a kept copy.
+            late_body(&headless_kept_id, "openai", "gpt-5.5");
+            head_authority(&headless_kept_id);
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        let listed = finding(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        )
+        .expect("the finding for an own entry after a conversation row");
+        assert!(
+            listed.message.contains(
+                "2 session(s) hold their own operator-instruction entry after a conversation \
+                 row (anthropic/claude-haiku-4-5: 1, gemini/gemini-3.5-flash: 1): "
+            ),
+            "the head with a late entry and the document that is a current record: {}",
+            listed.message
+        );
+        for said in [
+            format!("{late_head_id} (model gemini/gemini-3.5-flash)"),
+            format!("{body_only_id} (model anthropic/claude-haiku-4-5)"),
+        ] {
+            assert!(
+                listed.message.contains(&said),
+                "the finding names {said:?}: {}",
+                listed.message
+            );
+        }
+        for (id, why) in [
+            (
+                &folded_id,
+                "a head without a late entry beside a kept document",
+            ),
+            (
+                &headless_kept_id,
+                "a kept document whose session's head is gone",
+            ),
+        ] {
+            assert!(
+                !listed.message.contains(&id.to_string()),
+                "{why} is not counted: {}",
+                listed.message
+            );
+        }
+        assert!(
+            !listed.message.contains("gpt-5.5"),
+            "a model that only a kept document names is not printed: {}",
+            listed.message
+        );
+    }
+
     /// A JSONL realm keeps its session documents in its WholeBlob runtime
     /// store: the doctor counts there the documents with their own late
     /// entry, a committed body and a run's provisional candidate body, and a

@@ -2586,9 +2586,7 @@ impl LateEntryWalk {
 /// The sessions of one database whose stored transcript holds the session's
 /// own operator-instruction entry row after a conversation row, each with
 /// the model its head or document records ([`LateEntrySessionModel`]; for a
-/// head, the map the head commits to and no other; a session counted by its
-/// head keeps the head's answer, whatever a whole document of the same
-/// session names): the
+/// head, the map the head commits to and no other): the
 /// census behind
 /// [`FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION`], over a
 /// connection the caller opened read-only (inside one read transaction, so
@@ -2597,7 +2595,12 @@ impl LateEntryWalk {
 /// later by the live rows of their head strand, its head-less documents,
 /// and a runtime store's WholeBlob documents (each session's committed
 /// body, and the candidate body of a run's provisional tail); a source
-/// whose table the database does not hold is skipped. It only reads.
+/// whose table the database does not hold is skipped. A session is counted
+/// from its current record: a kept document is counted only for a session
+/// that has no current record and no authority row (a session with a head
+/// is counted, and its model read, by its head alone, and a WholeBlob
+/// document of a runtime that holds head-canonical authority is the copy
+/// kept from its activation). It only reads.
 pub fn operator_instruction_entry_after_conversation_sessions(
     conn: &Connection,
 ) -> Result<BTreeMap<String, LateEntrySessionModel>, rusqlite::Error> {
@@ -2660,48 +2663,70 @@ pub fn operator_instruction_entry_after_conversation_sessions(
             }
         }
     }
-    // A session its head answered keeps the head's answer. After a runtime's
-    // activation its WholeBlob body stays beside the head as the copy of the
-    // moment of activation, not the session's current record, so a model
-    // that only such a body names is not read in the head's place.
-    let answered_by_head: BTreeSet<String> = sessions.keys().cloned().collect();
+    // A kept document is counted only for a session that has no current
+    // record and no authority row. After a runtime's activation its WholeBlob
+    // body stays in the file as the copy of the moment of activation: the
+    // session's current record is then its head (which a later compaction
+    // can leave without any late entry), and a runtime that holds
+    // head-canonical authority has only a kept copy even where the head is
+    // gone. So a WholeBlob document is read only for a session without a row
+    // in `session_heads` and without a row in `runtime_session_authority`,
+    // each where the database holds the table: a store not yet converted.
+    let head_authority = table_exists(conn, "runtime_session_authority")?;
+    let current_documents_only = |alias: &str| {
+        let without =
+            |table: &str| format!("{alias}.session_id NOT IN (SELECT session_id FROM {table})");
+        match (heads, head_authority) {
+            (true, true) => format!(
+                " WHERE {} AND {}",
+                without("session_heads"),
+                without("runtime_session_authority")
+            ),
+            (true, false) => format!(" WHERE {}", without("session_heads")),
+            (false, true) => format!(" WHERE {}", without("runtime_session_authority")),
+            (false, false) => String::new(),
+        }
+    };
     // The whole documents the envelope census reads, without a runtime
     // store's boundary heads: a head holds no row.
     let mut documents = Vec::new();
     if table_exists(conn, "sessions")? {
-        documents.push(if heads {
-            "SELECT session_id, session_json FROM sessions \
-             WHERE session_id NOT IN (SELECT session_id FROM session_heads) ORDER BY session_id"
-        } else {
-            "SELECT session_id, session_json FROM sessions ORDER BY session_id"
-        });
+        documents.push(
+            if heads {
+                "SELECT session_id, session_json FROM sessions \
+                 WHERE session_id NOT IN (SELECT session_id FROM session_heads) \
+                 ORDER BY session_id"
+            } else {
+                "SELECT session_id, session_json FROM sessions ORDER BY session_id"
+            }
+            .to_string(),
+        );
     }
     if table_exists(conn, "runtime_whole_blob_bodies")? {
         if table_exists(conn, "runtime_whole_blob_authority")? {
-            documents.push(
+            documents.push(format!(
                 "SELECT authority.session_id, body.session_snapshot \
                  FROM runtime_whole_blob_authority AS authority \
                  JOIN runtime_whole_blob_bodies AS body \
-                 ON body.blob_sha256 = authority.blob_sha256",
-            );
+                 ON body.blob_sha256 = authority.blob_sha256{}",
+                current_documents_only("authority")
+            ));
         }
         if table_exists(conn, "runtime_whole_blob_provisional_tails")? {
-            documents.push(
+            documents.push(format!(
                 "SELECT tail.session_id, body.session_snapshot \
                  FROM runtime_whole_blob_provisional_tails AS tail \
                  JOIN runtime_whole_blob_bodies AS body \
-                 ON body.blob_sha256 = tail.candidate_blob_sha256",
-            );
+                 ON body.blob_sha256 = tail.candidate_blob_sha256{}",
+                current_documents_only("tail")
+            ));
         }
     }
     for sql in documents {
-        let mut statement = conn.prepare(sql)?;
+        let mut statement = conn.prepare(&sql)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let session_id: String = row.get(0)?;
-            if answered_by_head.contains(&session_id) {
-                continue;
-            }
             let document: JsonColumnBytes = row.get(1)?;
             let document = document.into_bytes();
             let Ok(lens) = serde_json::from_slice::<LateEntryDocumentLens<'_>>(&document) else {

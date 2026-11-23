@@ -109,11 +109,12 @@ them.
   store records no model capability, so the finding names the models and
   cannot tell which of the sessions such a release refuses. It reads the
   realms whose documents are on disk (SQLite realms, and JSONL realms
-  through `runtime.sqlite3`). A session one database holds both as a head
-  and as the WholeBlob document its runtime store kept when the session
-  moved to head storage is counted once, with the answer its head gives:
-  `model not recorded` and `model unreadable` stand, and a model that only
-  the kept document names is not printed.
+  through `runtime.sqlite3`). A session is counted from its current record:
+  where a database holds the session's head, the session is counted, and its
+  model read, by the head alone, and a WholeBlob document its runtime store
+  kept when the session moved to head storage counts only for a session
+  that has no head and whose runtime holds no head authority (a store not
+  yet converted).
   `meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions`
   is the census, over a read-only connection (each session with a
   `LateEntrySessionModel`), and

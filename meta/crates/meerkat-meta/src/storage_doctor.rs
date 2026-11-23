@@ -2792,7 +2792,9 @@ fn census_operator_instruction_late_entries(state_dir: &Path, out: &mut StorageD
 /// operator-instruction entry after a conversation row, counted per model
 /// their heads or documents record (a gateway's sessions are heads of the
 /// co-tenant session store, with their metadata out of line), in one read
-/// snapshot.
+/// snapshot. By Core's census rule a session is counted from its current
+/// record: a kept document is counted only for a session that has no
+/// current record and no authority row.
 fn late_entry_sessions_by_model(db_path: &Path) -> Result<BTreeMap<String, usize>, String> {
     let conn = meerkat_sqlite::open(db_path, meerkat_sqlite::ConnectionProfile::ReadOnly)
         .map_err(|error| error.to_string())?;

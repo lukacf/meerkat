@@ -1041,3 +1041,110 @@ async fn the_model_named_is_the_one_the_head_holds_after_a_later_write() {
         "the model the head holds after the later write: {message}"
     );
 }
+
+/// The count reads a head's live rows as the store serves them. A
+/// same-session rewrite makes the head's strand a linked strand: it holds the
+/// rewrite's replacement rows and what was appended after it, and the rows
+/// before the splice are served by the strand it links to. A session is
+/// written through the store's head path with its own operator-instruction
+/// entry after a conversation row, and a rewrite then replaces its last row
+/// only, so the entry row stands outside the rewrite's splice. The transcript
+/// still holds the late entry: the doctor counts the session, with the model
+/// its head names. The row asserts first that the head's own strand holds
+/// fewer rows than the head counts, so it cannot pass on a strand that holds
+/// every row itself.
+#[tokio::test]
+async fn a_late_entry_outside_the_last_rewrites_splice_is_counted() {
+    use meerkat_core::session_store::{
+        IncrementalSessionStore, PreparedHeadCanonicalMutation,
+        PreparedHeadCanonicalRewriteMutation,
+    };
+    use meerkat_core::{TranscriptRewriteReason, TranscriptRewriteSelection};
+
+    let temp = TempDir::new().unwrap();
+    let state_root = temp.path().join("realms");
+    let paths = write_manifest(&state_root, "rewritten-after-a-late-entry");
+    let mut late = session_after_a_run_start_change("claude-haiku-4-5", true);
+    let rows = late.messages().len();
+    let head = {
+        let store = meerkat_store::SqliteSessionStore::open(&paths.sessions_sqlite_path).unwrap();
+        let root = PreparedHeadCanonicalMutation::prepare_root(&late).unwrap();
+        let token = store
+            .apply_prepared_head_canonical_mutation(&root)
+            .await
+            .unwrap();
+        root.acknowledge_session(&mut late, &token).unwrap();
+        // A generic rewrite of the last row only: the entry row keeps its
+        // place, outside the splice.
+        late.commit_transcript_rewrite(
+            TranscriptRewriteSelection::MessageRange {
+                start: rows - 1,
+                end: rows,
+            },
+            vec![Message::User(UserMessage::text("next, said again"))],
+            TranscriptRewriteReason::new("doctor-census-fixture"),
+            None,
+            None,
+        )
+        .expect("the rewrite commits");
+        let rewrite =
+            PreparedHeadCanonicalRewriteMutation::prepare(&late, root.successor_head().clone())
+                .unwrap();
+        store
+            .apply_prepared_head_canonical_rewrite_mutation(&rewrite)
+            .await
+            .unwrap();
+        rewrite.successor_head().clone()
+    };
+    {
+        let conn = Connection::open(&paths.sessions_sqlite_path).unwrap();
+        let held: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_strand_messages \
+                 WHERE session_id = ?1 AND strand = ?2",
+                rusqlite::params![late.id().to_string(), head.strand.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            u64::try_from(held).unwrap() < head.message_count,
+            "the head's own strand holds {held} of the head's {} rows, the others are served \
+             through its link",
+            head.message_count
+        );
+    }
+
+    let output = run_doctor(
+        &temp,
+        &[
+            "--state-root",
+            state_root.to_str().unwrap(),
+            "storage",
+            "doctor",
+            "--json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "an Info finding never fails the doctor\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = parse_json(&output);
+    let rows = findings_with_code(&report, "operator-instruction-entry-after-conversation");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the session is counted from the rows its head serves: {report:#}"
+    );
+    let message = rows[0]["message"].as_str().unwrap();
+    let expected = format!(
+        "1 session(s) hold their own operator-instruction entry after a conversation row \
+         (anthropic/claude-haiku-4-5: 1): {} (model anthropic/claude-haiku-4-5).",
+        late.id()
+    );
+    assert!(
+        message.starts_with(&expected),
+        "the count, the model the head names, and the session: {message}"
+    );
+}

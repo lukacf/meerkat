@@ -2591,14 +2591,18 @@ const ROLLBACK_TARGET: &str = "a release on Core 0.9.8 or earlier (Meta 0.9.7 or
 const ROLLBACK_TARGET_SENTENCE: &str = "A release on Core 0.9.8 or earlier (Meta 0.9.7 or earlier)";
 
 /// The rollback census of one state directory (see the module docs): the
-/// sessions at the operator-instruction envelope, then, over the
-/// directory's own mob store and its child mob journals, the events at the
-/// operator-instruction mob event schema and the identity-store rows of
-/// schema version 2 and later, then the mobs the host created beside its
-/// launch mob. Read-only, Info, counts only. A child mob's journal that
-/// `left_out` names is not among the stores the three censuses over mob
-/// stores read, so each of their totals is of the stores the diagnosis
-/// holds.
+/// sessions at the operator-instruction envelope and the sessions of the
+/// runtime store that hold their own operator-instruction entry after a
+/// conversation row, then, over the directory's own mob store and its
+/// child mob journals, the events at the operator-instruction mob event
+/// schema and the identity-store rows of schema version 2 and later, then
+/// the mobs the host created beside its launch mob. Read-only, Info, counts
+/// only. The census of entries after a conversation row gives its count
+/// and, per model the sessions' stored metadata names, the count over all
+/// those sessions; it names no member, mob or session. A child mob's
+/// journal that `left_out` names is not among the stores the three censuses
+/// over mob stores read, so each of their totals is of the stores the
+/// diagnosis holds.
 fn census_rollback(state_dir: &Path, left_out: &MobStoresLeftOut, out: &mut StorageDiagnosis) {
     census_operator_instruction_envelope(state_dir, out);
     census_operator_instruction_late_entries(state_dir, out);

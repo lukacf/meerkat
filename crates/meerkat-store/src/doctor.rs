@@ -2379,16 +2379,31 @@ const OPERATOR_INSTRUCTION_LATE_ENTRY_REPORT_CAP: usize = 50;
 
 /// What the store records of the model of a session that
 /// [`operator_instruction_entry_after_conversation_sessions`] counts.
+///
+/// One case answers differently by its source: a session metadata value
+/// that names no model. A whole document and a released inline head are
+/// read through a lens that cannot tell such a value from an absent key,
+/// so they answer [`LateEntrySessionModel::NotRecorded`]. A head that holds
+/// its metadata out of line answers [`LateEntrySessionModel::Unreadable`]:
+/// the map it commits to is read whole, and a session metadata value
+/// without a model is a malformed value there. A session's metadata as the
+/// store writes it always names a model, so the case does not arise from
+/// the store's own writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LateEntrySessionModel {
     /// `provider/model`, or the model alone, as the session's metadata names
     /// it.
     Named(String),
-    /// The session's metadata names no model.
+    /// The session's metadata names no model. In a whole document and in a
+    /// released inline head: no session metadata, or a session metadata
+    /// value without a model. In a head that holds its metadata out of line:
+    /// the map the head commits to holds no session metadata.
     NotRecorded,
-    /// The head holds its metadata out of line and the rows found for it are
-    /// not the map the head commits to, or that map's session metadata names
-    /// no model. The census does not guess one.
+    /// The head row's own bytes do not parse; or the head holds its metadata
+    /// out of line and the rows found for it are not the map the head
+    /// commits to (in a database without the metadata tables there are
+    /// none), or that map's session metadata value names no model. The
+    /// census does not guess one.
     Unreadable,
 }
 

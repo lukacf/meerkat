@@ -116,8 +116,9 @@ them.
   that has no head and whose runtime holds no head authority (a store not
   yet converted). A head's rows are read as the session store serves them,
   through the session's strand links after a rewrite; where they do not
-  resolve (a strand lacks a row its head or a link names, or a link is one
-  the store refuses), the doctor gives no count for that database and a
+  resolve (a strand lacks a row its head or a link names, a link is one the
+  store refuses, or the links run through more strands than the session
+  links), the doctor gives no count for that database and a
   `storage-census-unmeasured` warning names the session.
   `meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions`
   is the census, over a read-only connection (each session with a

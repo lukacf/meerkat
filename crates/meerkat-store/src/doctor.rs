@@ -2591,8 +2591,9 @@ pub enum LateEntryCensusError {
     Sql(rusqlite::Error),
     /// The live rows of one head-canonical session cannot be read as the
     /// session store serves them: a strand does not hold a row its head or
-    /// its link names, or a link of the session is one the store itself
-    /// refuses. Whether that session holds its own entry after a
+    /// its link names, a link of the session is one the store itself
+    /// refuses, or its links run through more strands than the session
+    /// links. Whether that session holds its own entry after a
     /// conversation row is then not known, so the census counts nothing for
     /// the database: it neither leaves the session out silently nor reads
     /// another record in its place.
@@ -7158,6 +7159,132 @@ mod tests {
                 .contains("strand root holds 2 of its rows 0..3"),
             "the census names what does not resolve: {}",
             unmeasured.message
+        );
+    }
+
+    /// The warning of a database whose late-entry census could not read the
+    /// live rows of `id`: no count for the database, the session named, and
+    /// `reason` said.
+    fn assert_census_names_unresolved(diagnosis: &StorageDiagnosis, id: &SessionId, reason: &str) {
+        assert!(
+            finding(
+                diagnosis,
+                FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION
+            )
+            .is_none(),
+            "no count is given for a database with a head whose rows do not resolve: {:#?}",
+            diagnosis.findings
+        );
+        let unmeasured = diagnosis
+            .findings
+            .iter()
+            .find(|finding| {
+                finding.code == FINDING_STORAGE_CENSUS_UNMEASURED
+                    && finding.message.contains(&id.to_string())
+            })
+            .expect("the census says which session it could not read");
+        assert_eq!(unmeasured.severity, FindingSeverity::Warning);
+        assert!(
+            unmeasured.message.contains(
+                "could not count the sessions that hold their own operator-instruction entry \
+                 after a conversation row"
+            ) && unmeasured.message.contains(reason),
+            "the census names what does not resolve ({reason}): {}",
+            unmeasured.message
+        );
+    }
+
+    /// A head whose strand has a link the store itself refuses: its spans are
+    /// out of order, or one of its numbers is negative. The store does not
+    /// read such a session, so the census does not guess which rows the head
+    /// serves: it counts nothing for the database and names the session,
+    /// although the head's own strand holds a late entry and another session
+    /// of the file holds one too.
+    #[tokio::test]
+    async fn a_head_whose_link_the_store_refuses_is_named_not_left_out() {
+        // Spans out of order, then a negative number.
+        for (strand_len, splice_start, splice_end, successor_end) in
+            [(3_i64, 2_i64, 1_i64, 2_i64), (3, -1, 1, 1)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("realms");
+            let realm_dir = write_manifest(&root, "refused-link", "sqlite");
+            let db_path = realm_dir.join("sessions.sqlite3");
+            let refused_id = Session::new().id().clone();
+            let late_id = Session::new().id().clone();
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute_batch(SESSIONS_DDL).unwrap();
+                conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+                conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+                conn.execute_batch(SESSION_STRAND_LINKS_DDL).unwrap();
+                late_entry_head(&conn, &refused_id, "{}", b"{}");
+                conn.execute(
+                    "INSERT INTO session_strand_links (session_id, strand, successor, strand_len, \
+                     splice_start, splice_end, successor_end, created_at_ms) \
+                     VALUES (?1, 'root', 'older', ?2, ?3, ?4, ?5, 0)",
+                    rusqlite::params![
+                        refused_id.to_string(),
+                        strand_len,
+                        splice_start,
+                        splice_end,
+                        successor_end
+                    ],
+                )
+                .unwrap();
+                late_entry_head(&conn, &late_id, "{}", b"{}");
+            }
+
+            let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+            assert_census_names_unresolved(
+                &diagnosis,
+                &refused_id,
+                "the link of strand root is not one the store reads",
+            );
+        }
+    }
+
+    /// A head whose links run in a circle: its strand takes every row from a
+    /// second strand, which takes every row from the first. Each link alone
+    /// is well formed; together they run through more strands than the
+    /// session links, which the store refuses. The census counts nothing for
+    /// the database and names the session.
+    #[tokio::test]
+    async fn a_head_whose_links_run_in_a_circle_is_named_not_left_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "circular-links", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let circular_id = Session::new().id().clone();
+        let late_id = Session::new().id().clone();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_LINKS_DDL).unwrap();
+            late_entry_head(&conn, &circular_id, "{}", b"{}");
+            // Each strand holds no row of its own below its length: all three
+            // are rows of the other.
+            for (strand, successor) in [("root", "other"), ("other", "root")] {
+                conn.execute(
+                    "INSERT INTO session_strand_links (session_id, strand, successor, strand_len, \
+                     splice_start, splice_end, successor_end, created_at_ms) \
+                     VALUES (?1, ?2, ?3, 3, 3, 3, 3, 0)",
+                    rusqlite::params![circular_id.to_string(), strand, successor],
+                )
+                .unwrap();
+            }
+            late_entry_head(&conn, &late_id, "{}", b"{}");
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        assert_census_names_unresolved(
+            &diagnosis,
+            &circular_id,
+            "the links from strand root run through more strands than the session links",
         );
     }
 

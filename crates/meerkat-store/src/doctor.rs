@@ -6556,6 +6556,103 @@ mod tests {
         }
     }
 
+    /// After a runtime's activation one file holds a session twice: its head,
+    /// which the store serves and advances, and the WholeBlob body the
+    /// activation read, which stays as the copy of that moment. Where both
+    /// hold the session's own late entry the session is counted once, with
+    /// the answer its head gives: a head whose model cannot be read stays
+    /// "model unreadable" and a head that records none stays "model not
+    /// recorded", and the model that only the body names is not printed. A
+    /// session without a head is still counted by its body, with the body's
+    /// model.
+    #[tokio::test]
+    async fn a_heads_answer_stands_beside_the_whole_document_of_its_activation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let realm_dir = write_manifest(&root, "activated", "sqlite");
+        let db_path = realm_dir.join("sessions.sqlite3");
+        let unreadable_id = Session::new().id().clone();
+        let unrecorded_id = Session::new().id().clone();
+        let headless_id = Session::new().id().clone();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SESSIONS_DDL).unwrap();
+            conn.execute_batch(SESSION_HEADS_DDL).unwrap();
+            conn.execute_batch(SESSION_STRAND_MESSAGES_DDL).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE runtime_whole_blob_authority (
+                    runtime_id TEXT PRIMARY KEY, authority_version INTEGER, session_id TEXT,
+                    store_revision INTEGER, blob_sha256 TEXT);
+                 CREATE TABLE runtime_whole_blob_bodies (
+                    blob_sha256 TEXT PRIMARY KEY, session_snapshot BLOB);",
+            )
+            .unwrap();
+            // A committed WholeBlob body of `id` that holds the session's own
+            // late entry and names `model`.
+            let late_body = |id: &SessionId, provider: &str, model: &str| {
+                let blob = format!("row-sha256:{id}");
+                let document = serde_json::json!({
+                    "version": 5,
+                    "messages": [prompt_row(), question_row(), instruction_entry_row(id)],
+                    "metadata": metadata_naming(provider, model),
+                });
+                conn.execute(
+                    "INSERT INTO runtime_whole_blob_bodies (blob_sha256, session_snapshot) \
+                     VALUES (?1, ?2)",
+                    rusqlite::params![blob, document.to_string().into_bytes()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO runtime_whole_blob_authority (runtime_id, authority_version, \
+                     session_id, store_revision, blob_sha256) VALUES (?1, 1, ?2, 1, ?3)",
+                    rusqlite::params![format!("rt:session:{id}"), id.to_string(), blob],
+                )
+                .unwrap();
+            };
+            // A head row that does not parse: its model is unreadable.
+            late_entry_head(&conn, &unreadable_id, "{}", b"not a head");
+            late_body(&unreadable_id, "gemini", "gemini-3.5-flash");
+            // A released inline head whose own map names no model.
+            late_entry_head(&conn, &unrecorded_id, "{}", b"{}");
+            late_body(&unrecorded_id, "gemini", "gemini-3.5-flash");
+            // No head: the body is the session's only record in this file.
+            late_body(&headless_id, "anthropic", "claude-haiku-4-5");
+        }
+
+        let diagnosis = diagnose_disk_roots(&scope(&[&root])).await;
+
+        let listed = finding(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        )
+        .expect("the finding for an own entry after a conversation row");
+        assert!(
+            listed.message.contains(
+                "3 session(s) hold their own operator-instruction entry after a conversation \
+                 row (anthropic/claude-haiku-4-5: 1, model not recorded: 1, model unreadable: 1): "
+            ),
+            "each session once, and the count per model by the heads' answers: {}",
+            listed.message
+        );
+        for said in [
+            format!("{unreadable_id} (model unreadable)"),
+            format!("{unrecorded_id} (model not recorded)"),
+            format!("{headless_id} (model anthropic/claude-haiku-4-5)"),
+        ] {
+            assert!(
+                listed.message.contains(&said),
+                "the finding names {said:?}: {}",
+                listed.message
+            );
+        }
+        assert!(
+            !listed.message.contains("gemini-3.5-flash"),
+            "the model only an activation's body names is not printed for a session its \
+             head answers: {}",
+            listed.message
+        );
+    }
+
     /// A JSONL realm keeps its session documents in its WholeBlob runtime
     /// store: the doctor counts there the documents with their own late
     /// entry, a committed body and a run's provisional candidate body, and a

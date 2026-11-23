@@ -41,9 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `operator-instruction-entry-after-conversation` (Info, on `runtime.sqlite`,
   only when it holds any) reports the sessions whose stored conversation
   holds their own operator-instruction entry after a conversation row, with
-  the models their stored metadata names and the count per model (`model
-  not recorded` where it names none, `model unreadable` where it cannot be
-  read as the metadata the session's head commits to), never a
+  the models their stored metadata names and the count per model
+  (`model not recorded` where it names none, `model unreadable` where it
+  cannot be read as the metadata the session's head commits to), never a
   session id. An earlier release refuses to resume those whose model takes
   a system instruction only ahead of the conversation (see Changed and
   Upgrade); the store records no model capability, so the count cannot tell

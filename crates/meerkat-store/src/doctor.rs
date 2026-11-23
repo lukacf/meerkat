@@ -195,7 +195,7 @@ pub const FINDING_OPERATOR_INSTRUCTION_ENVELOPE: &str = "operator-instruction-en
 /// session on a model that takes System rows anywhere. An operator counts
 /// them before a rollback. Informational, with the count, the count per
 /// model over all of them and, for the first fifty sessions by id, the
-/// model its document or its head row records. The store records no
+/// model its stored metadata names. The store records no
 /// model capability, so the finding cannot tell which of the listed
 /// sessions an earlier release refuses: that is decided by the model's
 /// `supports_mid_conversation_system_messages`. The census covers the realms
@@ -5743,7 +5743,7 @@ mod tests {
     /// transcript holds the session's OWN operator-instruction entry row
     /// after a conversation row, a head-canonical session by the live rows
     /// of its head strand and a head-less document by its messages. It names
-    /// each with the model its head row or document records, and says that
+    /// each with the model its stored metadata names, and says that
     /// the store cannot tell which of them such a release refuses. Not
     /// counted: an entry that stands ahead of the conversation, an entry
     /// another session wrote (a fork's copy), and a late entry on a strand

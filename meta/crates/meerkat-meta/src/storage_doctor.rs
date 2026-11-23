@@ -77,8 +77,8 @@
 //!   of `runtime.sqlite` whose stored transcript holds the session's own
 //!   operator-instruction entry after a conversation row
 //!   (`meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions`),
-//!   with the models their documents record. An earlier release refuses to
-//!   resume such a session when its model takes a system instruction only
+//!   with the models their stored metadata names. An earlier release refuses
+//!   to resume such a session when its model takes a system instruction only
 //!   ahead of the conversation. The store records no model capability, so
 //!   the count names the models and cannot tell which of the sessions such
 //!   a release refuses.
@@ -250,11 +250,11 @@ pub const FINDING_OPERATOR_INSTRUCTION_ENVELOPE: &str =
     meerkat_store::doctor::FINDING_OPERATOR_INSTRUCTION_ENVELOPE;
 /// The count of the sessions in `runtime.sqlite` whose stored transcript
 /// holds the session's own operator-instruction entry after a conversation
-/// row, with the models their documents record. An earlier release refuses
-/// to resume such a session when its model takes a system instruction only
-/// ahead of the conversation, so a host counts them before going back (see
-/// the module docs). Info, counts only. Core's code and census rule, shared
-/// with `rkat storage doctor`.
+/// row, with the models their stored metadata names. An earlier release
+/// refuses to resume such a session when its model takes a system
+/// instruction only ahead of the conversation, so a host counts them before
+/// going back (see the module docs). Info, counts only. Core's code and
+/// census rule, shared with `rkat storage doctor`.
 pub const FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION: &str =
     meerkat_store::doctor::FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION;
 /// The rollback census of the mob events at the operator-instruction mob
@@ -4915,12 +4915,12 @@ mod tests {
     /// census rule, the sessions of runtime.sqlite whose stored transcript
     /// holds the session's OWN operator-instruction entry after a
     /// conversation row: one finding on the runtime store, Info, with the
-    /// count, the models their documents record and how many sessions of
-    /// each, and the sentence that the store cannot tell which of them such
-    /// a release refuses. It names no session. A session whose entry stands
-    /// ahead of the conversation and a session that holds another session's
-    /// entry are not counted; a directory without such a session has no
-    /// such finding; and the doctor changes no file.
+    /// count, the models their stored metadata names and how many sessions
+    /// of each, and the sentence that the store cannot tell which of them
+    /// such a release refuses. It names no session. A session whose entry
+    /// stands ahead of the conversation and a session that holds another
+    /// session's entry are not counted; a directory without such a session
+    /// has no such finding; and the doctor changes no file.
     #[test]
     fn the_doctor_counts_the_sessions_with_their_own_late_instruction_entry() {
         let temp = tempfile::tempdir().unwrap();

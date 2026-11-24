@@ -12,8 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A change of an agent's instructions that was waiting for a compaction
   applies at the agent's first run after the upgrade. Nothing stored takes
   a new form.
-  Before going back, `meta/storage/doctor` counts the sessions concerned
-  (`operator-instruction-entry-after-conversation`; see Added).
+  Before going back, `meta/storage/doctor` counts the sessions an earlier
+  gateway may refuse to resume (the finding
+  `operator-instruction-entry-after-conversation`; see the Added entry on
+  that finding). It reports a count per model and only a count: no session
+  id and no list of the sessions, and it cannot tell which of the counted
+  sessions an earlier gateway refuses. It is a diagnosis, not a repair: it
+  opens the store read-only and changes no session.
   Going BACK to an earlier gateway with the same state: it
   reads every agent, and cannot run an agent on a model that takes a
   system instruction only ahead of the conversation whose instructions
@@ -51,8 +56,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   store serves them, the finding says that the sessions could not be
   counted, without that session's id. An earlier release refuses to resume
   those whose model takes
-  a system instruction only ahead of the conversation (see Changed and
-  Upgrade); the store records no model capability, so the count cannot tell
+  a system instruction only ahead of the conversation (see the Changed
+  entry on a changed instruction reaching an agent at its next run, and
+  the Upgrade entry on a change of an agent's instructions that was
+  waiting for a compaction); the store records no model capability, so
+  the count cannot tell
   which. Core's census rule, shared with `rkat storage doctor`.
 
 ### Changed

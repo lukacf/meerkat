@@ -265,8 +265,14 @@ them.
   model that lowers System rows anywhere has left since 0.9.9, and a
   change that was waiting for a compaction applies at the session's first
   fresh run after the upgrade.
-  Before going back, `rkat storage doctor` counts the sessions concerned
-  (`operator-instruction-entry-after-conversation`; see Added).
+  Before going back, `rkat storage doctor` counts, per database, the
+  sessions an earlier release may refuse to resume (the finding
+  `operator-instruction-entry-after-conversation`; see the Added entry on
+  that finding). It reports the count, the count per model and, for the
+  first fifty sessions, each session with the model its stored metadata
+  names; it cannot tell which of them an earlier release refuses. It is a
+  diagnosis, not a repair: it opens the stores read-only and changes no
+  session.
   Going BACK to an earlier release with the same state: such a release
   reads every session, and cannot serve the sessions of such a model in
   which this release applied a change while the transcript held a

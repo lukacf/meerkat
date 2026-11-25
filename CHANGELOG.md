@@ -52,7 +52,8 @@ them.
 - `meerkat-machine-kernels`, `meerkat-core`, `meerkat-machine-schema`
   (SessionDocumentMachine, the operator-instruction region): a fresh run
   start no longer defers a pending operator instruction on a model that
-  lowers System rows only inside the leading System prefix (see Changed),
+  lowers System rows only inside the leading System prefix (see the
+  Changed entry on operator instructions),
   so the machine no longer takes the transcript's shape as an input and no
   longer has that deferral.
   - `meerkat_machine_kernels::generated::session_document::inputs::ResolveRunStartInstructions`
@@ -86,7 +87,8 @@ them.
   operator-instruction entry rows to the end of the leading System prefix
   for that lowering; and `InstructionEntryPlacement::refusal` answers
   `None` for that lowering when the placement is a session's own
-  (`Session::own_operator_instruction_entry_placement`). See Changed.
+  (`Session::own_operator_instruction_entry_placement`). See the Changed
+  entry on operator instructions.
 - Behaviour-only (not measured by the gate): `meerkat-contracts`,
   `meerkat-mob`: `WireInstructionPendingReason::for_lowering` and the mob's
   member instruction status answer `awaiting_run_start` for a recorded
@@ -106,7 +108,8 @@ them.
 - Behaviour-only (not measured by the gate): `meerkat-openai`: a
   `store: true` request is sent in full, without `previous_response_id`,
   when a System row of its leading System prefix is not older than the
-  transcript's last assistant step. See Changed.
+  transcript's last assistant step. See the Changed entry on OpenAI,
+  `store: true`.
 
 ### Added
 
@@ -223,7 +226,8 @@ them.
   metadata its head commits to (the finding does not guess; the count and
   the sessions stay whole). They are the sessions an earlier
   release refuses to resume when their model lowers System rows only
-  inside the leading System prefix (see Changed and the Upgrade notes); the
+  inside the leading System prefix (see the Changed entry and the Upgrade
+  note on operator instructions); the
   store records no model capability, so the finding names the models and
   cannot tell which of the sessions such a release refuses. It reads the
   realms whose documents are on disk (SQLite realms, and JSONL realms
@@ -354,7 +358,8 @@ them.
   name whose predecessor the enum does not have
   (`RetiredTransitionFollowsUnknown`). A list is append-only. This release
   retires SessionDocumentMachine's
-  `ResolveRunStartInstructionsDeferredLeadingPrefix` (see Breaking).
+  `ResolveRunStartInstructionsDeferredLeadingPrefix` (see the Breaking
+  entry on SessionDocumentMachine's operator-instruction region).
 
 ### Fixed
 
@@ -398,8 +403,14 @@ them.
   model that lowers System rows anywhere has left since 0.9.9, and a
   change that was waiting for a compaction applies at the session's first
   fresh run after the upgrade.
-  Before going back, `rkat storage doctor` counts the sessions concerned
-  (`operator-instruction-entry-after-conversation`; see Added).
+  Before going back, `rkat storage doctor` counts, per database, the
+  sessions an earlier release may refuse to resume (the finding
+  `operator-instruction-entry-after-conversation`; see the Added entry on
+  that finding). It reports the count, the count per model and, for the
+  first fifty sessions, each session with the model its stored metadata
+  names; it cannot tell which of them an earlier release refuses. It is a
+  diagnosis, not a repair: it opens the stores read-only and changes no
+  session.
   Going BACK to an earlier release with the same state: such a release
   reads every session, and cannot serve the sessions of such a model in
   which this release applied a change while the transcript held a
@@ -425,7 +436,7 @@ them.
   current instructions (for a Meta agent, `meta/reset`).
 - OpenAI, `store: true`: nothing to do. Expect one full request after a
   compaction, a prompt update or an applied operator instruction (see
-  Changed).
+  the Changed entry on OpenAI, `store: true`).
 
 ### Known limitations
 

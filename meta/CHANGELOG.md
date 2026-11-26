@@ -64,34 +64,6 @@ memory steward.
 
 ### Added
 
-- Python identity results can be narrowed by their `outcome` string. For
-  example, after `if state.outcome == "refused":`, mypy and pyright know
-  that `state.refusal` is available on the result of `identities.operation()`.
-  The other outcome strings narrow to their corresponding result types.
-
-- Before setting the key, read its limits with the released versions in
-  the Meerkat changelog's entry for it: what holds by source for 0.9.15,
-  0.9.16, 0.9.17 and 0.9.18, what was observed on 0.9.16 only, and that
-  state written by this change read by a released 0.9.18 runtime is not
-  verified. No Meta gateway was run for any of them. A mob profile's
-  optional `tools.web_search` (see the Meerkat changelog)
-  is shown where a profile's tool configuration is shown: the rendering of a
-  held identity request has a `Web search: enabled` or `Web search:
-  disabled` line for a profile that states the key, and none for a profile
-  that omits it, whose rendering is unchanged. The profile's digest covers
-  the choice. A gateway launched with `runtime_options.member_auth_binding`
-  refuses, as before, a member whose enabled web search would be served by
-  Meerkat's helper and not by the provider's own search. A member whose
-  enabled web search is served by the provider's own search is reported in
-  the gateway's log, at each build, as a declared tool category missing
-  from its tool catalog: the line is expected, a warning only, and nothing
-  is refused. Rust API: the label constant
-  `meerkat_meta::identity_creation::render::labels::WEB_SEARCH` is new.
-  The gateway binaries bind no member host, so a gateway holds no member
-  placed on another host and the limit on a placed member's stored spec
-  does not arise there; a Rust host that embeds Meta and binds a member
-  host through the mob handle holds such specs.
-
 - `agent_memory.steward.write_scopes` limits where the memory steward
   writes. `"all"` (the default) sets no limit. With `"identity"` the
   steward changes nothing in a mob or realm scope: no create, promotion,
@@ -177,6 +149,71 @@ memory steward.
   through the methods the gateway advertises in `meta/capabilities`; it
   does not infer them from the version `0.6.0`, and it does not probe by
   trying a destructive call.
+
+### Fixed
+
+- A forget made while the write gate fires for its author (a tainted
+  session, or `llm_writes = "quarantined"`) was logged as "LLM-authored
+  write landing quarantined" and reported on the timeline as a quarantined
+  write, although a forget is applied at once and nothing of it lands
+  quarantined. The store now logs that the change was applied at once,
+  naming what was applied, and reports no quarantined write for it; the
+  same holds for a retier or a rank. A create or an update that lands
+  quarantined is logged and reported as before.
+
+### Changed
+
+- `meta/agent_memory/forget` retires a record of a member that is
+  private to a person and is not a registered agent, under the member's
+  name. Such a member's memory lies under its owner and its name; the call
+  asked for a registered agent of that name before, so nothing retired
+  such a record but the member's own `memory` tool, and a note of a
+  private member that had ended could be neither retired nor purged. From
+  a host the application now retires it, whether or not the member still
+  exists. On the Console the person it is private to, while the Console
+  knows the member, and an access administrator retire it, where the
+  access rules allow them `agent.memory.delete` on that member. Any other
+  request is answered as before, as a request for a member that holds no
+  such record, and retires nothing; so is the owner's once the member has
+  ended and the Console holds nothing about it.
+- A note that was set aside from a plain member name is reached
+  under that name by `meta/agent_memory/purge`, and by
+  `meta/agent_memory/forget` where it is not retired yet: from a host by
+  the application, on the Console by an access administrator alone. For
+  anybody else the request changes nothing and is answered as for a
+  record that is not there.
+
+## [0.9.19] - 2026-11-26
+
+### Added
+
+- Python identity results can be narrowed by their `outcome` string. For
+  example, after `if state.outcome == "refused":`, mypy and pyright know
+  that `state.refusal` is available on the result of `identities.operation()`.
+  The other outcome strings narrow to their corresponding result types.
+
+- Before setting the key, read its limits with the released versions in
+  the Meerkat changelog's entry for it: what holds by source for 0.9.15,
+  0.9.16, 0.9.17 and 0.9.18, what was observed on 0.9.16 only, and that
+  state written by this change read by a released 0.9.18 runtime is not
+  verified. No Meta gateway was run for any of them. A mob profile's
+  optional `tools.web_search` (see the Meerkat changelog)
+  is shown where a profile's tool configuration is shown: the rendering of a
+  held identity request has a `Web search: enabled` or `Web search:
+  disabled` line for a profile that states the key, and none for a profile
+  that omits it, whose rendering is unchanged. The profile's digest covers
+  the choice. A gateway launched with `runtime_options.member_auth_binding`
+  refuses, as before, a member whose enabled web search would be served by
+  Meerkat's helper and not by the provider's own search. A member whose
+  enabled web search is served by the provider's own search is reported in
+  the gateway's log, at each build, as a declared tool category missing
+  from its tool catalog: the line is expected, a warning only, and nothing
+  is refused. Rust API: the label constant
+  `meerkat_meta::identity_creation::render::labels::WEB_SEARCH` is new.
+  The gateway binaries bind no member host, so a gateway holds no member
+  placed on another host and the limit on a placed member's stored spec
+  does not arise there; a Rust host that embeds Meta and binds a member
+  host through the mob handle holds such specs.
 
 ### Fixed
 
@@ -285,15 +322,6 @@ memory steward.
   control character in either is replaced by `?`. The verdicts are
   unchanged.
 
-- A forget made while the write gate fires for its author (a tainted
-  session, or `llm_writes = "quarantined"`) was logged as "LLM-authored
-  write landing quarantined" and reported on the timeline as a quarantined
-  write, although a forget is applied at once and nothing of it lands
-  quarantined. The store now logs that the change was applied at once,
-  naming what was applied, and reports no quarantined write for it; the
-  same holds for a retier or a rank. A create or an update that lands
-  quarantined is logged and reported as before.
-
 ### Upgrade notes
 
 - Type checkers can now report mistakes that a `str` annotation
@@ -329,26 +357,6 @@ memory steward.
   default_timeout`). Without that forward a `delegate` of a Meta member
   would have waited 30 minutes by default. The wrapper's own checks and
   rewrites are unchanged.
-
-- `meta/agent_memory/forget` retires a record of a member that is
-  private to a person and is not a registered agent, under the member's
-  name. Such a member's memory lies under its owner and its name; the call
-  asked for a registered agent of that name before, so nothing retired
-  such a record but the member's own `memory` tool, and a note of a
-  private member that had ended could be neither retired nor purged. From
-  a host the application now retires it, whether or not the member still
-  exists. On the Console the person it is private to, while the Console
-  knows the member, and an access administrator retire it, where the
-  access rules allow them `agent.memory.delete` on that member. Any other
-  request is answered as before, as a request for a member that holds no
-  such record, and retires nothing; so is the owner's once the member has
-  ended and the Console holds nothing about it.
-- A note that was set aside from a plain member name is reached
-  under that name by `meta/agent_memory/purge`, and by
-  `meta/agent_memory/forget` where it is not retired yet: from a host by
-  the application, on the Console by an access administrator alone. For
-  anybody else the request changes nothing and is answered as for a
-  record that is not there.
 
 ## [0.9.18] - 2026-11-22
 

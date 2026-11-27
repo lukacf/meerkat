@@ -12847,6 +12847,8 @@ impl MobBuilder {
                         intent_reconciler_tickets,
                         recovered_remote_intent_runs,
                         remote_turn_event_seed,
+                        // Taken here, before the loop is handed to its task.
+                        actor.work_guards.take("remote_turn_intent_reconciler"),
                     );
                 actor.spawn_service("remote_turn_intent_reconciler_loop", async move {
                     #[cfg(test)]

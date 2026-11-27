@@ -1754,7 +1754,10 @@ impl DelegationExecutionService {
         let max_run = bounds.max_run;
         let answer_by = max_run.saturating_add(bounds.end_within);
         let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(self.clone().own_run(request, bounds, answer_tx));
+        // The run goes on after the caller is answered, to end its helper:
+        // it holds a work guard from here to its end.
+        let work_guard = self.handle.work_guards.take("delegation_run");
+        tokio::spawn(work_guard.settled_after(self.clone().own_run(request, bounds, answer_tx)));
         match tokio::time::timeout(answer_by, answer_rx).await {
             Ok(Ok(answer)) => answer,
             // The run's task ended without answering: it unwound, or its

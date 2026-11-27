@@ -1143,6 +1143,10 @@ impl RemoteTurnIntentReconciler {
         tickets: Arc<RemoteFlowTicketRegistry>,
         recovered_runs: BTreeSet<RunId>,
         event_seed: RemoteTurnEventSeed,
+        // The work guard this loop holds from its spawn: taken by the
+        // spawner before the loop is handed to its task, so the rows a
+        // start recovered count before the first scan has read them.
+        first_scan_guard: super::work_guard::WorkGuard,
     ) {
         let events_cache = EpochEventCache::from_seed(mob_id.clone(), event_seed);
         let reconciler = Self {
@@ -1152,10 +1156,21 @@ impl RemoteTurnIntentReconciler {
             tickets,
             recovered_runs,
         };
-        reconciler.run(events_cache).await;
+        reconciler.run(events_cache, first_scan_guard).await;
     }
 
-    async fn run(self, mut events_cache: EpochEventCache) {
+    async fn run(
+        self,
+        mut events_cache: EpochEventCache,
+        first_scan_guard: super::work_guard::WorkGuard,
+    ) {
+        // The loop's work guard (see `work_guard`): held from the spawn to
+        // the end of the first scan that proves the loop quiescent (durable
+        // rows and machine custody both empty, no retry backlog, every
+        // recovered run converged, no adopted completion awaited), and again
+        // from the end of any scan that does not prove it (a failed scan
+        // included) to the end of the next one that does.
+        let mut unsettled_work = Some(first_scan_guard);
         let mut completion_waiters = FuturesUnordered::<AdoptedCompletionFuture>::new();
         let mut adopted = BTreeSet::<RemoteTurnKey>::new();
         // A positive bridge ACK means the remote host owns the exact input.
@@ -1318,9 +1333,24 @@ impl RemoteTurnIntentReconciler {
                             next_scan_after = (next_scan_after * 2).min(RECONCILE_MAX_RETRY_DELAY);
                         }
                     }
+                    if previous_scan_quiescent {
+                        if let Some(work_guard) = unsettled_work.take() {
+                            work_guard.settle();
+                        }
+                    } else if unsettled_work.is_none() {
+                        unsettled_work = Some(
+                            self.handle
+                                .work_guards
+                                .take("remote_turn_intent_reconciler"),
+                        );
+                    }
                     deadline.rearm(Instant::now(), next_scan_after);
                 }
             }
+        }
+        // The actor's queue closed: the loop's proper end.
+        if let Some(work_guard) = unsettled_work.take() {
+            work_guard.settle();
         }
     }
 

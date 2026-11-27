@@ -536,14 +536,17 @@ impl SignalConsumerSurface for MobSignalConsumerSurface {
         #[cfg(test)]
         if let Some(mut released) = held {
             let command_tx = self.command_tx.clone();
-            tokio::spawn(async move {
+            // The held signal is a command not yet in the actor's queue,
+            // like the deferred one below: it holds a work guard.
+            let work_guard = self.work_guards.take("held_machine_signal");
+            tokio::spawn(work_guard.settled_after(async move {
                 let _ = released.wait_for(|released| *released).await;
                 let _ = command_tx
                     .send(super::scope_gate::RoutedMobCommand::internal(
                         super::state::MobCommand::ProjectMachineSignal { signal },
                     ))
                     .await;
-            });
+            }));
             return Ok(());
         }
         // Machine-internal lifecycle signal projection: the internal
@@ -555,14 +558,18 @@ impl SignalConsumerSurface for MobSignalConsumerSurface {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(command)) => {
                 let command_tx = self.command_tx.clone();
-                tokio::spawn(async move {
+                // This bare task holds one command that is not in the
+                // actor's queue yet: it holds a work guard until the
+                // command is in the queue, or the queue is gone.
+                let work_guard = self.work_guards.take("deferred_machine_signal");
+                tokio::spawn(work_guard.settled_after(async move {
                     if let Err(error) = command_tx.send(command).await {
                         tracing::warn!(
                             error = %error,
                             "mob actor signal queue closed before deferred lifecycle signal delivery"
                         );
                     }
-                });
+                }));
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Closed(_command)) => {
@@ -1347,6 +1354,10 @@ mod tests {
         .await
         .expect("full actor queue must not block routed lifecycle signal dispatch")
         .expect("deferred signal delivery should be accepted");
+        // The deferred signal is held by a bare task and is not in the queue
+        // yet: it counts from the hand-over, before that task was polled.
+        assert_eq!(work_guards.open(), 1);
+        assert_eq!(work_guards.total(), 1);
 
         match command_rx.recv().await.expect("first queued command").cmd {
             MobCommand::ProjectMachineSignal { signal } => assert!(matches!(
@@ -1376,6 +1387,16 @@ mod tests {
             )),
             _ => panic!("unexpected command in test queue"),
         }
+        // The command is in the queue: the task settles its guard.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while work_guards.open() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the deferred signal settles its guard once its command is queued");
+        assert_eq!(work_guards.lost(), 0);
+        assert_eq!(work_guards.total(), 1);
     }
 
     /// The bound registration's epoch reaches MobMachine with the readiness

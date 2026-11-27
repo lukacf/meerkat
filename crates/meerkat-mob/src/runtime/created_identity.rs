@@ -415,7 +415,10 @@ impl super::MobHandle {
                 crate::control_policy::MobControlPrincipal::Owner,
             ),
         );
-        crate::tokio::spawn(async move {
+        // Between two of its commands nothing of the actor holds this
+        // task: it holds a work guard from here to its end.
+        let work_guard = self.work_guards.take("store_owned_role_migrations");
+        crate::tokio::spawn(work_guard.settled_after(async move {
             for identity in role_migrations_owed {
                 if let Err(error) = owner.redeclare_store_owned_identity(&identity).await {
                     tracing::warn!(
@@ -426,7 +429,7 @@ impl super::MobHandle {
                     );
                 }
             }
-        });
+        }));
     }
 
     /// Seat, while the mob runs, every store-owned identity that is owed its
@@ -620,7 +623,10 @@ impl super::MobHandle {
                     crate::control_policy::MobControlPrincipal::Owner,
                 ),
             );
-            crate::tokio::spawn(async move {
+            // Until its retire command is in the actor's queue nothing of
+            // the actor holds this task: it holds a work guard to its end.
+            let work_guard = self.work_guards.take("owed_entry_ending_retire");
+            crate::tokio::spawn(work_guard.settled_after(async move {
                 if let Err(error) = owner.retire(identity.clone()).await {
                     tracing::warn!(
                         mob_id = %owner.mob_id(),
@@ -629,7 +635,7 @@ impl super::MobHandle {
                         "an identity's owed ending did not retire its member"
                     );
                 }
-            });
+            }));
         }
     }
 

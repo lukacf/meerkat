@@ -14623,6 +14623,7 @@ async fn a_placement_reopens_the_remote_turn_scan() {
             tickets,
             BTreeSet::new(),
             event_seed,
+            handle.work_guards.take("remote_turn_intent_reconciler"),
         ),
     );
     let after_first_scan = wait_for_run_listings(&run_store, 1).await;

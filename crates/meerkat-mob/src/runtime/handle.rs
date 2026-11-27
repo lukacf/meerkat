@@ -21375,7 +21375,11 @@ impl MobHandle {
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
         let supervisor = self.clone();
         let child = fork.agent_identity.clone();
-        let supervisor_task = tokio::spawn(async move {
+        // Between the child's run and the command that ends a failed or
+        // overdue child only this task carries it: it holds a work guard
+        // from here to its end.
+        let work_guard = self.work_guards.take("detached_fork_child_supervisor");
+        let supervisor_task = tokio::spawn(work_guard.settled_after(async move {
             let wait = turn.wait_bounded(result_spec);
             let outcome = match max_run {
                 None => match wait.await {
@@ -21405,7 +21409,7 @@ impl MobHandle {
             // The forker may have stopped listening; the child's fate above
             // does not depend on it.
             let _ = outcome_tx.send(outcome);
-        });
+        }));
         // The supervisor now owns the run; the handle goes to the caller,
         // armed until the caller takes it.
         let run = ForkChildRun {

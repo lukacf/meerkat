@@ -673,9 +673,12 @@ impl ActorFlowTurnExecutor {
 
         match disposition {
             mob_dsl::TurnTimeoutDisposition::Detached => {
-                tokio::spawn(async move {
+                // The detached turn's reconciliation outlives the flow step
+                // that timed out: it holds a work guard from here to its end.
+                let work_guard = self.handle.work_guards.take("detached_flow_turn_reconcile");
+                tokio::spawn(work_guard.settled_after(async move {
                     Self::reconcile_detached_turn(bridge_handle, run_id).await;
-                });
+                }));
                 Ok(TimeoutDisposition::Detached)
             }
             // A non-retryable timeout without budget cancels. `Retryable` is

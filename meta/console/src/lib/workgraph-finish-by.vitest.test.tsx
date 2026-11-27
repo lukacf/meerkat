@@ -1,6 +1,6 @@
 import React from "react";
 import { render } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { WorkGraphCard } from "../../../packages/console-components/src/conversation/work-graph-card";
 import { WorkGraphGraphView } from "../panels/WorkGraphGraphView";
@@ -52,8 +52,19 @@ function cardFrom(frames: ConsoleFrame[]) {
 }
 
 describe("finish-by response display", () => {
+  // Every row here renders a day, and a day on these views is the viewer's
+  // own. So each row runs in a zone it is given, never the host's: UTC here,
+  // and the zone row sets another inside itself. The rows then read the same
+  // on a host in any zone.
+  let hostTimeZone: string | undefined;
   beforeEach(() => {
+    hostTimeZone = process.env.TZ;
+    process.env.TZ = "UTC";
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  });
+  afterEach(() => {
+    if (hostTimeZone === undefined) delete process.env.TZ;
+    else process.env.TZ = hostTimeZone;
   });
 
   it.each(["2026-07-01T12:00:00Z", "2030-01-02T12:00:00Z"])(

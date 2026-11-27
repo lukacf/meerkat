@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) mod doors;
 
+#[cfg(test)]
+mod door_row;
+
 /// Forward-only change counter of one session entry incarnation.
 ///
 /// Created together with the entry's shared `MeerkatMachine` authority and

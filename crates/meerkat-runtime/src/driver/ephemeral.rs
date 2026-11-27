@@ -11525,4 +11525,66 @@ mod tests {
             None
         );
     }
+
+    /// The quiescence counter at S3 (meerkat_machine/driver.rs
+    /// `machine_begin_resumed_run`): the Prepare that starts a marked
+    /// resumable run under its own id bumps once. The ResumeRun that follows
+    /// is applied inside the same hold of the authority's lock.
+    #[tokio::test]
+    async fn the_quiescence_counter_moves_at_s3_a_resumed_runs_prepare() {
+        use crate::meerkat_machine::driver::{
+            DriverEntry, ResumedRunStart, machine_begin_resumed_run, machine_suspend_run_for_stop,
+        };
+
+        let (mut driver, _durable_id, _ephemeral_id, staged_id) =
+            stop_classification_fixture("quiescence-s3-resumed-prepare").await;
+        let run_id = driver
+            .current_run_id()
+            .expect("the fixture's run is current");
+        driver
+            .dsl_apply(
+                mm_dsl::MeerkatMachineInput::StartConversationRun {
+                    run_id: mm_dsl::RunId::from_domain(&run_id),
+                    primitive_kind: mm_dsl::TurnPrimitiveKind::ConversationTurn,
+                    admitted_content_shape: mm_dsl::ContentShape::Conversation,
+                    vision_enabled: false,
+                    image_tool_results_enabled: false,
+                    max_extraction_retries: 0,
+                },
+                "StartConversationRun",
+            )
+            .expect("the run's turn starts");
+        let mut entry = DriverEntry::Ephemeral(driver);
+        assert!(
+            machine_suspend_run_for_stop(
+                &mut entry,
+                &run_id,
+                true,
+                mm_dsl::RunSuspensionCause::FenceGap
+            )
+            .expect("the machine answers"),
+            "a fence gap suspends the run and marks it resumable"
+        );
+
+        let counter = entry.quiescence_counter();
+        let before = counter.load();
+        let started =
+            machine_begin_resumed_run(&mut entry, &run_id).expect("the marked run resumes");
+        assert_eq!(
+            started,
+            ResumedRunStart::Started {
+                input_ids: vec![staged_id]
+            },
+            "the run is current again with its bound input"
+        );
+        assert_eq!(
+            counter.load(),
+            before + 1,
+            "S3: the resumed run's Prepare bumps once"
+        );
+        let DriverEntry::Ephemeral(driver) = entry else {
+            panic!("the entry stays ephemeral");
+        };
+        assert_eq!(driver.current_run_id(), Some(run_id));
+    }
 }

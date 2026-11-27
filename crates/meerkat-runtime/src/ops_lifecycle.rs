@@ -6443,4 +6443,98 @@ mod tests {
             "member-x"
         );
     }
+
+    /// The quiescence counter at the registry's restore
+    /// (`apply_terminal_op_transition_and_persist`): a terminal transition
+    /// whose persist fails restores the registry's authority. The registry's
+    /// authority is under the registry's own lock, so the apply and the
+    /// restore each bump before and after.
+    #[tokio::test]
+    async fn the_quiescence_counter_moves_twice_at_the_restore_after_a_failed_persist() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let counter = crate::session_quiescence::SessionQuiescenceCounter::new();
+        registry.bind_session_quiescence_counter(counter.clone());
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let worker = std::thread::spawn(move || {
+            let request = rx.blocking_recv().expect("persistence request");
+            let _ = request.result_tx.send(Err(OpsLifecycleError::Internal(
+                "injected persistence failure".to_string(),
+            )));
+        });
+
+        let spec = background_spec("restored-after-persist");
+        let op_id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&op_id).unwrap();
+        assert_eq!(registry.try_open_operation_count(), Some(1));
+
+        let before = counter.load();
+        let err = registry
+            .fail_operation(&op_id, "the row ends it".into())
+            .expect_err("the failed persist fails the terminal transition");
+        assert!(
+            matches!(&err, OpsLifecycleError::Internal(message) if message.contains("injected persistence failure")),
+            "unexpected persistence error: {err:?}"
+        );
+        worker.join().expect("persistence worker");
+        assert_eq!(
+            counter.load(),
+            before + 4,
+            "the terminal apply bumps twice and the restore bumps twice"
+        );
+        assert_eq!(
+            registry.try_open_operation_count(),
+            Some(1),
+            "the restore put the running operation back"
+        );
+    }
+
+    /// The quiescence counter at `try_satisfy_wait_all_authority`, the
+    /// SatisfyWaitAll apply: a terminal transition that satisfies an active
+    /// wait counts two more than the same transition with no wait.
+    #[tokio::test]
+    async fn the_quiescence_counter_moves_twice_at_the_satisfied_wait_all() {
+        let terminal_bumps = |with_wait: bool| async move {
+            let registry = RuntimeOpsLifecycleRegistry::new();
+            let counter = crate::session_quiescence::SessionQuiescenceCounter::new();
+            registry.bind_session_quiescence_counter(counter.clone());
+            let spec = background_spec("awaited");
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            // The wait is admitted when `wait_all` is called, not when its
+            // future is first polled.
+            let run_id = test_run_id();
+            let wait = with_wait.then(|| registry.wait_all(&run_id, std::slice::from_ref(&op_id)));
+            let before = counter.load();
+            registry
+                .fail_operation(&op_id, "the row ends it".into())
+                .unwrap();
+            let moved = counter.load() - before;
+            if let Some(wait) = wait {
+                let waited = tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+                    .await
+                    .expect("the satisfied wait resolves")
+                    .expect("the wait answers");
+                assert_eq!(waited.outcomes.len(), 1);
+            }
+            moved
+        };
+        let without_wait = terminal_bumps(false).await;
+        let with_wait = terminal_bumps(true).await;
+        assert_eq!(
+            without_wait, 2,
+            "the terminal apply alone bumps before and after"
+        );
+        assert_eq!(
+            with_wait,
+            without_wait + 2,
+            "the SatisfyWaitAll apply bumps before and after"
+        );
+    }
 }

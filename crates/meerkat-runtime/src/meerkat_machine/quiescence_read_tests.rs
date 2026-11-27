@@ -948,3 +948,609 @@ async fn the_counter_moves_at_r1_r2_and_r3_the_snapshot_restores() {
         "R3: a restore that does not happen does not count"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The deferred live-close settlement and the count of live opens admitted
+// ---------------------------------------------------------------------------
+
+fn dsl_live_identity() -> dsl::SessionLlmIdentity {
+    dsl::SessionLlmIdentity {
+        model: "experimental-live".to_string(),
+        provider: dsl::Provider::OpenAI,
+        self_hosted_server_id: None,
+        provider_params_repr: None,
+        auth_binding: None,
+    }
+}
+
+/// Resolve a live open admission through the session apply, the seam the
+/// shipped `resolve_live_open_admission` applies it through. Answers whether
+/// the machine admitted the open.
+async fn resolve_live_open(
+    machine: &MeerkatMachine,
+    session_id: &SessionId,
+    channel: &str,
+) -> bool {
+    let (_, effects) = machine
+        .apply_session_dsl_input(
+            session_id,
+            dsl::MeerkatMachineInput::ResolveLiveOpenAdmission {
+                session_id: session_id.to_string(),
+                channel_id: channel.to_string(),
+                llm_identity: dsl_live_identity(),
+                member_turn_reasoning: None,
+            },
+            "ResolveLiveOpenAdmission",
+        )
+        .await
+        .expect("the machine answers the admission");
+    effects.as_slice().iter().any(|effect| {
+        matches!(
+            effect,
+            dsl::MeerkatMachineEffect::LiveOpenAdmissionResolved { admitted: true, .. }
+        )
+    })
+}
+
+/// Record the close of a live channel the way the close result does: the
+/// machine unbinds the channel from the session.
+async fn record_live_close(machine: &MeerkatMachine, session_id: &SessionId, channel: &str) {
+    machine
+        .apply_session_dsl_input(
+            session_id,
+            dsl::MeerkatMachineInput::RecordLiveCloseClosed {
+                session_id: session_id.to_string(),
+                channel_id: channel.to_string(),
+                close_observation_sequence: 1,
+            },
+            "RecordLiveCloseClosed",
+        )
+        .await
+        .expect("the machine records the close");
+}
+
+/// The count is 0 for a session that never opened a live channel, 1 after
+/// one admitted open, still 1 after an open the machine refused and after
+/// the close, 2 after a second open. It never makes the read not quiet. A
+/// recycle of the driver inside the entry keeps it; a new entry starts at 0.
+#[tokio::test]
+async fn the_count_of_live_opens_admitted_only_grows_and_belongs_to_the_entry() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+
+    let never = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(never.live_opens_admitted, 0, "{never:#?}");
+    assert!(never.is_quiet());
+    machine
+        .apply_session_dsl_input(&session_id, inert_input(), "quiescence row")
+        .await
+        .expect("the classification applies");
+    assert_eq!(
+        registered(machine.session_quiescence(&session_id, &comms)).live_opens_admitted,
+        0,
+        "another input through the same seam is not counted"
+    );
+
+    assert!(resolve_live_open(&machine, &session_id, "channel-one").await);
+    let one = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(one.live_opens_admitted, 1, "{one:#?}");
+    assert!(one.live_channel_open, "{one:#?}");
+    assert!(!one.is_quiet(), "the open channel, not the count, says so");
+    assert!(one.generation > never.generation);
+
+    assert!(
+        !resolve_live_open(&machine, &session_id, "channel-refused").await,
+        "the session already has a channel"
+    );
+    assert_eq!(
+        registered(machine.session_quiescence(&session_id, &comms)).live_opens_admitted,
+        1,
+        "an open the machine refused is not counted"
+    );
+
+    record_live_close(&machine, &session_id, "channel-one").await;
+    let closed = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(closed.live_opens_admitted, 1, "a close does not lower it");
+    assert!(!closed.live_channel_open, "{closed:#?}");
+    assert!(
+        closed.is_quiet(),
+        "the count is history: it does not make the read not quiet: {closed:#?}"
+    );
+
+    // A recycle of the driver inside this entry.
+    let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+    crate::traits::RuntimeControlPlane::recycle(machine.as_ref(), &runtime_id)
+        .await
+        .expect("the idle session recycles");
+    let recycled = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(
+        recycled.registration, closed.registration,
+        "a recycle keeps the entry"
+    );
+    assert_eq!(
+        recycled.live_opens_admitted, 1,
+        "the entry owns the count: a recycled driver does not reset it"
+    );
+
+    assert!(resolve_live_open(&machine, &session_id, "channel-two").await);
+    let two = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(two.live_opens_admitted, 2, "{two:#?}");
+    record_live_close(&machine, &session_id, "channel-two").await;
+    assert_eq!(
+        registered(machine.session_quiescence(&session_id, &comms)).live_opens_admitted,
+        2
+    );
+
+    // A new entry incarnation of the same session starts at zero.
+    machine
+        .unregister_session(&session_id)
+        .await
+        .expect("unregister the session");
+    assert_eq!(
+        machine.session_quiescence(&session_id, &comms),
+        SessionQuiescenceRead::NotRegistered
+    );
+    machine
+        .register_session(session_id.clone())
+        .await
+        .expect("register the session again");
+    let comms = attach_drain(&machine, &session_id).await;
+    let again = registered(machine.session_quiescence(&session_id, &comms));
+    assert_ne!(
+        again.registration, closed.registration,
+        "another entry incarnation"
+    );
+    assert_eq!(again.live_opens_admitted, 0, "{again:#?}");
+}
+
+/// The deferred fact reads true between a close that defers its settlement
+/// and the settlement, and false after. Applied through the session apply,
+/// the seam the shipped `defer_live_close_settlement` and
+/// `resolve_live_close_settlement` apply through.
+#[tokio::test]
+async fn a_deferred_live_close_settlement_reads_deferred_until_it_is_settled() {
+    const CHANNEL: &str = "channel-deferred-settlement";
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    assert!(resolve_live_open(&machine, &session_id, CHANNEL).await);
+    record_live_close(&machine, &session_id, CHANNEL).await;
+    let closed = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(!closed.live_close_settlement_deferred, "{closed:#?}");
+    assert!(closed.is_quiet(), "{closed:#?}");
+
+    machine
+        .apply_session_dsl_input(
+            &session_id,
+            dsl::MeerkatMachineInput::DeferLiveCloseSettlement {
+                session_id: session_id.to_string(),
+                channel_id: CHANNEL.to_string(),
+            },
+            "DeferLiveCloseSettlement",
+        )
+        .await
+        .expect("the closed channel defers its settlement");
+    let deferred = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(deferred.live_close_settlement_deferred, "{deferred:#?}");
+    assert!(
+        !deferred.live_channel_open,
+        "the channel is closed: only the deferred fact shows the work"
+    );
+    assert!(!deferred.is_quiet());
+    assert!(
+        deferred.generation > closed.generation,
+        "the deferral went through a counted door"
+    );
+    assert_eq!(deferred.live_opens_admitted, 1);
+
+    machine
+        .apply_session_dsl_input(
+            &session_id,
+            dsl::MeerkatMachineInput::ResolveLiveCloseSettlement {
+                session_id: session_id.to_string(),
+                channel_id: CHANNEL.to_string(),
+            },
+            "ResolveLiveCloseSettlement",
+        )
+        .await
+        .expect("the deferred settlement is settled");
+    let settled = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(!settled.live_close_settlement_deferred, "{settled:#?}");
+    assert!(settled.is_quiet(), "{settled:#?}");
+    assert!(
+        settled.generation > deferred.generation,
+        "the settlement went through a counted door"
+    );
+    assert_eq!(settled.live_opens_admitted, 1);
+}
+
+/// The same two facts through the shipped methods and a live host (no
+/// provider): the admission, the close result, the deferral and the
+/// settlement.
+#[cfg(feature = "live")]
+#[tokio::test]
+async fn the_shipped_live_open_close_and_settlement_methods_show_in_the_read() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    let host = meerkat_live::LiveAdapterHost::new(Arc::new(meerkat_live::NoOpProjectionSink));
+    let identity = meerkat_core::SessionLlmIdentity {
+        model: "experimental-live".to_string(),
+        provider: meerkat_core::Provider::OpenAI,
+        self_hosted_server_id: None,
+        provider_params: None,
+        auth_binding: None,
+    };
+    let channel_id = meerkat_live::LiveChannelId::new("live-quiescence-read");
+
+    let open_authority = machine
+        .resolve_live_open_admission(&session_id, &channel_id, &identity)
+        .await
+        .expect("the live open is admitted");
+    host.open_channel_with_authority(
+        open_authority
+            .channel_open_authority()
+            .expect("the admission hands the open to the host"),
+    )
+    .await
+    .expect("the host opens the channel");
+    let open = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(open.live_opens_admitted, 1, "{open:#?}");
+    assert!(open.live_channel_open && !open.is_quiet(), "{open:#?}");
+
+    let close_observation = host
+        .reserve_channel_close_observation(
+            &channel_id,
+            meerkat_core::LiveChannelCloseReason::ClientRequested,
+        )
+        .await
+        .expect("the host mints a close observation");
+    host.prepare_channel_physical_close(&close_observation)
+        .await
+        .expect("the physical close");
+    let close_authority = machine
+        .resolve_live_close_result(&session_id, &close_observation)
+        .await
+        .expect("the machine records the close");
+    host.commit_channel_close_observation(
+        &close_observation,
+        close_authority
+            .channel_close_commit_authority()
+            .expect("the close result hands the commit to the host"),
+    )
+    .await
+    .expect("the host commits the close");
+    let closed = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(!closed.live_channel_open, "{closed:#?}");
+    assert!(!closed.live_close_settlement_deferred, "{closed:#?}");
+    assert_eq!(closed.live_opens_admitted, 1, "a close does not lower it");
+
+    machine
+        .defer_live_close_settlement(&session_id, &channel_id)
+        .await
+        .expect("the close defers its settlement");
+    let deferred = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(deferred.live_close_settlement_deferred, "{deferred:#?}");
+    assert!(!deferred.is_quiet());
+    assert_eq!(
+        machine
+            .live_close_settlement_deferred_channels(&session_id)
+            .await
+            .len(),
+        1,
+        "the same machine fact the existing read answers from"
+    );
+
+    machine
+        .resolve_live_close_settlement(&session_id, &channel_id)
+        .await
+        .expect("the deferred settlement is settled");
+    let settled = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(!settled.live_close_settlement_deferred, "{settled:#?}");
+    assert!(settled.is_quiet(), "{settled:#?}");
+    assert_eq!(settled.live_opens_admitted, 1);
+
+    let second = meerkat_live::LiveChannelId::new("live-quiescence-read-second");
+    machine
+        .resolve_live_open_admission(&session_id, &second, &identity)
+        .await
+        .expect("a second live open is admitted");
+    assert_eq!(
+        registered(machine.session_quiescence(&session_id, &comms)).live_opens_admitted,
+        2
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The counter, the places no row above reaches
+// ---------------------------------------------------------------------------
+
+/// S6 (driver.rs `machine_commit_service_turn_terminal_receipt`, the
+/// ServiceTurnCommitted apply): a direct service turn that reached its
+/// terminal commits it. The turn is driven through the session-owned turn
+/// handle, as the agent loop drives it.
+#[tokio::test]
+async fn the_counter_moves_at_s6_the_service_turn_commit() {
+    use meerkat_core::handles::TurnStateHandle as _;
+    use meerkat_core::turn_execution_authority::{ContentShape, TurnPrimitiveKind};
+
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    let parts = entry_parts(&machine, &session_id).await;
+    let turn = crate::handles::RuntimeTurnStateHandle::new(Arc::new(
+        crate::handles::HandleDslAuthority::from_shared_with_runtime_gates(
+            Arc::clone(&parts.authority),
+            parts.counter.clone(),
+            crate::handles::HandleTeardownGate::open(),
+            None,
+        ),
+    ));
+    let run_id = RunId::new();
+    let mut driver = parts.driver.lock().await;
+    let begun = super::driver::machine_begin_run(&mut driver, run_id.clone())
+        .expect("the idle session starts the run");
+    assert!(matches!(begun, super::driver::BeginRunOutcome::Started));
+    turn.start_conversation_run(
+        run_id.clone(),
+        TurnPrimitiveKind::ConversationTurn,
+        ContentShape::Conversation,
+        false,
+        false,
+        0,
+    )
+    .expect("the turn starts");
+    turn.primitive_applied(run_id.clone())
+        .expect("the primitive applied");
+    turn.llm_returned_terminal(run_id.clone())
+        .expect("the model returned its terminal");
+    turn.boundary_complete(run_id.clone())
+        .expect("the turn's boundary completes");
+
+    let before = parts.counter.load();
+    let commit = meerkat_core::lifecycle::core_executor::BoundSessionCommit::sealed(Arc::new(
+        meerkat_core::Session::with_id(session_id.clone()),
+    ))
+    .expect("seal the session");
+    let _persisted =
+        super::driver::machine_commit_service_turn_terminal_receipt(&mut driver, commit)
+            .await
+            .expect("the service turn commits its terminal");
+    assert_eq!(
+        parts.counter.load(),
+        before + 2,
+        "the terminal boundary sequence (driver/ephemeral.rs dsl_apply_effects, the line \
+         of S9) and S6, the ServiceTurnCommitted apply, bump once each"
+    );
+    drop(driver);
+    let ended = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(ended.generation, before + 2);
+}
+
+/// R4 (mod.rs `stage_generated_executor_registration_claim`): the machine
+/// takes the staged claim of a retired session but grants no active executor
+/// registration, so the entry restores the state from before the claim.
+#[tokio::test]
+async fn the_counter_moves_at_r4_the_restore_after_a_claim_that_grants_no_registration() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, parts) = retired_session(&machine).await;
+    let state_before = parts
+        .authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .state()
+        .clone();
+    let before = parts.counter.load();
+    let refused = {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions.get(&session_id).expect("registered session entry");
+        entry
+            .stage_generated_executor_registration_claim(&session_id)
+            .is_err()
+    };
+    assert!(refused, "a retired session is granted no executor");
+    assert_eq!(
+        parts.counter.load(),
+        before + 2,
+        "the staged claim (S11) and R4, the restore, bump once each"
+    );
+    assert_eq!(
+        parts
+            .authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state(),
+        &state_before,
+        "the restore put the state from before the claim back"
+    );
+}
+
+/// R5 (session_management.rs `normalize_missing_live_session_materialization`):
+/// a normalization that fails restores the state it started from. The
+/// normalization checks the session's shape under the map, lets the map go
+/// and waits for the driver; the row holds the driver across that wait and
+/// starts a run meanwhile, so the normalization's second look at the shape,
+/// under its own hold of the authority, refuses and restores.
+#[tokio::test]
+async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normalization() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, _comms) = registered_with_drain(&machine).await;
+    let parts = entry_parts(&machine, &session_id).await;
+    let (epoch, claim_state) = {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions.get(&session_id).expect("registered session entry");
+        (
+            entry.epoch_id.clone(),
+            Arc::clone(&entry.materialization_claim_state),
+        )
+    };
+    // The caller of the normalization owns the entry's prepared claim.
+    let claim_id = uuid::Uuid::from_u128(0x5e55_10e5);
+    {
+        let mut claim = claim_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        claim.current = Some(claim_id);
+        claim.phase = crate::RuntimeActorMaterializationClaimPhase::Prepared;
+    }
+    let mutation_guard = machine
+        .lock_current_durability_ready_session_mutation_gate(&session_id)
+        .await
+        .expect("the session's mutation gate");
+
+    let mut driver = parts.driver.lock().await;
+    let normalization = tokio::spawn({
+        let machine = Arc::clone(&machine);
+        let session_id = session_id.clone();
+        async move {
+            machine
+                .normalize_missing_live_session_materialization(
+                    &session_id,
+                    &epoch,
+                    claim_id,
+                    &claim_state,
+                    &mutation_guard,
+                )
+                .await
+        }
+    });
+    // Let the normalization pass its first check (the idle shape, under the
+    // map) and reach its wait for the driver this row holds.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !normalization.is_finished(),
+        "the normalization waits for the driver"
+    );
+    let begun = super::driver::machine_begin_run(&mut driver, RunId::new())
+        .expect("the idle session starts a run");
+    assert!(matches!(begun, super::driver::BeginRunOutcome::Started));
+    let state_before = parts
+        .authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .state()
+        .clone();
+    let before = parts.counter.load();
+    drop(driver);
+
+    let normalized = tokio::time::timeout(ROW_BOUND, normalization)
+        .await
+        .expect("the normalization answers")
+        .expect("the normalization task ends");
+    assert!(
+        matches!(
+            normalized,
+            Err(RuntimeDriverError::NotReady {
+                state: RuntimeState::Running
+            })
+        ),
+        "the second look at the shape refuses a running session: {normalized:?}"
+    );
+    assert_eq!(
+        parts.counter.load(),
+        before + 1,
+        "R5: the restore bumps once (the refusal came before any staged apply)"
+    );
+    assert_eq!(
+        parts
+            .authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state(),
+        &state_before,
+        "the restore put the state the normalization started from back"
+    );
+}
+
+/// driver/ephemeral.rs `archive_terminal_input_after_durable_commit`, the
+/// ArchiveTerminalInput apply: it removes a terminal input's phase from the
+/// authority. On a session without a store the shipped code never archives
+/// (the persistent driver does, after its durable commit), so the row calls
+/// the driver's archive of a consumed input itself.
+#[tokio::test]
+async fn the_counter_moves_at_the_archive_of_a_terminal_input() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    let gate = Arc::new(ExecutorGate {
+        apply_entered: Notify::new(),
+        release_apply: Notify::new(),
+    });
+    machine
+        .register_session_with_executor(
+            session_id.clone(),
+            Box::new(GatedExecutor {
+                gate: Arc::clone(&gate),
+            }),
+        )
+        .await
+        .expect("register a session with a runtime loop");
+    let comms = attach_drain(&machine, &session_id).await;
+    let parts = entry_parts(&machine, &session_id).await;
+
+    let (outcome, completion) = machine
+        .accept_input_with_completion(&session_id, prompt("a run that ends"))
+        .await
+        .expect("admit the run's input");
+    let crate::accept::AcceptOutcome::Accepted { input_id, .. } = outcome else {
+        panic!("the input is accepted: {outcome:?}");
+    };
+    tokio::time::timeout(ROW_BOUND, gate.apply_entered.notified())
+        .await
+        .expect("the run reaches its executor");
+    gate.release_apply.notify_one();
+    let completion = completion.expect("the prompt keeps a completion waiter");
+    let _ended = tokio::time::timeout(ROW_BOUND, completion.try_wait())
+        .await
+        .expect("the run ends");
+    let quiet = tokio::time::timeout(ROW_BOUND, async {
+        loop {
+            let read = registered(machine.session_quiescence(&session_id, &comms));
+            if read.is_quiet() {
+                break read;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session reads quiet once the run has ended");
+    // Let the loop finish what follows the run's end.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let held_phases = |parts: &EntryParts| {
+        parts
+            .authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state()
+            .input_phases
+            .len()
+    };
+    assert_eq!(
+        held_phases(&parts),
+        1,
+        "without a store the consumed input's terminal phase stays in the authority"
+    );
+    assert_eq!(quiet.active_inputs, 0, "a terminal phase is not active");
+
+    let before = parts.counter.load();
+    {
+        let mut driver = parts.driver.lock().await;
+        driver
+            .shell_driver_mut()
+            .archive_archivable_terminal_inputs_after_durable_commit(std::slice::from_ref(
+                &input_id,
+            ))
+            .expect("the consumed input archives");
+    }
+    assert_eq!(
+        held_phases(&parts),
+        0,
+        "the archive removed the input's phase"
+    );
+    assert_eq!(
+        parts.counter.load(),
+        before + 1,
+        "the ArchiveTerminalInput apply bumps once"
+    );
+    let archived = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(archived.is_quiet(), "{archived:#?}");
+    assert_eq!(archived.generation, before + 1);
+}

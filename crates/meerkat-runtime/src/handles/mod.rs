@@ -148,6 +148,13 @@ impl HandleTeardownGate {
 impl HandleDslAuthority {
     /// Wrap an existing shared DSL authority. The returned handle and the
     /// caller's `Arc` both point at the same underlying authority instance.
+    ///
+    /// The handle counts its writes into a quiescence counter of its own,
+    /// made here, and not into any session entry's: a session's quiescence
+    /// read does not see a write made through this handle. A handle over a
+    /// session entry's authority is built with the entry's counter instead
+    /// (`from_shared_with_runtime_gates`), which the runtime does where it
+    /// hands out a session's bindings.
     pub fn from_shared(inner: Arc<Mutex<mm_dsl::MeerkatMachineAuthority>>) -> Self {
         Self {
             inner,

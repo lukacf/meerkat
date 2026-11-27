@@ -274,9 +274,13 @@ async fn an_idle_registered_session_reads_quiet_and_its_generation_does_not_move
     );
 }
 
-/// A whole run through the runtime loop: the admission (S9), the run's
-/// begin (S2), its turn start (S8) and its return (S5) each move the
-/// generation, and the read is not quiet from the admission to the return.
+/// A whole run through the runtime loop: the admission (the driver's apply
+/// with effects, the line of S9), the run's begin (S2), its turn start (S8,
+/// runtime_loop.rs `prepare_turn_state_for_primitive`) and its return (S5)
+/// each move the generation, and the read is not quiet from the admission to
+/// the return. S8 and S9 each have a row of their own with an exact count:
+/// `the_quiescence_counter_moves_at_s8_the_turn_start` (runtime_loop.rs) and
+/// `the_counter_moves_at_s9_the_drivers_apply_with_effects`.
 #[tokio::test]
 async fn a_run_reads_not_quiet_and_moves_the_generation_until_it_has_ended() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
@@ -347,8 +351,8 @@ async fn a_run_reads_not_quiet_and_moves_the_generation_until_it_has_ended() {
     );
 }
 
-/// S9: the admission's apply. An input queued on a session with no runtime
-/// loop stays active.
+/// The line of S9 (driver/ephemeral.rs `dsl_apply_effects`) as the admission
+/// passes it. An input queued on a session with no runtime loop stays active.
 #[tokio::test]
 async fn a_queued_input_reads_active_and_its_admission_moves_the_generation() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
@@ -736,6 +740,33 @@ async fn the_counter_moves_at_s1_the_retired_drain_signal() {
         before + 1,
         "S1: the DrainQueuedRun signal bumps once"
     );
+}
+
+/// S9 (driver/ephemeral.rs `dsl_apply_effects`), by the site's own carrier:
+/// the Prepare of `contract_begin_run_authority` on a runtime that is not
+/// retired.
+#[tokio::test]
+async fn the_counter_moves_at_s9_the_drivers_apply_with_effects() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    let parts = entry_parts(&machine, &session_id).await;
+    let run_id = RunId::new();
+    let before = parts.counter.load();
+    {
+        let mut driver = parts.driver.lock().await;
+        driver
+            .shell_driver_mut()
+            .contract_begin_run_authority(run_id)
+            .expect("the idle session starts the run");
+    }
+    assert_eq!(
+        parts.counter.load(),
+        before + 1,
+        "S9: the Prepare applied through dsl_apply_effects bumps once"
+    );
+    let running = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(running.run_in_flight, "{running:#?}");
+    assert_eq!(running.generation, before + 1);
 }
 
 /// S10 (driver/ephemeral.rs `contract_begin_run_authority` on a retired

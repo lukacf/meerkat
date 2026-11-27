@@ -760,6 +760,10 @@ pub use session_hosting::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use session_hosting::{DELIVERY_STORE_SWEEP, DeliveryStoreWatch, watch_delivery_store};
+#[doc(hidden)]
+pub use session_quiescence::{
+    SessionQuiescence, SessionQuiescenceRead, SessionQuiescenceUnavailable,
+};
 
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 #[doc(hidden)]

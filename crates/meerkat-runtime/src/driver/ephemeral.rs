@@ -2695,7 +2695,7 @@ impl EphemeralRuntimeDriver {
     /// [`InputLifecycleState`]. The DSL never writes the pre-admission
     /// `Accepted` variant — admission always lands in `Queued` — so the
     /// projection is a total function over `InputPhase`.
-    fn input_phase_to_lifecycle(phase: mm_dsl::InputPhase) -> InputLifecycleState {
+    pub(crate) fn input_phase_to_lifecycle(phase: mm_dsl::InputPhase) -> InputLifecycleState {
         match phase {
             mm_dsl::InputPhase::Queued => InputLifecycleState::Queued,
             mm_dsl::InputPhase::Staged => InputLifecycleState::Staged,
@@ -2810,38 +2810,41 @@ impl EphemeralRuntimeDriver {
     /// DSL's typed terminal metadata maps.
     pub fn input_terminal_outcome(&self, input_id: &InputId) -> Option<InputTerminalOutcome> {
         let key = Self::dsl_key(input_id);
-        let kind = self.with_dsl_state(|state| state.input_terminal_kind.get(&key).copied())?;
+        self.with_dsl_state(|state| Self::input_terminal_outcome_in_state(state, &key))
+    }
+
+    /// [`Self::input_terminal_outcome`] over one authority state the caller
+    /// already holds: the typed terminal outcome of the input `key` names.
+    pub(crate) fn input_terminal_outcome_in_state(
+        state: &mm_dsl::MeerkatMachineState,
+        key: &str,
+    ) -> Option<InputTerminalOutcome> {
+        let kind = state.input_terminal_kind.get(key).copied()?;
         match kind {
             mm_dsl::InputTerminalKind::Consumed => Some(InputTerminalOutcome::Consumed),
             mm_dsl::InputTerminalKind::Superseded => {
-                let raw =
-                    self.with_dsl_state(|state| state.input_superseded_by.get(&key).cloned())?;
+                let raw = state.input_superseded_by.get(key).cloned()?;
                 let id = raw.parse::<uuid::Uuid>().ok().map(InputId::from_uuid)?;
                 Some(InputTerminalOutcome::Superseded { superseded_by: id })
             }
             mm_dsl::InputTerminalKind::Coalesced => {
-                let raw =
-                    self.with_dsl_state(|state| state.input_aggregate_id.get(&key).cloned())?;
+                let raw = state.input_aggregate_id.get(key).cloned()?;
                 let id = raw.parse::<uuid::Uuid>().ok().map(InputId::from_uuid)?;
                 Some(InputTerminalOutcome::Coalesced { aggregate_id: id })
             }
             mm_dsl::InputTerminalKind::Abandoned => {
-                let reason = match self
-                    .with_dsl_state(|state| state.input_abandon_reason.get(&key).copied())?
-                {
+                let reason = match state.input_abandon_reason.get(key).copied()? {
                     mm_dsl::InputAbandonReason::Retired => InputAbandonReason::Retired,
                     mm_dsl::InputAbandonReason::Reset => InputAbandonReason::Reset,
                     mm_dsl::InputAbandonReason::Stopped => InputAbandonReason::Stopped,
                     mm_dsl::InputAbandonReason::Destroyed => InputAbandonReason::Destroyed,
                     mm_dsl::InputAbandonReason::Cancelled => InputAbandonReason::Cancelled,
                     mm_dsl::InputAbandonReason::MaxAttemptsExhausted => {
-                        let attempts = self.with_dsl_state(|state| {
-                            state
-                                .input_abandon_attempt_count
-                                .get(&key)
-                                .copied()
-                                .unwrap_or(0)
-                        }) as u32;
+                        let attempts = state
+                            .input_abandon_attempt_count
+                            .get(key)
+                            .copied()
+                            .unwrap_or(0) as u32;
                         InputAbandonReason::MaxAttemptsExhausted { attempts }
                     }
                     mm_dsl::InputAbandonReason::NeverExecuted => InputAbandonReason::NeverExecuted,

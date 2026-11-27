@@ -2354,6 +2354,37 @@ impl RuntimeOpsLifecycleRegistry {
         state.quiescence = counter;
     }
 
+    /// The number of operations whose status is not terminal (`Provisioning`,
+    /// `Running`, `Retiring`), without waiting: `None` when the registry's
+    /// lock is write-held. A terminal transition holds that lock across its
+    /// persist, so a reader that waited would wait behind a store write.
+    /// Observation only.
+    pub(crate) fn try_open_operation_count(&self) -> Option<usize> {
+        let state = match self.state.try_read() {
+            Ok(state) => state,
+            // A poisoned registry is still read, as its diagnostic read does.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(
+            state
+                .dsl
+                .0
+                .state()
+                .op_statuses
+                .values()
+                .filter(|status| {
+                    matches!(
+                        status,
+                        mm_dsl::OperationStatus::Provisioning
+                            | mm_dsl::OperationStatus::Running
+                            | mm_dsl::OperationStatus::Retiring
+                    )
+                })
+                .count(),
+        )
+    }
+
     /// Wire a persistence channel for durable snapshot writes.
     ///
     /// After this call, terminal transitions (complete/fail/cancel/abort)

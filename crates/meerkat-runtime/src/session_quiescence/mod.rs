@@ -50,8 +50,6 @@ impl SessionQuiescenceCounter {
     }
 
     /// The current count.
-    // Read by the quiescence read and its rows.
-    #[allow(dead_code)]
     pub(crate) fn load(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
@@ -101,8 +99,6 @@ impl SessionDrainInFlightMarker {
     }
 
     /// Whether a drain task holds an item now.
-    // Read by the quiescence read and its rows.
-    #[allow(dead_code)]
     pub(crate) fn is_raised(&self) -> bool {
         self.in_hand.load(Ordering::SeqCst) > 0
     }
@@ -121,6 +117,110 @@ impl Drop for SessionDrainItemInHand {
         self.marker.counter.bump();
         self.marker.in_hand.fetch_sub(1, Ordering::SeqCst);
         self.marker.counter.bump();
+    }
+}
+
+/// What [`crate::meerkat_machine::MeerkatMachine::session_quiescence`]
+/// answers for one session.
+///
+/// Provisional: an observation-only read for a host's idle observation. Not a
+/// stable contract; it may change or be removed in any release.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionQuiescenceRead {
+    /// The evidence could not be read without waiting, or it is not
+    /// complete. Never read this as "nothing unfinished".
+    Unavailable(SessionQuiescenceUnavailable),
+    /// The runtime's map of sessions was read and holds no entry for the
+    /// session. Whether the session holds durable work is another read.
+    NotRegistered,
+    /// The session is registered; this is what its evidence shows.
+    Registered(SessionQuiescence),
+}
+
+/// Why a quiescence read has no answer.
+///
+/// Provisional: an observation-only read for a host's idle observation. Not a
+/// stable contract; it may change or be removed in any release.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionQuiescenceUnavailable {
+    /// The runtime's map of sessions is write-held (a registration or an
+    /// executor claim is under way): the read does not wait for it.
+    SessionMapBusy,
+    /// The session's drain slot does not hold the comms runtime the caller
+    /// passed: no drain task serves that runtime's inbox for this entry, so
+    /// the drain's in-flight marker says nothing about that inbox.
+    DrainRuntimeMismatch,
+    /// The operations registry's lock is write-held (a terminal transition
+    /// may be persisting under it): the read does not wait for it.
+    OperationsRegistryBusy,
+    /// The entry's durability health or the pending degraded settlements
+    /// could not be read.
+    DurabilityUnreadable,
+    /// The authority's terminality function refused the phase the authority
+    /// holds for this input (or the input's key is not an input id). Such an
+    /// entry is not counted active; the read says so instead of answering.
+    InputTerminalityRefused {
+        /// The input's key in the authority's state, for a log line.
+        input_id: String,
+    },
+}
+
+/// The quiescence evidence of one registered session, read at one instant
+/// without waiting.
+///
+/// `generation` is forward-only: every change of a fact below moves it. Two
+/// reads with the same `registration` and the same `generation` are reads
+/// of an unchanged session; the phase, the run, the active inputs, the live
+/// channel and `generation` are sampled inside one hold of the session
+/// authority's lock.
+///
+/// Provisional: an observation-only read for a host's idle observation. Not a
+/// stable contract; it may change or be removed in any release.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionQuiescence {
+    /// The entry incarnation that was read (the value
+    /// `current_session_registration_witness` answers). Comparable.
+    pub registration: crate::meerkat_machine::RuntimeSessionRegistrationWitness,
+    /// The entry's quiescence counter, sampled with the facts below.
+    pub generation: u64,
+    /// Inputs the session authority holds in a phase that is not terminal.
+    pub active_inputs: usize,
+    /// A run is current, or the phase is `Running`.
+    pub run_in_flight: bool,
+    /// The session has an active live channel.
+    pub live_channel_open: bool,
+    /// Operations in a status that is not terminal (`Provisioning`,
+    /// `Running`, `Retiring`).
+    pub operations_open: usize,
+    /// A drain task holds an item it popped from the inbox and the runtime
+    /// has not accepted yet.
+    pub drain_item_in_hand: bool,
+    /// The entry's durability health is not ready, or a degraded settlement
+    /// of its gate is pending.
+    pub degraded: bool,
+}
+
+impl SessionQuiescence {
+    /// Whether nothing is unfinished: every count zero and every flag down.
+    /// It says nothing about the session's inbox, which is not this read's.
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_quiet(&self) -> bool {
+        self.active_inputs == 0
+            && !self.run_in_flight
+            && !self.live_channel_open
+            && self.operations_open == 0
+            && !self.drain_item_in_hand
+            && !self.degraded
     }
 }
 

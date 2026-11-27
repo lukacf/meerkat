@@ -1,0 +1,210 @@
+//! The non-waiting quiescence read of one session
+//! ([`MeerkatMachine::session_quiescence`]).
+//!
+//! Observation only. The read takes no lock it could wait on behind I/O:
+//!
+//! - the runtime's map of sessions (an async lock that an executor claim
+//!   holds for writing) is taken by a try; a miss answers `Unavailable`;
+//! - the session authority's lock, the durability health's lock and the
+//!   pending degraded settlements' lock are plain locks held for a statement
+//!   block and never across an await or a blocking wait;
+//! - the operations registry's lock, which a terminal transition holds
+//!   across its persist, is taken by a try; a miss answers `Unavailable`;
+//! - the counter and the drain marker are atomics;
+//! - the driver's lock, which is held across store awaits, is never taken:
+//!   the active inputs are read from the authority's own state.
+
+use std::sync::Arc;
+
+use super::{MeerkatMachine, RuntimeSessionRegistrationWitness, dsl};
+use crate::driver::EphemeralRuntimeDriver;
+use crate::input_state::{InputLifecycleState, InputTerminalOutcome};
+use crate::session_quiescence::{
+    SessionQuiescence, SessionQuiescenceRead, SessionQuiescenceUnavailable,
+};
+use meerkat_core::lifecycle::InputId;
+use meerkat_core::types::SessionId;
+
+/// One input phase of the authority's state, copied out of the hold of the
+/// authority's lock so its terminality is decided after the lock is free.
+struct SampledInputPhase {
+    key: String,
+    phase: InputLifecycleState,
+    terminal_outcome: Option<InputTerminalOutcome>,
+}
+
+/// Everything the read takes from the entry, before the map is let go.
+struct SampledEntry {
+    registration: RuntimeSessionRegistrationWitness,
+    generation: u64,
+    run_in_flight: bool,
+    live_channel_open: bool,
+    input_phases: Vec<SampledInputPhase>,
+    operations_open: usize,
+    drain_item_in_hand: bool,
+    degraded: bool,
+}
+
+impl MeerkatMachine {
+    /// The quiescence evidence of `session_id`, read at this instant without
+    /// waiting on any lock that can be held across I/O.
+    ///
+    /// `comms` is the comms runtime whose inbox the caller reads beside this
+    /// answer. The read answers `Registered` only while the session's drain
+    /// slot holds exactly that runtime (the two live references are compared
+    /// while both are held): otherwise the drain's in-flight marker would
+    /// say nothing about that inbox.
+    ///
+    /// The phase, the current run, the active inputs, the live channel and
+    /// the generation are sampled inside ONE hold of the session authority's
+    /// lock, the lock every bump of the generation is made under. So two
+    /// answers with the same registration and the same generation describe
+    /// one unchanged session. Compare the generations of two reads; a single
+    /// quiet answer proves nothing about the time around it.
+    ///
+    /// The existing reads (`session_has_active_inputs`,
+    /// `session_live_channel_active`, `session_work_state`) may wait; this
+    /// one does not, and it changes nothing.
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[doc(hidden)]
+    pub fn session_quiescence(
+        &self,
+        session_id: &SessionId,
+        comms: &Arc<dyn meerkat_core::agent::CommsRuntime>,
+    ) -> SessionQuiescenceRead {
+        let sampled = {
+            let Ok(sessions) = self.sessions.try_read() else {
+                return SessionQuiescenceRead::Unavailable(
+                    SessionQuiescenceUnavailable::SessionMapBusy,
+                );
+            };
+            let Some(entry) = sessions.get(session_id) else {
+                return SessionQuiescenceRead::NotRegistered;
+            };
+            // Both references are live and held here: the slot's runtime is
+            // upgraded for the comparison and the caller holds `comms`.
+            if !entry.drain_slot.task_runtime_matches(comms) {
+                return SessionQuiescenceRead::Unavailable(
+                    SessionQuiescenceUnavailable::DrainRuntimeMismatch,
+                );
+            }
+            let session_key = session_id.to_string();
+            // ONE hold of the authority's lock: the generation belongs to
+            // the state sampled with it.
+            let (generation, run_in_flight, live_channel_open, input_phases) = {
+                let authority = entry
+                    .dsl_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = authority.state();
+                let input_phases = state
+                    .input_phases
+                    .iter()
+                    .map(|(key, phase)| SampledInputPhase {
+                        key: key.clone(),
+                        phase: EphemeralRuntimeDriver::input_phase_to_lifecycle(*phase),
+                        terminal_outcome: EphemeralRuntimeDriver::input_terminal_outcome_in_state(
+                            state, key,
+                        ),
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    entry.quiescence.load(),
+                    state.current_run_id.is_some()
+                        || state.lifecycle_phase == dsl::MeerkatPhase::Running,
+                    state
+                        .live_active_channel_by_session
+                        .contains_key(&session_key),
+                    input_phases,
+                )
+            };
+            let Some(operations_open) = entry.ops_lifecycle.try_open_operation_count() else {
+                return SessionQuiescenceRead::Unavailable(
+                    SessionQuiescenceUnavailable::OperationsRegistryBusy,
+                );
+            };
+            let health_not_ready = match entry.durability_health.as_ref() {
+                // A storeless session has no durability to degrade.
+                None => false,
+                Some(health) => match health.observed_not_ready() {
+                    Some(not_ready) => not_ready,
+                    None => {
+                        return SessionQuiescenceRead::Unavailable(
+                            SessionQuiescenceUnavailable::DurabilityUnreadable,
+                        );
+                    }
+                },
+            };
+            // The pending settlements are listed by their gate; this entry's
+            // gate is alive and held here, and a listed gate is kept alive by
+            // the task that listed it.
+            let settlement_pending = match self.shared.pending_degraded_gate_settlements.lock() {
+                Ok(pending) => pending.contains(&entry.mutation_gate.address()),
+                Err(_) => {
+                    return SessionQuiescenceRead::Unavailable(
+                        SessionQuiescenceUnavailable::DurabilityUnreadable,
+                    );
+                }
+            };
+            SampledEntry {
+                registration: RuntimeSessionRegistrationWitness::new(
+                    Arc::downgrade(&self.shared),
+                    session_id.clone(),
+                    entry.epoch_id.clone(),
+                    entry.mutation_gate.downgrade(),
+                ),
+                generation,
+                run_in_flight,
+                live_channel_open,
+                input_phases,
+                operations_open,
+                drain_item_in_hand: entry.drain_in_flight.is_raised(),
+                degraded: health_not_ready || settlement_pending,
+            }
+        };
+
+        // The map and the authority's lock are free. An input is active when
+        // the authority holds a phase for it that the authority's own
+        // function finds not terminal, exactly as the driver decides it.
+        let mut active_inputs = 0;
+        for input in sampled.input_phases {
+            let terminal = input
+                .key
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(InputId::from_uuid)
+                .and_then(|input_id| {
+                    super::input_phase_behavioral_terminality_via_authority(
+                        &input_id,
+                        input.phase,
+                        input.terminal_outcome,
+                    )
+                    .ok()
+                });
+            match terminal {
+                Some(true) => {}
+                Some(false) => active_inputs += 1,
+                None => {
+                    return SessionQuiescenceRead::Unavailable(
+                        SessionQuiescenceUnavailable::InputTerminalityRefused {
+                            input_id: input.key,
+                        },
+                    );
+                }
+            }
+        }
+
+        SessionQuiescenceRead::Registered(SessionQuiescence {
+            registration: sampled.registration,
+            generation: sampled.generation,
+            active_inputs,
+            run_in_flight: sampled.run_in_flight,
+            live_channel_open: sampled.live_channel_open,
+            operations_open: sampled.operations_open,
+            drain_item_in_hand: sampled.drain_item_in_hand,
+            degraded: sampled.degraded,
+        })
+    }
+}

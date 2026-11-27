@@ -2115,6 +2115,10 @@ struct RuntimeSessionEntry {
     /// handed a clone when it proves it is the entry's installed task.
     /// Observation only.
     drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker,
+    /// Forward-only count of the live opens admitted for this entry
+    /// incarnation. Owned by the entry: a recycled driver does not reset it,
+    /// a new entry starts at zero. Observation only.
+    live_opens_admitted: crate::session_quiescence::SessionLiveOpensAdmitted,
     /// Reverse composition endpoint installed by the exact materialization
     /// claim on this registration. Direct sessions have no mob consumer.
     /// Exact degraded reload preserves delivery custody on its unbound cold

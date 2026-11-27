@@ -71,7 +71,9 @@ const RUN_TRIGGERS: &[&str] = &[
 
 /// Inputs whose transitions write a fact the quiescence read samples besides
 /// the run and the phase: `input_phases`, `input_terminal_kind` (the active
-/// inputs) and `live_active_channel_by_session` (the open live channel).
+/// inputs), `live_active_channel_by_session` (the open live channel) and
+/// `live_close_settlement_deferred_channels` (the deferred live-close
+/// settlement).
 /// Read from the `update` blocks of the session machine's DSL
 /// (`crates/meerkat-machine-schema/src/catalog/dsl/meerkat_machine.rs`). A
 /// line that applies one of these statically is a counted line, never a
@@ -99,6 +101,10 @@ const SAMPLED_FACT_WRITERS: &[&str] = &[
     "AbandonLiveOpenAdmission",
     "RecordLiveCloseClosed",
     "ResolveLiveOpenAdmission",
+    // `live_close_settlement_deferred_channels` (the deferred live-close
+    // settlement).
+    "DeferLiveCloseSettlement",
+    "ResolveLiveCloseSettlement",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1378,6 +1384,95 @@ fn the_handle_signal_wrappers_named_by_the_row_use_the_counted_door() {
         plain.contains("self.apply_signal_with_effects("),
         "`apply_signal` must go through `apply_signal_with_effects`"
     );
+}
+
+/// The count of live opens admitted is bumped at ONE seam, the session apply
+/// (`apply_session_dsl_input_with_dispatch_failure`), inside its hold of the
+/// authority's lock. This row holds this crate's shipped code to that seam:
+/// the admission input is named in one place, that place applies it through
+/// `apply_session_dsl_input`, that method only forwards to the seam, and the
+/// seam counts after its counted apply and before it lets the lock go.
+///
+/// The row reads this crate only. An admission built in another crate and
+/// applied through another seam of this crate would not be counted and is
+/// not seen here.
+#[test]
+fn the_live_open_admission_is_applied_through_the_one_seam_that_counts_it() {
+    const ADMISSION: &str = "MeerkatMachineInput::ResolveLiveOpenAdmission {";
+    let files = walk_modules(&crate_source()).expect("the crate's module tree is readable");
+    let mut named = Vec::new();
+    for file in &files {
+        for (index, line) in file.lines.iter().enumerate() {
+            if !file.test[index] && code_part(line).contains(ADMISSION) {
+                named.push((file.rel.as_str(), index));
+            }
+        }
+    }
+    assert_eq!(
+        named.len(),
+        1,
+        "shipped code must build the live open admission in exactly one place, found: {named:?}"
+    );
+    let (rel, index) = named[0];
+    assert_eq!(rel, "meerkat_machine/runtime_control.rs");
+    let control = files
+        .iter()
+        .find(|file| file.rel == rel)
+        .expect("the file the admission is built in");
+    // The admission is the input argument of the call that opens just above
+    // it: `.apply_session_dsl_input(` and the session id.
+    let call = control.lines[index.saturating_sub(3)..index].join("\n");
+    assert!(
+        call.contains(".apply_session_dsl_input("),
+        "the admission must be applied through `apply_session_dsl_input`, found:\n{call}"
+    );
+
+    let effects = files
+        .iter()
+        .find(|file| file.rel == "meerkat_machine/dsl_effects.rs")
+        .expect("meerkat_machine/dsl_effects.rs is in the module tree");
+    let body = |header: &str| -> String {
+        let start = effects
+            .lines
+            .iter()
+            .position(|line| line.trim_start().starts_with(header))
+            .unwrap_or_else(|| panic!("dsl_effects.rs has no `{header}`"));
+        let end = item_end(&effects.lines, start).expect("the method has an end");
+        effects.lines[start..=end]
+            .iter()
+            .map(|line| code_part(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let forward = body("pub(super) async fn apply_session_dsl_input(");
+    assert!(
+        forward.contains("self.apply_session_dsl_input_with_dispatch_failure("),
+        "`apply_session_dsl_input` must forward to the seam that counts"
+    );
+    assert!(
+        door_kind_in(&forward).is_none(),
+        "`apply_session_dsl_input` must not call a door of its own"
+    );
+
+    let seam = body("pub(super) async fn apply_session_dsl_input_with_dispatch_failure(");
+    let applied = seam
+        .find("session_quiescence::doors::counted_apply(")
+        .expect("the seam applies through the counted door");
+    let counted = seam
+        .find("entry.live_opens_admitted.count_admitted(effects.as_slice());")
+        .expect("the seam counts the admitted live opens of the transition's effects");
+    let lock_let_go = seam
+        .find("(previous_snapshot, effects, state_changed)\n")
+        .expect("the seam's block that holds the authority's lock ends with its tuple");
+    assert!(
+        applied < counted && counted < lock_let_go,
+        "the count must follow the apply inside the same hold of the authority's lock"
+    );
+}
+
+/// Whether any line of `text` calls a write door.
+fn door_kind_in(text: &str) -> Option<DoorKind> {
+    text.lines().find_map(door_kind)
 }
 
 fn lines_of(source: &str) -> Vec<String> {

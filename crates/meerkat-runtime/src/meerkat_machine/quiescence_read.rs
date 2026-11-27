@@ -33,13 +33,20 @@ struct SampledInputPhase {
     terminal_outcome: Option<InputTerminalOutcome>,
 }
 
-/// Everything the read takes from the entry, before the map is let go.
-struct SampledEntry {
-    registration: RuntimeSessionRegistrationWitness,
+/// What the read takes inside ONE hold of the session authority's lock.
+struct SampledAuthority {
     generation: u64,
     run_in_flight: bool,
     live_channel_open: bool,
+    live_close_settlement_deferred: bool,
+    live_opens_admitted: u64,
     input_phases: Vec<SampledInputPhase>,
+}
+
+/// Everything the read takes from the entry, before the map is let go.
+struct SampledEntry {
+    registration: RuntimeSessionRegistrationWitness,
+    authority: SampledAuthority,
     operations_open: usize,
     drain_item_in_hand: bool,
     degraded: bool,
@@ -55,7 +62,8 @@ impl MeerkatMachine {
     /// while both are held): otherwise the drain's in-flight marker would
     /// say nothing about that inbox.
     ///
-    /// The phase, the current run, the active inputs, the live channel and
+    /// The phase, the current run, the active inputs, the live channel, the
+    /// deferred live-close settlement, the count of live opens admitted and
     /// the generation are sampled inside ONE hold of the session authority's
     /// lock, the lock every bump of the generation is made under. So two
     /// answers with the same registration and the same generation describe
@@ -93,7 +101,7 @@ impl MeerkatMachine {
             let session_key = session_id.to_string();
             // ONE hold of the authority's lock: the generation belongs to
             // the state sampled with it.
-            let (generation, run_in_flight, live_channel_open, input_phases) = {
+            let sampled_authority = {
                 let authority = entry
                     .dsl_authority
                     .lock()
@@ -110,15 +118,24 @@ impl MeerkatMachine {
                         ),
                     })
                     .collect::<Vec<_>>();
-                (
-                    entry.quiescence.load(),
-                    state.current_run_id.is_some()
+                SampledAuthority {
+                    generation: entry.quiescence.load(),
+                    run_in_flight: state.current_run_id.is_some()
                         || state.lifecycle_phase == dsl::MeerkatPhase::Running,
-                    state
+                    live_channel_open: state
                         .live_active_channel_by_session
                         .contains_key(&session_key),
+                    // The session authority's own set: every channel in it
+                    // was closed on this session and still owes its
+                    // deferred close-time settlement.
+                    live_close_settlement_deferred: !state
+                        .live_close_settlement_deferred_channels
+                        .is_empty(),
+                    // Bumped inside a hold of this same lock, at the
+                    // admission's apply.
+                    live_opens_admitted: entry.live_opens_admitted.load(),
                     input_phases,
-                )
+                }
             };
             let Some(operations_open) = entry.ops_lifecycle.try_open_operation_count() else {
                 return SessionQuiescenceRead::Unavailable(
@@ -155,10 +172,7 @@ impl MeerkatMachine {
                     entry.epoch_id.clone(),
                     entry.mutation_gate.downgrade(),
                 ),
-                generation,
-                run_in_flight,
-                live_channel_open,
-                input_phases,
+                authority: sampled_authority,
                 operations_open,
                 drain_item_in_hand: entry.drain_in_flight.is_raised(),
                 degraded: health_not_ready || settlement_pending,
@@ -169,7 +183,7 @@ impl MeerkatMachine {
         // the authority holds a phase for it that the authority's own
         // function finds not terminal, exactly as the driver decides it.
         let mut active_inputs = 0;
-        for input in sampled.input_phases {
+        for input in sampled.authority.input_phases {
             let terminal = input
                 .key
                 .parse::<uuid::Uuid>()
@@ -198,10 +212,12 @@ impl MeerkatMachine {
 
         SessionQuiescenceRead::Registered(SessionQuiescence {
             registration: sampled.registration,
-            generation: sampled.generation,
+            generation: sampled.authority.generation,
             active_inputs,
-            run_in_flight: sampled.run_in_flight,
-            live_channel_open: sampled.live_channel_open,
+            run_in_flight: sampled.authority.run_in_flight,
+            live_channel_open: sampled.authority.live_channel_open,
+            live_close_settlement_deferred: sampled.authority.live_close_settlement_deferred,
+            live_opens_admitted: sampled.authority.live_opens_admitted,
             operations_open: sampled.operations_open,
             drain_item_in_hand: sampled.drain_item_in_hand,
             degraded: sampled.degraded,

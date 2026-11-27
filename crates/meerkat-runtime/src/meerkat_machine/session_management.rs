@@ -2671,6 +2671,7 @@ impl MeerkatMachine {
             drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
                 quiescence.clone(),
             ),
+            live_opens_admitted: crate::session_quiescence::SessionLiveOpensAdmitted::new(),
             quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
@@ -2857,6 +2858,7 @@ impl MeerkatMachine {
             drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
                 quiescence.clone(),
             ),
+            live_opens_admitted: crate::session_quiescence::SessionLiveOpensAdmitted::new(),
             quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
@@ -3252,6 +3254,7 @@ impl MeerkatMachine {
             drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
                 quiescence.clone(),
             ),
+            live_opens_admitted: crate::session_quiescence::SessionLiveOpensAdmitted::new(),
             quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
@@ -5481,6 +5484,8 @@ impl MeerkatMachine {
                         drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
                             quiescence.clone(),
                         ),
+                        live_opens_admitted:
+                            crate::session_quiescence::SessionLiveOpensAdmitted::new(),
                         quiescence: quiescence.clone(),
                         dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
                         drain_slot: CommsDrainSlot::new(),

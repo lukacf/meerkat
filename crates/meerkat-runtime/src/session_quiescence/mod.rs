@@ -13,6 +13,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::meerkat_machine::dsl as mm_dsl;
+
 pub(crate) mod doors;
 
 #[cfg(test)]
@@ -120,6 +122,45 @@ impl Drop for SessionDrainItemInHand {
     }
 }
 
+/// Forward-only count of the live opens admitted for one session entry
+/// incarnation.
+///
+/// The session entry owns it, so it survives a driver recycle inside the
+/// entry and starts at zero with a new entry. It is bumped where the live
+/// open admission is applied to the session authority, inside the hold of
+/// the authority's lock, for every admission the machine resolved as
+/// admitted: also for a channel no mob actor dispatched. It never goes back,
+/// not when the channel closes either.
+///
+/// Observation only: nothing decides on it.
+#[derive(Debug, Default)]
+pub(crate) struct SessionLiveOpensAdmitted(AtomicU64);
+
+impl SessionLiveOpensAdmitted {
+    /// A count of its own, starting at zero.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Count every live open the effects of one transition report as
+    /// admitted. The caller holds the session authority's lock.
+    pub(crate) fn count_admitted(&self, effects: &[mm_dsl::MeerkatMachineEffect]) {
+        for effect in effects {
+            if matches!(
+                effect,
+                mm_dsl::MeerkatMachineEffect::LiveOpenAdmissionResolved { admitted: true, .. }
+            ) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The current count.
+    pub(crate) fn load(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// What [`crate::meerkat_machine::MeerkatMachine::session_quiescence`]
 /// answers for one session.
 ///
@@ -195,6 +236,18 @@ pub struct SessionQuiescence {
     pub run_in_flight: bool,
     /// The session has an active live channel.
     pub live_channel_open: bool,
+    /// A closed live channel of the session still owes its deferred
+    /// close-time settlement (the machine's
+    /// `live_close_settlement_deferred_channels` holds a channel): late
+    /// writes on this session are still to come.
+    pub live_close_settlement_deferred: bool,
+    /// How many live opens were admitted for this entry incarnation, ever:
+    /// forward-only, not lowered by a close, zero for a new entry. It does
+    /// NOT make [`Self::is_quiet`] false. A live channel's close leaves work
+    /// this read cannot see (a detached replay of rows), so a caller that
+    /// must not say "idle" for a session that ever had a live channel turns
+    /// "greater than zero" into its own unknown cause.
+    pub live_opens_admitted: u64,
     /// Operations in a status that is not terminal (`Provisioning`,
     /// `Running`, `Retiring`).
     pub operations_open: usize,
@@ -202,13 +255,19 @@ pub struct SessionQuiescence {
     /// has not accepted yet.
     pub drain_item_in_hand: bool,
     /// The entry's durability health is not ready, or a degraded settlement
-    /// of its gate is pending.
+    /// of its gate is pending. A registered entry's health is published
+    /// ready before the entry enters the runtime's map, so "not ready" here
+    /// is a real degradation. A degraded entry never becomes ready again: it
+    /// reads degraded, with nothing running, until its registration is
+    /// replaced, which is a new entry with another registration witness.
     pub degraded: bool,
 }
 
 impl SessionQuiescence {
-    /// Whether nothing is unfinished: every count zero and every flag down.
-    /// It says nothing about the session's inbox, which is not this read's.
+    /// Whether nothing is unfinished: every count of unfinished work zero
+    /// and every flag down. `live_opens_admitted` is history, not unfinished
+    /// work, and does not enter. It says nothing about the session's inbox,
+    /// which is not this read's.
     ///
     /// Provisional: an observation-only read for a host's idle observation.
     /// Not a stable contract; it may change or be removed in any release.
@@ -218,6 +277,7 @@ impl SessionQuiescence {
         self.active_inputs == 0
             && !self.run_in_flight
             && !self.live_channel_open
+            && !self.live_close_settlement_deferred
             && self.operations_open == 0
             && !self.drain_item_in_hand
             && !self.degraded

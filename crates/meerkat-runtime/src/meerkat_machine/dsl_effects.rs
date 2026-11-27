@@ -589,6 +589,12 @@ impl MeerkatMachine {
             )
             .map(|transition| DslTransitionEffects::new(transition.into_effects()))
             .map_err(|err| dsl_authority::map_error(err, context))?;
+            // Observation only: this is the seam the live open admission is
+            // applied through (`resolve_live_open_admission`). An admitted
+            // open is counted on the entry inside this hold of the
+            // authority's lock, so a quiescence read never sees the admitted
+            // channel without its count.
+            entry.live_opens_admitted.count_admitted(effects.as_slice());
             #[cfg(test)]
             ingest_test_observer::record(authority.state(), &effects);
             #[cfg(feature = "live")]

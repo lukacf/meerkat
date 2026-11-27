@@ -90,9 +90,11 @@ impl DurabilityHealthHandle {
 
     /// Whether this session's durability health is anything but `Ready`: a
     /// real degradation, or a registration whose cold install is not
-    /// published yet. `None` when the record cannot be read (a poisoned
-    /// lock). Observation only; the record's lock is held for this read
-    /// alone and never across an await.
+    /// published yet. An entry in the runtime's map had its cold install
+    /// published before it entered the map, so a read of a registered entry
+    /// meets only the real degradation. `None` when the record cannot be
+    /// read (a poisoned lock). Observation only; the record's lock is held
+    /// for this read alone and never across an await.
     pub(crate) fn observed_not_ready(&self) -> Option<bool> {
         let record = self.inner.lock().ok()?;
         Some(!matches!(record.state, DurabilityHealthState::Ready))

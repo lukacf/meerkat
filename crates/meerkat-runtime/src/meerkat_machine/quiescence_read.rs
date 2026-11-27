@@ -47,7 +47,7 @@ struct SampledAuthority {
 struct SampledEntry {
     registration: RuntimeSessionRegistrationWitness,
     authority: SampledAuthority,
-    operations_open: usize,
+    operations: crate::ops_lifecycle::OpenAndStandingMemberOperations,
     drain_item_in_hand: bool,
     degraded: bool,
 }
@@ -137,7 +137,12 @@ impl MeerkatMachine {
                     input_phases,
                 }
             };
-            let Some(operations_open) = entry.ops_lifecycle.try_open_operation_count() else {
+            // One try of the registry's lock gives the open count and the
+            // standing member operations: they belong to one state.
+            let Some(operations) = entry
+                .ops_lifecycle
+                .try_open_and_standing_member_operations()
+            else {
                 return SessionQuiescenceRead::Unavailable(
                     SessionQuiescenceUnavailable::OperationsRegistryBusy,
                 );
@@ -173,7 +178,7 @@ impl MeerkatMachine {
                     entry.mutation_gate.downgrade(),
                 ),
                 authority: sampled_authority,
-                operations_open,
+                operations,
                 drain_item_in_hand: entry.drain_in_flight.is_raised(),
                 degraded: health_not_ready || settlement_pending,
             }
@@ -218,7 +223,8 @@ impl MeerkatMachine {
             live_channel_open: sampled.authority.live_channel_open,
             live_close_settlement_deferred: sampled.authority.live_close_settlement_deferred,
             live_opens_admitted: sampled.authority.live_opens_admitted,
-            operations_open: sampled.operations_open,
+            operations_open: sampled.operations.open,
+            standing_member_operations: sampled.operations.standing_members,
             drain_item_in_hand: sampled.drain_item_in_hand,
             degraded: sampled.degraded,
         })

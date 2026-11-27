@@ -2354,35 +2354,72 @@ impl RuntimeOpsLifecycleRegistry {
         state.quiescence = counter;
     }
 
-    /// The number of operations whose status is not terminal (`Provisioning`,
-    /// `Running`, `Retiring`), without waiting: `None` when the registry's
-    /// lock is write-held. A terminal transition holds that lock across its
-    /// persist, so a reader that waited would wait behind a store write.
-    /// Observation only.
-    pub(crate) fn try_open_operation_count(&self) -> Option<usize> {
+    /// The open operations and the standing member operations of this
+    /// registry, from ONE hold of its lock taken without waiting: `None`
+    /// when the lock is write-held. A terminal transition holds that lock
+    /// across its persist, so a reader that waited would wait behind a store
+    /// write. Everything is read from the registry authority's own state
+    /// (`op_statuses`, `op_kinds`, `op_sources`). Observation only.
+    ///
+    /// OPEN: every operation whose status is `Provisioning`, `Running` or
+    /// `Retiring`, except an operation of kind `MobMemberChild` in `Running`.
+    /// STANDING: every operation of kind `MobMemberChild` in `Running`, a
+    /// member seated under this registry's session, by its id and its
+    /// source, in operation id order.
+    ///
+    /// Counted OPEN and never standing: an operation in `Running` whose kind
+    /// the authority does not hold (a recovered state can hold a status with
+    /// no kind), and one whose key is not an operation id, which has no
+    /// identity to return.
+    pub(crate) fn try_open_and_standing_member_operations(
+        &self,
+    ) -> Option<OpenAndStandingMemberOperations> {
         let state = match self.state.try_read() {
             Ok(state) => state,
             // A poisoned registry is still read, as its diagnostic read does.
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        Some(
-            state
-                .dsl
-                .0
-                .state()
-                .op_statuses
-                .values()
-                .filter(|status| {
-                    matches!(
-                        status,
-                        mm_dsl::OperationStatus::Provisioning
-                            | mm_dsl::OperationStatus::Running
-                            | mm_dsl::OperationStatus::Retiring
-                    )
-                })
-                .count(),
-        )
+        let machine = state.dsl.0.state();
+        let mut open = 0;
+        let mut standing_members = Vec::new();
+        for (key, status) in &machine.op_statuses {
+            match status {
+                mm_dsl::OperationStatus::Provisioning | mm_dsl::OperationStatus::Retiring => {
+                    open += 1;
+                }
+                mm_dsl::OperationStatus::Running => {
+                    let seated_member = matches!(
+                        machine.op_kinds.get(key),
+                        Some(mm_dsl::OperationKind::MobMemberChild)
+                    );
+                    match serde_json::from_str::<OperationId>(key) {
+                        Ok(operation_id) if seated_member => {
+                            standing_members.push(
+                                crate::session_quiescence::StandingMemberOperation {
+                                    operation_id,
+                                    // A source the authority holds and that
+                                    // does not read as one is returned as
+                                    // none: it matches nothing.
+                                    source: machine
+                                        .op_sources
+                                        .get(key)
+                                        .and_then(|source| source.to_domain().ok()),
+                                },
+                            );
+                        }
+                        // Another kind, no kind held, or no identity: open.
+                        _ => open += 1,
+                    }
+                }
+                _ => {}
+            }
+        }
+        standing_members.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        Some(OpenAndStandingMemberOperations {
+            open,
+            standing_members,
+        })
     }
 
     /// Wire a persistence channel for durable snapshot writes.
@@ -3847,6 +3884,17 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
             state,
         })
     }
+}
+
+/// What a quiescence read takes from an operations registry in one hold of
+/// its lock (`try_open_and_standing_member_operations`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenAndStandingMemberOperations {
+    /// Operations in `Provisioning`, `Running` or `Retiring`, except a
+    /// `MobMemberChild` in `Running`.
+    pub(crate) open: usize,
+    /// Every `MobMemberChild` in `Running`, in operation id order.
+    pub(crate) standing_members: Vec<crate::session_quiescence::StandingMemberOperation>,
 }
 
 #[cfg(test)]
@@ -6471,7 +6519,12 @@ mod tests {
         let op_id = spec.id.clone();
         registry.register_operation(spec).unwrap();
         registry.provisioning_succeeded(&op_id).unwrap();
-        assert_eq!(registry.try_open_operation_count(), Some(1));
+        let open = |registry: &RuntimeOpsLifecycleRegistry| {
+            registry
+                .try_open_and_standing_member_operations()
+                .map(|operations| operations.open)
+        };
+        assert_eq!(open(&registry), Some(1));
 
         let before = counter.load();
         let err = registry
@@ -6488,7 +6541,7 @@ mod tests {
             "the terminal apply bumps twice and the restore bumps twice"
         );
         assert_eq!(
-            registry.try_open_operation_count(),
+            open(&registry),
             Some(1),
             "the restore put the running operation back"
         );
@@ -6535,6 +6588,170 @@ mod tests {
             with_wait,
             without_wait + 2,
             "the SatisfyWaitAll apply bumps before and after"
+        );
+    }
+
+    fn member_spec(name: &str) -> (OperationSpec, OperationSource) {
+        let child_session_id = SessionId::new();
+        let source = OperationSource::session_child(child_session_id.clone());
+        (
+            OperationSpec {
+                id: OperationId::new(),
+                kind: OperationKind::MobMemberChild,
+                owner_session_id: SessionId::new(),
+                display_name: name.into(),
+                source_label: "test".into(),
+                operation_source: Some(source.clone()),
+                child_session_id: Some(child_session_id),
+                expect_peer_channel: true,
+            },
+            source,
+        )
+    }
+
+    fn standing(
+        id: &OperationId,
+        source: &OperationSource,
+    ) -> crate::session_quiescence::StandingMemberOperation {
+        crate::session_quiescence::StandingMemberOperation {
+            operation_id: id.clone(),
+            source: Some(source.clone()),
+        }
+    }
+
+    /// A seated member (a `MobMemberChild` in `Running`) is standing, not
+    /// open, and is returned by its id and its source. In `Provisioning` and
+    /// in `Retiring` it is open. Every other kind is open as before. Each of
+    /// these registry transitions bumps the quiescence counter twice.
+    #[test]
+    fn a_seated_member_operation_is_standing_not_open_and_is_returned_by_identity() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let counter = crate::session_quiescence::SessionQuiescenceCounter::new();
+        registry.bind_session_quiescence_counter(counter.clone());
+        let read = |registry: &RuntimeOpsLifecycleRegistry| {
+            let operations = registry
+                .try_open_and_standing_member_operations()
+                .expect("the registry's lock is free");
+            (operations.open, operations.standing_members)
+        };
+        assert_eq!(read(&registry), (0, vec![]), "an empty registry");
+
+        // Provisioning: a spawn in flight is open.
+        let (spec, source) = member_spec("member");
+        let member = spec.id.clone();
+        let at = counter.load();
+        registry.register_operation(spec).unwrap();
+        assert_eq!(counter.load() - at, 2, "the registration bumps twice");
+        assert_eq!(
+            read(&registry),
+            (1, vec![]),
+            "Provisioning: open, not standing"
+        );
+
+        // Running: the member is seated.
+        let at = counter.load();
+        registry.provisioning_succeeded(&member).unwrap();
+        assert_eq!(counter.load() - at, 2, "the seating bumps twice");
+        assert_eq!(
+            read(&registry),
+            (0, vec![standing(&member, &source)]),
+            "Running: standing with its session-child source, not open"
+        );
+
+        // A background operation beside it is open; the member stays standing.
+        let background = background_spec("beside the member");
+        let background_id = background.id.clone();
+        let at = counter.load();
+        registry.register_operation(background).unwrap();
+        assert_eq!(counter.load() - at, 2);
+        assert_eq!(read(&registry), (1, vec![standing(&member, &source)]));
+        let at = counter.load();
+        registry.provisioning_succeeded(&background_id).unwrap();
+        assert_eq!(counter.load() - at, 2);
+        assert_eq!(
+            read(&registry),
+            (1, vec![standing(&member, &source)]),
+            "a running background operation is open; the standing list is unchanged"
+        );
+
+        // Two members: both, in operation id order.
+        let (second_spec, second_source) = member_spec("second member");
+        let second = second_spec.id.clone();
+        registry.register_operation(second_spec).unwrap();
+        registry.provisioning_succeeded(&second).unwrap();
+        let mut both = vec![
+            standing(&member, &source),
+            standing(&second, &second_source),
+        ];
+        both.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        assert_eq!(read(&registry), (1, both), "two members, in id order");
+
+        // The background operation and the second member end.
+        let at = counter.load();
+        registry
+            .fail_operation(&background_id, "the row ends it".into())
+            .unwrap();
+        assert_eq!(counter.load() - at, 2);
+        registry.mark_retired(&second).unwrap();
+        assert_eq!(read(&registry), (0, vec![standing(&member, &source)]));
+
+        // Retiring: a retirement in flight is open and no longer standing.
+        let at = counter.load();
+        registry.request_retire(&member).unwrap();
+        assert_eq!(counter.load() - at, 2, "the retirement's start bumps twice");
+        assert_eq!(read(&registry), (1, vec![]), "Retiring: open, not standing");
+
+        // Terminal: neither.
+        let at = counter.load();
+        registry.mark_retired(&member).unwrap();
+        assert_eq!(counter.load() - at, 2, "the retirement's end bumps twice");
+        assert_eq!(read(&registry), (0, vec![]), "terminal: neither");
+    }
+
+    /// What is counted open and never standing, and what a standing member
+    /// without a readable source looks like: an operation in `Running` whose
+    /// kind the authority does not hold is open; a member whose source the
+    /// authority does not hold is standing with no source.
+    #[test]
+    fn a_running_operation_without_a_kind_is_open_and_a_member_without_a_source_has_none() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (kindless_spec, _) = member_spec("kind removed");
+        let kindless = kindless_spec.id.clone();
+        registry.register_operation(kindless_spec).unwrap();
+        registry.provisioning_succeeded(&kindless).unwrap();
+        let (sourceless_spec, _) = member_spec("source removed");
+        let sourceless = sourceless_spec.id.clone();
+        registry.register_operation(sourceless_spec).unwrap();
+        registry.provisioning_succeeded(&sourceless).unwrap();
+        {
+            // A recovered state can hold a status with no kind, or with no
+            // source: the generated invariants admit both.
+            let mut state = registry.write_state().unwrap();
+            let mut machine_state = state.dsl.0.state().clone();
+            machine_state
+                .op_kinds
+                .remove(&mm_dsl::OperationId::from_domain(&kindless).0);
+            machine_state
+                .op_sources
+                .remove(&mm_dsl::OperationId::from_domain(&sourceless).0);
+            state.dsl = DslAuthority(Box::new(
+                mm_dsl::MeerkatMachineAuthority::recover_from_state(machine_state).unwrap(),
+            ));
+        }
+        let operations = registry
+            .try_open_and_standing_member_operations()
+            .expect("the registry's lock is free");
+        assert_eq!(
+            operations.open, 1,
+            "the running operation whose kind is not held is open"
+        );
+        assert_eq!(
+            operations.standing_members,
+            vec![crate::session_quiescence::StandingMemberOperation {
+                operation_id: sourceless,
+                source: None,
+            }],
+            "the member whose source is not held is standing, with no source"
         );
     }
 }

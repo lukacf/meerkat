@@ -210,6 +210,28 @@ pub enum SessionQuiescenceUnavailable {
     },
 }
 
+/// One member seated under a session: an operation of kind `MobMemberChild`
+/// in status `Running` in the session's operations registry. A mob registers
+/// each member it seats as such an operation, in the registry of the session
+/// that owns the member, and the operation stays `Running` from the member's
+/// spawn to its retirement. It says "a member is seated here" and nothing
+/// about work: the member's work is in the member's own session.
+///
+/// Provisional: an observation-only read for a host's idle observation. Not a
+/// stable contract; it may change or be removed in any release.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandingMemberOperation {
+    /// The operation's id in the session's operations registry.
+    pub operation_id: meerkat_core::ops::OperationId,
+    /// The child the operation names, as the registry's authority holds it
+    /// (`op_sources`): the child's session for a local member, the peer for
+    /// a placed one. `None` when the authority holds no source for the
+    /// operation, or holds one it cannot read as a source.
+    pub source: Option<meerkat_core::ops_lifecycle::OperationSource>,
+}
+
 /// The quiescence evidence of one registered session, read at one instant
 /// without waiting.
 ///
@@ -249,8 +271,21 @@ pub struct SessionQuiescence {
     /// "greater than zero" into its own unknown cause.
     pub live_opens_admitted: u64,
     /// Operations in a status that is not terminal (`Provisioning`,
-    /// `Running`, `Retiring`).
+    /// `Running`, `Retiring`), except an operation of kind `MobMemberChild`
+    /// in `Running`: that is a seated member, listed in
+    /// `standing_member_operations`. A member's operation in `Provisioning`
+    /// (a spawn in flight) or `Retiring` (a retirement in flight) counts
+    /// here, and every other kind counts in each of the three statuses.
     pub operations_open: usize,
+    /// The members seated under this session, of any mob: every operation of
+    /// kind `MobMemberChild` in `Running` in the session's registry, by its
+    /// id and the child it names, in operation id order, taken in the same
+    /// try of the registry's lock as `operations_open`. It does NOT make
+    /// [`Self::is_quiet`] false: a seated member is not unfinished work of
+    /// this session, and its own work is read from its own session. A caller
+    /// matches these identities against the members it knows; one it cannot
+    /// match names a member whose work it has not read.
+    pub standing_member_operations: Vec<StandingMemberOperation>,
     /// A drain task holds an item it popped from the inbox and the runtime
     /// has not accepted yet.
     pub drain_item_in_hand: bool,
@@ -266,8 +301,9 @@ pub struct SessionQuiescence {
 impl SessionQuiescence {
     /// Whether nothing is unfinished: every count of unfinished work zero
     /// and every flag down. `live_opens_admitted` is history, not unfinished
-    /// work, and does not enter. It says nothing about the session's inbox,
-    /// which is not this read's.
+    /// work, and does not enter; neither do the seated members of
+    /// `standing_member_operations`. It says nothing about the session's
+    /// inbox, which is not this read's.
     ///
     /// Provisional: an observation-only read for a host's idle observation.
     /// Not a stable contract; it may change or be removed in any release.

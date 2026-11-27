@@ -1585,3 +1585,123 @@ async fn the_counter_moves_at_the_archive_of_a_terminal_input() {
     assert!(archived.is_quiet(), "{archived:#?}");
     assert_eq!(archived.generation, before + 1);
 }
+
+// ---------------------------------------------------------------------------
+// The standing member operations
+// ---------------------------------------------------------------------------
+
+/// A session under which a member is seated reads quiet: the member's
+/// operation (`MobMemberChild`, `Running`) is returned by identity in
+/// `standing_member_operations` and is not counted open. Its spawn in flight
+/// and its retirement in flight are open, and each of these registry
+/// transitions moves the generation by two.
+#[tokio::test]
+async fn a_session_with_a_seated_member_reads_quiet_and_names_the_member() {
+    use crate::session_quiescence::StandingMemberOperation;
+    use meerkat_core::ops_lifecycle::OperationSource;
+
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    let parts = entry_parts(&machine, &session_id).await;
+    let before = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(before.is_quiet(), "{before:#?}");
+    assert!(before.standing_member_operations.is_empty());
+
+    let child_session_id = SessionId::new();
+    let source = OperationSource::session_child(child_session_id.clone());
+    let spec = OperationSpec {
+        id: OperationId::new(),
+        kind: OperationKind::MobMemberChild,
+        owner_session_id: session_id.clone(),
+        display_name: "a seated member".into(),
+        source_label: "test".into(),
+        operation_source: Some(source.clone()),
+        child_session_id: Some(child_session_id),
+        expect_peer_channel: true,
+    };
+    let member = spec.id.clone();
+    let seated = vec![StandingMemberOperation {
+        operation_id: member.clone(),
+        source: Some(source),
+    }];
+
+    parts
+        .ops
+        .register_operation(spec)
+        .expect("register the member's operation");
+    let spawning = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(spawning.operations_open, 1, "a spawn in flight is open");
+    assert!(spawning.standing_member_operations.is_empty());
+    assert!(!spawning.is_quiet());
+    assert_eq!(spawning.generation, before.generation + 2);
+
+    parts
+        .ops
+        .provisioning_succeeded(&member)
+        .expect("the member is seated");
+    let standing = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(standing.operations_open, 0, "{standing:#?}");
+    assert_eq!(standing.standing_member_operations, seated);
+    assert!(
+        standing.is_quiet(),
+        "a seated member is not unfinished work of this session: {standing:#?}"
+    );
+    assert_eq!(standing.generation, spawning.generation + 2);
+
+    // Another kind of operation beside the member is open as before.
+    let background = OperationSpec {
+        id: OperationId::new(),
+        kind: OperationKind::BackgroundToolOp,
+        owner_session_id: session_id.clone(),
+        display_name: "beside the member".into(),
+        source_label: "test".into(),
+        operation_source: None,
+        child_session_id: None,
+        expect_peer_channel: false,
+    };
+    let background_id = background.id.clone();
+    parts
+        .ops
+        .register_operation(background)
+        .expect("register the background operation");
+    let busy = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(busy.operations_open, 1, "{busy:#?}");
+    assert_eq!(busy.standing_member_operations, seated);
+    assert!(!busy.is_quiet());
+    assert_eq!(busy.generation, standing.generation + 2);
+    parts
+        .ops
+        .provisioning_succeeded(&background_id)
+        .expect("the background operation runs");
+    parts
+        .ops
+        .fail_operation(&background_id, "the row ends it".to_string())
+        .expect("the background operation ends");
+    let again = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(again.is_quiet(), "{again:#?}");
+    assert_eq!(again.standing_member_operations, seated);
+    assert_eq!(again.generation, busy.generation + 4);
+
+    parts
+        .ops
+        .request_retire(&member)
+        .expect("the member's retirement starts");
+    let retiring = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(
+        retiring.operations_open, 1,
+        "a retirement in flight is open"
+    );
+    assert!(retiring.standing_member_operations.is_empty());
+    assert!(!retiring.is_quiet());
+    assert_eq!(retiring.generation, again.generation + 2);
+
+    parts
+        .ops
+        .mark_retired(&member)
+        .expect("the member's retirement ends");
+    let retired = registered(machine.session_quiescence(&session_id, &comms));
+    assert_eq!(retired.operations_open, 0, "{retired:#?}");
+    assert!(retired.standing_member_operations.is_empty());
+    assert!(retired.is_quiet());
+    assert_eq!(retired.generation, retiring.generation + 2);
+}

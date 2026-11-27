@@ -8,7 +8,7 @@ import type {
   WorkGraphCardStatus,
 } from "@console-core";
 
-import { StatusMark, TechnicalDetails } from "../panel-kit";
+import { StatusMark, TechnicalDetails, formatLocalDay, isPastTime } from "../panel-kit";
 import type { IconRenderer } from "../shared";
 
 const CARD_STATUS_LABEL: Record<WorkGraphCardStatus, string> = {
@@ -73,9 +73,8 @@ function itemStatusLabel(status: string): string {
   return ITEM_STATUS_LABEL[status] || status.replace(/_/g, " ");
 }
 
-function formatDay(iso: string | null | undefined): string {
-  return typeof iso === "string" && iso.length >= 10 ? iso.slice(0, 10) : "";
-}
+// A day on the card is the viewer's own day of that time (formatLocalDay),
+// as the clock beside it and the graph view's details are the viewer's own.
 
 function formatClock(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -116,8 +115,11 @@ function ItemRow({
   const terminal = row.status === "completed" || row.status === "cancelled" || row.status === "failed";
   const canClaim = Boolean(actions?.onClaim) && row.status === "open" && !row.ownerLabel;
   const canClose = Boolean(actions?.onClose) && !terminal && row.status !== "blocked";
-  const dueDay = formatDay(row.dueAt);
-  const finishDay = formatDay(row.finishBy);
+  const dueDay = formatLocalDay(row.dueAt);
+  const finishDay = formatLocalDay(row.finishBy);
+  // A target that has passed says so on work that is not finished. It holds
+  // nothing back, which the chip's title says.
+  const finishPassed = !terminal && isPastTime(row.finishBy);
 
   return (
     <li
@@ -145,7 +147,7 @@ function ItemRow({
           ) : null}
           {row.blocked ? <span className="cc-work-graph__chip is-blocked">blocked</span> : null}
           {dueDay ? <span className="cc-work-graph__chip is-due" title="Available from this day">From {dueDay}</span> : null}
-          {finishDay ? <span className="cc-work-graph__chip" title="Target day to finish. Nothing is held back when it passes.">Finish by {finishDay}</span> : null}
+          {finishDay ? <span className="cc-work-graph__chip" title="Target day to finish. Nothing is held back when it passes.">{`Finish by ${finishDay}${finishPassed ? " (passed)" : ""}`}</span> : null}
           {hasDetail ? (
             <span className="cc-work-graph__item-chevron" aria-hidden="true">{expanded ? "▾" : "▸"}</span>
           ) : (
@@ -209,7 +211,7 @@ function ItemRow({
           <div className="cc-work-graph__item-meta">
             <span>{itemStatusLabel(row.status)}</span>
             {typeof row.revision === "number" ? <span>rev {row.revision}</span> : null}
-            {row.updatedAt ? <span>updated {formatDay(row.updatedAt)} {formatClock(row.updatedAt)}</span> : null}
+            {row.updatedAt ? <span>updated {formatLocalDay(row.updatedAt)} {formatClock(row.updatedAt)}</span> : null}
           </div>
         </div>
       ) : null}

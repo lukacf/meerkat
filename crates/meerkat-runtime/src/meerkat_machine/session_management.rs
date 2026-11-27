@@ -2579,9 +2579,14 @@ impl MeerkatMachine {
         let initial_runtime_state =
             super::dsl_authority::runtime_phase_from_authority(&recovered_authority);
         let dsl_authority = Arc::new(std::sync::Mutex::new(recovered_authority));
+        // The entry's quiescence counter is created with its authority and
+        // handed to everything that authority is handed to.
+        let quiescence = crate::session_quiescence::SessionQuiescenceCounter::new();
+        ops_lifecycle.bind_session_quiescence_counter(quiescence.clone());
         let entry = self.make_driver(
             runtime_id.clone(),
             Arc::clone(&dsl_authority),
+            quiescence.clone(),
             initial_runtime_state,
             None,
         )?;
@@ -2649,6 +2654,7 @@ impl MeerkatMachine {
             pending_user_interrupt_dispatch: None,
             provisional_materialization_claim_id: None,
             dsl_authority,
+            quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
             composition_signal_dispatcher: None,
@@ -2746,9 +2752,14 @@ impl MeerkatMachine {
         let initial_runtime_state =
             super::dsl_authority::runtime_phase_from_authority(&recovered_authority);
         let dsl_authority = Arc::new(std::sync::Mutex::new(recovered_authority));
+        // The entry's quiescence counter is created with its authority and
+        // handed to everything that authority is handed to.
+        let quiescence = crate::session_quiescence::SessionQuiescenceCounter::new();
+        ops_lifecycle.bind_session_quiescence_counter(quiescence.clone());
         let mut entry = self.make_driver(
             runtime_id.clone(),
             Arc::clone(&dsl_authority),
+            quiescence.clone(),
             initial_runtime_state,
             None,
         )?;
@@ -2826,6 +2837,7 @@ impl MeerkatMachine {
             pending_user_interrupt_dispatch: None,
             provisional_materialization_claim_id: None,
             dsl_authority,
+            quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
             composition_signal_dispatcher: None,
@@ -3058,6 +3070,12 @@ impl MeerkatMachine {
         let initial_runtime_state =
             super::dsl_authority::runtime_phase_from_authority(&recovery.authority);
         let dsl_authority = Arc::new(std::sync::Mutex::new(recovery.authority));
+        // The entry's quiescence counter is created with its authority and
+        // handed to everything that authority is handed to.
+        let quiescence = crate::session_quiescence::SessionQuiescenceCounter::new();
+        ops_state
+            .0
+            .bind_session_quiescence_counter(quiescence.clone());
         tracing::debug!(
             %session_id,
             %runtime_id,
@@ -3073,6 +3091,7 @@ impl MeerkatMachine {
         let mut entry = self.make_driver(
             runtime_id.clone(),
             Arc::clone(&dsl_authority),
+            quiescence.clone(),
             initial_runtime_state,
             durability_health.clone(),
         )?;
@@ -3210,6 +3229,7 @@ impl MeerkatMachine {
             pending_user_interrupt_dispatch: None,
             provisional_materialization_claim_id: None,
             dsl_authority,
+            quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
             composition_signal_dispatcher: None,
@@ -5284,6 +5304,10 @@ impl MeerkatMachine {
                 let initial_runtime_state =
                     super::dsl_authority::runtime_phase_from_authority(&recovery.authority);
                 let dsl_authority = Arc::new(std::sync::Mutex::new(recovery.authority));
+                // The entry's quiescence counter is created with its authority
+                // and handed to everything that authority is handed to.
+                let quiescence = crate::session_quiescence::SessionQuiescenceCounter::new();
+                recovered_ops.bind_session_quiescence_counter(quiescence.clone());
                 let (durability_health, rehydration_authority) = if self.store.is_some() {
                     let (health, rehydration) =
                         super::durability_health::begin_registration_cold_install();
@@ -5294,6 +5318,7 @@ impl MeerkatMachine {
                 let mut recovered_entry = self.make_driver(
                     runtime_id.clone(),
                     Arc::clone(&dsl_authority),
+                    quiescence.clone(),
                     initial_runtime_state,
                     durability_health.clone(),
                 )?;
@@ -5418,6 +5443,7 @@ impl MeerkatMachine {
                         pending_user_interrupt_dispatch: None,
                         provisional_materialization_claim_id: None,
                         dsl_authority: Arc::clone(&dsl_authority),
+                        quiescence,
                         dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
                         drain_slot: CommsDrainSlot::new(),
                         composition_signal_dispatcher: None,

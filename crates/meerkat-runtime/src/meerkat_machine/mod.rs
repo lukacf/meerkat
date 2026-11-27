@@ -2087,6 +2087,13 @@ struct RuntimeSessionEntry {
     /// including several Maps/Sets) so holding a reference to a
     /// `RuntimeSessionEntry` does not bloat async future sizes.
     dsl_authority: Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+    /// Forward-only quiescence counter of this entry incarnation, created
+    /// with `dsl_authority` and handed to everything that authority is handed
+    /// to (the driver, the session-owned handles, the operations registry).
+    /// Observation only: nothing decides on it. A recycled driver keeps it.
+    // Read by the bump places.
+    #[allow(dead_code)]
+    quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     /// Commit generation of `dsl_authority`. It advances once after every
     /// transition committed through the session's apply seam
     /// (`apply_session_dsl_input*`), which carries every live delegation
@@ -8039,11 +8046,12 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
     ) -> Option<Arc<crate::handles::RuntimeModelRoutingHandle>> {
-        let (dsl_authority, handle_teardown_gate, durability_health, visibility_owner) = {
+        let (dsl_authority, quiescence, handle_teardown_gate, durability_health, visibility_owner) = {
             let sessions = self.sessions.read().await;
             let entry = sessions.get(session_id)?;
             (
                 Arc::clone(&entry.dsl_authority),
+                entry.quiescence.clone(),
                 Arc::clone(&entry.handle_teardown_gate),
                 entry.durability_health.clone(),
                 Arc::clone(&entry.tool_visibility_owner),
@@ -8054,6 +8062,7 @@ impl MeerkatMachine {
                 Arc::new(
                     crate::handles::HandleDslAuthority::from_shared_with_runtime_gates(
                         dsl_authority,
+                        quiescence,
                         handle_teardown_gate,
                         durability_health,
                     ),
@@ -9400,6 +9409,32 @@ impl MeerkatMachine {
             })
     }
 
+    /// [`Self::session_dsl_authority`] together with the quiescence counter
+    /// that belongs to it, both read from one look at the session's entry.
+    // Outside test support, first used by the bump places.
+    #[allow(dead_code)]
+    async fn session_counted_dsl_authority(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        (
+            Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+            crate::session_quiescence::SessionQuiescenceCounter,
+        ),
+        String,
+    > {
+        let sessions = self.sessions.read().await;
+        sessions
+            .get(session_id)
+            .map(|entry| (Arc::clone(&entry.dsl_authority), entry.quiescence.clone()))
+            .ok_or_else(|| {
+                RuntimeDriverError::NotReady {
+                    state: RuntimeState::Destroyed,
+                }
+                .to_string()
+            })
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     async fn session_handle_teardown_gate(
         &self,
@@ -9472,8 +9507,8 @@ impl MeerkatMachine {
         session_id: &SessionId,
         runtime: &(dyn meerkat_core::handles::PeerCommsInstallTarget + '_),
     ) -> Result<(), String> {
-        let dsl = self
-            .session_dsl_authority(session_id)
+        let (dsl, quiescence) = self
+            .session_counted_dsl_authority(session_id)
             .await
             .map_err(|error| format!("session dsl authority unavailable: {error}"))?;
         let teardown_gate = self
@@ -9487,6 +9522,7 @@ impl MeerkatMachine {
         let handle = std::sync::Arc::new(
             crate::handles::HandleDslAuthority::from_shared_with_runtime_gates(
                 dsl,
+                quiescence,
                 teardown_gate,
                 durability_health,
             ),
@@ -15187,10 +15223,14 @@ impl MeerkatMachine {
     }
 
     /// Create a driver entry for a session.
+    ///
+    /// `quiescence` is the counter created with `dsl_authority` for the
+    /// session entry this driver is built for.
     fn make_driver(
         &self,
         runtime_id: LogicalRuntimeId,
         dsl_authority: crate::driver::ephemeral::SharedIngressDslAuthority,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         initial_runtime_state: RuntimeState,
         durability_health: Option<DurabilityHealthHandle>,
     ) -> Result<DriverEntry, RuntimeDriverError> {
@@ -15215,6 +15255,7 @@ impl MeerkatMachine {
                         blob_store.clone(),
                         control_projection,
                         dsl_authority,
+                        quiescence,
                         durability_health,
                         Ok(self.execution_custody.clone()),
                     );
@@ -15232,6 +15273,7 @@ impl MeerkatMachine {
                     runtime_id,
                     control_projection,
                     dsl_authority,
+                    quiescence,
                 );
                 driver
                     .set_work_authorization_host(Arc::clone(&self.native_work_authorization_host));

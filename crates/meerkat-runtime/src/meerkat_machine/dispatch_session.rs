@@ -1614,6 +1614,8 @@ impl MeerkatMachine {
         post_commit_hooks: Arc<meerkat_core::PostCommitHookDispatcher>,
         tool_visibility_owner: Arc<MachineToolVisibilityOwner>,
         dsl_authority_shared: Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+        // The entry's quiescence counter, created with `dsl_authority_shared`.
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         handle_teardown_gate: Arc<crate::handles::HandleTeardownGate>,
         durability_health: Option<super::DurabilityHealthHandle>,
         compaction_runtime_binding: Option<(
@@ -1634,6 +1636,7 @@ impl MeerkatMachine {
         let shared_handle_authority = Arc::new(
             crate::handles::HandleDslAuthority::from_shared_with_runtime_gates(
                 Arc::clone(&dsl_authority_shared),
+                quiescence,
                 Arc::clone(&handle_teardown_gate),
                 durability_health,
             ),
@@ -1742,6 +1745,7 @@ impl MeerkatMachine {
     ) -> Result<meerkat_core::SessionRuntimeBindings, RuntimeDriverError> {
         let (
             cached,
+            quiescence,
             durability_health,
             post_commit_hooks,
             registration,
@@ -1771,6 +1775,10 @@ impl MeerkatMachine {
             }
             (
                 entry.canonical_runtime_bindings.clone(),
+                // The quiescence counter of the entry that holds
+                // `dsl_authority_shared` (matched just above, both held): the
+                // handles built over that authority bump this one.
+                entry.quiescence.clone(),
                 entry.durability_health.clone(),
                 Arc::clone(&entry.post_commit_hooks),
                 // The exact registration these bindings are assembled for:
@@ -1806,6 +1814,7 @@ impl MeerkatMachine {
             post_commit_hooks,
             Arc::clone(&tool_visibility_owner),
             Arc::clone(&dsl_authority_shared),
+            quiescence,
             Arc::clone(&handle_teardown_gate),
             durability_health,
             compaction_runtime_binding,

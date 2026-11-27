@@ -603,6 +603,15 @@ struct ShellState {
     /// the shell admission door so detached callbacks that retained an Arc to
     /// the registry cannot create or mutate operations after unregister.
     owner_retired: bool,
+    /// Quiescence counter of the session entry that owns this registry (a
+    /// private one until [`RuntimeOpsLifecycleRegistry::bind_session_quiescence_counter`]
+    /// hands the entry's over, and for a registry no session owns).
+    /// Observation only. It lives under this state's lock, not the session
+    /// authority's, so a change of this registry's authority bumps it twice,
+    /// before and after.
+    // Read by the bump places.
+    #[allow(dead_code)]
+    quiescence: crate::session_quiescence::SessionQuiescenceCounter,
 }
 
 /// Wrapper around the DSL authority that provides `Debug` output.
@@ -669,6 +678,7 @@ impl ShellState {
             persist_epoch_id: None,
             persist_cursor_state: None,
             owner_retired: false,
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
         }
     }
 
@@ -2254,6 +2264,7 @@ impl RuntimeOpsLifecycleRegistry {
                 persist_epoch_id: None,
                 persist_cursor_state: None,
                 owner_retired: false,
+                quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             })),
         }
     }
@@ -2317,6 +2328,24 @@ impl RuntimeOpsLifecycleRegistry {
             )));
         }
         Ok(())
+    }
+
+    /// Hand this registry the quiescence counter of the session entry that
+    /// owns it. Called once, where the entry is built, before the entry is
+    /// published; from then on every change of this registry's authority
+    /// moves the entry's counter. Observation only: no transition reads it.
+    pub(crate) fn bind_session_quiescence_counter(
+        &self,
+        counter: crate::session_quiescence::SessionQuiescenceCounter,
+    ) {
+        // A poisoned lock still binds: the counter is plain observation state
+        // and a registry left on its private counter would hide its changes
+        // from the entry's quiescence read.
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.quiescence = counter;
     }
 
     /// Wire a persistence channel for durable snapshot writes.

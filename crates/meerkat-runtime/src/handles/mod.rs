@@ -97,6 +97,11 @@ pub use turn_state::RuntimeTurnStateHandle;
 /// private initial DSL state only.
 pub struct HandleDslAuthority {
     inner: Arc<Mutex<mm_dsl::MeerkatMachineAuthority>>,
+    /// The quiescence counter that belongs to `inner`: the session entry's
+    /// for a session-owned handle, a private one otherwise.
+    // Read by the bump places.
+    #[allow(dead_code)]
+    quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     teardown_gate: Arc<HandleTeardownGate>,
     durability_health: Option<crate::meerkat_machine::DurabilityHealthHandle>,
 }
@@ -148,6 +153,8 @@ impl HandleDslAuthority {
     pub fn from_shared(inner: Arc<Mutex<mm_dsl::MeerkatMachineAuthority>>) -> Self {
         Self {
             inner,
+            // No session entry hands this authority out: it counts for itself.
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             teardown_gate: HandleTeardownGate::open(),
             durability_health: None,
         }
@@ -161,6 +168,7 @@ impl HandleDslAuthority {
     ) -> Self {
         Self {
             inner,
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             teardown_gate,
             durability_health: None,
         }
@@ -169,14 +177,17 @@ impl HandleDslAuthority {
     /// Wrap a session-owned authority with both of its mechanical fail-closed
     /// gates. Persistent runtime bindings carry the exact durability-health
     /// handle shared by their runtime entry and driver; storeless bindings
-    /// carry `None`.
+    /// carry `None`. `quiescence` is the session entry's counter, created
+    /// with `inner`.
     pub(crate) fn from_shared_with_runtime_gates(
         inner: Arc<Mutex<mm_dsl::MeerkatMachineAuthority>>,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         teardown_gate: Arc<HandleTeardownGate>,
         durability_health: Option<crate::meerkat_machine::DurabilityHealthHandle>,
     ) -> Self {
         Self {
             inner,
+            quiescence,
             teardown_gate,
             durability_health,
         }
@@ -192,6 +203,7 @@ impl HandleDslAuthority {
     pub fn ephemeral() -> Self {
         Self {
             inner: Arc::new(Mutex::new(mm_dsl::MeerkatMachineAuthority::new())),
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             teardown_gate: HandleTeardownGate::open(),
             durability_health: None,
         }

@@ -467,17 +467,26 @@ pub(crate) enum QueuedInputAbandon {
     Untracked,
 }
 
-struct DslAuthority(SharedIngressDslAuthority);
+/// The driver's handle on the session's shared authority, together with the
+/// session entry's quiescence counter. The two travel as one value so a
+/// recycled driver, which keeps this value, keeps the same counter.
+struct DslAuthority {
+    shared: SharedIngressDslAuthority,
+    quiescence: crate::session_quiescence::SessionQuiescenceCounter,
+}
 
 impl Clone for DslAuthority {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            shared: Arc::clone(&self.shared),
+            quiescence: self.quiescence.clone(),
+        }
     }
 }
 
 impl DslAuthority {
     fn lock(&self) -> std::sync::MutexGuard<'_, mm_dsl::MeerkatMachineAuthority> {
-        self.0
+        self.shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -529,6 +538,8 @@ impl EphemeralRuntimeDriver {
             runtime_id,
             Arc::new(StdRwLock::new(RuntimeControlProjection::default())),
             new_ingress_dsl_authority(),
+            // A driver built outside a session entry counts for itself.
+            crate::session_quiescence::SessionQuiescenceCounter::new(),
         )
     }
 
@@ -536,13 +547,22 @@ impl EphemeralRuntimeDriver {
         runtime_id: LogicalRuntimeId,
         control: Arc<StdRwLock<RuntimeControlProjection>>,
     ) -> Self {
-        Self::new_with_control_and_dsl(runtime_id, control, new_ingress_dsl_authority())
+        Self::new_with_control_and_dsl(
+            runtime_id,
+            control,
+            new_ingress_dsl_authority(),
+            // A driver built outside a session entry counts for itself.
+            crate::session_quiescence::SessionQuiescenceCounter::new(),
+        )
     }
 
+    /// `quiescence` is the counter created with `dsl`: the session entry's
+    /// own for a session's driver.
     pub(crate) fn new_with_control_and_dsl(
         runtime_id: LogicalRuntimeId,
         control: Arc<StdRwLock<RuntimeControlProjection>>,
         dsl: SharedIngressDslAuthority,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     ) -> Self {
         Self {
             work_authorization_host: Arc::new(std::sync::OnceLock::new()),
@@ -558,7 +578,10 @@ impl EphemeralRuntimeDriver {
             admissions: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             input_transitions: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             post_admission_signal: PostAdmissionSignal::None,
-            dsl: DslAuthority(dsl),
+            dsl: DslAuthority {
+                shared: dsl,
+                quiescence,
+            },
             run_start_window: crate::run_progress::SharedRunStartWindowCell::default(),
             handling_mode: HashMap::new(),
             runtime_semantics: HashMap::new(),
@@ -1792,9 +1815,11 @@ impl EphemeralRuntimeDriver {
     pub(crate) fn clone_with_isolated_dsl_authority(&self) -> Self {
         let mut clone = self.clone();
         let dsl_state = self.with_dsl_state(Clone::clone);
-        clone.dsl = DslAuthority(Arc::new(Mutex::new(recover_ingress_dsl_authority(
-            dsl_state,
-        ))));
+        clone.dsl = DslAuthority {
+            shared: Arc::new(Mutex::new(recover_ingress_dsl_authority(dsl_state))),
+            // An isolated authority is another authority: it counts for itself.
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
+        };
         clone.control = Arc::new(StdRwLock::new(self.read_control_projection().clone()));
         clone
     }
@@ -1825,7 +1850,14 @@ impl EphemeralRuntimeDriver {
     }
 
     pub(crate) fn shared_dsl_authority(&self) -> SharedIngressDslAuthority {
-        Arc::clone(&self.dsl.0)
+        Arc::clone(&self.dsl.shared)
+    }
+
+    /// The quiescence counter that belongs to [`Self::shared_dsl_authority`].
+    // Read by the bump places.
+    #[allow(dead_code)]
+    pub(crate) fn quiescence_counter(&self) -> crate::session_quiescence::SessionQuiescenceCounter {
+        self.dsl.quiescence.clone()
     }
 
     #[cfg(test)]
@@ -2237,7 +2269,7 @@ impl EphemeralRuntimeDriver {
         input: mm_dsl::MeerkatMachineInput,
         context: &str,
     ) -> Result<Vec<mm_dsl::MeerkatMachineEffect>, RuntimeDriverError> {
-        let mut preview = match self.dsl.0.lock() {
+        let mut preview = match self.dsl.shared.lock() {
             Ok(authority) => Ok(authority.fork()),
             Err(poisoned) => {
                 // A panic may have left a partial state. Retain cold validation

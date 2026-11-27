@@ -428,6 +428,7 @@ pub mod turn_executor;
 mod uncertain_durability;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 pub(crate) mod upcall_responder;
+mod work_guard;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

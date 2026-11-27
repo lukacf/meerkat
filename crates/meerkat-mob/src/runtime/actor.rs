@@ -9945,6 +9945,14 @@ pub(super) struct MobActor {
     /// is spawned with `spawn_service` and never counts. Both sets are joined
     /// and torn down alike (see `actor_task_sets`).
     pub(super) actor_tasks: super::actor_task_sets::ActorTaskSets,
+    /// The shared work guard of this actor (see `work_guard`): the count of
+    /// work that has left its caller and that no task set or table of this
+    /// actor holds. The builder makes it and hands clones to the
+    /// provisioner, the signal receiver and the launched handle (and through
+    /// the handle to the turn executor, the delegation service and the
+    /// lifetime loops); `mob_handle_for_tools` hands it on. This actor reads
+    /// `open()`, `total()` and `lost()`.
+    pub(super) work_guards: super::work_guard::WorkGuardCounter,
     /// The member-status observation in flight for each member; a second
     /// request for the same member joins it (see `member_status_lane`).
     pub(super) member_status_observations:
@@ -17376,6 +17384,7 @@ impl MobActor {
                 .unwrap_or_default(),
             member_grant_mint: self.member_residency.member_grant_mint.clone(),
             member_tool_audience: self.member_residency.member_tool_audience.clone(),
+            work_guards: self.work_guards.clone(),
             // The residency holds a build preparer only with the runtime
             // adapter (`MobBuilder::with_member_build_preparer`).
             #[cfg(feature = "runtime-adapter")]

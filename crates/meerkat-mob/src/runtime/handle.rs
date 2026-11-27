@@ -6721,6 +6721,10 @@ pub struct MobHandle {
     /// actor asks: this handle asks it to compose the seat of a store-owned
     /// identity before it sends that identity's fresh spawn.
     pub(super) member_build_preparer: Option<Arc<dyn super::MemberBuildPreparer>>,
+    /// The mob actor's shared work guard (see `work_guard`), carried by
+    /// every handle of the mob: the handle's own tasks that carry an
+    /// obligation of the mob between two commands take a guard from it.
+    pub(super) work_guards: super::work_guard::WorkGuardCounter,
 }
 
 /// Per-member retained per-spawn tool overlays (`SpawnMemberSpec::external_tools`)

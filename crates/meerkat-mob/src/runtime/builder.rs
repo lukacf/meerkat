@@ -8454,6 +8454,10 @@ struct RuntimeWiring {
     /// by the handles ([`MobHandle::boot_set_basis`]) and the actor (the
     /// clean-stop lift plans again).
     boot_set_basis: super::boot_plan::MobBootSetBasisCell,
+    /// The actor's shared work guard (see `work_guard`), made before the
+    /// provisioner and the signal receiver so both count into the one the
+    /// actor reads.
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 /// Owns the supervisor bridge until actor publication succeeds. Builder
@@ -10001,8 +10005,15 @@ impl MobBuilder {
                 &placed_recovery,
             )?;
             let (command_tx, command_rx) = mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY);
+            // The actor's shared work guard: one counter, handed to the
+            // signal receiver, the provisioner, the handles and the actor.
+            let work_guards = super::work_guard::WorkGuardCounter::new();
             let (composition_binding, composition_signal_dispatcher) =
-                super::composition::binding_for_actor(&runtime_adapter, command_tx.clone());
+                super::composition::binding_for_actor(
+                    &runtime_adapter,
+                    command_tx.clone(),
+                    work_guards.clone(),
+                );
             // One provisioner owns the exact attachment sidecars for the whole
             // recovered runtime. Placed-carrier cleanup, Running reconciliation,
             // and the eventual actor must never materialize through temporary
@@ -10015,7 +10026,8 @@ impl MobBuilder {
                 Arc::clone(&supervisor_bridge),
             )
             .with_binding_persistence(definition.id.clone(), storage.runtime_metadata.clone())
-            .with_composition_signal_dispatcher(composition_signal_dispatcher);
+            .with_composition_signal_dispatcher(composition_signal_dispatcher)
+            .with_work_guards(work_guards.clone());
             let runtime_provisioner = match member_runtime_registration_hook.clone() {
                 Some(hook) => runtime_provisioner.with_member_runtime_registration_hook(hook),
                 None => runtime_provisioner,
@@ -10282,6 +10294,7 @@ impl MobBuilder {
                 member_residency,
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
+                work_guards,
             };
             let per_spawn_external_tools: super::handle::PerSpawnExternalTools = Arc::default();
             let preview_handle = MobHandle {
@@ -10339,6 +10352,8 @@ impl MobBuilder {
                 member_grant_mint: wiring.member_residency.member_grant_mint.clone(),
                 member_tool_audience: wiring.member_residency.member_tool_audience.clone(),
                 member_build_preparer: wiring.member_residency.build_preparer.clone(),
+                // The preview's own tasks count into the actor's guard too.
+                work_guards: wiring.work_guards.clone(),
             };
             // An identity a replayed respawn abandonment ended loses its
             // scoped tool grants, and those of the sessions MobMachine held
@@ -11873,8 +11888,15 @@ impl MobBuilder {
             let (phase_watch_tx, _) =
                 tokio::sync::watch::channel(seeded_mob_public_phase(dsl_authority.state()));
             let (command_tx, command_rx) = mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY);
+            // The actor's shared work guard: one counter, handed to the
+            // signal receiver, the provisioner, the handles and the actor.
+            let work_guards = super::work_guard::WorkGuardCounter::new();
             let (composition_binding, composition_signal_dispatcher) =
-                super::composition::binding_for_actor(&runtime_adapter, command_tx.clone());
+                super::composition::binding_for_actor(
+                    &runtime_adapter,
+                    command_tx.clone(),
+                    work_guards.clone(),
+                );
             let provisioner = MultiBackendProvisioner::new(
                 session_service.clone(),
                 runtime_adapter.clone(),
@@ -11883,7 +11905,8 @@ impl MobBuilder {
                 Arc::clone(&supervisor_bridge),
             )
             .with_binding_persistence(definition.id.clone(), runtime_metadata.clone())
-            .with_composition_signal_dispatcher(composition_signal_dispatcher);
+            .with_composition_signal_dispatcher(composition_signal_dispatcher)
+            .with_work_guards(work_guards.clone());
             let provisioner = match member_runtime_registration_hook {
                 Some(hook) => provisioner.with_member_runtime_registration_hook(hook),
                 None => provisioner,
@@ -11919,6 +11942,7 @@ impl MobBuilder {
                 // A created mob has no member to plan.
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
+                work_guards,
             };
             let flow_target_provisioner = Arc::new(std::sync::RwLock::new(None));
             let explicit_resume_operations =
@@ -12077,6 +12101,7 @@ impl MobBuilder {
                 member_residency,
                 boot_plan,
                 boot_set_basis,
+                work_guards,
             } = wiring;
             let handle_session_service = session_service.clone();
             let wiring_public_phase = seeded_mob_public_phase(dsl_authority.state());
@@ -12152,6 +12177,7 @@ impl MobBuilder {
                 member_grant_mint: member_residency.member_grant_mint.clone(),
                 member_tool_audience: member_residency.member_tool_audience.clone(),
                 member_build_preparer: member_residency.build_preparer.clone(),
+                work_guards: work_guards.clone(),
             };
             if let Some(hook) = before_activation {
                 hook(handle.read_handle()).await?;
@@ -12376,6 +12402,7 @@ impl MobBuilder {
                 lifecycle_tasks: tokio::task::JoinSet::new(),
                 pending_lifecycle_delivery_error: None,
                 actor_tasks: super::actor_task_sets::ActorTaskSets::new(actor_task_sets_mob_id),
+                work_guards,
                 member_status_observations: BTreeMap::new(),
                 member_status_observation_capacity: Arc::new(tokio::sync::Semaphore::new(
                     super::actor::member_status_lane::MAX_CONCURRENT_MEMBER_STATUS_OBSERVATIONS,
@@ -16241,6 +16268,7 @@ mod tests {
                 &super::super::composition::binding_for_actor(
                     &Some(runtime.clone()),
                     mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY).0,
+                    crate::runtime::work_guard::WorkGuardCounter::new(),
                 )
                 .0,
             )
@@ -16282,6 +16310,7 @@ mod tests {
                 &super::super::composition::binding_for_actor(
                     &Some(runtime.clone()),
                     mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY).0,
+                    crate::runtime::work_guard::WorkGuardCounter::new(),
                 )
                 .0,
             )
@@ -16308,6 +16337,7 @@ mod tests {
                 &super::super::composition::binding_for_actor(
                     &Some(runtime.clone()),
                     mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY).0,
+                    crate::runtime::work_guard::WorkGuardCounter::new(),
                 )
                 .0,
             )

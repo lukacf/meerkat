@@ -323,6 +323,7 @@ pub fn wired_binding_from_runtime_adapter(
 pub(super) fn binding_for_actor(
     runtime_adapter: &super::RuntimeAdapterOption,
     command_tx: mpsc::Sender<super::scope_gate::RoutedMobCommand>,
+    work_guards: super::work_guard::WorkGuardCounter,
 ) -> (
     MobCompositionBinding,
     Option<meerkat_runtime::meerkat_machine::MeerkatCompositionSignalDispatcher>,
@@ -333,7 +334,7 @@ pub(super) fn binding_for_actor(
     let schema = meerkat_machine_schema::catalog::meerkat_mob_seam_composition();
     let table = RouteTable::from_schema(&schema)
         .expect("meerkat_mob_seam schema is well-formed by construction");
-    let consumer = Arc::new(MobSignalConsumerSurface::new(command_tx));
+    let consumer = Arc::new(MobSignalConsumerSurface::new(command_tx, work_guards));
     let dispatcher: CatalogCompositionSignalDispatcher<
         meerkat_runtime::meerkat_machine::composition::MeerkatSeamSignal,
     > = CatalogCompositionSignalDispatcher::new(schema.name.clone(), table).with_consumer(consumer);
@@ -349,14 +350,21 @@ pub(super) fn binding_for_actor(
 struct MobSignalConsumerSurface {
     command_tx: mpsc::Sender<super::scope_gate::RoutedMobCommand>,
     instance_id: MachineInstanceId,
+    /// The mob actor's shared work guard: a signal this surface holds in a
+    /// task of its own, not yet in the actor's queue, holds a guard.
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 #[cfg(feature = "runtime-adapter")]
 impl MobSignalConsumerSurface {
-    fn new(command_tx: mpsc::Sender<super::scope_gate::RoutedMobCommand>) -> Self {
+    fn new(
+        command_tx: mpsc::Sender<super::scope_gate::RoutedMobCommand>,
+        work_guards: super::work_guard::WorkGuardCounter,
+    ) -> Self {
         Self {
             command_tx,
             instance_id: mob_producer_instance_id(),
+            work_guards,
         }
     }
 }
@@ -1317,7 +1325,8 @@ mod tests {
             ))
             .expect("test precondition: bounded actor queue is full");
 
-        let consumer = MobSignalConsumerSurface::new(command_tx);
+        let work_guards = crate::runtime::work_guard::WorkGuardCounter::new();
+        let consumer = MobSignalConsumerSurface::new(command_tx, work_guards.clone());
         tokio::time::timeout(
             Duration::from_millis(50),
             consumer.receive_signal(

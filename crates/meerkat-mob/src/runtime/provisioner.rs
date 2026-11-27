@@ -2487,6 +2487,11 @@ pub struct SessionBackend {
     // provisions, shared by its clones: each member build carries a receiver
     // for its session (see `provision_member_until_created`).
     member_session_authorities: Arc<super::member_session_authority::MemberSessionAuthorities>,
+    // The shared work guard of the mob actor this backend provisions for
+    // (see `work_guard`), shared by its clones: every owner task this
+    // backend detaches on that actor's side holds a guard from it. A backend
+    // built with no actor behind it keeps a counter of its own.
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -3166,6 +3171,11 @@ pub struct MemberSessionDisposalArc {
     /// executor-residency sidecar map (ADJ-23) so disposal clears the same
     /// entries the materializer registered.
     runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
+    /// The shared work guard the detached owners of this arc's disposal
+    /// steps hold: the mob actor's when a `SessionBackend` of that actor
+    /// owns this arc, otherwise a counter of its own that nobody reads (a
+    /// host's materializer is not the mob actor's side).
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 /// What a durability-degraded registration became ahead of its exact
@@ -3361,7 +3371,14 @@ impl MemberSessionDisposalArc {
             runtime_adapter,
             ops_adapter: None,
             runtime_sessions: Arc::new(RwLock::new(HashMap::new())),
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
+    }
+
+    /// Count this arc's detached owners into `work_guards`.
+    fn with_work_guards(mut self, work_guards: super::work_guard::WorkGuardCounter) -> Self {
+        self.work_guards = work_guards;
+        self
     }
 
     pub(super) fn with_runtime_sessions(
@@ -3374,6 +3391,7 @@ impl MemberSessionDisposalArc {
             runtime_adapter,
             ops_adapter: None,
             runtime_sessions,
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
     }
 
@@ -3388,6 +3406,7 @@ impl MemberSessionDisposalArc {
             runtime_adapter,
             ops_adapter: Some(ops_adapter),
             runtime_sessions,
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
     }
 
@@ -6491,7 +6510,19 @@ impl SessionBackend {
             member_surface_gate_routes: Default::default(),
             durable_resume: None,
             member_session_authorities: Arc::default(),
+            work_guards: super::work_guard::WorkGuardCounter::new(),
         }
+    }
+
+    /// Count this backend's detached owners, and its disposal arc's, into
+    /// the mob actor's shared work guard.
+    pub(super) fn with_work_guards(
+        mut self,
+        work_guards: super::work_guard::WorkGuardCounter,
+    ) -> Self {
+        self.disposal = self.disposal.with_work_guards(work_guards.clone());
+        self.work_guards = work_guards;
+        self
     }
 
     /// Whether this backend still holds an operation binding for `session_id`.
@@ -17457,6 +17488,16 @@ impl MultiBackendProvisioner {
         dispatcher: Option<meerkat_runtime::meerkat_machine::MeerkatCompositionSignalDispatcher>,
     ) -> Self {
         self.session.composition_signal_dispatcher = dispatcher;
+        self
+    }
+
+    /// Count the detached owners of this provisioner's session backend into
+    /// the mob actor's shared work guard (see `work_guard`).
+    pub(super) fn with_work_guards(
+        mut self,
+        work_guards: super::work_guard::WorkGuardCounter,
+    ) -> Self {
+        self.session = self.session.with_work_guards(work_guards);
         self
     }
 

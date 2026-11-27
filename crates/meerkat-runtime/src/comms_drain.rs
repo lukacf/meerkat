@@ -8554,6 +8554,7 @@ mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use uuid::Uuid;
 
+    mod drain_in_flight_marker;
     mod governed_peer_ingress;
 
     fn durable_direct_member_test_machine() -> Arc<MeerkatMachine> {
@@ -8610,6 +8611,11 @@ mod tests {
         sender_authentication: std::sync::Mutex<meerkat_core::PeerIngressSenderAuthentication>,
         /// The governed origin each claimed item carries, if any.
         governed_send_origin: std::sync::Mutex<Option<meerkat_core::GovernedSendOrigin>>,
+        /// Row probe, called at the top of every `claim`.
+        claim_probe: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        /// Row probe, called at the top of every `handoff_volatile`, before
+        /// the item is popped.
+        handoff_probe: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     }
 
     impl TestPeerIngressQueue {
@@ -8622,7 +8628,20 @@ mod tests {
                     meerkat_core::PeerIngressSenderAuthentication::Unverified,
                 ),
                 governed_send_origin: std::sync::Mutex::new(None),
+                claim_probe: std::sync::Mutex::new(None),
+                handoff_probe: std::sync::Mutex::new(None),
             })
+        }
+
+        /// Call `probe` at the top of every later `claim`.
+        fn probe_claims(&self, probe: Arc<dyn Fn() + Send + Sync>) {
+            *self.claim_probe.lock().expect("claim probe mutex") = Some(probe);
+        }
+
+        /// Call `probe` at the top of every later volatile hand-off, before
+        /// the item is popped.
+        fn probe_handoffs(&self, probe: Arc<dyn Fn() + Send + Sync>) {
+            *self.handoff_probe.lock().expect("handoff probe mutex") = Some(probe);
         }
 
         /// Claim every later item as carrying `origin`, as an in-process
@@ -8677,6 +8696,10 @@ mod tests {
         }
 
         fn claim(self: &Arc<Self>) -> Option<PeerIngressQueueClaim> {
+            let probe = self.claim_probe.lock().expect("claim probe mutex").clone();
+            if let Some(probe) = probe {
+                probe();
+            }
             let mut outstanding = self.outstanding.lock().expect("outstanding claim mutex");
             if outstanding.is_some() {
                 return None;
@@ -8760,6 +8783,14 @@ mod tests {
             &self,
             claim_id: PeerIngressClaimId,
         ) -> Result<(), PeerIngressClaimCommitError> {
+            let probe = self
+                .handoff_probe
+                .lock()
+                .expect("handoff probe mutex")
+                .clone();
+            if let Some(probe) = probe {
+                probe();
+            }
             let mut outstanding = self.outstanding.lock().expect("outstanding claim mutex");
             let Some((current_claim_id, raw_item_id)) = *outstanding else {
                 return Err(PeerIngressClaimCommitError::NoOutstandingClaim);

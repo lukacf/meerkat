@@ -2832,6 +2832,18 @@ impl RuntimeOpsLifecycleRegistry {
         })
     }
 
+    /// Run `body` while this registry's lock is write-held, as a terminal
+    /// transition holds it across its persist. Test seam of the quiescence
+    /// read's rows.
+    #[cfg(test)]
+    pub(crate) fn with_write_lock_held_for_test<R>(&self, body: impl FnOnce() -> R) -> R {
+        let _held = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        body()
+    }
+
     /// Capture a stable diagnostic snapshot of the canonical ops lifecycle state.
     pub(crate) fn diagnostic_snapshot(
         &self,

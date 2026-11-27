@@ -15588,6 +15588,9 @@ mod live_channel_active_read_tests;
 mod registration_use_tests;
 
 #[cfg(test)]
+mod quiescence_read_tests;
+
+#[cfg(test)]
 mod durability_gate_wait_tests;
 
 #[cfg(test)]

@@ -6016,7 +6016,7 @@ impl MobActor {
                     .await;
                     if !self.respawn_topology_reply_withheld {
                         let roster = self.roster.clone();
-                        self.actor_io_tasks.spawn(async move {
+                        self.spawn_work("respawn_reply_after_retirement", async move {
                             if let Some(result) = Self::complete_respawn(
                                 roster,
                                 identity,

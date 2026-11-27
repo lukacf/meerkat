@@ -12296,6 +12296,7 @@ impl MobBuilder {
                 // a boot restore do.
                 handle.read_handle(),
             )?;
+            let actor_task_sets_mob_id = definition.id.clone();
             let mut actor = MobActor {
                 definition,
                 incarnation: handle.live_incarnation(),
@@ -12374,7 +12375,7 @@ impl MobBuilder {
                 edge_locks: Arc::new(super::edge_locks::EdgeLockRegistry::new()),
                 lifecycle_tasks: tokio::task::JoinSet::new(),
                 pending_lifecycle_delivery_error: None,
-                actor_io_tasks: tokio::task::JoinSet::new(),
+                actor_tasks: super::actor_task_sets::ActorTaskSets::new(actor_task_sets_mob_id),
                 member_status_observations: BTreeMap::new(),
                 member_status_observation_capacity: Arc::new(tokio::sync::Semaphore::new(
                     super::actor::member_status_lane::MAX_CONCURRENT_MEMBER_STATUS_OBSERVATIONS,
@@ -12648,7 +12649,7 @@ impl MobBuilder {
             // terminal path can abort and join them before command-channel closure.
             if !recovered_obligations.is_empty() {
                 let pump_handle = handle.non_owning();
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_remote_turn_obligation_pumps", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     for identity in recovered_obligations {
@@ -12666,7 +12667,7 @@ impl MobBuilder {
             if !resume_destroy_cleanup {
                 for host_id in recovered_host_revocations {
                     let revoke_handle = handle.non_owning();
-                    actor.actor_io_tasks.spawn(async move {
+                    actor.spawn_work("recovered_host_revocation", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     let mut retry_delay = std::time::Duration::from_millis(25);
@@ -12694,7 +12695,7 @@ impl MobBuilder {
             }
             for identity in recovered_retirements {
                 let retire_handle = handle.non_owning();
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_member_retirement", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     recover_durable_member_retirement(&retire_handle, identity).await;
@@ -12702,7 +12703,7 @@ impl MobBuilder {
             }
             if resume_destroy_cleanup {
                 let destroy_handle = handle.non_owning();
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_destroy_cleanup", async move {
                 #[cfg(test)]
                 let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                 // A destroy admitted before start is driven by its caller
@@ -12746,7 +12747,7 @@ impl MobBuilder {
                 } else {
                     None
                 };
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_placed_lifecycle_intent", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     drive_recovered_placed_lifecycle_intent(
@@ -12770,7 +12771,7 @@ impl MobBuilder {
                         handle.non_owning(),
                         Arc::clone(&operator_instruction_delivery),
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("operator_instruction_delivery_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     delivery_task.await;
@@ -12783,7 +12784,7 @@ impl MobBuilder {
                         handle.non_owning(),
                         completion_reconciler_provisioner,
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("placed_completion_reconciler_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     completion_reconciler_task.await;
@@ -12795,7 +12796,7 @@ impl MobBuilder {
                         kickoff_reconciler_provisioner,
                         kickoff_reconciler_metadata,
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("placed_kickoff_reconciler_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     kickoff_reconciler_task.await;
@@ -12820,7 +12821,7 @@ impl MobBuilder {
                         recovered_remote_intent_runs,
                         remote_turn_event_seed,
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("remote_turn_intent_reconciler_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     reconciler_task.await;

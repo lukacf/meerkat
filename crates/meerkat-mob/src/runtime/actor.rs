@@ -9937,7 +9937,14 @@ pub(super) struct MobActor {
     /// identity-status projections use their dedicated process-lifetime
     /// executor instead. Mutating live Open/Control work uses
     /// `member_live_mutation_tasks` below.
-    pub(super) actor_io_tasks: tokio::task::JoinSet<()>,
+    ///
+    /// Two sets behind one type: every spawn site names its class. A task
+    /// that carries work of the mob is spawned with `spawn_work` and counts
+    /// in `work_len()` from its spawn to this actor's join of it; a read, a
+    /// timer that outlives what it bounds, or a loop for the actor's lifetime
+    /// is spawned with `spawn_service` and never counts. Both sets are joined
+    /// and torn down alike (see `actor_task_sets`).
+    pub(super) actor_tasks: super::actor_task_sets::ActorTaskSets,
     /// The member-status observation in flight for each member; a second
     /// request for the same member joins it (see `member_status_lane`).
     pub(super) member_status_observations:
@@ -9960,7 +9967,7 @@ pub(super) struct MobActor {
     /// lane. Lifecycle admission drains this set before publishing its durable
     /// work-origin fence, so an operation admitted while Running linearizes
     /// before Stop/Complete/Reset/Destroy instead of completing through it.
-    /// Close/Status remain in `actor_io_tasks`: they are cleanup/read-only and
+    /// Close/Status remain in `actor_tasks`: they are cleanup/read-only and
     /// must stay usable while lifecycle reconciliation is in progress.
     pub(super) member_live_mutation_tasks: tokio::task::JoinSet<MemberLiveMutationCompletion>,
     /// Member wiring comms effects (trust rows and peer-lifecycle notices)
@@ -17902,13 +17909,34 @@ impl MobActor {
         }
     }
 
-    fn drain_completed_actor_io_tasks(&mut self) {
-        while let Some(result) = self.actor_io_tasks.try_join_next() {
+    /// Hand a task that carries work of the mob to the actor's work set (see
+    /// `actor_task_sets`): it counts as work from here until this actor has
+    /// joined it. `label` is the static name of the spawn site.
+    pub(super) fn spawn_work<F>(&mut self, label: &'static str, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.actor_tasks.spawn_work(label, task);
+    }
+
+    /// Hand an exempt task to the actor's service set (see
+    /// `actor_task_sets`): a read, a timer that outlives what it bounds, or a
+    /// loop for the actor's lifetime. It is joined and torn down like a work
+    /// task and never counts as work.
+    pub(super) fn spawn_service<F>(&mut self, label: &'static str, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.actor_tasks.spawn_service(label, task);
+    }
+
+    fn drain_completed_actor_tasks(&mut self) {
+        while let Some(result) = self.actor_tasks.try_join_next() {
             self.reconcile_actor_io_task_join(result);
         }
     }
 
-    async fn abort_and_join_actor_io_tasks(&mut self) {
+    async fn abort_and_join_actor_tasks(&mut self) {
         // A parked stop's member wait is one of these tasks: answer it typed
         // instead of leaving its caller waiting on a wait that no longer runs.
         if let Some(pending) = self.pending_autonomous_stop.take() {
@@ -17921,8 +17949,8 @@ impl MobActor {
                 &self.current_stop_report(),
             );
         }
-        self.actor_io_tasks.abort_all();
-        while let Some(result) = self.actor_io_tasks.join_next().await {
+        self.actor_tasks.abort_all();
+        while let Some(result) = self.actor_tasks.join_next().await {
             if let Err(error) = result
                 && actor_task_join_error_is_panic(&error)
             {
@@ -20405,7 +20433,7 @@ impl MobActor {
         let command_tx = self.command_tx.clone();
         #[cfg(test)]
         let backlog = Arc::clone(&self.member_admission_backlog);
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("member_turn_admission", async move {
             match pending {
                 ParkedMemberTurnAdmission::Turn { pending, reply_tx } => {
                     let (admitted_tx, admitted_rx) = oneshot::channel();
@@ -21654,7 +21682,7 @@ impl MobActor {
             let expected_member = incarnation.expected_member.clone();
             let (result_tx, result_rx) = oneshot::channel();
             let command_tx = self.command_tx.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("autonomous_stop_interrupt", async move {
                 // Subscribe to the local session's turn activity BEFORE the
                 // interrupt, pinning the exact session actor whose turn the
                 // stop then awaits. Placed sessions are fenced by the
@@ -22790,7 +22818,7 @@ impl MobActor {
         let context = self.detached_member_readiness_context();
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("autonomous_member_end_of_turn_wait", async move {
             let outcomes = context
                 .finish_autonomous_member_stops_until(targets, deadline)
                 .await;
@@ -23175,7 +23203,7 @@ impl MobActor {
                 Ok(targets) => break targets,
                 Err(error @ MobError::AutonomousStopInterruptsPending { .. }) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    match tokio::time::timeout(remaining, self.actor_io_tasks.join_next()).await {
+                    match tokio::time::timeout(remaining, self.actor_tasks.join_next()).await {
                         Ok(Some(joined)) => self.reconcile_actor_io_task_join(joined),
                         // Nothing in flight can settle it, or the guard passed.
                         Ok(None) | Err(_) => return Err(error),
@@ -24033,7 +24061,7 @@ impl MobActor {
         let definition = Arc::clone(&self.definition);
         let profiles = self.realm_profile_store.clone();
         let command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_member_observation", async move {
             // The lift never closes its permits; were they closed, the
             // observation would run unbounded rather than not at all.
             let permit = permits.acquire_owned().await.ok();
@@ -24851,7 +24879,7 @@ impl MobActor {
         let context = self.explicit_resume_preparation_context().await;
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("resume_lifecycle_preparation", async move {
             let result = context.prepare(candidates, admission, &progress).await;
             if command_tx
                 .send(RoutedMobCommand::internal(
@@ -25046,7 +25074,7 @@ impl MobActor {
         let readiness = self.spawn_member_readiness_tasks(targets, progress);
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("resume_readiness_fanout", async move {
             let outcomes = collect_member_readiness_outcomes(readiness, expected, &mob_id).await;
             let _ = command_tx
                 .send(RoutedMobCommand::internal(
@@ -27553,7 +27581,7 @@ impl MobActor {
                 );
             }
         }
-        self.abort_and_join_actor_io_tasks().await;
+        self.abort_and_join_actor_tasks().await;
         // Every observation task is joined; dropping the in-flight lanes
         // closes each waiting caller's reply channel.
         self.member_status_observations.clear();
@@ -31372,7 +31400,7 @@ impl MobActor {
                     {
                         Ok(RespawnProgress::DeferredRetirement { result }) => {
                             if !self.respawn_topology_reply_withheld {
-                                self.actor_io_tasks.spawn(async move {
+                                self.spawn_work("respawn_deferred_retirement_reply", async move {
                                     if let Ok(result) = result.await {
                                         let _ = reply_tx.send(result);
                                     }
@@ -31636,7 +31664,7 @@ impl MobActor {
                                                 &error,
                                             );
                                             let _ = reply_tx.send(Err(error));
-                                            self.actor_io_tasks.spawn(async move {
+                                            self.spawn_work("placed_cancel_after_refused_wait", async move {
                                                 Self::persist_placed_completion_cancellation_until_durable(
                                                     &aftercare_handle,
                                                     &aftercare_identity,
@@ -31672,7 +31700,7 @@ impl MobActor {
                                     };
                                     let _ = reply_tx.send(Err(error));
                                     if let Some((handle, identity, obligation)) = aftercare {
-                                        self.actor_io_tasks.spawn(async move {
+                                        self.spawn_work("placed_cancel_after_shape_drift", async move {
                                             Self::persist_placed_completion_cancellation_until_durable(
                                                 &handle,
                                                 &identity,
@@ -31899,7 +31927,7 @@ impl MobActor {
                             // authority: the sender is ready by then.
                             let command_tx = self.command_tx.clone();
                             let authority = authority.clone();
-                            self.actor_io_tasks.spawn(async move {
+                            self.spawn_work("peer_message_after_sender_wake", async move {
                                 match member_wake::MemberWakeAdmission::Pending(answer)
                                     .settled_for_host(&from)
                                     .await
@@ -33874,7 +33902,7 @@ impl MobActor {
                         Some(member_wake::MemberWakeAdmission::Pending(answer)) => {
                             let command_tx = self.command_tx.clone();
                             let authority = authority.clone();
-                            self.actor_io_tasks.spawn(async move {
+                            self.spawn_work("member_live_open_after_wake", async move {
                                 match member_wake::MemberWakeAdmission::Pending(answer)
                                     .settled_for_host(&agent_identity)
                                     .await
@@ -34346,7 +34374,7 @@ impl MobActor {
         {
             return ActorLoopWakeSelection::Routed(command);
         }
-        self.drain_completed_actor_io_tasks();
+        self.drain_completed_actor_tasks();
         self.drain_completed_peer_delivery_tasks();
         if boxed_arm_future(|| self.continue_retirement_batch_after_settlement()).await {
             return ActorLoopWakeSelection::Continue;
@@ -34400,7 +34428,7 @@ impl MobActor {
             PublicOwnerReleased,
         }
 
-        let actor_io_pending = !self.actor_io_tasks.is_empty();
+        let actor_io_pending = !self.actor_tasks.is_empty();
         let peer_delivery_pending = !self.peer_delivery_tasks.is_empty();
         let lifecycle_pending = !self.lifecycle_tasks.is_empty();
         let member_live_mutation_pending = !self.member_live_mutation_tasks.is_empty();
@@ -34457,7 +34485,7 @@ impl MobActor {
             async { ready_deferred.and_then(|index| deferred_commands.remove(index)) };
         let routed = tokio::select! {
             biased;
-            joined = self.actor_io_tasks.join_next(), if actor_io_pending => {
+            joined = self.actor_tasks.join_next(), if actor_io_pending => {
                 if let Some(joined) = joined {
                     self.reconcile_actor_io_task_join(joined);
                 }
@@ -37011,7 +37039,7 @@ impl MobActor {
             let command_tx = self.command_tx.clone();
             let context = self.detached_member_readiness_context();
             let drain_required = member_requires_comms_drain(self.dsl_authority.state(), &entry);
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("startup_member_recovery", async move {
                 let stage = member_readiness_stage(&entry);
                 let cause = recovery.cause;
                 let Some(result) = Self::recover_member_after_start(
@@ -42768,7 +42796,7 @@ impl MobActor {
         // this task only re-enters with the terminal classification.
         let settle_identity = agent_identity.clone();
         let settle_command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("policy_spawn_receipt", async move {
             let result = match pending_reply_rx.await {
                 Ok(Ok(receipt)) => Ok(receipt),
                 Ok(Err(error)) => Err(error),
@@ -44451,7 +44479,7 @@ impl MobActor {
             None => None,
         };
         let provisioner = self.provisioner.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("stop_member_run", async move {
             let result = match expected_member.as_ref() {
                 Some(expected_member) => {
                     provisioner
@@ -44537,7 +44565,7 @@ impl MobActor {
         // registration a reload repairs.
         let provisioner = self.provisioner.clone();
         let member_ref = entry.member_ref.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("settle_member_retained_run", async move {
             let result = provisioner
                 .settle_member_retained_run(&member_ref, &agent_identity)
                 .await;
@@ -44610,7 +44638,7 @@ impl MobActor {
         }
         let provisioner = self.provisioner.clone();
         let member_ref = entry.member_ref.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("request_member_compaction", async move {
             let result = provisioner
                 .request_member_compaction(&member_ref, &agent_identity)
                 .await;
@@ -44722,7 +44750,7 @@ impl MobActor {
         // round-trip (the spawn_turn_completed_reply pattern). Lane choice
         // is the machine placement fact (ADJ-24), never the ref shape.
         let provisioner = self.provisioner.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("hard_cancel_member", async move {
             let result = match expected_member.as_ref() {
                 Some(expected_member) => {
                     provisioner
@@ -46273,7 +46301,7 @@ impl MobActor {
             let command_tx = self.command_tx.clone();
             let completion_identity = agent_identity.clone();
             let completion_incarnation = expected_member.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_service("member_history_placed_read", async move {
                 let result = super::member_history_proxy::read_remote_member_history_page(
                     &bridge,
                     &peer,
@@ -46331,7 +46359,7 @@ impl MobActor {
             &agent_identity,
         );
         let session_service = self.session_service.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_service("member_history_local_read", async move {
             let result = local_member_history_page(
                 session_service.as_ref(),
                 &session_id,
@@ -48137,7 +48165,7 @@ impl MobActor {
                     peer: peer.clone(),
                     expected_member: expected_member.clone(),
                 };
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_work("member_live_close_placed", async move {
                     let attempted = std::panic::AssertUnwindSafe(
                         super::member_live_proxy::close_remote_member_live_channel(
                             &bridge,
@@ -48192,7 +48220,7 @@ impl MobActor {
                     session_id: session_id.clone(),
                     generation,
                 };
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_work("member_live_close_local", async move {
                     let timeout = super::member_live_proxy::LIVE_CHANNEL_BRIDGE_TIMEOUT;
                     let attempted = std::panic::AssertUnwindSafe(async {
                         tokio::time::timeout(
@@ -48262,7 +48290,7 @@ impl MobActor {
                     peer: peer.clone(),
                     expected_member: expected_member.clone(),
                 };
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_service("member_live_status_placed_read", async move {
                     let attempted = std::panic::AssertUnwindSafe(
                         super::member_live_proxy::remote_member_live_status(
                             &bridge,
@@ -48317,7 +48345,7 @@ impl MobActor {
                     session_id: session_id.clone(),
                     generation,
                 };
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_service("member_live_status_local_read", async move {
                     let timeout = super::member_live_proxy::LIVE_CHANNEL_BRIDGE_TIMEOUT;
                     let attempted = std::panic::AssertUnwindSafe(async {
                         tokio::time::timeout(timeout, live_host.status(&session_id, channel_id))
@@ -48881,7 +48909,7 @@ impl MobActor {
         reply_tx: Option<oneshot::Sender<Result<(), MobError>>>,
     ) {
         let pumps = self.member_event_pump_manager();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("member_event_pump_install", async move {
             Self::install_member_event_pump_with_manager(&pumps, material, obligation_keepalive)
                 .await;
             if let Some(reply_tx) = reply_tx {
@@ -60435,7 +60463,7 @@ impl MobActor {
                     acc.wrapping_mul(33).wrapping_add(byte as u64)
                 })
                 % 750;
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_service("host_status_poll", async move {
                 tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
                 let result = Self::poll_bound_host_status_once(
                     bridge,
@@ -61188,7 +61216,7 @@ impl MobActor {
             };
             let provisioner = Arc::clone(&self.provisioner);
             let command_tx = self.command_tx.clone();
-            self.actor_io_tasks.spawn(async move {
+            self.spawn_work("host_orphan_release", async move {
                 let result = provisioner.release_host_member(release).await;
                 let _ = command_tx
                     .send(RoutedMobCommand::internal(

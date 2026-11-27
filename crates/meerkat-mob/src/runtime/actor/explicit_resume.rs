@@ -596,7 +596,7 @@ impl MobActor {
         let command_tx = self.command_tx.clone();
         // The observer can be aborted with the actor; the custody owner must
         // continue to either transfer ownership or acknowledge compensation.
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_provision_observer", async move {
             if let Err(error) = worker.await {
                 let failure = ProvisionAttemptFailure::unproven(MobError::Internal(format!(
                     "resume provisioning owner failed before settlement: {error}"
@@ -932,7 +932,7 @@ impl MobActor {
         let readiness = self.spawn_member_readiness_tasks(vec![target], progress);
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_member_readiness", async move {
             let outcomes = collect_member_readiness_outcomes(readiness, expected, &mob_id).await;
             let _ = command_tx
                 .send(RoutedMobCommand::internal(

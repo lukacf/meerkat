@@ -205,7 +205,7 @@ impl MobActor {
         }
         let worker = tokio::spawn(action);
         let command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("resume_post_commit_member_observer", async move {
             let outcome = match worker.await {
                 Ok(result) => ResumePostCommitMemberOutcome::Settled(result),
                 Err(error) => ResumePostCommitMemberOutcome::OwnerLost(error.to_string()),

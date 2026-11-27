@@ -205,6 +205,7 @@ mod reconcile_cadence_tests {
 }
 
 pub(crate) mod actor;
+mod actor_task_sets;
 mod actor_turn_executor;
 mod admission_close;
 mod approval_branch;

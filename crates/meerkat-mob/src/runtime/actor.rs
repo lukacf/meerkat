@@ -31905,9 +31905,28 @@ impl MobActor {
                         {
                             return Err(super::LiveBridgeOperationStartError::Rejected);
                         }
-                        self.session_service
+                        // The operation runs in the session's crate and is
+                        // answered to the caller as a future: that future
+                        // carries a caller-held work guard, taken before the
+                        // hand-over. The caller going away ends it.
+                        let work_guard = self
+                            .work_guards
+                            .take_caller_held("live_bridge_operation");
+                        match self
+                            .session_service
                             .start_live_bridge_member_operation(request, cancellation)
                             .await
+                        {
+                            Ok(terminal) => {
+                                let terminal: super::LiveBridgeOperationTerminalFuture =
+                                    Box::pin(work_guard.settled_after(terminal));
+                                Ok(terminal)
+                            }
+                            Err(error) => {
+                                work_guard.settle();
+                                Err(error)
+                            }
+                        }
                     }
                     .await;
                     let _ = reply_tx.send(result);
@@ -45583,7 +45602,11 @@ impl MobActor {
         };
         let (spawn_tx, spawn_rx) = oneshot::channel();
         let command_tx = self.command_tx.clone();
-        tokio::spawn(async move {
+        // Between the spawn's reply and the arrival of the completion
+        // command only this bare task holds the completion and its custody:
+        // it holds a work guard from here to its end.
+        let work_guard = self.work_guards.take("attached_fork_spawn_completion");
+        tokio::spawn(work_guard.settled_after(async move {
             let spawn = spawn_rx.await.unwrap_or_else(|_| {
                 Err(MobError::Internal(
                     "attached forked-participant spawn dropped its reply channel".to_string(),
@@ -45620,7 +45643,7 @@ impl MobActor {
                     )));
                 }
             }
-        });
+        }));
 
         Box::pin(self.enqueue_spawn(
             spec,
@@ -45705,7 +45728,11 @@ impl MobActor {
         let forward_attachment_id = attachment_id;
         let forward_host_id = host_id;
         let forward_identity = agent_identity;
-        tokio::spawn(async move {
+        // Between the spawn's reply and the arrival of the completion
+        // command only this bare task holds the completion: it holds a work
+        // guard from here to its end.
+        let work_guard = self.work_guards.take("host_fork_spawn_completion");
+        tokio::spawn(work_guard.settled_after(async move {
             let spawn = spawn_rx.await.unwrap_or_else(|_| {
                 Err(MobError::Internal(
                     "host-owned forked-participant spawn dropped its reply channel".to_string(),
@@ -45737,7 +45764,7 @@ impl MobActor {
                     )));
                 }
             }
-        });
+        }));
 
         Box::pin(self.enqueue_spawn(
             spec,

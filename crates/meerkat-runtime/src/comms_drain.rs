@@ -118,12 +118,14 @@ pub fn spawn_comms_drain(
             );
         }
         let inbox_notify = comms_runtime.inbox_notify();
-        match adapter
-            .peer_ingress_runtime_is_current(&session_id, &comms_runtime)
+        // The session entry's in-flight marker, handed over in the same look
+        // that proves this task is the entry's installed drain.
+        let drain_in_flight = match adapter
+            .peer_ingress_runtime_drain_marker(&session_id, &comms_runtime)
             .await
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(marker)) => marker,
+            Ok(None) => {
                 tracing::warn!(%session_id, "stale comms drain refused startup");
                 return;
             }
@@ -131,7 +133,7 @@ pub fn spawn_comms_drain(
                 tracing::warn!(%session_id, %error, "comms drain lost session before startup");
                 return;
             }
-        }
+        };
         if let Err(error) = async {
             adapter
                 .stage_local_endpoint_for_comms_runtime(&session_id, comms_runtime.as_ref())
@@ -251,6 +253,19 @@ pub fn spawn_comms_drain(
                 // binder is offered only a sender the transport established.
                 let sender_authentication = claim.sender_authentication();
                 let governed_send_origin = claim.governed_send_origin().cloned();
+                // A volatile item leaves the inbox at its hand-off below and
+                // is then held only by this task until the runtime accepted
+                // it. Raise the entry's in-flight marker BEFORE that pop, so
+                // no instant shows the inbox and the marker both empty; the
+                // guard lowers it at the end of this item's step, on every
+                // way out of it, and when this task is aborted. A durable
+                // item stays in the inbox until its acceptance is finalized
+                // and needs no marker. Observation only.
+                let _volatile_item_in_hand = matches!(
+                    claim.delivery_contract(),
+                    meerkat_core::PeerIngressDeliveryContract::VolatileControl
+                )
+                .then(|| drain_in_flight.raise());
                 let (claim, candidate) = match claim.delivery_contract() {
                     meerkat_core::PeerIngressDeliveryContract::DurableRuntime => {
                         let candidate = claim.candidate().cloned();

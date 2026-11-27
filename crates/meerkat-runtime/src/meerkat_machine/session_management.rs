@@ -2668,6 +2668,9 @@ impl MeerkatMachine {
             pending_user_interrupt_dispatch: None,
             provisional_materialization_claim_id: None,
             dsl_authority,
+            drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
+                quiescence.clone(),
+            ),
             quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
@@ -2851,6 +2854,9 @@ impl MeerkatMachine {
             pending_user_interrupt_dispatch: None,
             provisional_materialization_claim_id: None,
             dsl_authority,
+            drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
+                quiescence.clone(),
+            ),
             quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
@@ -3243,6 +3249,9 @@ impl MeerkatMachine {
             pending_user_interrupt_dispatch: None,
             provisional_materialization_claim_id: None,
             dsl_authority,
+            drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
+                quiescence.clone(),
+            ),
             quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
@@ -5469,6 +5478,9 @@ impl MeerkatMachine {
                         pending_user_interrupt_dispatch: None,
                         provisional_materialization_claim_id: None,
                         dsl_authority: Arc::clone(&dsl_authority),
+                        drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
+                            quiescence.clone(),
+                        ),
                         quiescence: quiescence.clone(),
                         dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
                         drain_slot: CommsDrainSlot::new(),

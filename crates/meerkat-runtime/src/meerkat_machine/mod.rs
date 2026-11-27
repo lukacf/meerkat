@@ -2108,6 +2108,12 @@ struct RuntimeSessionEntry {
     /// could fall out of sync across a registration/unregistration
     /// boundary.
     drain_slot: CommsDrainSlot,
+    /// In-flight marker of this entry's comms drain: raised while a drain
+    /// task holds an item it popped from the inbox and the runtime has not
+    /// accepted yet. The entry owns it; every drain task of the session is
+    /// handed a clone when it proves it is the entry's installed task.
+    /// Observation only.
+    drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker,
     /// Reverse composition endpoint installed by the exact materialization
     /// claim on this registration. Direct sessions have no mob consumer.
     /// Exact degraded reload preserves delivery custody on its unbound cold

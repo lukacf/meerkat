@@ -417,13 +417,33 @@ impl MeerkatMachine {
         session_id: &SessionId,
         runtime: &Arc<dyn meerkat_core::agent::CommsRuntime>,
     ) -> Result<bool, SupervisorBindingStageError> {
+        self.peer_ingress_runtime_drain_marker(session_id, runtime)
+            .await
+            .map(|marker| marker.is_some())
+    }
+
+    /// [`Self::peer_ingress_runtime_is_current`], answering a current runtime
+    /// with the session entry's drain in-flight marker.
+    ///
+    /// This is how the entry hands its marker to a drain task: the task asks
+    /// once at startup, before its first claim, and gets the marker in the
+    /// same look at the entry (under the entry's mutation gate) that proves
+    /// it is the entry's installed drain task. A stale task gets none.
+    pub(crate) async fn peer_ingress_runtime_drain_marker(
+        &self,
+        session_id: &SessionId,
+        runtime: &Arc<dyn meerkat_core::agent::CommsRuntime>,
+    ) -> Result<
+        Option<crate::session_quiescence::SessionDrainInFlightMarker>,
+        SupervisorBindingStageError,
+    > {
         // A session that degrades while another holder keeps its gate is not
         // a current ingress runtime.
         let Ok(gate_guard) = self
             .lock_current_live_session_mutation_gate(session_id)
             .await
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(_gate_guard) = gate_guard else {
             return Err(SupervisorBindingStageError::SessionNotRegistered);
@@ -437,10 +457,9 @@ impl MeerkatMachine {
             .dsl_authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(
-            authority.state().peer_ingress_comms_runtime_id.as_ref() == Some(&runtime_id)
-                && entry.drain_slot.task_runtime_matches(runtime),
-        )
+        let current = authority.state().peer_ingress_comms_runtime_id.as_ref() == Some(&runtime_id)
+            && entry.drain_slot.task_runtime_matches(runtime);
+        Ok(current.then(|| entry.drain_in_flight.clone()))
     }
 
     /// Install a rotation carrier only while the same session mutation gate

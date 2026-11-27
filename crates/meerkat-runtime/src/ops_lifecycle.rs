@@ -609,8 +609,6 @@ struct ShellState {
     /// Observation only. It lives under this state's lock, not the session
     /// authority's, so a change of this registry's authority bumps it twice,
     /// before and after.
-    // Read by the bump places.
-    #[allow(dead_code)]
     quiescence: crate::session_quiescence::SessionQuiescenceCounter,
 }
 
@@ -716,7 +714,12 @@ impl ShellState {
         &mut self,
         input: mm_dsl::MeerkatMachineInput,
     ) -> Result<(), mm_dsl::MeerkatMachineTransitionError> {
-        mm_dsl::MeerkatMachineMutator::apply(&mut *self.dsl.0, input).map(|_transition| ())
+        crate::session_quiescence::doors::counted_apply_under_other_lock(
+            &mut self.dsl.0,
+            &self.quiescence,
+            input,
+        )
+        .map(|_transition| ())
     }
 
     fn dsl_apply_with_effects(
@@ -724,12 +727,14 @@ impl ShellState {
         input: mm_dsl::MeerkatMachineInput,
         context: &str,
     ) -> Result<Vec<mm_dsl::MeerkatMachineEffect>, OpsLifecycleError> {
-        let transition =
-            mm_dsl::MeerkatMachineMutator::apply(&mut *self.dsl.0, input).map_err(|err| {
-                OpsLifecycleError::Internal(format!(
-                    "DSL rejected ops transition ({context}): {err:?}"
-                ))
-            })?;
+        let transition = crate::session_quiescence::doors::counted_apply_under_other_lock(
+            &mut self.dsl.0,
+            &self.quiescence,
+            input,
+        )
+        .map_err(|err| {
+            OpsLifecycleError::Internal(format!("DSL rejected ops transition ({context}): {err:?}"))
+        })?;
         Ok(transition.into_effects())
     }
 
@@ -1496,8 +1501,9 @@ impl ShellState {
             ));
         };
         let dsl_operation_id_tokens = self.dsl.0.state().wait_operation_id_tokens.clone();
-        let transition = match mm_dsl::MeerkatMachineMutator::apply(
-            &mut *self.dsl.0,
+        let transition = match crate::session_quiescence::doors::counted_apply_under_other_lock(
+            &mut self.dsl.0,
+            &self.quiescence,
             mm_dsl::MeerkatMachineInput::SatisfyWaitAll {
                 wait_request_id: dsl_wait_request_id,
                 run_id: dsl_run_id,
@@ -3090,7 +3096,11 @@ fn apply_terminal_op_transition_and_persist(
     let previous_snapshot = state.dsl.0.snapshot();
     apply_op_transition(state, id, input, action)?;
     if let Err(err) = state.maybe_persist() {
-        state.dsl.0.restore_snapshot(previous_snapshot);
+        crate::session_quiescence::doors::counted_restore_snapshot_under_other_lock(
+            &mut state.dsl.0,
+            &state.quiescence,
+            previous_snapshot,
+        );
         return Err(err);
     }
     Ok(())

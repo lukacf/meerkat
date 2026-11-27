@@ -447,6 +447,7 @@ impl MeerkatMachine {
         };
         let staged_dsl = Self::stage_dsl_transition_on_authority(
             &drv.shared_dsl_authority(),
+            &drv.quiescence_counter(),
             destroy_input,
             "Destroy",
         );

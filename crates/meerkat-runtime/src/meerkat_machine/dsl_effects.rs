@@ -136,8 +136,10 @@ impl DslTransitionEffects {
     }
 }
 
+/// `quiescence` is the counter that belongs to `authority`.
 pub(crate) fn apply_dsl_transition_on_authority(
     authority: &crate::driver::ephemeral::SharedIngressDslAuthority,
+    quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
     input: dsl::MeerkatMachineInput,
     context: &str,
 ) -> Result<DslTransitionEffects, String> {
@@ -145,7 +147,7 @@ pub(crate) fn apply_dsl_transition_on_authority(
     let mut authority = authority
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    dsl::MeerkatMachineMutator::apply(&mut *authority, input)
+    crate::session_quiescence::doors::counted_apply(&mut authority, quiescence, input)
         .map(|transition| DslTransitionEffects::new(transition.into_effects()))
         .map_err(|err| dsl_authority::map_error(err, context))
 }
@@ -186,12 +188,14 @@ impl MeerkatMachine {
         session_id: &SessionId,
         input: MeerkatMachineFieldlessRuntimeInternalInput,
     ) -> Result<StagedSessionDslInput, String> {
-        let authority = self.session_dsl_authority(session_id).await?;
-        Self::stage_runtime_internal_dsl_transition_on_authority(&authority, input)
+        let (authority, quiescence) = self.session_counted_dsl_authority(session_id).await?;
+        Self::stage_runtime_internal_dsl_transition_on_authority(&authority, &quiescence, input)
     }
 
+    /// `quiescence` is the counter that belongs to `authority`.
     pub(super) fn stage_runtime_internal_dsl_transition_on_authority(
         authority: &crate::driver::ephemeral::SharedIngressDslAuthority,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         input: MeerkatMachineFieldlessRuntimeInternalInput,
     ) -> Result<StagedSessionDslInput, String> {
         let variant = input.input_variant();
@@ -215,6 +219,7 @@ impl MeerkatMachine {
         }
         Self::stage_dsl_transition_on_authority_after_typed_gate(
             authority,
+            quiescence,
             input.dsl_input(),
             variant.as_str(),
         )
@@ -223,18 +228,27 @@ impl MeerkatMachine {
     /// Stage a fieldless transition on behalf of the runtime owner itself.
     /// Runtime-owner observations are intentionally excluded from the generic
     /// typed-internal stager so only the attachment owner can publish them.
+    ///
+    /// `quiescence` is the counter that belongs to `authority`.
     pub(super) fn stage_runtime_owner_dsl_transition_on_authority(
         authority: &crate::driver::ephemeral::SharedIngressDslAuthority,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         input: MeerkatMachineFieldlessRuntimeInternalInput,
     ) -> Result<StagedSessionDslInput, String> {
         let mut authority = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::stage_runtime_owner_dsl_transition_on_locked_authority(&mut authority, input)
+        Self::stage_runtime_owner_dsl_transition_on_locked_authority(
+            &mut authority,
+            quiescence,
+            input,
+        )
     }
 
+    /// `quiescence` is the counter that belongs to `authority`.
     pub(super) fn stage_runtime_owner_dsl_transition_on_locked_authority(
         authority: &mut dsl::MeerkatMachineAuthority,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         input: MeerkatMachineFieldlessRuntimeInternalInput,
     ) -> Result<StagedSessionDslInput, String> {
         let variant = input.input_variant();
@@ -260,6 +274,7 @@ impl MeerkatMachine {
         }
         Self::stage_dsl_transition_on_locked_authority_after_typed_gate(
             authority,
+            quiescence,
             input.dsl_input(),
             variant.as_str(),
         )
@@ -315,6 +330,7 @@ impl MeerkatMachine {
                 .dsl_authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
+            &entry.quiescence,
             input,
             context,
         )?;
@@ -322,30 +338,40 @@ impl MeerkatMachine {
         Ok(staged)
     }
 
+    /// `quiescence` is the counter that belongs to `authority`.
     pub(super) fn stage_dsl_transition_on_authority(
         authority: &crate::driver::ephemeral::SharedIngressDslAuthority,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         input: dsl::MeerkatMachineInput,
         context: &str,
     ) -> Result<StagedSessionDslInput, String> {
         Self::reject_raw_fieldless_runtime_internal_dsl_input(&input)?;
-        Self::stage_dsl_transition_on_authority_after_typed_gate(authority, input, context)
+        Self::stage_dsl_transition_on_authority_after_typed_gate(
+            authority, quiescence, input, context,
+        )
     }
 
     /// Stage a transition while the caller retains the shared authority's
     /// synchronous mutex. This is reserved for no-await publication handoffs
     /// that must prevent session-owned handles from interleaving between a
     /// generated claim and its exact shell attachment.
+    ///
+    /// `quiescence` is the counter that belongs to `authority`.
     pub(super) fn stage_dsl_transition_on_locked_authority(
         authority: &mut dsl::MeerkatMachineAuthority,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         input: dsl::MeerkatMachineInput,
         context: &str,
     ) -> Result<StagedSessionDslInput, String> {
         Self::reject_raw_fieldless_runtime_internal_dsl_input(&input)?;
-        Self::stage_dsl_transition_on_locked_authority_after_typed_gate(authority, input, context)
+        Self::stage_dsl_transition_on_locked_authority_after_typed_gate(
+            authority, quiescence, input, context,
+        )
     }
 
     fn stage_dsl_transition_on_authority_after_typed_gate(
         authority: &crate::driver::ephemeral::SharedIngressDslAuthority,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         input: dsl::MeerkatMachineInput,
         context: &str,
     ) -> Result<StagedSessionDslInput, String> {
@@ -354,6 +380,7 @@ impl MeerkatMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::stage_dsl_transition_on_locked_authority_after_typed_gate(
             &mut authority,
+            quiescence,
             input,
             context,
         )
@@ -361,20 +388,25 @@ impl MeerkatMachine {
 
     fn stage_dsl_transition_on_locked_authority_after_typed_gate(
         authority: &mut dsl::MeerkatMachineAuthority,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         input: dsl::MeerkatMachineInput,
         context: &str,
     ) -> Result<StagedSessionDslInput, String> {
-        Self::stage_dsl_transition_on_locked_authority_typed(authority, input, context)
+        Self::stage_dsl_transition_on_locked_authority_typed(authority, quiescence, input, context)
             .map_err(SessionDslStageError::into_reason)
     }
 
+    /// The one apply of every staged way. `authority` is reached through the
+    /// shared authority's lock, which the caller holds; `quiescence` is the
+    /// counter that belongs to it.
     fn stage_dsl_transition_on_locked_authority_typed(
         authority: &mut dsl::MeerkatMachineAuthority,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         input: dsl::MeerkatMachineInput,
         context: &str,
     ) -> Result<StagedSessionDslInput, SessionDslStageError> {
         let previous_snapshot = authority.snapshot();
-        let effects = dsl::MeerkatMachineMutator::apply(authority, input)
+        let effects = crate::session_quiescence::doors::counted_apply(authority, quiescence, input)
             .map(|transition| DslTransitionEffects::new(transition.into_effects()))
             .map_err(|error| SessionDslStageError::Refused {
                 reason: dsl_authority::map_error(error.clone(), context),
@@ -472,11 +504,15 @@ impl MeerkatMachine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let previous_snapshot = authority.snapshot();
-            let effects = dsl::MeerkatMachineMutator::apply(&mut *authority, input)
-                .map(|transition| DslTransitionEffects::new(transition.into_effects()))
-                .map_err(|error| RuntimeDriverError::ValidationFailed {
-                    reason: dsl_authority::map_error(error, context),
-                })?;
+            let effects = crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &entry.quiescence,
+                input,
+            )
+            .map(|transition| DslTransitionEffects::new(transition.into_effects()))
+            .map_err(|error| RuntimeDriverError::ValidationFailed {
+                reason: dsl_authority::map_error(error, context),
+            })?;
             #[cfg(feature = "live")]
             self.realize_live_context_preparation_cancellation(
                 session_id,
@@ -546,9 +582,13 @@ impl MeerkatMachine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let previous_snapshot = authority.snapshot();
-            let effects = dsl::MeerkatMachineMutator::apply(&mut *authority, input)
-                .map(|transition| DslTransitionEffects::new(transition.into_effects()))
-                .map_err(|err| dsl_authority::map_error(err, context))?;
+            let effects = crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &entry.quiescence,
+                input,
+            )
+            .map(|transition| DslTransitionEffects::new(transition.into_effects()))
+            .map_err(|err| dsl_authority::map_error(err, context))?;
             #[cfg(test)]
             ingest_test_observer::record(authority.state(), &effects);
             #[cfg(feature = "live")]
@@ -666,9 +706,13 @@ impl MeerkatMachine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let previous_snapshot = authority.snapshot();
-            let effects = dsl::MeerkatMachineMutator::apply(&mut *authority, input)
-                .map(|transition| DslTransitionEffects::new(transition.into_effects()))
-                .map_err(|err| dsl_authority::refusal(err, context))?;
+            let effects = crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &entry.quiescence,
+                input,
+            )
+            .map(|transition| DslTransitionEffects::new(transition.into_effects()))
+            .map_err(|err| dsl_authority::refusal(err, context))?;
             #[cfg(feature = "live")]
             self.realize_live_context_preparation_cancellation(
                 session_id,

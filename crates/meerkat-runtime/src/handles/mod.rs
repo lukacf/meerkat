@@ -99,8 +99,6 @@ pub struct HandleDslAuthority {
     inner: Arc<Mutex<mm_dsl::MeerkatMachineAuthority>>,
     /// The quiescence counter that belongs to `inner`: the session entry's
     /// for a session-owned handle, a private one otherwise.
-    // Read by the bump places.
-    #[allow(dead_code)]
     quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     teardown_gate: Arc<HandleTeardownGate>,
     durability_health: Option<crate::meerkat_machine::DurabilityHealthHandle>,
@@ -285,8 +283,9 @@ impl HandleDslAuthority {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_durability_ready(context)?;
         self.teardown_gate.ensure_open(context)?;
-        let transition = mm_dsl::MeerkatMachineMutator::apply(&mut *guard, input)
-            .map_err(|err| map_kernel_error(err, context))?;
+        let transition =
+            crate::session_quiescence::doors::counted_apply(&mut guard, &self.quiescence, input)
+                .map_err(|err| map_kernel_error(err, context))?;
         // A run-establishing input on a held member takes its no-op Held arm
         // (#1500). Through a handle that is a refusal: the caller must not
         // proceed as if a run started.
@@ -349,9 +348,10 @@ impl HandleDslAuthority {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_durability_ready(context)?;
         self.teardown_gate.ensure_open(context)?;
-        let effects = mm_dsl::MeerkatMachineMutator::apply(&mut *guard, input)
-            .map(|transition| transition.into_effects())
-            .map_err(|err| map_kernel_error(err, context))?;
+        let effects =
+            crate::session_quiescence::doors::counted_apply(&mut guard, &self.quiescence, input)
+                .map(|transition| transition.into_effects())
+                .map_err(|err| map_kernel_error(err, context))?;
         Ok(sample(&effects))
     }
 
@@ -407,7 +407,7 @@ impl HandleDslAuthority {
                 "generated model-routing authority changed after sticky-fallback staging",
             ));
         }
-        mm_dsl::MeerkatMachineMutator::apply(&mut *guard, input)
+        crate::session_quiescence::doors::counted_apply(&mut guard, &self.quiescence, input)
             .map_err(|error| map_kernel_error(error, context))?;
         Ok(sample(guard.state()))
     }
@@ -435,8 +435,7 @@ impl HandleDslAuthority {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_durability_ready(context)?;
         self.teardown_gate.ensure_open(context)?;
-        guard
-            .apply_signal(signal)
+        crate::session_quiescence::doors::counted_apply_signal(&mut guard, &self.quiescence, signal)
             .map(|transition| transition.into_effects())
             .map_err(|err| map_kernel_error(err, context))
     }
@@ -456,9 +455,12 @@ impl HandleDslAuthority {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_durability_ready(context)?;
         self.teardown_gate.ensure_open(context)?;
-        guard
-            .apply_signal(signal)
-            .map_err(|err| map_kernel_error(err, context))?;
+        crate::session_quiescence::doors::counted_apply_signal(
+            &mut guard,
+            &self.quiescence,
+            signal,
+        )
+        .map_err(|err| map_kernel_error(err, context))?;
         Ok(sample(guard.state()))
     }
 

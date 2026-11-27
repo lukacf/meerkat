@@ -13,6 +13,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) mod doors;
+
 /// Forward-only change counter of one session entry incarnation.
 ///
 /// Created together with the entry's shared `MeerkatMachine` authority and
@@ -40,8 +42,6 @@ impl SessionQuiescenceCounter {
     }
 
     /// Advance the counter by one. It never goes back.
-    // Called by the counted door helpers; they arrive with the bump places.
-    #[allow(dead_code)]
     pub(crate) fn bump(&self) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }

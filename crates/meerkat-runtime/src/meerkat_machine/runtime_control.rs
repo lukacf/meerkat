@@ -16005,6 +16005,7 @@ impl MeerkatMachine {
         let rejection = crate::meerkat_machine::dsl::LiveCommandRejectionReason::ChannelNotFound;
         let effects = apply_dsl_transition_on_authority(
             &self.live_unbound_rejection_authority,
+            &self.live_unbound_rejection_quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::RecordLiveCommandRejected {
                 channel_id: channel_id.clone(),
                 command,
@@ -16127,6 +16128,7 @@ impl MeerkatMachine {
             crate::meerkat_machine::dsl::LiveChannelRequestRejectionReason::ChannelNotFound;
         let effects = apply_dsl_transition_on_authority(
             &self.live_unbound_rejection_authority,
+            &self.live_unbound_rejection_quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::RecordLiveChannelRequestRejected {
                 channel_id: channel_id.clone(),
                 request,
@@ -16614,6 +16616,7 @@ impl MeerkatMachine {
         let token = token.to_string();
         let effects = apply_dsl_transition_on_authority(
             &self.live_unbound_rejection_authority,
+            &self.live_unbound_rejection_quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveLiveWebsocketTokenAdmission {
                 session_id: String::new(),
                 channel_id: channel_id.clone(),
@@ -16965,7 +16968,7 @@ impl MeerkatMachine {
                     .await
                     .map_err(degraded_gate_wait_refusal)?,
             };
-            let captured_dsl_authority = {
+            let (captured_dsl_authority, captured_quiescence) = {
                 let sessions = self.sessions.read().await;
                 let Some(entry) = sessions.get(session_id) else {
                     return Err(if member_lease.is_some() {
@@ -16989,7 +16992,7 @@ impl MeerkatMachine {
                         reason: required.to_string(),
                     }
                 })?;
-                Arc::clone(&entry.dsl_authority)
+                (Arc::clone(&entry.dsl_authority), entry.quiescence.clone())
             };
             let state = self
                 .existing_session_runtime_state(session_id)
@@ -17035,6 +17038,7 @@ impl MeerkatMachine {
                 // ambient CancelAfterBoundary input in Retired.
                 Self::stage_dsl_transition_on_authority(
                     &captured_dsl_authority,
+                    &captured_quiescence,
                     crate::meerkat_machine::dsl::MeerkatMachineInput::CancelAfterBoundaryForRun {
                         run_id: crate::meerkat_machine::dsl::RunId::from_domain(requested_run_id),
                         reason: "boundary cancel".to_string(),

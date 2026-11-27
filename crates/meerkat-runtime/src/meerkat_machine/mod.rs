@@ -2091,8 +2091,6 @@ struct RuntimeSessionEntry {
     /// with `dsl_authority` and handed to everything that authority is handed
     /// to (the driver, the session-owned handles, the operations registry).
     /// Observation only: nothing decides on it. A recycled driver keeps it.
-    // Read by the bump places.
-    #[allow(dead_code)]
     quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     /// Commit generation of `dsl_authority`. It advances once after every
     /// transition committed through the session's apply seam
@@ -7408,6 +7406,7 @@ impl RuntimeSessionEntry {
     ) -> Result<StagedSessionDslInput, String> {
         let staged = MeerkatMachine::stage_dsl_transition_on_authority(
             &self.dsl_authority,
+            &self.quiescence,
             dsl::MeerkatMachineInput::EnsureSessionWithExecutor {
                 session_id: dsl::SessionId::from_domain(session_id),
             },
@@ -7420,7 +7419,11 @@ impl RuntimeSessionEntry {
                 .dsl_authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            authority.restore_snapshot(staged.previous_snapshot);
+            crate::session_quiescence::doors::counted_restore_snapshot(
+                &mut authority,
+                &self.quiescence,
+                staged.previous_snapshot,
+            );
             Err("generated MeerkatMachine did not grant active executor registration".into())
         }
     }
@@ -7428,6 +7431,7 @@ impl RuntimeSessionEntry {
     fn stage_generated_executor_exit_observation(&self) -> Result<StagedSessionDslInput, String> {
         MeerkatMachine::stage_runtime_owner_dsl_transition_on_authority(
             &self.dsl_authority,
+            &self.quiescence,
             crate::meerkat_machine_types::MeerkatMachineFieldlessRuntimeInternalInput::RuntimeExecutorExited,
         )
     }
@@ -9411,8 +9415,6 @@ impl MeerkatMachine {
 
     /// [`Self::session_dsl_authority`] together with the quiescence counter
     /// that belongs to it, both read from one look at the session's entry.
-    // Outside test support, first used by the bump places.
-    #[allow(dead_code)]
     async fn session_counted_dsl_authority(
         &self,
         session_id: &SessionId,
@@ -10362,8 +10364,8 @@ impl MeerkatMachine {
         session_id: &SessionId,
         snapshot: dsl::MeerkatMachineAuthoritySnapshot,
     ) {
-        if let Ok(authority) = self.session_dsl_authority(session_id).await {
-            Self::restore_dsl_authority_snapshot(&authority, snapshot);
+        if let Ok((authority, quiescence)) = self.session_counted_dsl_authority(session_id).await {
+            Self::restore_dsl_authority_snapshot(&authority, &quiescence, snapshot);
         }
     }
 
@@ -10373,10 +10375,16 @@ impl MeerkatMachine {
         expected_current: dsl::MeerkatMachineAuthoritySnapshot,
         restore: dsl::MeerkatMachineAuthoritySnapshot,
     ) -> bool {
-        let Ok(authority) = self.session_dsl_authority(session_id).await else {
+        let Ok((authority, quiescence)) = self.session_counted_dsl_authority(session_id).await
+        else {
             return false;
         };
-        Self::restore_dsl_authority_snapshot_if_current(&authority, expected_current, restore)
+        Self::restore_dsl_authority_snapshot_if_current(
+            &authority,
+            &quiescence,
+            expected_current,
+            restore,
+        )
     }
 
     fn classify_dsl_boundary_cancel_dispatch(
@@ -10438,18 +10446,26 @@ impl MeerkatMachine {
         })
     }
 
+    /// `quiescence` is the counter that belongs to `authority`.
     fn restore_dsl_authority_snapshot(
         authority: &Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         snapshot: dsl::MeerkatMachineAuthoritySnapshot,
     ) {
         let mut authority = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        authority.restore_snapshot(snapshot);
+        crate::session_quiescence::doors::counted_restore_snapshot(
+            &mut authority,
+            quiescence,
+            snapshot,
+        );
     }
 
+    /// `quiescence` is the counter that belongs to `authority`.
     fn restore_dsl_authority_snapshot_if_current(
         authority: &Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+        quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
         expected_current: dsl::MeerkatMachineAuthoritySnapshot,
         restore: dsl::MeerkatMachineAuthoritySnapshot,
     ) -> bool {
@@ -10458,7 +10474,11 @@ impl MeerkatMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = authority.snapshot();
         if current.state() == expected_current.state() {
-            authority.restore_snapshot(restore);
+            crate::session_quiescence::doors::counted_restore_snapshot(
+                &mut authority,
+                quiescence,
+                restore,
+            );
             true
         } else {
             false
@@ -12148,6 +12168,11 @@ pub struct MeerkatMachineShared {
     /// ownership has no binding for the requested channel.
     #[cfg(feature = "live")]
     live_unbound_rejection_authority: crate::driver::ephemeral::SharedIngressDslAuthority,
+    /// The counter handed to the counted apply of
+    /// `live_unbound_rejection_authority`. That authority belongs to no
+    /// session, so nothing reads this count.
+    #[cfg(feature = "live")]
+    live_unbound_rejection_quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     /// Canonical owner of "this session id is currently active" — replaces
     /// the deleted process-global `SESSION_IDENTITY_CLAIMS` static in the
     /// comms shell (dogma #2). Comms runtimes acquire a typed
@@ -14280,6 +14305,9 @@ impl MeerkatMachine {
                 oauth_flows: StdRwLock::new(oauth_flows),
                 #[cfg(feature = "live")]
                 live_unbound_rejection_authority: live_unbound_rejection_authority(),
+                #[cfg(feature = "live")]
+                live_unbound_rejection_quiescence:
+                    crate::session_quiescence::SessionQuiescenceCounter::new(),
                 session_claims: Arc::new(crate::handles::RuntimeSessionClaimRegistry::new()),
                 run_settlements: crate::tokio::sync::watch::Sender::new(0),
                 runless_input_terminal_hint: StdRwLock::new(None),
@@ -14551,6 +14579,9 @@ impl MeerkatMachine {
                 oauth_flows: StdRwLock::new(oauth_flows),
                 #[cfg(feature = "live")]
                 live_unbound_rejection_authority: live_unbound_rejection_authority(),
+                #[cfg(feature = "live")]
+                live_unbound_rejection_quiescence:
+                    crate::session_quiescence::SessionQuiescenceCounter::new(),
                 session_claims: Arc::new(crate::handles::RuntimeSessionClaimRegistry::new()),
                 run_settlements: crate::tokio::sync::watch::Sender::new(0),
                 runless_input_terminal_hint: StdRwLock::new(None),

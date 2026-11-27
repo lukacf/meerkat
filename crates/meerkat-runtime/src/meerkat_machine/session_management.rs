@@ -1053,13 +1053,17 @@ pub(super) fn replay_durable_unregister_progress(
 ) -> Result<(), RuntimeDriverError> {
     replay_durable_unregister_progress_id(
         authority,
+        // A test's own authority value counts for itself.
+        &crate::session_quiescence::SessionQuiescenceCounter::new(),
         &crate::meerkat_machine::dsl::SessionId::from_domain(session_id),
         progress,
     )
 }
 
+/// `quiescence` is the counter that belongs to `authority`.
 pub(super) fn replay_durable_unregister_progress_id(
     authority: &mut crate::meerkat_machine::dsl::MeerkatMachineAuthority,
+    quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
     session_id: &crate::meerkat_machine::dsl::SessionId,
     progress: Option<&crate::store::MachineUnregisterProgressSnapshot>,
 ) -> Result<(), RuntimeDriverError> {
@@ -1098,7 +1102,7 @@ pub(super) fn replay_durable_unregister_progress_id(
         queued_inputs,
         requeue_max_age_ms,
     };
-    crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(authority, begin).map_err(
+    crate::session_quiescence::doors::counted_apply(authority, quiescence, begin).map_err(
         |error| RuntimeDriverError::RecoveryCorruption {
             reason: format!(
                 "failed to replay durable unregister drain for session {}: {error}",
@@ -1132,7 +1136,7 @@ pub(super) fn replay_durable_unregister_progress_id(
         );
     }
     for input in feedback {
-        crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(authority, input).map_err(
+        crate::session_quiescence::doors::counted_apply(authority, quiescence, input).map_err(
             |error| RuntimeDriverError::RecoveryCorruption {
                 reason: format!(
                     "failed to replay durable unregister feedback for session {}: {error}",
@@ -1212,8 +1216,13 @@ mod unregister_progress_recovery_tests {
                     .session_id
                     .clone()
                     .expect("the contract session is registered");
-                replay_durable_unregister_progress_id(&mut authority, &session_id, Some(&progress))
-                    .expect("the recovered convergence replays the unregister");
+                replay_durable_unregister_progress_id(
+                    &mut authority,
+                    &crate::session_quiescence::SessionQuiescenceCounter::new(),
+                    &session_id,
+                    Some(&progress),
+                )
+                .expect("the recovered convergence replays the unregister");
             }
 
             let active = driver.active_input_ids();
@@ -1280,8 +1289,13 @@ mod unregister_progress_recovery_tests {
                 .session_id
                 .clone()
                 .expect("the contract session is registered");
-            replay_durable_unregister_progress_id(&mut authority, &session_id, Some(&progress))
-                .expect("the unregister begins");
+            replay_durable_unregister_progress_id(
+                &mut authority,
+                &crate::session_quiescence::SessionQuiescenceCounter::new(),
+                &session_id,
+                Some(&progress),
+            )
+            .expect("the unregister begins");
             assert_eq!(
                 authority.state().unregister_queued_inputs,
                 crate::meerkat_machine::dsl::UnregisterQueuedInputsDisposition::Stop,
@@ -4727,7 +4741,7 @@ impl MeerkatMachine {
         expected_claim_state: &Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
         _mutation_guard: &crate::tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), RuntimeDriverError> {
-        let (driver, dsl_authority, pending_lifecycle_persist) = {
+        let (driver, dsl_authority, quiescence, pending_lifecycle_persist) = {
             let mut sessions = self.sessions.write().await;
             let entry = sessions
                 .get_mut(session_id)
@@ -4811,6 +4825,7 @@ impl MeerkatMachine {
             (
                 Arc::clone(&entry.driver),
                 Arc::clone(&entry.dsl_authority),
+                entry.quiescence.clone(),
                 Arc::clone(&entry.pending_revival_lifecycle_persist),
             )
         };
@@ -4847,6 +4862,7 @@ impl MeerkatMachine {
 
             let exited = Self::stage_runtime_owner_dsl_transition_on_locked_authority(
                 &mut authority,
+                &quiescence,
                 crate::meerkat_machine_types::MeerkatMachineFieldlessRuntimeInternalInput::RuntimeExecutorExited,
             )
             .map_err(RuntimeDriverError::Internal)?;
@@ -4858,6 +4874,7 @@ impl MeerkatMachine {
             }
             let readmitted = Self::stage_dsl_transition_on_locked_authority(
                 &mut authority,
+                &quiescence,
                 dsl::MeerkatMachineInput::RegisterSession {
                     session_id: expected_session_id,
                     // Re-admission is a registration, so it restates the
@@ -4904,7 +4921,11 @@ impl MeerkatMachine {
             Ok(())
         })();
         if let Err(error) = normalize_result {
-            authority.restore_snapshot(previous_snapshot);
+            crate::session_quiescence::doors::counted_restore_snapshot(
+                &mut authority,
+                &quiescence,
+                previous_snapshot,
+            );
             return Err(error);
         }
 
@@ -4971,6 +4992,9 @@ impl MeerkatMachine {
                 ops_lifecycle: Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
                 epoch_id: meerkat_core::RuntimeEpochId,
                 dsl_authority: Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+                // The claimed entry's quiescence counter (it belongs to
+                // `dsl_authority`).
+                quiescence: crate::session_quiescence::SessionQuiescenceCounter,
                 staged: Box<StagedSessionDslInput>,
                 repaired_dead_attachment: bool,
                 _gate_guard: crate::tokio::sync::OwnedMutexGuard<()>,
@@ -4988,6 +5012,7 @@ impl MeerkatMachine {
             ops_lifecycle,
             epoch_id,
             dsl_authority,
+            quiescence,
             staged_registration,
             repaired_dead_attachment,
             registration_gate,
@@ -5234,6 +5259,7 @@ impl MeerkatMachine {
                                 ops_lifecycle: entry.ops_lifecycle.clone(),
                                 epoch_id: entry.epoch_id.clone(),
                                 dsl_authority: Arc::clone(&entry.dsl_authority),
+                                quiescence: entry.quiescence.clone(),
                                 staged: Box::new(staged),
                                 repaired_dead_attachment,
                                 _gate_guard: gate_guard,
@@ -5443,7 +5469,7 @@ impl MeerkatMachine {
                         pending_user_interrupt_dispatch: None,
                         provisional_materialization_claim_id: None,
                         dsl_authority: Arc::clone(&dsl_authority),
-                        quiescence,
+                        quiescence: quiescence.clone(),
                         dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
                         drain_slot: CommsDrainSlot::new(),
                         composition_signal_dispatcher: None,
@@ -5483,6 +5509,7 @@ impl MeerkatMachine {
                             ops_lifecycle: recovered_ops,
                             epoch_id: entry.epoch_id.clone(),
                             dsl_authority,
+                            quiescence,
                             staged: Box::new(staged),
                             repaired_dead_attachment: false,
                             _gate_guard: gate_guard,
@@ -5574,6 +5601,7 @@ impl MeerkatMachine {
                     ops_lifecycle,
                     epoch_id,
                     dsl_authority,
+                    quiescence,
                     staged,
                     repaired_dead_attachment,
                     _gate_guard,
@@ -5584,6 +5612,7 @@ impl MeerkatMachine {
                         ops_lifecycle,
                         epoch_id,
                         dsl_authority,
+                        quiescence,
                         staged,
                         repaired_dead_attachment,
                         gate,
@@ -5842,6 +5871,7 @@ impl MeerkatMachine {
             Err(error) => {
                 Self::restore_dsl_authority_snapshot(
                     &dsl_authority,
+                    &quiescence,
                     staged_registration.previous_snapshot.clone(),
                 );
                 driver
@@ -5916,6 +5946,7 @@ impl MeerkatMachine {
             }
             Self::restore_dsl_authority_snapshot(
                 &dsl_authority,
+                &quiescence,
                 staged_registration.previous_snapshot,
             );
             let mut driver_guard = driver.lock().await;
@@ -11056,7 +11087,12 @@ impl MeerkatMachine {
                 "BeginUnregisterSession",
             )
         };
-        Self::stage_dsl_transition_on_locked_authority(&mut authority, begin_input, context)
+        Self::stage_dsl_transition_on_locked_authority(
+            &mut authority,
+            &entry.quiescence,
+            begin_input,
+            context,
+        )
     }
 
     async fn stage_unregister_session_authority(
@@ -11135,6 +11171,7 @@ impl MeerkatMachine {
         entry.close_handle_teardown_gate();
         let staged = Self::stage_dsl_transition_on_authority(
             &entry.dsl_authority,
+            &entry.quiescence,
             unregister_input,
             "UnregisterSession",
         )
@@ -12765,6 +12802,7 @@ ControlFlow::Break(()) => return Ok(()),
                         {
                             Self::restore_dsl_authority_snapshot(
                                 &entry.dsl_authority,
+                                &entry.quiescence,
                                 unregister_rollback_snapshot.clone(),
                             );
                             entry.pending_unregister_finalization = None;

@@ -593,13 +593,14 @@ impl MeerkatMachine {
                 } => SupervisorBindingStageError::SessionNotRegistered,
                 error => SupervisorBindingStageError::Persistence(error.to_string()),
             })?;
-        let (authority, rotation) = {
+        let (authority, quiescence, rotation) = {
             let sessions = self.sessions.read().await;
             let entry = sessions
                 .get(session_id)
                 .ok_or(SupervisorBindingStageError::SessionNotRegistered)?;
             (
                 Arc::clone(&entry.dsl_authority),
+                entry.quiescence.clone(),
                 Arc::clone(&entry.supervisor_rotation_task),
             )
         };
@@ -608,7 +609,7 @@ impl MeerkatMachine {
             let mut authority = authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(&mut *authority, input)
+            crate::session_quiescence::doors::counted_apply(&mut authority, &quiescence, input)
                 .map_err(SupervisorBindingStageError::Dsl)?
         };
         if notifies {
@@ -642,7 +643,7 @@ impl MeerkatMachine {
                 } => SupervisorBindingStageError::SessionNotRegistered,
                 error => SupervisorBindingStageError::Persistence(error.to_string()),
             })?;
-        let (driver, authority, rotation) = {
+        let (driver, authority, quiescence, rotation) = {
             let sessions = self.sessions.read().await;
             let entry = sessions
                 .get(session_id)
@@ -650,6 +651,7 @@ impl MeerkatMachine {
             (
                 Arc::clone(&entry.driver),
                 Arc::clone(&entry.dsl_authority),
+                entry.quiescence.clone(),
                 Arc::clone(&entry.supervisor_rotation_task),
             )
         };
@@ -684,7 +686,7 @@ impl MeerkatMachine {
             let mut authority = authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(&mut *authority, input)
+            crate::session_quiescence::doors::counted_apply(&mut authority, &quiescence, input)
                 .map_err(SupervisorBindingStageError::Dsl)?
         };
         if notifies {
@@ -2782,9 +2784,12 @@ impl MeerkatMachine {
                 },
             )
             .map_err(PeerEndpointStageError::Dsl)?;
-            let transition =
-                crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(&mut *authority, input)
-                    .map_err(PeerEndpointStageError::Dsl)?;
+            let transition = crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &entry.quiescence,
+                input,
+            )
+            .map_err(PeerEndpointStageError::Dsl)?;
             crate::protocol_comms_trust_reconcile::extract_obligations_with_freshness(
                 &transition,
                 freshness_authority,

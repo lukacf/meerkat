@@ -1831,7 +1831,11 @@ impl EphemeralRuntimeDriver {
         }
         {
             let mut authority = self.dsl.lock();
-            authority.restore_snapshot(snapshot.dsl_snapshot);
+            crate::session_quiescence::doors::counted_restore_snapshot(
+                &mut authority,
+                &self.dsl.quiescence,
+                snapshot.dsl_snapshot,
+            );
         }
         self.ledger = snapshot.ledger;
         self.events = snapshot.events;
@@ -1854,8 +1858,6 @@ impl EphemeralRuntimeDriver {
     }
 
     /// The quiescence counter that belongs to [`Self::shared_dsl_authority`].
-    // Read by the bump places.
-    #[allow(dead_code)]
     pub(crate) fn quiescence_counter(&self) -> crate::session_quiescence::SessionQuiescenceCounter {
         self.dsl.quiescence.clone()
     }
@@ -2256,7 +2258,12 @@ impl EphemeralRuntimeDriver {
     ) -> Result<Vec<mm_dsl::MeerkatMachineEffect>, RuntimeDriverError> {
         let transition = {
             let mut authority = self.dsl.lock();
-            mm_dsl::MeerkatMachineMutator::apply(&mut *authority, input).map_err(|err| {
+            crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &self.dsl.quiescence,
+                input,
+            )
+            .map_err(|err| {
                 RuntimeDriverError::Internal(format!("DSL rejected {context}: {err:?}"))
             })?
         };
@@ -2576,7 +2583,11 @@ impl EphemeralRuntimeDriver {
                     let bound = authority.state().scoped_context_generation;
                     applied = Some((
                         bound,
-                        mm_dsl::MeerkatMachineMutator::apply(&mut *authority, input),
+                        crate::session_quiescence::doors::counted_apply(
+                            &mut authority,
+                            &self.dsl.quiescence,
+                            input,
+                        ),
                     ));
                 }
             };
@@ -3886,16 +3897,19 @@ impl EphemeralRuntimeDriver {
             let mut authority = authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let transition = authority
-                .apply_signal(mm_dsl::MeerkatMachineSignal::DrainQueuedRun {
+            let transition = crate::session_quiescence::doors::counted_apply_signal(
+                &mut authority,
+                &self.dsl.quiescence,
+                mm_dsl::MeerkatMachineSignal::DrainQueuedRun {
                     run_id: mm_dsl::RunId::from_domain(&run_id),
-                })
-                .map_err(|err| {
-                    RuntimeDriverError::Internal(crate::meerkat_machine::dsl_authority::map_error(
-                        err,
-                        "ContractDrainQueuedRun",
-                    ))
-                })?;
+                },
+            )
+            .map_err(|err| {
+                RuntimeDriverError::Internal(crate::meerkat_machine::dsl_authority::map_error(
+                    err,
+                    "ContractDrainQueuedRun",
+                ))
+            })?;
             Self::refuse_held_run_start(transition.effects())?;
         } else {
             let effects = self.dsl_apply_effects(
@@ -4284,7 +4298,11 @@ impl EphemeralRuntimeDriver {
         };
         let transition = {
             let mut authority = self.dsl.lock();
-            match mm_dsl::MeerkatMachineMutator::apply(&mut *authority, archive) {
+            match crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &self.dsl.quiescence,
+                archive,
+            ) {
                 Ok(transition) => transition,
                 Err(mm_dsl::MeerkatMachineTransitionError::GuardRejected { .. })
                     if {

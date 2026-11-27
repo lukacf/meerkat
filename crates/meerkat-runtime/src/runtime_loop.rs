@@ -4746,13 +4746,14 @@ async fn stop_runtime_loop_executor_from_dsl_effect(
         Box<dyn meerkat_core::lifecycle::CoreExecutorTurnFinalizationGuard>,
     >,
 ) -> bool {
-    let authority = {
+    let (authority, quiescence) = {
         let driver = driver.lock().await;
-        driver.shared_dsl_authority()
+        (driver.shared_dsl_authority(), driver.quiescence_counter())
     };
 
     let effects = match crate::meerkat_machine::apply_dsl_transition_on_authority(
         &authority,
+        &quiescence,
         crate::meerkat_machine::dsl::MeerkatMachineInput::StopRuntimeExecutor {
             reason: reason.clone(),
         },
@@ -5365,9 +5366,9 @@ async fn prepare_turn_state_for_primitive(
         // live-steer class) has no turn-start transition to apply.
         return Ok(crate::run_progress::TurnStartSignal::NotSignalled);
     };
-    let authority = {
+    let (authority, quiescence) = {
         let driver = driver.lock().await;
-        driver.shared_dsl_authority()
+        (driver.shared_dsl_authority(), driver.quiescence_counter())
     };
     let mut auth = authority
         .lock()
@@ -5383,7 +5384,7 @@ async fn prepare_turn_state_for_primitive(
     if auth.state().lifecycle_phase == crate::meerkat_machine::dsl::MeerkatPhase::Retired {
         return Ok(crate::run_progress::TurnStartSignal::NotSignalled);
     }
-    crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(&mut *auth, input)
+    crate::session_quiescence::doors::counted_apply(&mut auth, &quiescence, input)
         .map(|_| crate::run_progress::TurnStartSignal::Signalled)
         .map_err(|err| {
             crate::RuntimeDriverError::Internal(format!(

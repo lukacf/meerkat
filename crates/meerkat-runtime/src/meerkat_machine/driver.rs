@@ -3969,12 +3969,14 @@ impl DriverEntry {
             return Ok(());
         };
         let shared = self.shared_dsl_authority();
+        let quiescence = self.quiescence_counter();
         let result = {
             let mut authority = shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-                &mut *authority,
+            crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &quiescence,
                 input.clone(),
             )
             .map(|_| ())
@@ -5221,6 +5223,11 @@ impl DriverEntry {
             DriverEntry::Ephemeral(d) => d.shared_dsl_authority(),
             DriverEntry::Persistent(d) => d.inner_ref().shared_dsl_authority(),
         }
+    }
+
+    /// The quiescence counter that belongs to [`Self::shared_dsl_authority`].
+    pub(crate) fn quiescence_counter(&self) -> crate::session_quiescence::SessionQuiescenceCounter {
+        self.shell_driver().quiescence_counter()
     }
 
     pub(crate) fn absorb_post_admission_effects(
@@ -6984,6 +6991,7 @@ pub(crate) fn machine_begin_run(
     // authority directly.
     let projection = {
         let authority = driver.shared_dsl_authority();
+        let quiescence = driver.quiescence_counter();
         let mut auth = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6998,7 +7006,9 @@ pub(crate) fn machine_begin_run(
             auth.state().lifecycle_phase == crate::meerkat_machine::dsl::MeerkatPhase::Retired;
         if !already_prepared {
             let apply_result = if is_retired_drain {
-                auth.apply_signal(
+                crate::session_quiescence::doors::counted_apply_signal(
+                    &mut auth,
+                    &quiescence,
                     crate::meerkat_machine::dsl::MeerkatMachineSignal::DrainQueuedRun {
                         run_id: crate::meerkat_machine::dsl::RunId::from_domain(&run_id),
                     },
@@ -7011,8 +7021,9 @@ pub(crate) fn machine_begin_run(
                         to: RuntimeState::Running,
                     });
                 };
-                crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-                    &mut *auth,
+                crate::session_quiescence::doors::counted_apply(
+                    &mut auth,
+                    &quiescence,
                     crate::meerkat_machine::dsl::MeerkatMachineInput::Prepare {
                         session_id: dsl_session_id,
                         run_id: crate::meerkat_machine::dsl::RunId::from_domain(&run_id),
@@ -7076,6 +7087,7 @@ pub(crate) fn machine_begin_resumed_run(
     let dsl_run_id = crate::meerkat_machine::dsl::RunId::from_domain(run_id);
     let started = {
         let authority = driver.shared_dsl_authority();
+        let quiescence = driver.quiescence_counter();
         let mut auth = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7091,8 +7103,9 @@ pub(crate) fn machine_begin_resumed_run(
             return Ok(ResumedRunStart::NotResumable);
         };
         let (capability, raw_input_ids) = plan.into_parts();
-        let prepared = crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-            &mut *auth,
+        let prepared = crate::session_quiescence::doors::counted_apply(
+            &mut auth,
+            &quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::Prepare {
                 session_id: dsl_session_id,
                 run_id: dsl_run_id.clone(),
@@ -7167,11 +7180,13 @@ pub(crate) fn machine_suspend_run_for_stop(
 ) -> Result<bool, RuntimeDriverError> {
     let projection = {
         let authority = driver.shared_dsl_authority();
+        let quiescence = driver.quiescence_counter();
         let mut auth = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let suspended = crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-            &mut *auth,
+        let suspended = crate::session_quiescence::doors::counted_apply(
+            &mut auth,
+            &quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::SuspendRunForStop {
                 run_id: crate::meerkat_machine::dsl::RunId::from_domain(run_id),
                 durable_session,
@@ -7753,6 +7768,7 @@ pub(crate) fn machine_apply_run_return_projection(
     let publish_control_immediately = matches!(driver, DriverEntry::Ephemeral(_))
         || matches!(disposition, RunReturnDisposition::Rollback);
     let authority = driver.shared_dsl_authority();
+    let quiescence = driver.quiescence_counter();
     let projection = {
         let mut auth = authority
             .lock()
@@ -7780,7 +7796,7 @@ pub(crate) fn machine_apply_run_return_projection(
                 }
             }
         };
-        if crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(&mut *auth, input).is_err() {
+        if crate::session_quiescence::doors::counted_apply(&mut auth, &quiescence, input).is_err() {
             return Err(crate::runtime_state::RuntimeStateTransitionError {
                 from: current_phase,
                 to: RuntimeState::Running,
@@ -7957,12 +7973,14 @@ pub(crate) async fn machine_commit_service_turn_terminal_receipt(
         ));
     }
     let authority = driver.shared_dsl_authority();
+    let quiescence = driver.quiescence_counter();
     let service_turn_commit_result = {
         let mut auth = authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let applied = crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
-            &mut *auth,
+        let applied = crate::session_quiescence::doors::counted_apply(
+            &mut auth,
+            &quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::ServiceTurnCommitted {
                 run_id: crate::meerkat_machine::dsl::RunId::from_domain(&run_id),
             },
@@ -9765,12 +9783,14 @@ pub(crate) async fn machine_recover_persistent_inputs_from_observed(
     if let Some(progress) = recovered_unregister_progress {
         let session_id = driver.session_authority_id_for_recovery();
         let authority = driver.shared_dsl_authority();
+        let quiescence = driver.quiescence_counter();
         {
             let mut authority = authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             super::session_management::replay_durable_unregister_progress_id(
                 &mut authority,
+                &quiescence,
                 &session_id,
                 Some(progress),
             )?;

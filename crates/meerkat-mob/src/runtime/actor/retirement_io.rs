@@ -5064,6 +5064,9 @@ impl MobActor {
         let adapter = self.runtime_adapter.clone();
         #[cfg(feature = "runtime-adapter")]
         let ops = self.session_ops_adapter.clone();
+        // The cancel owners this step detaches hold this actor's work guard.
+        #[cfg(feature = "runtime-adapter")]
+        let work_guards = self.work_guards.clone();
         // Fence scope: self-only; quiesces the retiring member's own session turn and member
         // comms.
         self.dispatch_retirement(continuation, "retire-runtime-quiesce", RetirementFenceScope::SelfOnly, async move {
@@ -5075,7 +5078,7 @@ impl MobActor {
                 #[cfg(feature = "runtime-adapter")]
                 if let Some(session) = session.as_ref() {
                     super::super::provisioner::MemberSessionDisposalArc::cancel_active_runtime_turn_before_retire_with_adapter_until(
-                        adapter.as_ref(), Some(&ops), session, deadline,
+                        adapter.as_ref(), Some(&ops), &work_guards, session, deadline,
                     ).await.map_err(|error| {
                         super::super::provisioner::MemberSessionDisposalArc::map_runtime_retirement_error(session, error)
                     })?;

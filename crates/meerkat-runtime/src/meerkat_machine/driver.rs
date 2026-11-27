@@ -9263,6 +9263,10 @@ fn registered_runtime_authority_from_converged_record_id(
     })?;
     crate::meerkat_machine::dsl_authority::recover_supervisor_authority_snapshot(
         &mut authority,
+        // The authority is still being recovered: no entry holds it and no
+        // reader can sample it, so its doors count on a counter of their
+        // own. The entry's counter is created where the entry is built.
+        &crate::session_quiescence::SessionQuiescenceCounter::new(),
         record.supervisor_authority().clone(),
     )
     .map_err(|error| RuntimeDriverError::RecoveryCorruption {

@@ -2222,6 +2222,8 @@ impl EphemeralRuntimeDriver {
         }
         crate::meerkat_machine::dsl_authority::recover_supervisor_authority_snapshot(
             &mut recovered,
+            // A test's own authority value counts for itself.
+            &crate::session_quiescence::SessionQuiescenceCounter::new(),
             supervisor_authority,
         )
         .map_err(|err| {

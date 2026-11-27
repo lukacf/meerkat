@@ -19,14 +19,22 @@
 //!   quiescence read samples;
 //! - `LocalAuthority(why)`: the authority is a local value that is never
 //!   shared (a preview, a scratch authority from `new`, `fork` or
-//!   `recover_from_state`, an authority still being built before it is put
-//!   behind a lock).
+//!   `recover_from_state`). The supervisor recovery of
+//!   `meerkat_machine/dsl_authority.rs`, which is handed the authority a
+//!   cold registration is still building, is not listed: its doors are
+//!   counted, on a counter its caller passes.
 //!
 //! A third list, [`HANDLE_WRAPPER_CALLS`], is not an allowlist reason: it
 //! names the lines that match the signal patterns because they call a public
 //! method of `HandleDslAuthority` of the same name. Those are calls of a
 //! counting wrapper, not of a door; a second row checks that the wrapper's
 //! own door lines are counted.
+//!
+//! The row finds a door by its spelled path. So it also refuses, with file
+//! and line, any shipped `use` that brings the generated mutator trait into
+//! scope, renamed or not (see [`mutator_trait_scope_failures`]): with the
+//! trait in scope a door can be called as a method (`authority.apply(input)`)
+//! or under another name, and the spelled pattern matches neither.
 //!
 //! A new, moved or reshaped door line fails the row until it is classified.
 //! Entries are keyed by file, the trimmed text of the line, and its
@@ -142,8 +150,7 @@ const fn listed(
 // first). No line numbers: a moved line keeps its entry, a new or reshaped one
 // fails the row.
 const ALLOWLIST: &[Listed] = &[
-    // Local authority values: previews, scratch authorities, and authorities still
-    // being built before they are put behind a lock.
+    // Local authority values: previews and scratch authorities.
     listed(
         "driver/ephemeral.rs",
         "mm_dsl::MeerkatMachineMutator::apply(&mut preview, input)",
@@ -281,22 +288,6 @@ const ALLOWLIST: &[Listed] = &[
         "mm::MeerkatMachineMutator::apply(&mut preview, receipt_commit_input.clone())",
         0,
         Reason::LocalAuthority("a preview recovered from a copy of the driver authority's state"),
-    ),
-    listed(
-        "meerkat_machine/dsl_authority.rs",
-        "mm_dsl::MeerkatMachineMutator::apply(authority, input).map(|_| ())",
-        0,
-        Reason::LocalAuthority(
-            "the authority its one shipped caller (registered_runtime_authority_from_converged_record_id) is still building, before it is put behind a lock",
-        ),
-    ),
-    listed(
-        "meerkat_machine/dsl_authority.rs",
-        "mm_dsl::MeerkatMachineMutator::apply(authority, input)?;",
-        0,
-        Reason::LocalAuthority(
-            "the authority its one shipped caller (registered_runtime_authority_from_converged_record_id) is still building, before it is put behind a lock",
-        ),
     ),
     listed(
         "meerkat_machine/mod.rs",
@@ -1310,6 +1301,147 @@ fn classify(
     (failures, helper_doors)
 }
 
+/// The generated mutator trait, whose `apply` is the write door.
+const MUTATOR_TRAIT: &str = "MeerkatMachineMutator";
+
+/// The one spelling under which shipped code may name the trait: the door
+/// call the row matches.
+const SPELLED_DOOR: &str = "MeerkatMachineMutator::apply(";
+
+/// Whether a line of code starts a `use` item, with or without a visibility.
+fn starts_use_item(trimmed: &str) -> bool {
+    let mut rest = trimmed;
+    if let Some(after_pub) = rest.strip_prefix("pub") {
+        rest = after_pub.trim_start();
+        if rest.starts_with('(') {
+            let Some(close) = rest.find(')') else {
+                return false;
+            };
+            rest = rest[close + 1..].trim_start();
+        }
+    }
+    rest.starts_with("use ") || rest.starts_with("use\t")
+}
+
+/// Whether a `use` statement (whitespace removed) globs a module named
+/// `dsl`: the generated module that exports the mutator trait, under its
+/// path (`meerkat_machine::dsl`) or an alias that ends in `dsl` (`mm_dsl`).
+fn globs_a_dsl_module(statement: &str) -> bool {
+    if statement.contains("dsl::*") {
+        return true;
+    }
+    let mut from = 0;
+    while let Some(at) = statement[from..].find("dsl::{") {
+        let open = from + at + "dsl::{".len();
+        let mut depth = 1_i64;
+        let mut item_start = open;
+        for (offset, c) in statement[open..].char_indices() {
+            let index = open + offset;
+            match c {
+                '{' => depth += 1,
+                '}' | ',' if depth == 1 => {
+                    if &statement[item_start..index] == "*" {
+                        return true;
+                    }
+                    item_start = index + 1;
+                    if c == '}' {
+                        break;
+                    }
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        from = open;
+    }
+    false
+}
+
+/// Every shipped line that brings the generated mutator trait into scope, or
+/// names it outside the spelled door call. Each finding names file and line.
+///
+/// The row finds a door by its spelled path `MeerkatMachineMutator::apply(`.
+/// With the trait in scope a door can be called as a method
+/// (`authority.apply(input)`), which the spelled pattern does not match; with
+/// it in scope under another name the spelled pattern does not match either.
+/// Without an import a door can only be called by its full spelled path. So
+/// the row refuses:
+///
+/// - a shipped `use` that names the trait: plain, renamed with `as`, or
+///   inside a group, on one line or over several;
+/// - a shipped `use` that globs a module named `dsl` (the module that
+///   exports the trait), which brings it into scope without naming it;
+/// - the trait's name on any other shipped line outside the spelled door
+///   call: a bound (`A: MeerkatMachineMutator`) and a qualified call
+///   (`<A as MeerkatMachineMutator>::apply(..)`) reach a door past the
+///   pattern as well.
+///
+/// Test code is skipped by the row's attribute spans. Not seen: a glob of a
+/// module of another name that re-exports the trait.
+fn mutator_trait_scope_failures(files: &[SourceFile]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for file in files {
+        let mut index = 0;
+        while index < file.lines.len() {
+            if file.test[index] {
+                index += 1;
+                continue;
+            }
+            let code = code_part(&file.lines[index]);
+            if !starts_use_item(code.trim_start()) {
+                if code.contains(MUTATOR_TRAIT)
+                    && code.replace(SPELLED_DOOR, "").contains(MUTATOR_TRAIT)
+                {
+                    failures.push(format!(
+                        "{}:{}: shipped code names the generated mutator trait outside the \
+                         spelled door call `{SPELLED_DOOR}..)`: a bound or a qualified call \
+                         reaches a door past the row's pattern (`{}`)",
+                        file.rel,
+                        index + 1,
+                        file.lines[index].trim()
+                    ));
+                }
+                index += 1;
+                continue;
+            }
+            // One `use` statement, to its `;`.
+            let start = index;
+            let mut statement = String::new();
+            loop {
+                let part = code_part(&file.lines[index]);
+                statement.extend(part.chars().filter(|c| !c.is_whitespace()));
+                index += 1;
+                if part.contains(';') || index >= file.lines.len() {
+                    break;
+                }
+            }
+            for line_no in start..index {
+                if code_part(&file.lines[line_no]).contains(MUTATOR_TRAIT) {
+                    failures.push(format!(
+                        "{}:{}: a shipped `use` brings the generated mutator trait into scope: \
+                         with it in scope a door can be called as a method or under another \
+                         name, past the row's spelled pattern. Call the door by its full path \
+                         through session_quiescence::doors (`{}`)",
+                        file.rel,
+                        line_no + 1,
+                        file.lines[line_no].trim()
+                    ));
+                }
+            }
+            if globs_a_dsl_module(&statement) {
+                failures.push(format!(
+                    "{}:{}: a shipped `use` globs the generated dsl module, which brings the \
+                     generated mutator trait into scope without naming it (`{}`)",
+                    file.rel,
+                    start + 1,
+                    file.lines[start].trim()
+                ));
+            }
+        }
+    }
+    failures
+}
+
 fn crate_source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
@@ -1318,7 +1450,10 @@ fn crate_source() -> PathBuf {
 fn every_write_door_of_the_session_authority_is_counted_or_listed() {
     let files = walk_modules(&crate_source()).expect("the crate's module tree is readable");
     let doors = door_lines(&files);
-    let (failures, helper_doors) = classify(&doors, ALLOWLIST, HANDLE_WRAPPER_CALLS);
+    let (mut failures, helper_doors) = classify(&doors, ALLOWLIST, HANDLE_WRAPPER_CALLS);
+    // A door called past the spelled pattern is no door line: the row
+    // refuses what would make such a call possible.
+    failures.extend(mutator_trait_scope_failures(&files));
     let by_kind = |kind: DoorKind| doors.iter().filter(|door| door.kind == kind).count();
     println!(
         "door lines in shipped code: {} apply, {} signal, {} restore, {} prepared commit, in {} \
@@ -1343,7 +1478,7 @@ fn every_write_door_of_the_session_authority_is_counted_or_listed() {
     );
     assert!(
         failures.is_empty(),
-        "{} door line(s) are not classified:\n{}",
+        "{} finding(s): a door line that is not classified, or the mutator trait in scope:\n{}",
         failures.len(),
         failures.join("\n")
     );
@@ -1648,5 +1783,118 @@ fn the_test_attribute_reader_tells_test_only_code_from_test_support_code() {
         "#[allow(clippy::unwrap_used)]",
     ] {
         assert!(!is_test_attribute(attribute), "{attribute}");
+    }
+}
+
+/// The rule on the mutator trait fires on a plain, a renamed and a grouped
+/// import (on one line and over several), on a glob of the dsl module, on a
+/// bound and on a qualified call; it does not fire on the spelled door call,
+/// on a comment, on another import of the same module, or inside a test
+/// span.
+#[test]
+fn the_row_refuses_the_mutator_trait_in_scope_renamed_or_not_and_skips_test_spans() {
+    let source = r"
+use crate::meerkat_machine::dsl::MeerkatMachineMutator;
+use crate::meerkat_machine::dsl::MeerkatMachineMutator as Door;
+use crate::meerkat_machine::dsl::{MeerkatMachineAuthority, MeerkatMachineMutator};
+pub(crate) use crate::meerkat_machine::dsl::{
+    MeerkatMachineAuthority, MeerkatMachineInput,
+    MeerkatMachineMutator as Renamed,
+};
+use crate::meerkat_machine::dsl::*;
+use crate::meerkat_machine::dsl::{MeerkatMachineAuthority, *};
+use crate::meerkat_machine::dsl::MeerkatMachineAuthority;
+use crate::meerkat_machine::dsl as mm_dsl;
+
+fn shipped<A: mm_dsl::MeerkatMachineMutator>(authority: &mut A) {
+    // MeerkatMachineMutator in a comment is no code.
+    mm_dsl::MeerkatMachineMutator::apply(authority, input);
+    <A as mm_dsl::MeerkatMachineMutator>::apply(authority, input);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::meerkat_machine::dsl::MeerkatMachineMutator;
+}
+
+#[test]
+fn a_test_function() {
+    use crate::meerkat_machine::dsl::{
+        MeerkatMachineInput, MeerkatMachineMutator,
+    };
+    authority.apply(input);
+}
+";
+    let failures = mutator_trait_scope_failures(&[synthetic("synthetic.rs", source)]);
+    let found: Vec<(usize, &str)> = failures
+        .iter()
+        .map(|failure| {
+            let rest = failure
+                .strip_prefix("synthetic.rs:")
+                .expect("a finding names its file");
+            let (line, text) = rest.split_once(':').expect("a finding names its line");
+            let kind = if text.contains("globs the generated dsl module") {
+                "glob"
+            } else if text.contains("a shipped `use` brings") {
+                "use"
+            } else {
+                "named"
+            };
+            (line.parse().expect("a line number"), kind)
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (2, "use"),
+            (3, "use"),
+            (4, "use"),
+            (7, "use"),
+            (9, "glob"),
+            (10, "glob"),
+            (14, "named"),
+            (17, "named"),
+        ],
+        "the plain, the renamed and the grouped import, the group over several lines, the two \
+         globs, the bound and the qualified call; nothing else, and nothing in a test span: \
+         {failures:#?}"
+    );
+}
+
+#[test]
+fn the_use_item_reader_knows_a_use_with_and_without_a_visibility() {
+    for line in [
+        "use a::b;",
+        "pub use a::b;",
+        "pub(crate) use a::b;",
+        "pub(in crate::a) use a::b;",
+        "pub(super)  use a::{",
+    ] {
+        assert!(starts_use_item(line), "{line}");
+    }
+    for line in [
+        "used(a);",
+        "pub fn user() {",
+        "let use_it = 1;",
+        "pub(crate) fn f() {",
+    ] {
+        assert!(!starts_use_item(line), "{line}");
+    }
+    for statement in [
+        "usecrate::meerkat_machine::dsl::*;",
+        "usemm_dsl::*;",
+        "usecrate::meerkat_machine::dsl::{A,*};",
+        "usecrate::meerkat_machine::dsl::{*,A};",
+        "usecrate::meerkat_machine::{dsl::{A,*},other::B};",
+    ] {
+        assert!(globs_a_dsl_module(statement), "{statement}");
+    }
+    for statement in [
+        "usecrate::meerkat_machine::dsl::{A,B};",
+        "usecrate::meerkat_machine::dsl::{a::*,B};",
+        "usecrate::meerkat_machine::*;",
+        "usecrate::meerkat_machine::dslasmm_dsl;",
+    ] {
+        assert!(!globs_a_dsl_module(statement), "{statement}");
     }
 }

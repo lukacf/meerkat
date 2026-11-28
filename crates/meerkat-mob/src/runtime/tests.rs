@@ -106577,6 +106577,9 @@ mod identity_fence_contention;
 mod identity_owned_wiring_reconcile;
 /// The pure idle observation changes nothing it reads; the idle close does.
 mod idle_observation_non_mutation;
+/// The idle scan on the runtime-backed fixture: what it takes to stand idle.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod idle_scan_rows;
 /// A mob's lifecycle as its handles observe it without asking its actor.
 #[cfg(not(target_arch = "wasm32"))]
 mod lifecycle_observation;

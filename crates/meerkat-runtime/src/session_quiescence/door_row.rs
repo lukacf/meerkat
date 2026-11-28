@@ -348,7 +348,7 @@ const ALLOWLIST: &[Listed] = &[
         "dsl::MeerkatMachineMutator::apply(authority, input)",
         0,
         Reason::LocalAuthority(
-            "the scratch authority of one mob-operator decision (fresh_authority, authority_from_context); never a session's",
+            "apply: private to its file; every caller there builds its own authority (fresh_authority, authority_from_context), never a session's",
         ),
     ),
     listed(

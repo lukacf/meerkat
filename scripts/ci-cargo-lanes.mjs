@@ -539,6 +539,13 @@ export const FEATURE_UNIT_SUITES = [
   { package: "meerkat-session", id: "compaction", features: ["session-compaction"] },
   { package: "meerkat-auth-core", id: "cloud", features: ["aws-sigv4", "gcp-auth", "azure-ad"] },
   { package: "meerkat-anthropic", id: "cloud", features: ["bedrock", "vertex", "foundry"] },
+  // The schema tests (emit.rs, a module behind `schema`, and the schema rows
+  // of wire/config.rs, wire/live.rs, wire/mob.rs and wire/result.rs) compile
+  // only under `schema`, which the package's own unit row leaves off. Without
+  // this row they ran only where another member of the same build turned the
+  // feature on (nightly's workspace unit lane), never in the rows of a change
+  // to meerkat-contracts itself.
+  { package: "meerkat-contracts", id: "schema", features: ["schema"] },
   { package: "meerkat-mob", id: "openai-live", features: ["experimental-gpt-live", "schema"] },
   { package: "meerkat-mob-mcp", id: "openai-live", features: ["experimental-gpt-live-gate0-harness"] },
   { package: "meerkat-rpc", id: "openai-live", features: ["experimental-gpt-live"] },

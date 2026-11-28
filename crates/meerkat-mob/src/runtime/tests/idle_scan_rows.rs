@@ -1085,20 +1085,28 @@ async fn a_seated_member_whose_operation_ended_behind_the_mob_is_unknown() {
     assert_ne!(still.standing(), MobStanding::Idle, "{still:?}");
 }
 
-/// AN AUTONOMOUS MEMBER AT REST. A member that runs on its own loop is the
-/// other kind of member: the row prints what the runtime's quiescence read
-/// says of it once its start has settled, and asks whether its mob stands
-/// idle.
-#[tokio::test]
-async fn a_mob_whose_autonomous_member_is_at_rest_stands_idle() {
-    let _serial = lock_real_comms_tests();
-    let (handle, service) =
-        create_test_mob_with_runtime_backed_real_comms(sample_definition()).await;
-    let identity = AgentIdentity::from("scan-autonomous");
+/// A mob on the runtime fixture with one autonomous member, spawned with no
+/// initial message. `keep_alive_turns_end` sets the fixture's switch: by
+/// default the fixture holds every runtime turn of a session that has a
+/// keep-alive notifier until that notifier is woken; with the switch such a
+/// turn ends like any other, as the product's session service ends it.
+async fn mob_with_one_autonomous_member(
+    name: &str,
+    keep_alive_turns_end: bool,
+) -> (
+    MobHandle,
+    Arc<RuntimeBackedRealCommsSessionService>,
+    SessionId,
+) {
+    // Each mob of the row has its own id: the two share one process.
+    let mut definition = sample_definition();
+    definition.id = MobId::from(format!("{}-{name}", definition.id));
+    let (handle, service) = create_test_mob_with_runtime_backed_real_comms(definition).await;
+    service.set_keep_alive_turns_complete_immediately(keep_alive_turns_end);
     let session_id = handle
         .spawn_with_options(
             ProfileName::from("lead"),
-            identity.clone(),
+            AgentIdentity::from(name),
             None,
             Some(crate::MobRuntimeMode::AutonomousHost),
             None,
@@ -1112,7 +1120,53 @@ async fn a_mob_whose_autonomous_member_is_at_rest_stands_idle() {
         .wait_for_ready(Some(STEP))
         .await
         .expect("the member settles ready");
+    (handle, service, session_id)
+}
 
+/// AN AUTONOMOUS MEMBER. First the fixture's default: its kickoff's run is
+/// held, so the kickoff is still running and the mob does NOT stand idle
+/// (busy by the released count of roster transitions; the scan does not
+/// run). Then, on a second mob with the fixture's switch set so that a
+/// keep-alive turn ends like any other: the kickoff completes, the member's
+/// read is registered and quiet, and the mob stands idle with nothing
+/// accounted and nothing unread, twice.
+#[tokio::test]
+async fn a_mob_whose_autonomous_member_is_at_rest_stands_idle() {
+    let _serial = lock_real_comms_tests();
+
+    let (running, running_service, running_session) =
+        mob_with_one_autonomous_member("scan-autonomous-running", false).await;
+    let running_comms: Arc<dyn CoreCommsRuntime> = running_service
+        .real_comms(&running_session)
+        .await
+        .expect("the member's comms runtime");
+    let held = running.observe_idle().await.expect("observe");
+    eprintln!(
+        "ROW an autonomous member's kickoff still runs, quiescence read: {:?}",
+        running_service
+            .runtime_adapter
+            .session_quiescence(&running_session, &running_comms)
+    );
+    eprintln!("ROW an autonomous member's kickoff still runs, observation: {held:?}");
+    assert_eq!(held.standing(), MobStanding::Busy, "{held:?}");
+    assert!(
+        held.busy.roster_transitions >= 1,
+        "busy by the released count of roster transitions: {held:?}"
+    );
+    assert!(!held.is_idle(), "{held:?}");
+
+    let (handle, service, session_id) =
+        mob_with_one_autonomous_member("scan-autonomous", true).await;
+    let kickoff = handle
+        .wait_for_kickoff_complete(Some(STEP))
+        .await
+        .map(|members| members.len());
+    eprintln!("ROW an autonomous member at rest, kickoff wait: {kickoff:?}");
+    assert_eq!(
+        kickoff.as_ref().ok(),
+        Some(&1),
+        "the member's kickoff completes: {kickoff:?}"
+    );
     let comms: Arc<dyn CoreCommsRuntime> = service
         .real_comms(&session_id)
         .await
@@ -1130,21 +1184,17 @@ async fn a_mob_whose_autonomous_member_is_at_rest_stands_idle() {
         }
     })
     .await;
-    eprintln!(
-        "ROW an autonomous member at rest, quiescence read of {identity}: {:?}",
-        service
-            .runtime_adapter
-            .session_quiescence(&session_id, &comms)
-    );
-    eprintln!("ROW an autonomous member at rest, last observation: {last:?}");
-    let kickoff = handle
-        .wait_for_kickoff_complete(Some(Duration::from_secs(2)))
-        .await
-        .map(|members| members.len());
-    eprintln!(
-        "ROW an autonomous member at rest, kickoff wait: {kickoff:?}; prompts its runtime \
-         applied: {}",
-        service.applied_runtime_prompts(&session_id).await.len()
+    let read = service
+        .runtime_adapter
+        .session_quiescence(&session_id, &comms);
+    eprintln!("ROW an autonomous member at rest, quiescence read: {read:?}");
+    eprintln!("ROW an autonomous member at rest, observation: {last:?}");
+    assert!(
+        matches!(
+            &read,
+            meerkat_runtime::SessionQuiescenceRead::Registered(quiescence) if quiescence.is_quiet()
+        ),
+        "the member's read is registered and quiet: {read:?}"
     );
     assert!(
         waited.is_ok(),
@@ -1154,5 +1204,270 @@ async fn a_mob_whose_autonomous_member_is_at_rest_stands_idle() {
     assert!(
         observed.accounted.is_none() && observed.unread.is_none(),
         "{observed:?}"
+    );
+    let again = handle.observe_idle().await.expect("observe again");
+    eprintln!("ROW an autonomous member at rest, asked again: {again:?}");
+    assert_eq!(again.standing(), MobStanding::Idle, "{again:?}");
+    assert!(
+        again.accounted.is_none() && again.unread.is_none(),
+        "{again:?}"
+    );
+}
+
+/// A HAND-OVER THE MEMBER ACCEPTS. A peer message is addressed to the
+/// recipient's comms runtime object, which is marked where the mob resolves
+/// the recipient's endpoint. The member accepts the message and runs its
+/// turn; the scan then reads the marked object's inbox empty, the mark
+/// clears, and the mob stands idle again, twice.
+#[tokio::test]
+async fn a_hand_over_the_member_accepts_clears_its_mark() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("accepted").await;
+    scene.observed_idle().await;
+    let marks = Arc::clone(&scene.handle.idle_marks);
+    let marked = |session_id: &SessionId| {
+        marks
+            .inbox_handovers()
+            .iter()
+            .filter(|mark| &mark.session_id == session_id)
+            .count()
+    };
+    assert_eq!(
+        marked(&scene.first_session),
+        0,
+        "the marks of the wiring ended at an idle observation"
+    );
+
+    let applied = scene.first_member_prompts().await;
+    scene
+        .peer_message_to_first("a peer message the member accepts")
+        .await;
+    assert_eq!(
+        marked(&scene.first_session),
+        1,
+        "the recipient's object is marked at the hand-over"
+    );
+    scene.first_member_applied(applied + 1).await;
+
+    let cleared = scene.observed_idle().await;
+    eprintln!("ROW a hand-over the member accepted, CLEARED: {cleared:?}");
+    assert!(
+        cleared.accounted.is_none() && cleared.unread.is_none(),
+        "{cleared:?}"
+    );
+    assert_eq!(marked(&scene.first_session), 0, "the mark has ended");
+    let again = scene.handle.observe_idle().await.expect("observe again");
+    eprintln!("ROW a hand-over the member accepted, asked again: {again:?}");
+    assert_eq!(again.standing(), MobStanding::Idle, "{again:?}");
+}
+
+/// AN ITEM IN A MARKED OBJECT THAT IS NOT THE MEMBER'S CURRENT ONE, AND A
+/// MARKED OBJECT THAT IS GONE. The scan reads a marked object itself. The
+/// second member is marked with an object that is not the one the
+/// provisioner hands out for it (the first member's own runtime, a real
+/// object of the fixture): an item in that object's inbox is the second
+/// member's work too, busy by two members' work where the passes alone
+/// count one; once the item is taken the mark clears. Then the first member
+/// is marked with an object that goes away: its inbox can no longer be
+/// read, unknown with `peer_delivery_unconfirmed` alone, and it stays so
+/// while the member's incarnation lives. When the member has left the
+/// roster the mark is cleared and the mob stands idle again.
+#[tokio::test]
+async fn an_item_in_a_marked_object_is_busy_and_a_gone_object_is_unknown() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("marked").await;
+    scene.observed_idle().await;
+    let marks = Arc::clone(&scene.handle.idle_marks);
+
+    let mob_id = scene.handle.mob_id().clone();
+
+    // An earlier hand-over to the SECOND member went to this object: not
+    // the one the provisioner hands out for the second member.
+    let first_comms = scene
+        .service
+        .real_comms(&scene.first_session)
+        .await
+        .expect("the first member's comms runtime");
+    let other_object: Arc<dyn CoreCommsRuntime> = first_comms.clone();
+    marks.note_inbox_handover(&scene.second_session, &other_object, None);
+    // An item is put into that object's inbox between the passes, so that
+    // it still sits there when step 6 reads the marked object.
+    let hook = test_seam::between_passes(&mob_id, move |attempt| {
+        if attempt == 1 {
+            let injector = first_comms.event_injector();
+            let _ = meerkat_core::EventInjector::inject(
+                injector.as_ref(),
+                ContentInput::Text("an item in the marked object's inbox".to_string()),
+                meerkat_core::config::PlainEventSource::Rpc,
+                HandlingMode::Queue,
+                None,
+            );
+        }
+        Box::pin(async {})
+    });
+    let busy = scene.handle.observe_idle().await.expect("observe");
+    drop(hook);
+    drop(other_object);
+    eprintln!("ROW an item sits in a marked object, BUSY: {busy:?}");
+    assert_eq!(busy.standing(), MobStanding::Busy, "{busy:?}");
+    assert_eq!(
+        busy.accounted.member_work, 2,
+        "the first member by its own inbox, the second by its marked object: {busy:?}"
+    );
+    // The item moved the first member's inbox counters between the passes:
+    // the attempt is unstable too, which changes nothing of a busy answer.
+    assert_eq!(busy.unread.peer_delivery_unconfirmed, 0, "{busy:?}");
+    // The item is taken and its turn ends: the marked object reads empty,
+    // the mark clears and the mob stands idle.
+    let taken = scene.observed_idle().await;
+    eprintln!("ROW the marked object's item was taken, CLEARED: {taken:?}");
+    assert!(
+        marks
+            .inbox_handovers()
+            .iter()
+            .all(|mark| mark.session_id != scene.second_session),
+        "the second member's mark has ended"
+    );
+
+    // An earlier hand-over to the FIRST member went to an object that goes
+    // away before any observation reads it.
+    let gone: Arc<dyn CoreCommsRuntime> = Arc::new(
+        meerkat_comms::CommsRuntime::inproc_only("scan-marked-object-gone")
+            .expect("create a comms runtime"),
+    );
+    marks.note_inbox_handover(&scene.first_session, &gone, None);
+    drop(gone);
+    let unknown = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW a marked object is gone, UNKNOWN: {unknown:?}");
+    assert_eq!(
+        causes_of(&unknown),
+        [MobUnknownCause::PeerDeliveryUnconfirmed],
+        "{unknown:?}"
+    );
+    assert_eq!(unknown.unread.peer_delivery_unconfirmed, 1, "{unknown:?}");
+    assert!(unknown.accounted.is_none(), "{unknown:?}");
+    let still = scene.handle.observe_idle().await.expect("observe");
+    assert_eq!(
+        causes_of(&still),
+        [MobUnknownCause::PeerDeliveryUnconfirmed],
+        "it stands while the member's incarnation lives: {still:?}"
+    );
+
+    // The member's incarnation ends: it leaves the roster.
+    scene
+        .handle
+        .retire(scene.first.clone())
+        .await
+        .expect("retire the first member");
+    let ended = scene.observed_idle().await;
+    eprintln!("ROW the marked member left the roster, CLEARED: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+    assert!(
+        marks
+            .inbox_handovers()
+            .iter()
+            .all(|mark| mark.session_id != scene.first_session),
+        "the mark of a member that left the roster is cleared"
+    );
+}
+
+/// A CANCELLED FLOW RUN NAMES THE MEMBERS IT DROVE. Two members; a flow run
+/// dispatches a turn to one of them (the other's role is not the step's)
+/// and the turn is held, so the run's cancel passes its grace and the actor
+/// aborts the run's task. What that task started is unaccounted for the
+/// member it dispatched to, and for no other: unknown with
+/// `aborted_task_left_work` alone, counted once. When that member has
+/// retired the mob stands idle with the other member still seated.
+#[tokio::test]
+async fn a_cancelled_flow_run_marks_the_member_it_dispatched_to_and_no_other() {
+    let _serial = lock_real_comms_tests();
+    let definition =
+        with_cancel_grace_timeout(sample_definition_with_single_step_flow(60_000, 8), 25);
+    let (handle, service) = create_test_mob_with_runtime_backed_real_comms(definition).await;
+    let driven = AgentIdentity::from("scan-flow-driven");
+    let other = AgentIdentity::from("scan-flow-other");
+    for (profile, identity) in [("worker", &driven), ("lead", &other)] {
+        handle
+            .spawn_with_options(
+                ProfileName::from(profile),
+                identity.clone(),
+                None,
+                Some(crate::MobRuntimeMode::TurnDriven),
+                None,
+            )
+            .await
+            .expect("spawn a turn-driven member");
+    }
+    handle
+        .wait_for_ready(Some(STEP))
+        .await
+        .expect("the members settle ready");
+    let quiet = observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    assert!(quiet.unread.is_none(), "{quiet:?}");
+
+    // The run's one turn, on the driven member, is held.
+    service.set_block_runtime_turns(true);
+    let started = service.runtime_turn_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    let run_id = handle
+        .run_flow(FlowId::from("demo"), serde_json::json!({}))
+        .await
+        .expect("run the flow");
+    tokio::time::timeout(STEP, started)
+        .await
+        .expect("the run's turn starts on the driven member and is held");
+
+    // The cancel passes its grace: the actor aborts the run's task.
+    handle
+        .cancel_flow(run_id.clone())
+        .await
+        .expect("cancel the flow");
+    let terminal = wait_for_run_terminal(&handle, &run_id, STEP).await;
+    assert_eq!(terminal.status, MobRunStatus::Canceled);
+    service.set_block_runtime_turns(false);
+    service.release_runtime_turns();
+
+    let marked = observed_on(&handle, "unknown by the aborted run alone", |observed| {
+        observed.unread.aborted_task_left_work > 0 && observed.accounted.is_none()
+    })
+    .await;
+    eprintln!("ROW a flow run's task was aborted past its grace: {marked:?}");
+    assert_eq!(
+        causes_of(&marked),
+        [MobUnknownCause::AbortedTaskLeftWork],
+        "{marked:?}"
+    );
+    assert_eq!(
+        marked.unread.aborted_task_left_work, 1,
+        "the member the run dispatched to, and no other: {marked:?}"
+    );
+
+    handle
+        .retire(driven.clone())
+        .await
+        .expect("retire the member the run dispatched to");
+    let ended = observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    eprintln!("ROW the member the run dispatched to has retired: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+    assert!(
+        handle
+            .get_member(&other)
+            .await
+            .expect("read the other member")
+            .is_some(),
+        "the other member is still seated"
     );
 }

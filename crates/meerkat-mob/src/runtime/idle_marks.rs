@@ -2,15 +2,55 @@
 //! (`actor::idle_scan`): each one a reason the scan cannot say idle that no
 //! read of a member or of the actor's own accounting would show.
 //!
-//! One shared object per actor, handed to the code that learns each fact.
-//! Every mark is raised where the fact arises and cleared by the scan, by
-//! the rule written at its field. Nothing here decides anything: the idle
-//! close and every released path never read it.
+//! One shared object per actor, handed to the code that learns each fact
+//! (the actor, its tasks and loops, and the mob's handles). Every mark is
+//! raised where the fact arises and cleared by the scan, by the rule written
+//! at its field. Nothing here decides anything: the idle close and every
+//! released path never read it.
+//!
+//! INBOX HAND-OVERS. An item the mob hands to a member's inbox goes into one
+//! comms runtime object. The scan reads a member's inbox through the object
+//! the provisioner hands out at the observation, which may be another one
+//! (the session handle was replaced since). So wherever the mob learns the
+//! object an item for a member is addressed to, it records the member's
+//! session and a WEAK reference to that object: the two places that resolve
+//! a hosted member's endpoint (every peer message and every lifecycle notice
+//! is addressed from one), the lookup of a session's event injector, and a
+//! helper's wiring to its parent. A mark says "this object's inbox must be
+//! read", not "this item": one mark per session and object. The scan reads
+//! the marked object itself (see `actor::idle_scan`).
+//!
+//! FLOW RUNS. Every turn a flow run starts on a member is recorded under
+//! its run, so that a run whose task is aborted marks exactly the members it
+//! dispatched to.
 
-use crate::ids::AgentIdentity;
+use super::provisioner::MobProvisioner;
+use crate::event::MemberRef;
+use crate::ids::{AgentIdentity, RunId};
+use meerkat_core::agent::CommsRuntime as CoreCommsRuntime;
+use meerkat_core::event_injector::SubscribableInjector;
 use meerkat_core::types::SessionId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+
+/// One inbox hand-over mark: the comms runtime object an item for the member
+/// of `session_id` was addressed to.
+#[derive(Clone)]
+pub(crate) struct InboxHandoverMark {
+    /// The mark's own id, by which the scan settles it.
+    pub(crate) id: u64,
+    pub(crate) session_id: SessionId,
+    /// The object, held weakly; `None` once it was found gone (the weak
+    /// reference is then dropped, so the mark holds no memory of the
+    /// object).
+    pub(crate) comms: Option<Weak<dyn CoreCommsRuntime>>,
+    /// The session's registration when the mark was raised, where the raise
+    /// site could read it without waiting; otherwise the one the first scan
+    /// that read the session registered found. A gone object's mark ends
+    /// when the session has another registration, or none.
+    pub(crate) registration: Option<meerkat_runtime::RuntimeSessionRegistrationWitness>,
+}
 
 #[derive(Default)]
 struct Marks {
@@ -20,11 +60,13 @@ struct Marks {
     bound_sessions: BTreeSet<SessionId>,
     /// Sessions an aborted task of the actor concerned (`aborted_task_left_
     /// work`): the session a pending spawn was building when its task was
-    /// aborted. A mark stands until the runtime holds no registration of
-    /// its session any more.
+    /// aborted, and the sessions an aborted flow run dispatched a turn to.
+    /// A mark stands until the runtime holds no registration of its session
+    /// any more.
     aborted_task_sessions: BTreeSet<SessionId>,
-    /// An aborted task concerned members the abort site could not name (a
-    /// flow run's task): the next scan marks every member hosted here.
+    /// An aborted task concerned members nothing names (a flow run's task
+    /// with no record of its dispatches): the next scan marks every member
+    /// hosted here.
     aborted_task_concerns_every_member: bool,
     /// Members whose stopped attachment was still cleaning up when this
     /// actor's start took them over (`previous_attachment_cleanup`), with
@@ -37,6 +79,14 @@ struct Marks {
     /// registration`). A mark stands until the session reads registered
     /// again or its store shows the work it holds.
     inputs_requeued: BTreeSet<SessionId>,
+    /// The inbox hand-over marks (`peer_delivery_unconfirmed`): see the
+    /// module documentation and [`InboxHandoverMark`].
+    inbox_handovers: Vec<InboxHandoverMark>,
+    next_inbox_handover_id: u64,
+    /// The sessions each flow run dispatched a turn to. A run's record is
+    /// dropped when the actor drops the run after its end, or taken when
+    /// the run's task is aborted.
+    flow_run_sessions: BTreeMap<RunId, BTreeSet<SessionId>>,
 }
 
 /// The marks of one actor. See the module documentation.
@@ -97,10 +147,160 @@ impl IdleScanMarks {
         }
     }
 
-    /// The actor aborted a task whose members the abort site cannot name
-    /// (a flow run's task): every member hosted here is concerned.
+    /// The actor aborted a task whose members nothing names: every member
+    /// hosted here is concerned. The fallback of
+    /// [`Self::note_aborted_flow_task`] for a run with no record.
     pub(crate) fn note_aborted_task_of_unnamed_members(&self) {
         self.marks().aborted_task_concerns_every_member = true;
+    }
+
+    /// The actor took the flow run `run_id` into its tables: its record
+    /// starts, empty.
+    pub(crate) fn note_flow_run_started(&self, run_id: &RunId) {
+        self.marks()
+            .flow_run_sessions
+            .entry(run_id.clone())
+            .or_default();
+    }
+
+    /// The flow run `run_id` dispatches a turn to the member whose session
+    /// is `session_id`: recorded before anything is delivered.
+    pub(crate) fn note_flow_dispatch(&self, run_id: &RunId, session_id: &SessionId) {
+        self.marks()
+            .flow_run_sessions
+            .entry(run_id.clone())
+            .or_default()
+            .insert(session_id.clone());
+    }
+
+    /// The actor aborted the task of the flow run `run_id` while the mob
+    /// keeps running: the sessions that run dispatched to are marked
+    /// (`aborted_task_left_work`) and leave the run's record, which stays,
+    /// empty, until the actor drops the run. A run whose record is empty
+    /// dispatched to no member, or was marked already, and marks none. A
+    /// run with NO record (it must not happen: a record starts with the run
+    /// and ends where the actor drops the run) cannot be shown to have
+    /// started nothing: every member hosted here is marked.
+    pub(crate) fn note_aborted_flow_task(&self, run_id: &RunId) {
+        let mut marks = self.marks();
+        match marks.flow_run_sessions.get_mut(run_id).map(std::mem::take) {
+            Some(sessions) => {
+                tracing::debug!(
+                    run_id = %run_id,
+                    sessions = sessions.len(),
+                    "the mob's actor aborted a flow run's task: what the run started on the \
+                     members it dispatched to is not accounted for until those sessions' \
+                     registrations have ended"
+                );
+                marks.aborted_task_sessions.extend(sessions);
+            }
+            None => marks.aborted_task_concerns_every_member = true,
+        }
+    }
+
+    /// The actor dropped the flow run `run_id` from its tables: its record
+    /// is dropped.
+    pub(crate) fn forget_flow_run(&self, run_id: &RunId) {
+        self.marks().flow_run_sessions.remove(run_id);
+    }
+
+    /// An item for the member whose session is `session_id` is addressed to
+    /// `comms`: that object's inbox must be read. `registration` is the
+    /// session's registration now, where the caller can read it without
+    /// waiting.
+    ///
+    /// One mark per session and object: a second hand-over to an object
+    /// already marked keeps the one mark (found by holding both weak
+    /// references; nothing is decided on it). A mark whose object is gone
+    /// drops its weak reference here, and one such mark is kept per session,
+    /// so the marks of a mob that is never observed stay small.
+    pub(crate) fn note_inbox_handover(
+        &self,
+        session_id: &SessionId,
+        comms: &Arc<dyn CoreCommsRuntime>,
+        registration: Option<meerkat_runtime::RuntimeSessionRegistrationWitness>,
+    ) {
+        let object = Arc::downgrade(comms);
+        let mut marks = self.marks();
+        let mut known = false;
+        for mark in marks
+            .inbox_handovers
+            .iter_mut()
+            .filter(|mark| &mark.session_id == session_id)
+        {
+            if mark
+                .comms
+                .as_ref()
+                .is_some_and(|held| held.strong_count() == 0)
+            {
+                mark.comms = None;
+            }
+            if mark
+                .comms
+                .as_ref()
+                .is_some_and(|held| Weak::ptr_eq(held, &object))
+            {
+                known = true;
+                if mark.registration.is_none() {
+                    mark.registration.clone_from(&registration);
+                }
+            }
+        }
+        // One mark of a gone object per session: the one raised last stands
+        // (its registration is the latest, so it ends no earlier than the
+        // others would).
+        let last_gone = marks
+            .inbox_handovers
+            .iter()
+            .rposition(|mark| &mark.session_id == session_id && mark.comms.is_none());
+        if let Some(last_gone) = last_gone {
+            let mut index = 0;
+            marks.inbox_handovers.retain(|mark| {
+                let keep =
+                    index == last_gone || &mark.session_id != session_id || mark.comms.is_some();
+                index += 1;
+                keep
+            });
+        }
+        if known {
+            return;
+        }
+        let id = marks.next_inbox_handover_id;
+        marks.next_inbox_handover_id = id.wrapping_add(1);
+        marks.inbox_handovers.push(InboxHandoverMark {
+            id,
+            session_id: session_id.clone(),
+            comms: Some(object),
+            registration,
+        });
+    }
+
+    /// The inbox hand-over marks as they stand, for one attempt of the scan.
+    pub(crate) fn inbox_handovers(&self) -> Vec<InboxHandoverMark> {
+        self.marks().inbox_handovers.clone()
+    }
+
+    /// The scan settled these hand-over marks: `ended` are cleared, and each
+    /// of `witnessed` gets the registration the scan read for its session,
+    /// where the mark had none.
+    pub(crate) fn settle_inbox_handovers(
+        &self,
+        ended: &[u64],
+        witnessed: Vec<(u64, meerkat_runtime::RuntimeSessionRegistrationWitness)>,
+    ) {
+        let mut marks = self.marks();
+        marks
+            .inbox_handovers
+            .retain(|mark| !ended.contains(&mark.id));
+        for (id, registration) in witnessed {
+            if let Some(mark) = marks
+                .inbox_handovers
+                .iter_mut()
+                .find(|mark| mark.id == id && mark.registration.is_none())
+            {
+                mark.registration = Some(registration);
+            }
+        }
     }
 
     /// The start took over `session_id` while its stopped attachment's
@@ -168,4 +368,38 @@ impl IdleScanMarks {
             marks.inputs_requeued.remove(session_id);
         }
     }
+}
+
+/// Record that an item may be handed to the comms runtime object the
+/// provisioner hands out now for the session `session_id`.
+pub(crate) async fn note_session_inbox_handover(
+    marks: &IdleScanMarks,
+    provisioner: &dyn MobProvisioner,
+    session_id: &SessionId,
+) {
+    let member_ref = MemberRef::Session {
+        session_id: session_id.clone(),
+    };
+    if let Some(comms) = provisioner.comms_runtime(&member_ref).await {
+        marks.note_inbox_handover(session_id, &comms, None);
+    }
+}
+
+/// The event injector of the session `session_id`, as the provisioner hands
+/// it out, with the hand-over marked: an injector puts its items into the
+/// inbox of the comms runtime object of the session handle it came from.
+/// That object is looked up before and after the injector, and both are
+/// marked (one mark when they are one object), so a handle replaced once
+/// around the injector's lookup is covered whichever side it fell on.
+pub(crate) async fn marked_interaction_event_injector(
+    marks: &IdleScanMarks,
+    provisioner: &dyn MobProvisioner,
+    session_id: &SessionId,
+) -> Option<Arc<dyn SubscribableInjector>> {
+    note_session_inbox_handover(marks, provisioner, session_id).await;
+    let injector = provisioner.interaction_event_injector(session_id).await;
+    if injector.is_some() {
+        note_session_inbox_handover(marks, provisioner, session_id).await;
+    }
+    injector
 }

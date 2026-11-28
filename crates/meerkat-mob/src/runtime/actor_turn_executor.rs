@@ -222,6 +222,16 @@ impl FlowTurnExecutor for ActorFlowTurnExecutor {
             .await?
             .ok_or_else(|| MobError::MemberNotFound(target.clone()))?;
 
+        // The run dispatches a turn to this member: recorded for the idle
+        // scan before anything is delivered, so that a run whose task is
+        // aborted marks exactly the members it dispatched to (see
+        // `idle_marks`). A member with no session records nothing.
+        if let Some(session_id) = entry.bridge_session_id() {
+            self.handle
+                .idle_marks
+                .note_flow_dispatch(run_id, session_id);
+        }
+
         // DEC-P6F-1: consult the machine BEFORE any delivery. This is a
         // mailbox command round-trip that COMPLETES before any bridge send
         // begins; `dispatch` itself runs on the flow-run task (spawned by
@@ -351,15 +361,17 @@ impl ActorFlowTurnExecutor {
                         "autonomous flow dispatch requires MobMachine session binding for '{target}'"
                     ))
                 })?;
-                let injector = self
-                    .provisioner
-                    .interaction_event_injector(&bridge_session_id)
-                    .await
-                    .ok_or_else(|| MobError::MissingMemberCapability {
-                        member_id: target.clone(),
-                        capability: crate::error::MobMemberCapability::InteractionEventInjector,
-                        context: "autonomous flow turn delivery",
-                    })?;
+                let injector = super::idle_marks::marked_interaction_event_injector(
+                    &self.handle.idle_marks,
+                    &*self.provisioner,
+                    &bridge_session_id,
+                )
+                .await
+                .ok_or_else(|| MobError::MissingMemberCapability {
+                    member_id: target.clone(),
+                    capability: crate::error::MobMemberCapability::InteractionEventInjector,
+                    context: "autonomous flow turn delivery",
+                })?;
                 let subscription = injector
                     .inject_with_subscription(
                         message,

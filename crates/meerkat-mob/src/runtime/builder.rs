@@ -396,6 +396,12 @@ impl OrchestratorResumeNotification {
         self.placed_turn_context.is_none()
             && self.runtime_mode == crate::MobRuntimeMode::AutonomousHost
     }
+
+    /// The orchestrator's session the notification is injected into or run
+    /// on.
+    pub(super) fn session_id(&self) -> &meerkat_core::SessionId {
+        &self.bridge_session_id
+    }
 }
 
 /// A resume notification that runs the orchestrator's turn, as the actor's
@@ -8458,6 +8464,9 @@ struct RuntimeWiring {
     /// provisioner and the signal receiver so both count into the one the
     /// actor reads.
     work_guards: super::work_guard::WorkGuardCounter,
+    /// The actor's marks for the idle scan, shared by the handles and the
+    /// actor (see `idle_marks`).
+    idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 /// Owns the supervisor bridge until actor publication succeeds. Builder
@@ -10295,6 +10304,7 @@ impl MobBuilder {
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
                 work_guards,
+                idle_marks: Arc::default(),
             };
             let per_spawn_external_tools: super::handle::PerSpawnExternalTools = Arc::default();
             let preview_handle = MobHandle {
@@ -10354,6 +10364,7 @@ impl MobBuilder {
                 member_build_preparer: wiring.member_residency.build_preparer.clone(),
                 // The preview's own tasks count into the actor's guard too.
                 work_guards: wiring.work_guards.clone(),
+                idle_marks: Arc::clone(&wiring.idle_marks),
             };
             // An identity a replayed respawn abandonment ended loses its
             // scoped tool grants, and those of the sessions MobMachine held
@@ -11943,6 +11954,7 @@ impl MobBuilder {
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
                 work_guards,
+                idle_marks: Arc::default(),
             };
             let flow_target_provisioner = Arc::new(std::sync::RwLock::new(None));
             let explicit_resume_operations =
@@ -12102,6 +12114,7 @@ impl MobBuilder {
                 boot_plan,
                 boot_set_basis,
                 work_guards,
+                idle_marks,
             } = wiring;
             let handle_session_service = session_service.clone();
             let wiring_public_phase = seeded_mob_public_phase(dsl_authority.state());
@@ -12178,6 +12191,7 @@ impl MobBuilder {
                 member_tool_audience: member_residency.member_tool_audience.clone(),
                 member_build_preparer: member_residency.build_preparer.clone(),
                 work_guards: work_guards.clone(),
+                idle_marks: Arc::clone(&idle_marks),
             };
             if let Some(hook) = before_activation {
                 hook(handle.read_handle()).await?;
@@ -12405,7 +12419,7 @@ impl MobBuilder {
                 work_guards,
                 #[cfg(feature = "runtime-adapter")]
                 idle_scan_state: Default::default(),
-                idle_marks: Arc::default(),
+                idle_marks,
                 member_status_observations: BTreeMap::new(),
                 member_status_observation_capacity: Arc::new(tokio::sync::Semaphore::new(
                     super::actor::member_status_lane::MAX_CONCURRENT_MEMBER_STATUS_OBSERVATIONS,

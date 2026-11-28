@@ -3725,6 +3725,9 @@ impl member_effect_lane::MemberEffectCommit for SubmitWorkPumpCommit {
 #[derive(Clone)]
 pub(super) struct DetachedMemberReadinessContext {
     provisioner: Arc<dyn MobProvisioner>,
+    /// The actor's marks for the idle scan: an inbox hand-over made on the
+    /// detached task is recorded there.
+    idle_marks: Arc<super::idle_marks::IdleScanMarks>,
     #[cfg(feature = "runtime-adapter")]
     runtime_adapter: Option<Arc<meerkat_runtime::MeerkatMachine>>,
     mob_id: MobId,
@@ -4226,15 +4229,17 @@ impl DetachedMemberReadinessContext {
                 "autonomous inbox delivery for '{agent_identity}' cannot carry a requester"
             )));
         }
-        let injector = self
-            .provisioner
-            .interaction_event_injector(&bridge_session_id)
-            .await
-            .ok_or_else(|| MobError::MissingMemberCapability {
-                member_id: agent_identity.clone(),
-                capability: crate::error::MobMemberCapability::InteractionEventInjector,
-                context: "autonomous direct turn delivery",
-            })?;
+        let injector = super::idle_marks::marked_interaction_event_injector(
+            &self.idle_marks,
+            &*self.provisioner,
+            &bridge_session_id,
+        )
+        .await
+        .ok_or_else(|| MobError::MissingMemberCapability {
+            member_id: agent_identity.clone(),
+            capability: crate::error::MobMemberCapability::InteractionEventInjector,
+            context: "autonomous direct turn delivery",
+        })?;
         // A host-supplied interaction id rides the injected inbox event so the
         // comms classification (and therefore the runtime transcript identity)
         // carries the SAME id as the host's live interaction frames instead
@@ -17413,6 +17418,7 @@ impl MobActor {
             member_grant_mint: self.member_residency.member_grant_mint.clone(),
             member_tool_audience: self.member_residency.member_tool_audience.clone(),
             work_guards: self.work_guards.clone(),
+            idle_marks: Arc::clone(&self.idle_marks),
             // The residency holds a build preparer only with the runtime
             // adapter (`MobBuilder::with_member_build_preparer`).
             #[cfg(feature = "runtime-adapter")]
@@ -18255,9 +18261,12 @@ impl MobActor {
                             "orchestrator lifecycle notification for '{agent_identity}' has no bridge session for autonomous-host injection"
                         )));
                     };
-                    let Some(injector) = provisioner
-                        .interaction_event_injector(bridge_session_id)
-                        .await
+                    let Some(injector) = super::idle_marks::marked_interaction_event_injector(
+                        &self.idle_marks,
+                        &*provisioner,
+                        bridge_session_id,
+                    )
+                    .await
                     else {
                         return Err(MobError::MissingMemberCapability {
                             member_id: agent_identity.clone(),
@@ -19761,6 +19770,7 @@ impl MobActor {
     pub(super) fn detached_member_readiness_context(&self) -> DetachedMemberReadinessContext {
         DetachedMemberReadinessContext {
             provisioner: Arc::clone(&self.provisioner),
+            idle_marks: Arc::clone(&self.idle_marks),
             #[cfg(feature = "runtime-adapter")]
             runtime_adapter: self.runtime_adapter.clone(),
             mob_id: self.definition.id.clone(),
@@ -66584,6 +66594,9 @@ impl MobActor {
                 );
             }
         });
+        // The run enters the actor's tables: so does the record of the
+        // members it dispatches to (empty until its first dispatch).
+        self.idle_marks.note_flow_run_started(&run_id);
         self.run_tasks.insert(run_id.clone(), handle);
         self.ensure_flow_tracker_alignment("handle_run_flow completion")
             .await?;
@@ -66799,6 +66812,10 @@ impl MobActor {
 
         let _ = self.run_tasks.remove(&run_id);
         let _ = self.run_cancel_tokens.remove(&run_id);
+        // The run has ended and leaves the actor's tables: the record of
+        // the members it dispatched to is dropped (a run aborted past its
+        // grace had its record taken at the abort).
+        self.idle_marks.forget_flow_run(&run_id);
         let _ = self.flow_streams.lock().await.remove(&run_id);
         self.resolve_flow_exact_operation(&run_id).await;
         self.flow_exact_operations.remove(&run_id);
@@ -66912,9 +66929,10 @@ impl MobActor {
             }
 
             // The run did not end within its grace: its task is aborted
-            // while the mob keeps running, and what it started on its
-            // members is unaccounted until their registrations have ended.
-            cleanup_idle_marks.note_aborted_task_of_unnamed_members();
+            // while the mob keeps running, and what it started on the
+            // members it dispatched to is unaccounted until their
+            // registrations have ended.
+            cleanup_idle_marks.note_aborted_flow_task(&run_id);
             handle.abort();
             let mut terminalized = true;
             if let Err(error) = flow_engine
@@ -67540,11 +67558,14 @@ impl MobActor {
             token.cancel();
             if let Some(handle) = self.run_tasks.remove(&run_id) {
                 // A flow run's task is aborted while the mob may keep
-                // running (a stop, a reset): what it started on its members
-                // is unaccounted until their registrations have ended.
-                self.idle_marks.note_aborted_task_of_unnamed_members();
+                // running (a stop, a reset): what it started on the members
+                // it dispatched to is unaccounted until their registrations
+                // have ended.
+                self.idle_marks.note_aborted_flow_task(&run_id);
                 handle.abort();
             }
+            // The run leaves the actor's tables here: so does its record.
+            self.idle_marks.forget_flow_run(&run_id);
             self.flow_streams.lock().await.remove(&run_id);
 
             self.terminalize_canceled_in_actor(
@@ -68090,6 +68111,29 @@ impl MobActor {
         self.provisioner.comms_runtime(member_ref).await
     }
 
+    /// Record for the idle scan that `comms` is the object a peer message or
+    /// a lifecycle notice for this hosted member is addressed to (see
+    /// `idle_marks`): the endpoint the mob resolves for a hosted member
+    /// carries this object, and its address is this object's own key. The
+    /// session's registration is read without waiting, with this same
+    /// object, where the runtime answers it.
+    fn note_member_inbox_handover(&self, entry: &RosterEntry, comms: &Arc<dyn CoreCommsRuntime>) {
+        let Some(session_id) = entry.bridge_session_id() else {
+            return;
+        };
+        #[cfg(feature = "runtime-adapter")]
+        let registration = self.runtime_adapter.as_ref().and_then(|runtime| {
+            match runtime.session_quiescence(session_id, comms) {
+                meerkat_runtime::SessionQuiescenceRead::Registered(read) => Some(read.registration),
+                _ => None,
+            }
+        });
+        #[cfg(not(feature = "runtime-adapter"))]
+        let registration = None;
+        self.idle_marks
+            .note_inbox_handover(session_id, comms, registration);
+    }
+
     fn trusted_peer_descriptor_from_machine_endpoint(
         endpoint: &mob_dsl::ExternalPeerEndpoint,
     ) -> Result<TrustedPeerDescriptor, MobError> {
@@ -68280,6 +68324,7 @@ impl MobActor {
             let spec = self
                 .local_wiring_spec(entry, &member_ref, &comms, &comms_name, &public_key)
                 .await?;
+            self.note_member_inbox_handover(entry, &comms);
             return Ok(WiringEndpoint::Local {
                 entry: Box::new(entry.clone()),
                 comms,
@@ -68379,6 +68424,7 @@ impl MobActor {
                 let spec = self
                     .local_wiring_spec(entry, &entry.member_ref, &comms, &comms_name, &public_key)
                     .await?;
+                self.note_member_inbox_handover(entry, &comms);
                 return Ok(WiringEndpoint::Local {
                     entry: Box::new(entry.clone()),
                     comms,

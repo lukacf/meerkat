@@ -21,8 +21,29 @@
 //! 5. for a member whose session is not registered with the runtime, the
 //!    store's answer for that session, under the observation's one bound;
 //! 6. the facts the actor, its tasks and its loops recorded for the scan
-//!    (`idle_marks`), and the actor's own tables;
+//!    (`idle_marks`): first the inbox hand-over marks, each marked object's
+//!    inbox read itself, then the other marks; and the actor's own tables;
 //! 7. LAST, the commands queued behind the observation.
+//!
+//! WHAT THE MOB HANDED TO A MEMBER'S INBOX. The member read of the two
+//! passes reads the comms runtime object the provisioner hands out now. An
+//! item the mob handed over earlier may sit in another object (the session
+//! handle was replaced since). Every such object is marked where the mob
+//! learned it (`idle_marks`), by a weak reference, and step 6 reads each
+//! marked object ITSELF through that reference, once per attempt, whichever
+//! object it is (no object is skipped for being the member's current one,
+//! and no address is compared): its inbox not empty or claimed is that
+//! member's work; empty, the mark has ended; unreadable,
+//! `member_inbox_unread`. A marked object that is gone can no longer be
+//! read: `peer_delivery_unconfirmed` for that member until its incarnation
+//! has ended, which the scan tells by what it learned of the session in the
+//! same attempt: the member is off the roster, or its session reads not
+//! registered in both passes, or registered under another registration
+//! than the mark's. A mark raised where the registration could not be read
+//! without waiting takes the one the first scan finds, and ends at the
+//! next change. A marked object that is the member's current one has its
+//! inbox counters in that member's generation through the two passes; any
+//! other marked object is read at step 6 only.
 //!
 //! THE MEMBERS' OPERATIONS, BY IDENTITY. A seated member is an operation
 //! that stands in the registry of the session that owns it for the member's
@@ -271,6 +292,64 @@ enum UnregisteredWork {
     NotReadable,
 }
 
+/// What a marked object's inbox read as at step 6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkedInbox {
+    /// Nothing queued and no claim outstanding.
+    Empty,
+    /// An item is queued, or a claim is outstanding.
+    Holds,
+    /// The inbox did not answer a snapshot.
+    Unreadable,
+    /// The object is gone: its inbox can no longer be read.
+    Gone,
+}
+
+/// What one inbox hand-over mark says in one attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandoverVerdict {
+    /// The mark has ended and is cleared.
+    Ended,
+    /// The member has work in the marked object's inbox.
+    Work,
+    /// The marked object's inbox could not be read.
+    InboxUnread,
+    /// The marked object is gone and the member's incarnation has not ended.
+    Unconfirmed,
+}
+
+/// Decide one inbox hand-over mark. `marked` is the registration the mark
+/// carries; `session` is what this attempt learned of the mark's session,
+/// when a member read covered it: whether both passes found no
+/// registration, and the registration read otherwise.
+fn handover_verdict<W: PartialEq>(
+    on_roster: bool,
+    inbox: MarkedInbox,
+    marked: Option<&W>,
+    session: Option<(bool, Option<&W>)>,
+) -> HandoverVerdict {
+    // A member that left the roster: its incarnation has ended.
+    if !on_roster {
+        return HandoverVerdict::Ended;
+    }
+    match inbox {
+        MarkedInbox::Empty => HandoverVerdict::Ended,
+        MarkedInbox::Holds => HandoverVerdict::Work,
+        MarkedInbox::Unreadable => HandoverVerdict::InboxUnread,
+        MarkedInbox::Gone => {
+            let ended = session.is_some_and(|(not_registered, current)| {
+                not_registered
+                    || matches!((marked, current), (Some(marked), Some(current)) if marked != current)
+            });
+            if ended {
+                HandoverVerdict::Ended
+            } else {
+                HandoverVerdict::Unconfirmed
+            }
+        }
+    }
+}
+
 /// What one attempt learned of one local member's registration, for the
 /// marks that stand or clear on it.
 struct MemberRegistration {
@@ -474,6 +553,10 @@ impl MobActor {
 
         // What each local member's session read as, for the marks below.
         let mut registrations: BTreeMap<SessionId, MemberRegistration> = BTreeMap::new();
+        // The sessions already counted as work, and as an unread inbox, so
+        // that a hand-over mark of the same member does not count twice.
+        let mut work_sessions: BTreeSet<SessionId> = BTreeSet::new();
+        let mut inbox_unread_sessions: BTreeSet<SessionId> = BTreeSet::new();
         for (member, (one, two)) in members.iter().zip(pass_one.iter().zip(pass_two.iter())) {
             let (session_id, one, two) = match (&member.ask, &member.session_id, one, two) {
                 (ScanAsk::Placed, _, _, _) => {
@@ -484,8 +567,9 @@ impl MobActor {
                 (ScanAsk::Local { .. }, Some(session_id), Some(one), Some(two)) => {
                     (session_id, one, two)
                 }
-                (ScanAsk::NoInbox | ScanAsk::Local { .. }, _, _, _) => {
+                (ScanAsk::NoInbox | ScanAsk::Local { .. }, session_id, _, _) => {
                     unread.member_inbox_unread = unread.member_inbox_unread.saturating_add(1);
+                    inbox_unread_sessions.extend(session_id.iter().cloned());
                     continue;
                 }
             };
@@ -496,9 +580,11 @@ impl MobActor {
             }
             if one.work || two.work {
                 accounted.member_work = accounted.member_work.saturating_add(1);
+                work_sessions.insert(session_id.clone());
             }
             if one.inbox_unread || two.inbox_unread {
                 unread.member_inbox_unread = unread.member_inbox_unread.saturating_add(1);
+                inbox_unread_sessions.insert(session_id.clone());
             }
             if one.work_unvalidated || two.work_unvalidated {
                 unread.member_work_unvalidated = unread.member_work_unvalidated.saturating_add(1);
@@ -606,10 +692,65 @@ impl MobActor {
         }
 
         // (6) The facts recorded for the scan, then the actor's own tables.
-        // TODO(owner): M8. The marks of what the actor handed to a member's
-        // inbox without seeing its acceptance are read here, against the
-        // comms runtime object this scan holds for that member
-        // (`peer_delivery_unconfirmed`). The scan does not hold them yet.
+        // First what the mob handed to a member's inbox: each marked object
+        // is read itself, through the held reference.
+        let on_roster: BTreeSet<&SessionId> = members
+            .iter()
+            .filter_map(|member| member.session_id.as_ref())
+            .collect();
+        let mut ended_handovers = Vec::new();
+        let mut witnessed_handovers = Vec::new();
+        let mut unconfirmed_sessions: BTreeSet<SessionId> = BTreeSet::new();
+        for mark in self.idle_marks.inbox_handovers() {
+            let inbox = match mark.comms.as_ref().and_then(std::sync::Weak::upgrade) {
+                Some(object) => match object.peer_ingress_queue_snapshot().await {
+                    Ok(inbox) if inbox.total_count == 0 && inbox.outstanding_claim.is_none() => {
+                        MarkedInbox::Empty
+                    }
+                    Ok(_) => MarkedInbox::Holds,
+                    Err(_) => MarkedInbox::Unreadable,
+                },
+                None => MarkedInbox::Gone,
+            };
+            let session = registrations.get(&mark.session_id);
+            let verdict = handover_verdict(
+                on_roster.contains(&mark.session_id),
+                inbox,
+                mark.registration.as_ref(),
+                session.map(|read| (read.not_registered, read.registration.as_ref())),
+            );
+            match verdict {
+                HandoverVerdict::Ended => {
+                    ended_handovers.push(mark.id);
+                    continue;
+                }
+                HandoverVerdict::Work => {
+                    if work_sessions.insert(mark.session_id.clone()) {
+                        accounted.member_work = accounted.member_work.saturating_add(1);
+                    }
+                }
+                HandoverVerdict::InboxUnread => {
+                    if inbox_unread_sessions.insert(mark.session_id.clone()) {
+                        unread.member_inbox_unread = unread.member_inbox_unread.saturating_add(1);
+                    }
+                }
+                HandoverVerdict::Unconfirmed => {
+                    if unconfirmed_sessions.insert(mark.session_id.clone()) {
+                        unread.peer_delivery_unconfirmed =
+                            unread.peer_delivery_unconfirmed.saturating_add(1);
+                    }
+                }
+            }
+            // A mark that stands and carries no registration takes the one
+            // this attempt read for its session.
+            if mark.registration.is_none()
+                && let Some(current) = session.and_then(|read| read.registration.clone())
+            {
+                witnessed_handovers.push((mark.id, current));
+            }
+        }
+        self.idle_marks
+            .settle_inbox_handovers(&ended_handovers, witnessed_handovers);
         let marks = self.idle_marks.snapshot();
         idle_scan_marks(
             &self.idle_marks,
@@ -1227,5 +1368,179 @@ mod tests {
         let after = marks.snapshot();
         assert!(after.aborted_task_sessions.is_empty());
         assert!(after.inputs_requeued.is_empty());
+    }
+
+    /// One inbox hand-over mark, decided: a member off the roster ends the
+    /// mark whatever its object reads; an empty inbox ends it; an item or a
+    /// claim is the member's work; an inbox that does not answer is unread;
+    /// a gone object is unconfirmed until the session reads not registered,
+    /// or registered under another registration than the mark's.
+    #[test]
+    fn a_hand_over_mark_is_decided_by_its_objects_inbox_and_the_members_incarnation() {
+        use HandoverVerdict::{Ended, InboxUnread, Unconfirmed, Work};
+        let registered = |current: &'static u8| Some((false, Some(current)));
+        for inbox in [
+            MarkedInbox::Empty,
+            MarkedInbox::Holds,
+            MarkedInbox::Unreadable,
+            MarkedInbox::Gone,
+        ] {
+            assert_eq!(
+                handover_verdict(false, inbox, Some(&1_u8), registered(&1)),
+                Ended,
+                "off the roster: {inbox:?}"
+            );
+        }
+        assert_eq!(
+            handover_verdict(true, MarkedInbox::Empty, Some(&1_u8), registered(&1)),
+            Ended
+        );
+        assert_eq!(
+            handover_verdict(true, MarkedInbox::Holds, Some(&1_u8), registered(&1)),
+            Work
+        );
+        assert_eq!(
+            handover_verdict(true, MarkedInbox::Holds, None::<&u8>, None),
+            Work,
+            "an item counts whatever is known of the session"
+        );
+        assert_eq!(
+            handover_verdict(true, MarkedInbox::Unreadable, Some(&1_u8), registered(&1)),
+            InboxUnread
+        );
+        assert_eq!(
+            handover_verdict(true, MarkedInbox::Gone, Some(&1_u8), registered(&1)),
+            Unconfirmed,
+            "gone, and the registration is the mark's"
+        );
+        assert_eq!(
+            handover_verdict(true, MarkedInbox::Gone, Some(&1_u8), registered(&2)),
+            Ended,
+            "gone, and the session has another registration"
+        );
+        assert_eq!(
+            handover_verdict(true, MarkedInbox::Gone, Some(&1_u8), Some((true, None))),
+            Ended,
+            "gone, and the session reads not registered"
+        );
+        assert_eq!(
+            handover_verdict(true, MarkedInbox::Gone, None::<&u8>, registered(&2)),
+            Unconfirmed,
+            "gone, and the mark carries no registration yet"
+        );
+        assert_eq!(
+            handover_verdict(true, MarkedInbox::Gone, Some(&1_u8), None),
+            Unconfirmed,
+            "gone, and no read of this attempt covered the session"
+        );
+    }
+
+    /// The record of a flow run's dispatches: an aborted run marks exactly
+    /// the sessions it dispatched to; a run that dispatched to none marks
+    /// none; a run aborted twice marks nothing more; a run with no record
+    /// marks every member hosted here; a run the actor dropped has no
+    /// record left.
+    #[test]
+    fn an_aborted_flow_run_marks_the_sessions_it_dispatched_to() {
+        let marks = IdleScanMarks::default();
+        let run = crate::ids::RunId::new();
+        let idle_run = crate::ids::RunId::new();
+        let ended_run = crate::ids::RunId::new();
+        let driven = SessionId::new();
+        let ended_runs_member = SessionId::new();
+        for started in [&run, &idle_run, &ended_run] {
+            marks.note_flow_run_started(started);
+        }
+        marks.note_flow_dispatch(&run, &driven);
+        marks.note_flow_dispatch(&run, &driven);
+        marks.note_flow_dispatch(&ended_run, &ended_runs_member);
+
+        marks.note_aborted_flow_task(&idle_run);
+        let none = marks.snapshot();
+        assert!(none.aborted_task_sessions.is_empty());
+        assert!(!none.aborted_task_concerns_every_member);
+
+        marks.note_aborted_flow_task(&run);
+        marks.note_aborted_flow_task(&run);
+        let named = marks.snapshot();
+        assert_eq!(
+            named.aborted_task_sessions.iter().collect::<Vec<_>>(),
+            [&driven],
+            "the session the run dispatched to, and no other"
+        );
+        assert!(!named.aborted_task_concerns_every_member);
+
+        // A run that ended properly: its record is dropped, and a late
+        // abort of it has no record to name anyone by.
+        marks.forget_flow_run(&ended_run);
+        marks.note_aborted_flow_task(&ended_run);
+        let fallback = marks.snapshot();
+        assert!(fallback.aborted_task_concerns_every_member);
+        assert!(!fallback.aborted_task_sessions.contains(&ended_runs_member));
+    }
+
+    /// The hand-over marks stay bounded: one mark per session and object,
+    /// and one mark of a gone object per session.
+    #[test]
+    fn the_hand_over_marks_are_one_per_session_and_object() {
+        fn object(name: &str) -> Arc<dyn CoreCommsRuntime> {
+            Arc::new(
+                meerkat_comms::CommsRuntime::inproc_only(name).expect("create a comms runtime"),
+            )
+        }
+        let marks = IdleScanMarks::default();
+        let session = SessionId::new();
+        let other_session = SessionId::new();
+        let first = object("marks-bounded-first");
+        marks.note_inbox_handover(&session, &first, None);
+        marks.note_inbox_handover(&session, &first, None);
+        marks.note_inbox_handover(&other_session, &first, None);
+        assert_eq!(
+            marks.inbox_handovers().len(),
+            2,
+            "one per session and object"
+        );
+
+        // Two objects of the session go, one after the other: one mark of a
+        // gone object stands for the session, beside the live one's.
+        let second = object("marks-bounded-second");
+        let third = object("marks-bounded-third");
+        marks.note_inbox_handover(&session, &second, None);
+        drop(second);
+        marks.note_inbox_handover(&session, &third, None);
+        drop(third);
+        let fourth = object("marks-bounded-fourth");
+        marks.note_inbox_handover(&session, &fourth, None);
+        let standing = marks.inbox_handovers();
+        let of_session: Vec<_> = standing
+            .iter()
+            .filter(|mark| mark.session_id == session)
+            .collect();
+        assert_eq!(
+            of_session
+                .iter()
+                .filter(|mark| mark.comms.is_none())
+                .count(),
+            1,
+            "one mark of a gone object"
+        );
+        assert_eq!(
+            of_session
+                .iter()
+                .filter(|mark| mark.comms.is_some())
+                .count(),
+            2,
+            "the two live objects"
+        );
+
+        // Settling: an ended mark is cleared by its id.
+        let ended: Vec<u64> = of_session.iter().map(|mark| mark.id).collect();
+        marks.settle_inbox_handovers(&ended, Vec::new());
+        assert!(
+            marks
+                .inbox_handovers()
+                .iter()
+                .all(|mark| mark.session_id == other_session)
+        );
     }
 }

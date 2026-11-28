@@ -2281,6 +2281,13 @@ impl DelegationExecutionService {
         .await;
         let (parent_peer, parent_role, parent_description) =
             synthetic_parent_peer_added_fields(&parent.comms_name);
+        // The notice below goes into the helper's inbox, in this object:
+        // marked for the idle scan (see `idle_marks`).
+        self.handle.idle_marks.note_inbox_handover(
+            &helper_bridge_session_id,
+            &helper_runtime,
+            None,
+        );
         let notify_helper = notify_peer_added(
             &parent.comms_runtime,
             &helper_comms_name,

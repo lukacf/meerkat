@@ -249,9 +249,13 @@ pub enum MobUnknownCause {
     /// comms runtime here, its inbox does not answer a snapshot, or no drain
     /// task of its session serves the runtime that was read.
     MemberInboxUnread,
-    /// The actor handed an item to a member's inbox without seeing its
-    /// acceptance, and the runtime it handed the item to is gone or
-    /// replaced, so that inbox can no longer be read.
+    /// The mob addressed an item to a member's inbox (a peer message, a
+    /// lifecycle notice, an injected event) in a comms runtime object that
+    /// is gone, so that inbox can no longer be read, and the member's
+    /// incarnation has not ended since: the member is still on the roster
+    /// and its session has not read unregistered or under another
+    /// registration. While the object lives the observation reads its
+    /// inbox itself: an item still in it is that member's work.
     PeerDeliveryUnconfirmed,
     /// The evidence moved while it was read: a member's generation, the
     /// work guard's total or the retained exits' total differed between the
@@ -267,7 +271,8 @@ pub enum MobUnknownCause {
     /// The actor aborted a task it had spawned while the mob kept running,
     /// and what that task had started in a member's runtime is not held by
     /// anything the observation reads, until the incarnations it concerned
-    /// have ended.
+    /// have ended: the member a pending spawn was building, or the members
+    /// an aborted flow run dispatched a turn to.
     AbortedTaskLeftWork,
     /// The session service could not say which removed session actors are
     /// still exiting, or one is still exiting under a session this actor

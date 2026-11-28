@@ -6725,6 +6725,10 @@ pub struct MobHandle {
     /// every handle of the mob: the handle's own tasks that carry an
     /// obligation of the mob between two commands take a guard from it.
     pub(super) work_guards: super::work_guard::WorkGuardCounter,
+    /// The mob actor's marks for the idle scan (see `idle_marks`), carried
+    /// by every handle of the mob: a handle's own tasks that hand an item
+    /// to a member's inbox, or start a flow run's turn, record it there.
+    pub(super) idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 /// Per-member retained per-spawn tool overlays (`SpawnMemberSpec::external_tools`)

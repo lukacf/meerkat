@@ -106,7 +106,8 @@ pub(crate) struct InboxHandoverMark {
     /// runtime's answer "not registered" for this mark's session, where no
     /// member read covered it. That first read ends nothing: the mark ends
     /// when the next attempt reads the same at the same count. Any attempt
-    /// that reads another answer forgets it.
+    /// that reads another answer forgets it, and so does the start of the
+    /// next observation.
     pub(crate) unregistered_read_at: Option<u64>,
 }
 
@@ -161,7 +162,8 @@ struct Marks {
     /// The session marks whose ending answer an attempt of the scan read
     /// from the runtime alone, for a session no member read covered. That
     /// first read ends nothing; the next attempt that reads the same ends
-    /// the mark. Replaced by every attempt; a raise of the mark drops it.
+    /// the mark. Replaced by every attempt; a raise of the mark drops it;
+    /// the start of an observation empties it.
     ending_read_once: BTreeSet<(SessionMarkKind, SessionId)>,
     /// The inbox hand-over marks (`peer_delivery_unconfirmed`): see the
     /// module documentation and [`InboxHandoverMark`].
@@ -551,6 +553,19 @@ impl IdleScanMarks {
             marks.inputs_requeued.remove(session_id);
         }
         marks.ending_read_once = read_once;
+    }
+
+    /// An observation begins: every first ending read the last one
+    /// remembered is forgotten, of the session marks and of the hand-over
+    /// marks alike. A first read counts only inside the observation that
+    /// made it, so the first attempt of every observation ends no mark on
+    /// the runtime's answer alone.
+    pub(crate) fn forget_first_ending_reads(&self) {
+        let mut marks = self.marks();
+        marks.ending_read_once.clear();
+        for mark in &mut marks.inbox_handovers {
+            mark.unregistered_read_at = None;
+        }
     }
 }
 

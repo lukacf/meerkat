@@ -94,9 +94,12 @@
 //! unchanged with nothing open at either end, and the retained exits' total
 //! is unchanged: then each member's state held from the end of pass one to
 //! the start of pass two, one interval common to all members. Anything that
-//! moved answers `unstable`. An attempt whose only obstacle is `unstable`
-//! (or a missed try of the adapter's bindings) is repeated,
-//! [`IDLE_SCAN_ATTEMPTS`] attempts at most in one observation.
+//! moved answers `unstable`. An attempt whose only obstacle is one a repeat
+//! can cure (`unstable`, a missed try of the adapter's bindings, or a mark's
+//! first ending read) is repeated, [`IDLE_SCAN_ATTEMPTS`] attempts at most
+//! in one observation. A first ending read counts only inside the
+//! observation that made it: before its first attempt every observation
+//! forgets the ones the last observation remembered.
 //!
 //! NO STEP WAITS WITHOUT A BOUND, and one step reads a store, under a bound:
 //! the quiescence read never waits; the store read of step 5 runs under what
@@ -122,8 +125,8 @@ use crate::runtime::idle_marks::{IdleScanMarks, IdleScanMarksSnapshot, SessionMa
 use meerkat_core::ops_lifecycle::OperationSource;
 
 /// How many times one observation runs the scan while the only thing that
-/// keeps its answer from idle is evidence that moved under it, or a missed
-/// try of the operations adapter's bindings.
+/// keeps its answer from idle is evidence that moved under it, a missed try
+/// of the operations adapter's bindings, or a mark's first ending read.
 pub(in crate::runtime) const IDLE_SCAN_ATTEMPTS: usize = 3;
 
 /// The bound of the store reads of ONE observation: every read of a member
@@ -349,8 +352,8 @@ enum HandoverVerdict {
     /// and counts nothing (the mob's own work already answers busy).
     Stands,
     /// The runtime answered "not registered" for a session no member read
-    /// covered, and no earlier attempt had read that for this mark: the
-    /// mark would have ended. It stands for this attempt, which repeats,
+    /// covered, and no earlier attempt of this observation had read that
+    /// for this mark: the mark would have ended. It stands for this attempt, which repeats,
     /// and ends when the next attempt reads the same.
     EndsOnTheNextRead,
 }
@@ -519,6 +522,11 @@ impl MobActor {
         // Every session on the roster is one this actor bound, and so is
         // every session recorded bound since the last observation.
         let marks = Arc::clone(&self.idle_marks);
+        // A first ending read counts only inside the observation that made
+        // it: what the last observation remembered is forgotten here, so
+        // this one's first attempt ends no mark on the runtime's answer
+        // alone.
+        marks.forget_first_ending_reads();
         let noted = marks.snapshot();
         self.idle_scan_state.bound_sessions.extend(
             members
@@ -1042,7 +1050,7 @@ enum SessionMarkEnd {
     /// The mark has ended and is cleared.
     Ends,
     /// The runtime's own answer would end the mark and no earlier attempt
-    /// had read such an answer for it: it stands for this attempt, which
+    /// of this observation had read such an answer for it: it stands for this attempt, which
     /// repeats, and ends when the next attempt reads the same.
     EndsOnTheNextRead,
 }
@@ -1752,6 +1760,21 @@ mod tests {
         // took them clears nothing and remembers nothing.
         let key = (SessionMarkKind::InputsRequeued, left.clone());
         let taken = marks.snapshot();
+        // What one observation remembered is no read before for the next:
+        // the start of an observation forgets it.
+        marks.settle_session_marks(
+            taken.session_marks_raised,
+            &[],
+            &[],
+            &[],
+            BTreeSet::from([key.clone()]),
+        );
+        assert!(marks.snapshot().ending_read_once.contains(&key));
+        marks.forget_first_ending_reads();
+        assert!(
+            marks.snapshot().ending_read_once.is_empty(),
+            "the next observation starts over"
+        );
         marks.settle_session_marks(
             taken.session_marks_raised,
             &[],
@@ -2161,6 +2184,14 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(read_before(&marks), [false]);
+        marks.settle_inbox_handovers(&[], Vec::new(), &kept);
+        assert_eq!(read_before(&marks), [true]);
+        marks.forget_first_ending_reads();
+        assert_eq!(
+            read_before(&marks),
+            [false],
+            "the next observation starts over"
+        );
         marks.settle_inbox_handovers(&[], Vec::new(), &kept);
         assert_eq!(read_before(&marks), [true]);
         marks.note_inbox_handover(&session, &fourth, None, ROW);

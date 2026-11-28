@@ -2282,3 +2282,136 @@ async fn the_first_ending_answer_ends_no_session_mark() {
         "the three marks are cleared"
     );
 }
+
+/// One observation of the scene's mob, with the marks of `session_id` that
+/// stand between the passes of each of its attempts: its hand-over marks
+/// and its requeued-inputs mark, counted together.
+async fn observed_counting_marks(
+    scene: &Scene,
+    session_id: &SessionId,
+) -> (Vec<(usize, usize)>, MobIdleObservation) {
+    let standing = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+    let asked = {
+        let hook_marks = Arc::clone(&scene.handle.idle_marks);
+        let session_id = session_id.clone();
+        let seen = Arc::clone(&standing);
+        let _hook = test_seam::between_passes(scene.handle.mob_id(), move |attempt| {
+            let handed_over = hook_marks
+                .inbox_handovers()
+                .iter()
+                .filter(|mark| mark.session_id == session_id)
+                .count();
+            let requeued = usize::from(hook_marks.snapshot().inputs_requeued.contains(&session_id));
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((attempt, handed_over + requeued));
+            Box::pin(async {})
+        });
+        scene.handle.observe_idle().await.expect("observe")
+    };
+    let standing = standing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    (standing, asked)
+}
+
+/// A FIRST ENDING READ IS FORGOTTEN WHEN THE NEXT OBSERVATION BEGINS. A
+/// hand-over mark and a requeued-inputs mark for a session no member read
+/// covers and the runtime does not hold; beside them, for the first
+/// observation only, a cleanup mark under the first member's current
+/// registration, which stands. The first observation makes one attempt: it
+/// reads the two ending answers for the first time, the cleanup mark keeps
+/// it from repeating, and it answers unknown with the three causes while
+/// both marks stand. The row then lifts its cleanup mark. The second
+/// observation starts over: what the first one read is no read before for
+/// it, so its first attempt ends nothing, it repeats, and its second
+/// attempt, which reads the same answers again, ends both marks. Between
+/// the passes of each attempt the row counts the two marks.
+#[tokio::test]
+async fn a_first_ending_read_is_forgotten_when_the_next_observation_begins() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("forgot").await;
+    scene.observed_idle().await;
+    let marks = Arc::clone(&scene.handle.idle_marks);
+    let first_comms: Arc<dyn CoreCommsRuntime> = scene
+        .service
+        .real_comms(&scene.first_session)
+        .await
+        .expect("the first member's comms runtime");
+    let read = scene
+        .service
+        .runtime_adapter
+        .session_quiescence(&scene.first_session, &first_comms);
+    let meerkat_runtime::SessionQuiescenceRead::Registered(read) = read else {
+        panic!("the first member's session reads registered: {read:?}");
+    };
+
+    let stranger = SessionId::new();
+    let object: Arc<dyn CoreCommsRuntime> = Arc::new(
+        meerkat_comms::CommsRuntime::inproc_only("scan-forgotten-read-marked-object")
+            .expect("create a comms runtime"),
+    );
+    marks.note_inbox_handover(&stranger, &object, None, HandoverSite::Row);
+    marks.note_inputs_requeued(&stranger);
+    // The other cause of the first observation: a cleanup mark that stands.
+    marks.note_previous_attachment_cleanup(&scene.first_session, read.registration);
+
+    let (first, unknown) = observed_counting_marks(&scene, &stranger).await;
+    eprintln!(
+        "ROW the first observation, another cause beside two first ending reads: (attempt, marks standing between its passes) {first:?}; the answer: {unknown:?}"
+    );
+    assert_eq!(
+        first,
+        [(1, 2)],
+        "another cause stands beside the first reads: the first observation does not repeat"
+    );
+    assert!(
+        matches!(unknown.standing(), MobStanding::Unknown(_)),
+        "{unknown:?}"
+    );
+    assert_eq!(unknown.unread.previous_attachment_cleanup, 1, "{unknown:?}");
+    assert_eq!(unknown.unread.peer_delivery_unconfirmed, 1, "{unknown:?}");
+    assert_eq!(
+        unknown.unread.inputs_owed_to_no_registration, 1,
+        "{unknown:?}"
+    );
+    assert!(unknown.accounted.is_none(), "{unknown:?}");
+    assert_eq!(
+        marks_of(&scene.handle, &stranger),
+        1,
+        "the hand-over mark stands after its first read"
+    );
+    assert!(
+        marks.snapshot().inputs_requeued.contains(&stranger),
+        "the requeued-inputs mark stands after its first read"
+    );
+
+    // The row lifts its own obstacle: nothing else changes between the two
+    // observations.
+    marks.clear(&[], &[], std::slice::from_ref(&scene.first_session), &[]);
+
+    let (second, idle) = observed_counting_marks(&scene, &stranger).await;
+    eprintln!(
+        "ROW the second observation, the other cause lifted: (attempt, marks standing between its passes) {second:?}; the answer: {idle:?}"
+    );
+    assert_eq!(
+        second,
+        [(1, 2), (2, 2)],
+        "what the first observation read is no read before for the second: its first attempt ends nothing, and a second attempt runs and finds both marks"
+    );
+    assert_eq!(
+        idle.standing(),
+        MobStanding::Idle,
+        "the second ending read of this observation ends the marks: {idle:?}"
+    );
+    assert_eq!(
+        marks_of(&scene.handle, &stranger),
+        0,
+        "no hand-over mark is left"
+    );
+    assert!(
+        marks.snapshot().inputs_requeued.is_empty(),
+        "the requeued-inputs mark is cleared"
+    );
+}

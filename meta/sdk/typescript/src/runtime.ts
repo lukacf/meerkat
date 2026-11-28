@@ -143,7 +143,6 @@ import {
   WaitEndedError,
   WorkGraphUnavailableError,
   WorkGraphConflictError,
-  ContractMismatchError,
   isRpcError,
   parseAnnouncementRpcError,
 } from "./errors.js";

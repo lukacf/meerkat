@@ -2,10 +2,13 @@
 //! a running mob is idle.
 //!
 //! The observation runs the scan only on a running mob with admission open
-//! whose released busy counts are idle and whose machine holds nothing. The
-//! released path (the busy counts, the native work read, the idle close's
-//! decision) reads none of this evidence: an idle close closes exactly as it
-//! did.
+//! and no foreground lease, whose released busy counts are idle and whose
+//! machine holds nothing. Those counts and the machine's held work are read
+//! before the passes, and that equals a read after them: only the actor's
+//! own step changes them, and the actor is inside the observation for the
+//! whole scan. The released path (the busy counts, the native work read,
+//! the idle close's decision) reads none of this evidence: an idle close
+//! closes exactly as it did.
 //!
 //! ONE ATTEMPT, in this order:
 //!
@@ -410,14 +413,15 @@ impl MobActor {
         let taken: Vec<SessionId> = noted.bound_sessions.iter().cloned().collect();
         marks.clear(&taken, &[], &[], &[]);
         if noted.aborted_task_concerns_every_member {
-            // An aborted task whose members its abort site could not name:
-            // every member hosted here now is concerned.
-            marks.resolve_aborted_task_members(members.iter().filter_map(|member| {
-                match (&member.ask, &member.session_id) {
-                    (ScanAsk::Local { .. }, Some(session_id)) => Some(session_id.clone()),
-                    _ => None,
-                }
-            }));
+            // An aborted task whose members nothing names: every roster
+            // member that has a session is concerned, however it is asked
+            // at this scan (hosted here and read, placed, dormant, or
+            // without a readable inbox).
+            marks.resolve_aborted_task_members(
+                members
+                    .iter()
+                    .filter_map(|member| member.session_id.clone()),
+            );
         }
         let mut budget = StoreReadBudget::default();
         let mut refused_inputs = BTreeSet::new();
@@ -537,8 +541,23 @@ impl MobActor {
         #[cfg(test)]
         test_seam::offer_ops_adapter(&self.definition.id, &self.session_ops_adapter);
         let member_owners = self.session_ops_adapter.try_member_operation_owners();
+        // Only a binding whose member is on the roster names a seated
+        // member of this mob: a binding whose source is a session off the
+        // roster is left out, so that its operation, if it still stands, is
+        // matched by nothing and answers `owned_mob_members_unread`. A
+        // binding whose source is not a session (a member seated by its
+        // peer identity) names no session of the roster and is kept.
+        let roster_sessions: BTreeSet<&SessionId> = members
+            .iter()
+            .filter_map(|member| member.session_id.as_ref())
+            .collect();
         let mut bound_members: BTreeMap<&SessionId, Vec<&OperationSource>> = BTreeMap::new();
         for (owner, source) in member_owners.iter().flatten() {
+            if let OperationSource::SessionChild { session_id } = source
+                && !roster_sessions.contains(session_id)
+            {
+                continue;
+            }
             bound_members.entry(owner).or_default().push(source);
         }
         let mut bindings_missed = false;
@@ -818,6 +837,14 @@ fn idle_scan_marks(
         _ => None,
     });
 
+    // The runtime's answer for a session no member read of this attempt
+    // covered, by the non-waiting read; `None` where it cannot be asked (no
+    // runtime adapter, or no member hosted here to ask through).
+    let probed = |session_id: &SessionId| match (runtime.as_ref(), probe) {
+        (Some(runtime), Some(probe)) => Some(runtime.session_quiescence(session_id, probe)),
+        _ => None,
+    };
+
     // `aborted_task_left_work`: a mark stands until the runtime holds no
     // registration of its session any more. Where the runtime cannot be
     // asked without waiting, the mark stands.
@@ -825,13 +852,10 @@ fn idle_scan_marks(
     for session_id in &noted.aborted_task_sessions {
         let ended = match registrations.get(session_id) {
             Some(registration) => registration.not_registered,
-            None => match (runtime.as_ref(), probe) {
-                (Some(runtime), Some(probe)) => matches!(
-                    runtime.session_quiescence(session_id, probe),
-                    SessionQuiescenceRead::NotRegistered
-                ),
-                _ => false,
-            },
+            None => matches!(
+                probed(session_id),
+                Some(SessionQuiescenceRead::NotRegistered)
+            ),
         };
         if ended {
             ended_aborted.push(session_id.clone());
@@ -841,13 +865,12 @@ fn idle_scan_marks(
     }
 
     // `previous_attachment_cleanup`: a mark stands until the member's
-    // session has another registration, or none; a member that left the
-    // roster has none.
+    // session has another registration, or none. A session no member read
+    // of this attempt covered (it is off the roster, or its member was not
+    // read) is asked of the runtime by the same probe: where the runtime
+    // cannot be asked without waiting, the mark stands.
     let mut ended_cleanup = Vec::new();
     for (session_id, marked) in &noted.previous_attachment_cleanup {
-        let on_roster = members
-            .iter()
-            .any(|member| member.session_id.as_ref() == Some(session_id));
         let ended = match registrations.get(session_id) {
             Some(registration) => {
                 registration.not_registered
@@ -856,7 +879,11 @@ fn idle_scan_marks(
                         .as_ref()
                         .is_some_and(|current| current != marked)
             }
-            None => !on_roster,
+            None => match probed(session_id) {
+                Some(SessionQuiescenceRead::NotRegistered) => true,
+                Some(SessionQuiescenceRead::Registered(read)) => &read.registration != marked,
+                _ => false,
+            },
         };
         if ended {
             ended_cleanup.push(session_id.clone());
@@ -868,19 +895,21 @@ fn idle_scan_marks(
 
     // `inputs_owed_to_no_registration`: a mark stands until the session
     // reads registered again, or the store shows the work it holds (which
-    // is then accounted as durable work); a member that left the roster
-    // owes nothing.
+    // is then accounted as durable work). A session no member read of this
+    // attempt covered is asked of the runtime by the same probe and its
+    // mark ends only when the runtime holds no registration of it: where
+    // the runtime cannot be asked without waiting, the mark stands.
     let mut ended_requeue = Vec::new();
     for session_id in &noted.inputs_requeued {
-        let on_roster = members
-            .iter()
-            .any(|member| member.session_id.as_ref() == Some(session_id));
         let ended = match registrations.get(session_id) {
             Some(registration) => {
                 registration.registration.is_some()
                     || registration.store == Some(UnregisteredWork::HoldsWork)
             }
-            None => !on_roster,
+            None => matches!(
+                probed(session_id),
+                Some(SessionQuiescenceRead::NotRegistered)
+            ),
         };
         if ended {
             ended_requeue.push(session_id.clone());
@@ -1339,8 +1368,9 @@ mod tests {
         );
         assert_eq!(unread.aborted_task_left_work, 1, "{unread:?}");
         assert_eq!(
-            unread.inputs_owed_to_no_registration, 1,
-            "the member that left the roster owes nothing: {unread:?}"
+            unread.inputs_owed_to_no_registration, 2,
+            "a session off the roster is not cleared where the runtime cannot be asked: \
+             {unread:?}"
         );
         assert!(unread.remote_turn_intents_unread, "{unread:?}");
 
@@ -1364,10 +1394,15 @@ mod tests {
             &registrations,
             &mut unread,
         );
-        assert!(unread.is_none(), "{unread:?}");
+        assert_eq!(unread.aborted_task_left_work, 0, "{unread:?}");
+        assert!(!unread.remote_turn_intents_unread, "{unread:?}");
+        assert_eq!(
+            unread.inputs_owed_to_no_registration, 1,
+            "the session off the roster still stands: {unread:?}"
+        );
         let after = marks.snapshot();
         assert!(after.aborted_task_sessions.is_empty());
-        assert!(after.inputs_requeued.is_empty());
+        assert_eq!(after.inputs_requeued.iter().collect::<Vec<_>>(), [&left]);
     }
 
     /// One inbox hand-over mark, decided: a member off the roster ends the

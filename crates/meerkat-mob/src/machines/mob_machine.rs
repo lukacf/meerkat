@@ -2645,6 +2645,7 @@ impl MobMachineState {
             wiring_obligations: self
                 .pending_route_installs
                 .len()
+                .saturating_add(self.pending_external_route_installs.len())
                 .saturating_add(self.pending_recipient_trust.len())
                 .saturating_add(self.owed_edge_repairs.len()),
             external_edge_repairs_owed: self.owed_external_edge_repairs.len(),

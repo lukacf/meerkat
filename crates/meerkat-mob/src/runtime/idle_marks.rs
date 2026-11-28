@@ -23,6 +23,14 @@
 //! FLOW RUNS. Every turn a flow run starts on a member is recorded under
 //! its run, so that a run whose task is aborted marks exactly the members it
 //! dispatched to.
+//!
+//! NOT MARKED: the abort of a kickoff outcome waiter
+//! (`spawn_kickoff_outcome_waiter` in `actor.rs`, aborted through
+//! `InitialTurnHandle::abort_and_join` on a member's disposal in
+//! `actor/retirement_io.rs` and at two places in `actor.rs` where a
+//! member's kickoff tracking is replaced or dropped). The waiter only
+//! awaits the kickoff's completion and reports it to the actor: it starts
+//! nothing in a member's runtime, so its abort leaves no work behind.
 
 use super::provisioner::MobProvisioner;
 use crate::event::MemberRef;

@@ -471,8 +471,9 @@ impl MobUnread {
 /// Work one observation accounted for beyond the idle close's counts
 /// ([`MobBusy`]) and the machine's held work ([`MobMachineHeld`]): what the
 /// actor handed off and has not taken back, and what its members hold. The
-/// actor reads it only on a running mob with admission open whose released
-/// counts are idle and whose machine holds nothing; otherwise it is the
+/// actor reads it only on a running mob with admission open and no
+/// foreground lease held, whose released counts are idle and whose machine
+/// holds nothing; otherwise it is the
 /// default, which accounts for nothing. The idle close is not decided on it.
 ///
 /// Provisional: observation-only; not a stable contract; may change or be

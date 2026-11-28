@@ -6866,7 +6866,9 @@ impl MobHandle {
     /// on its serialized admission path, the facts an idle close
     /// ([`Self::close_if_idle`]) is decided on: what is in flight, the
     /// foreground owner leases, and why admission is closed when it is.
-    /// Nothing is closed, no owner is taken and nothing is waited for: a
+    /// Nothing is closed and no owner is taken. One read may wait, under a
+    /// fixed bound: the scan asks a store about a member whose session the
+    /// runtime does not hold, for two seconds at most in one observation. A
     /// mob that reads idle may be busy, or closed, when the caller next
     /// acts, and a command the actor admits after the observation is
     /// admitted as before.
@@ -6886,8 +6888,12 @@ impl MobHandle {
     /// machine records as held or owed, and what the observation did not
     /// read, and [`MobIdleObservation::standing`](super::MobIdleObservation::standing)
     /// puts them together as one typed answer: busy, finished, closed,
-    /// stopped, or unknown with each piece of evidence it did not read.
-    /// That answer is never "idle" in this release: `is_idle()` keeps its
+    /// stopped, idle, or unknown with each piece of evidence it did not
+    /// read. It says idle only from an observation whose scan ran (a
+    /// running mob with admission open, no foreground lease, the counts
+    /// idle and the machine holding nothing) and found every member read,
+    /// nothing unfinished and nothing moved between its two passes; an
+    /// observation whose scan did not run says so. `is_idle()` keeps its
     /// meaning (what an idle close would have closed), which is true of a
     /// Stopped mob and of a Completed one, and does not know what was not
     /// read.

@@ -51,6 +51,9 @@ pub(super) struct FaultInjectingRuntimeStore {
     inner: Arc<dyn RuntimeStore>,
     /// Sessions whose exact input-state reads fail (store unavailable).
     fail_input_reads: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
+    /// The scan of the runtimes that hold recovery work fails (store
+    /// unavailable): the read a cold session's durable work is asked with.
+    fail_recovery_work_reads: std::sync::atomic::AtomicBool,
     fail_commit: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
     parked_admissions: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
     release_admissions: Notify,
@@ -103,6 +106,7 @@ impl FaultInjectingRuntimeStore {
         Arc::new(Self {
             inner,
             fail_input_reads: std::sync::Mutex::new(HashSet::new()),
+            fail_recovery_work_reads: std::sync::atomic::AtomicBool::new(false),
             fail_commit: std::sync::Mutex::new(HashSet::new()),
             parked_admissions: std::sync::Mutex::new(HashSet::new()),
             release_admissions: Notify::new(),
@@ -333,6 +337,13 @@ impl FaultInjectingRuntimeStore {
             .unwrap_or(0)
     }
 
+    /// Fail every scan of the runtimes that hold recovery work as a store
+    /// outage, while `enabled`.
+    pub(super) fn fail_recovery_work_reads(&self, enabled: bool) {
+        self.fail_recovery_work_reads
+            .store(enabled, Ordering::Relaxed);
+    }
+
     /// Fail every exact input-state read for `session_id` as a store outage.
     pub(super) fn fail_input_reads(&self, session_id: &SessionId) {
         self.fail_input_reads
@@ -398,6 +409,11 @@ impl RuntimeStore for FaultInjectingRuntimeStore {
     async fn list_runtimes_with_recovery_work(
         &self,
     ) -> Result<Vec<LogicalRuntimeId>, meerkat_runtime::store::RuntimeStoreError> {
+        if self.fail_recovery_work_reads.load(Ordering::Relaxed) {
+            return Err(meerkat_runtime::store::RuntimeStoreError::ReadFailed(
+                "injected recovery work read failure".to_string(),
+            ));
+        }
         self.inner.list_runtimes_with_recovery_work().await
     }
 

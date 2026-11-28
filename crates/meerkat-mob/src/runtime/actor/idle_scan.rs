@@ -199,8 +199,11 @@ enum ScanAsk {
     /// The machine records a placement: the member runs on a host.
     Placed,
     /// The machine holds the member Dormant (its materialization phase).
-    /// The scan runs only when the machine owes no boot work and no wake is
-    /// in flight, so no wake is owed: the member is not asked.
+    /// The scan runs only when the machine owes no boot work, and a wake in
+    /// flight holds the member Waking, not Dormant: so no wake is owed or
+    /// under way, and the member is not asked. Its session's durable work
+    /// is read from the store, as for any session the runtime does not
+    /// hold (step 5).
     Dormant,
     /// The mob has no runtime adapter: no member is read.
     NoRuntime,
@@ -726,7 +729,31 @@ impl MobActor {
                     unread.members_placed = unread.members_placed.saturating_add(1);
                     continue;
                 }
-                (ScanAsk::Dormant | ScanAsk::NoRuntime, _, _, _) => continue,
+                (ScanAsk::NoRuntime, _, _, _) => continue,
+                // A dormant member is not asked and nothing wakes it. Its
+                // session is not held by the runtime here, so, as for any
+                // such session, the store says whether it holds durable
+                // work, under the observation's one bound: work found is
+                // accounted, a store that does not answer in time is a
+                // session not readable, and a session that reads registered
+                // while the machine holds it Dormant is evidence that moved.
+                (ScanAsk::Dormant, session_id, _, _) => {
+                    if let (Some(session_id), Some(runtime)) = (session_id, runtime.as_ref()) {
+                        match idle_scan_unregistered_work(runtime, session_id, budget).await {
+                            UnregisteredWork::HoldsWork => {
+                                accounted.durable_unregistered_work =
+                                    accounted.durable_unregistered_work.saturating_add(1);
+                            }
+                            UnregisteredWork::Nothing => {}
+                            UnregisteredWork::Changed => unread.unstable = true,
+                            UnregisteredWork::NotReadable => {
+                                unread.sessions_not_readable =
+                                    unread.sessions_not_readable.saturating_add(1);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 (ScanAsk::Local { .. }, Some(session_id), Some(one), Some(two)) => {
                     (session_id, one, two)
                 }

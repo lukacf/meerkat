@@ -22570,6 +22570,13 @@ impl MobActor {
     /// what it knows without asking a member: the placed members and a
     /// missing runtime adapter. `command_rx` is the actor's own queue, whose
     /// length the scan reads last. The idle close reads none of this.
+    ///
+    /// What a read may write: nothing of the mob, its machine or its
+    /// members. The scan does keep its own bookkeeping: it ends the marks
+    /// it found no longer standing, forgets the first ending reads of the
+    /// observation before, and moves the sessions this actor bound into its
+    /// own set. Nothing is decided on that bookkeeping but a later scan's
+    /// answer.
     async fn observe_admission_idle(
         &mut self,
         deferred_commands: &VecDeque<RoutedMobCommand>,

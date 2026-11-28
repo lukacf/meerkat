@@ -2834,8 +2834,8 @@ between the observation and idle. There is always at least one, and
 | `member_work_unvalidated` | A member's runtime work could not be read without waiting, or the read was not complete |
 | `detached_work_lost` | A task the mob owned ended without settling its work (it panicked or was aborted) |
 | `aborted_task_left_work` | The actor aborted a task it had spawned, and what that task had started in a member's runtime is held by nothing the observation reads |
-| `session_exit_unread` | The session service could not say which removed session actors are still exiting |
-| `live_channel_unread` | A member has live channel work that the mob cannot read |
+| `session_exit_unread` | The session service could not say which removed session actors are still exiting, or one is still exiting under a session this mob never bound |
+| `live_channel_unread` | A member's session has had a live channel opened since it was registered: the mob cannot read live channel work, and the cause stands after the channel has closed |
 | `remote_turn_intents_unread` | The last scan of the remote turn intents could not read its store |
 | `previous_attachment_cleanup` | A member's previous attachment was still stopping when this actor took the member over |
 | `inputs_owed_to_no_registration` | A member's resume failed after its inputs were requeued, and its run state has not been read again since |
@@ -2846,6 +2846,23 @@ between the observation and idle. There is always at least one, and
 `Idle`, `accounted`, the causes after the first three and the fields of
 `machine_held` whose documentation says so are provisional: they serve
 observation only and may change in a later release.
+
+Two of the causes are standing limits of this release, not conditions that
+pass by themselves:
+
+- `live_channel_unread` stands for a member whose session has had a live
+  channel opened since it was registered, also after the channel has
+  closed. Such a mob does not stand idle again until that member's session
+  is registered anew.
+- `session_exit_unread` stands on every observation of a mob whose session
+  service cannot say which of its removed session actors are still exiting.
+  The session services shipped with Meerkat answer that read. A host's own
+  wrapper of `MobSessionService` has to forward `removed_actor_exits_read`
+  to the service it wraps, as it forwards `await_removed_actor_exit`: the
+  method's default answers that it cannot say. The browser runtime (wasm32)
+  cannot answer it either, so a mob there never stands idle. One removed
+  session actor that never exits keeps every mob over that service at
+  `unknown` for the life of the process.
 
 The same answer is on the wire as `mob/standing` (`mob_standing` in the Python
 SDK, `mobStanding` in the TypeScript SDK), which needs the console owner and

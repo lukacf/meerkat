@@ -4817,6 +4817,11 @@ async fn a_populated_mob_stands_idle_through_the_surface_and_busy_while_a_member
         "a mob whose member runs a turn stands busy on the wire: {held}"
     );
     assert!(held.get("causes").is_none(), "{held}");
+    assert_ne!(
+        held["counts"]["runs"],
+        json!(0),
+        "the idle close's count of runs reads the member's accepted input: {held}"
+    );
 
     gate.open();
     tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec))

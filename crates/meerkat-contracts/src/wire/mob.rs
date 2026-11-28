@@ -1588,7 +1588,10 @@ tolerant_wire_vocabulary! {
         /// read, or one is still exiting under a session this mob never
         /// bound.
         SessionExitUnread => "session_exit_unread",
-        /// A member's live channel work cannot be read.
+        /// A member's session has had a live channel opened since it was
+        /// registered. The mob cannot read live channel work, and the fact
+        /// is not withdrawn when the channel closes: the cause stands until
+        /// that session is registered anew.
         LiveChannelUnread => "live_channel_unread",
         /// The last scan of the remote turn intents could not read its
         /// store.

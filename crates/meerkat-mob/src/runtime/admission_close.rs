@@ -303,7 +303,11 @@ pub enum MobUnknownCause {
     /// still exiting, or one is still exiting under a session this actor
     /// never bound ([`MobUnread::exits_pending_unbound`]).
     SessionExitUnread,
-    /// A member's live channel work that the mob cannot read.
+    /// A member's session has admitted a live channel since it was
+    /// registered. The mob cannot read live channel work, and the runtime's
+    /// count of admitted opens only grows for a registration: the cause
+    /// stands, also after the channel has closed, until the session is
+    /// registered anew.
     LiveChannelUnread,
     /// The last scan of the remote turn intents could not read its store.
     RemoteTurnIntentsUnread,

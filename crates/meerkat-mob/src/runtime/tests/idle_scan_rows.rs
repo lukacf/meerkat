@@ -29,6 +29,15 @@ impl Scene {
     async fn two_wired_members(tag: &str) -> Self {
         let (handle, service) =
             create_test_mob_with_runtime_backed_real_comms(sample_definition()).await;
+        Self::seated(handle, service, tag).await
+    }
+
+    /// [`Self::two_wired_members`] on a mob and a service the row made.
+    async fn seated(
+        handle: MobHandle,
+        service: Arc<RuntimeBackedRealCommsSessionService>,
+        tag: &str,
+    ) -> Self {
         let first = AgentIdentity::from(format!("scan-{tag}-first").as_str());
         let second = AgentIdentity::from(format!("scan-{tag}-second").as_str());
         let mut sessions = Vec::new();
@@ -495,6 +504,10 @@ async fn a_guard_taken_between_the_scans_two_passes_stands_unknown_unstable() {
                 "unknown with `unstable` alone, or for a member read that was not \
                  available: {moved:?}"
             );
+            eprintln!(
+                "ROW 3 case one, every attempt: CONSERVATIVE BRANCH, the repeat to the bound \
+                 was not shown on this run"
+            );
             assert!(
                 (1..=crate::runtime::actor::idle_scan::IDLE_SCAN_ATTEMPTS).contains(&made),
                 "attempts {made}: {moved:?}"
@@ -530,6 +543,10 @@ async fn a_guard_taken_between_the_scans_two_passes_stands_unknown_unstable() {
                 unknown_for_an_unavailable_read(&repeated, &[]),
                 "the repeat reads idle, or unknown for a member read that was not \
                  available: {repeated:?}"
+            );
+            eprintln!(
+                "ROW 3 case one, first attempt only: CONSERVATIVE BRANCH, \"one repeat was \
+                 enough\" was not shown on this run"
             );
             assert!(
                 (1..=crate::runtime::actor::idle_scan::IDLE_SCAN_ATTEMPTS).contains(&made),
@@ -2432,6 +2449,10 @@ async fn the_first_not_registered_read_ends_no_hand_over_mark() {
             unknown_for_an_unavailable_read(&asked, &[MobUnknownCause::PeerDeliveryUnconfirmed]),
             "{asked:?}"
         );
+        eprintln!(
+            "ROW a hand-over mark of a session the runtime does not hold: CONSERVATIVE BRANCH, \
+             the second not-registered read was not shown on this run"
+        );
         idle_on_a_direct_ask(
             &scene.handle,
             "the mark of a session the runtime does not hold",
@@ -2527,6 +2548,10 @@ async fn the_first_ending_answer_ends_no_session_mark() {
         assert!(
             unknown_for_an_unavailable_read(&asked, &the_marks),
             "{asked:?}"
+        );
+        eprintln!(
+            "ROW three session marks of a session the runtime does not hold: CONSERVATIVE \
+             BRANCH, the second ending answer was not shown on this run"
         );
         idle_on_a_direct_ask(
             &scene.handle,
@@ -2681,6 +2706,10 @@ async fn a_first_ending_read_is_forgotten_when_the_next_observation_begins() {
             unknown_for_an_unavailable_read(&idle, &the_marks),
             "{idle:?}"
         );
+        eprintln!(
+            "ROW the second observation: CONSERVATIVE BRANCH, the second ending read was not \
+             shown on this run"
+        );
         idle_on_a_direct_ask(
             &scene.handle,
             "two marks after a forgotten first read",
@@ -2775,7 +2804,10 @@ async fn a_member_placed_on_another_host_keeps_a_quiet_mob_unknown() {
 /// the member Waking, not Dormant: it is asked like any member. Only a
 /// member the machine holds Dormant, with no boot work owed, is read from
 /// that fact and not asked: it is counted under no cause, and the answer
-/// is made of what was read of the other member.
+/// is made of what was read of the other member and of what the store
+/// says of the dormant member's session (durable work there is accounted
+/// work, and a store that does not answer keeps the mob unknown; this
+/// fixture's runtime has no store, which holds nothing durable).
 ///
 /// So this row waits for the mob to stand idle and then holds the answer
 /// to the machine: nothing accounted, nothing unread, no work the machine
@@ -2829,4 +2861,160 @@ async fn a_dormant_member_with_no_wake_owed_is_read_from_the_machine_and_not_ask
             == Some(&dormant),
         "the member is still dormant at the answer"
     );
+}
+
+/// A scene on a runtime over `runtime_store` whose second member the
+/// machine holds Dormant: its runtime registration was unregistered from
+/// outside the mob and released to it. Before that the mob stood idle with
+/// both members hosted here.
+async fn scene_with_a_dormant_member(
+    runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
+    tag: &str,
+) -> (Scene, crate::machines::mob_machine::AgentIdentity) {
+    let blob_store: Arc<dyn meerkat_core::BlobStore> =
+        Arc::new(meerkat_store::MemoryBlobStore::new());
+    let runtime_adapter = Arc::new(
+        meerkat_runtime::MeerkatMachine::persistent(runtime_store, blob_store)
+            .expect("construct runtime authority"),
+    );
+    let service = Arc::new(RuntimeBackedRealCommsSessionService::with_runtime_adapter(
+        runtime_adapter,
+    ));
+    let handle = MobBuilder::new(sample_definition(), MobStorage::in_memory())
+        .with_session_service(service.clone())
+        .allow_ephemeral_sessions(true)
+        .create()
+        .await
+        .expect("create mob");
+    let scene = Scene::seated(handle, service, tag).await;
+    scene.observed_idle().await;
+
+    unregister_runtime_session_until_complete(
+        scene.service.runtime_adapter.as_ref(),
+        &scene.second_session,
+    )
+    .await
+    .expect("the second member's session unregisters");
+    let key = crate::machines::mob_machine::AgentIdentity::from_domain(&scene.second);
+    let mut machine = scene.handle.machine_state_watch_rx.clone();
+    tokio::time::timeout(
+        STEP,
+        machine.wait_for(|state| {
+            state.member_materialization.get(&key)
+                == Some(&crate::machines::mob_machine::MemberMaterializationPhase::Dormant)
+        }),
+    )
+    .await
+    .expect("the released registration demotes the member in time")
+    .expect("the machine state stays published");
+    (scene, key)
+}
+
+/// Whether the machine holds `key` Dormant at this instant.
+fn held_dormant(scene: &Scene, key: &crate::machines::mob_machine::AgentIdentity) -> bool {
+    scene
+        .handle
+        .machine_state_watch_rx
+        .borrow()
+        .member_materialization
+        .get(key)
+        == Some(&crate::machines::mob_machine::MemberMaterializationPhase::Dormant)
+}
+
+/// A DORMANT MEMBER WHOSE SESSION HOLDS DURABLE WORK KEEPS THE MOB FROM
+/// STANDING IDLE. On a runtime with a store, the machine holds the second
+/// member Dormant. THE TWIN FIRST: with nothing durable in the store for
+/// that member's session the mob stands idle. A delivery is then submitted
+/// to the store for the session's runtime, behind the mob: the machine
+/// records no boot work for it, so nothing but the store shows it. The scan
+/// does not ask a dormant member; it reads the store for its session, as
+/// for any session the runtime does not hold. The pending delivery is
+/// durable work of that member: the very next observation is not idle, the
+/// mob stands busy by `durable_unregistered_work`, and the member is still
+/// Dormant. Without the store read for a dormant member this row is red.
+#[tokio::test]
+async fn a_dormant_member_whose_session_holds_durable_work_never_stands_idle() {
+    let _serial = lock_real_comms_tests();
+    let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+        Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+    let (scene, key) =
+        scene_with_a_dormant_member(Arc::clone(&runtime_store), "dormant-work").await;
+    let quiet = scene.observed_idle().await;
+    eprintln!("ROW a dormant member on a runtime with a store, nothing durable: {quiet:?}");
+    assert!(held_dormant(&scene, &key), "the member is dormant");
+
+    meerkat_runtime::RuntimeDeliveryInbox::new(Arc::clone(&runtime_store))
+        .submit(
+            &meerkat_runtime::LogicalRuntimeId::for_session(&scene.second_session),
+            meerkat_runtime::RuntimeDeliverySubmission::new(
+                meerkat_runtime::RuntimeDeliveryId::new("dormant-member-delivery")
+                    .expect("a delivery id"),
+                meerkat_runtime::RuntimeDeliveryKind::JobTerminal,
+                "dormant-member-job",
+                1,
+                "dormant-member-interaction",
+                b"payload".to_vec(),
+            )
+            .expect("a delivery submission"),
+        )
+        .await
+        .expect("submit a delivery for the dormant member's session");
+
+    let held = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW a dormant member whose session holds a pending delivery: {held:?}");
+    assert_ne!(
+        held.standing(),
+        MobStanding::Idle,
+        "a mob whose dormant member's session holds durable work never stands idle: {held:?}"
+    );
+    assert_eq!(
+        held.accounted.durable_unregistered_work, 1,
+        "the store's answer for the dormant member's session is accounted work: {held:?}"
+    );
+    assert_eq!(held.standing(), MobStanding::Busy, "{held:?}");
+    assert!(
+        held.machine_held.is_none(),
+        "the machine records no boot work for it: only the store shows it: {held:?}"
+    );
+    assert!(
+        held_dormant(&scene, &key),
+        "the member is still dormant at the answer"
+    );
+}
+
+/// A DORMANT MEMBER WHOSE STORE DOES NOT ANSWER KEEPS THE MOB UNKNOWN. The
+/// same scene over a store whose read of the runtimes that hold recovery
+/// work fails. With the store answering, the mob stands idle. With the read
+/// failing, whether the dormant member's session holds durable work cannot
+/// be said: the mob stands unknown and names `sessions_not_readable` with
+/// the count, never idle. With the store answering again it stands idle
+/// again.
+#[tokio::test]
+async fn a_dormant_member_whose_store_does_not_answer_keeps_the_mob_unknown() {
+    let _serial = lock_real_comms_tests();
+    let store = super::actor_isolation::FaultInjectingRuntimeStore::wrapping(Arc::new(
+        meerkat_runtime::InMemoryRuntimeStore::new(),
+    ));
+    let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = store.clone();
+    let (scene, key) = scene_with_a_dormant_member(runtime_store, "dormant-unread").await;
+    let quiet = scene.observed_idle().await;
+    eprintln!("ROW a dormant member, the store answering: {quiet:?}");
+
+    store.fail_recovery_work_reads(true);
+    let unread = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW a dormant member, the store's recovery work read failing: {unread:?}");
+    assert_ne!(
+        unread.standing(),
+        MobStanding::Idle,
+        "a mob whose dormant member's store does not answer never stands idle: {unread:?}"
+    );
+    assert_eq!(unread.unread.sessions_not_readable, 1, "{unread:?}");
+    assert!(
+        causes_of(&unread).contains(&MobUnknownCause::SessionsNotReadable),
+        "{unread:?}"
+    );
+    assert!(held_dormant(&scene, &key), "the member is still dormant");
+
+    store.fail_recovery_work_reads(false);
+    scene.observed_idle().await;
 }

@@ -721,7 +721,9 @@ impl MobStandingWords {
 
     /// The words of a served mob, from what its actor observed: idle only
     /// where the observation itself says idle. A standing this crate has no
-    /// word for reads `unknown`, never anything quieter.
+    /// word for reads `unknown`, never anything quieter, and names as its
+    /// cause the standing's own word (`standing_<word>`), so that no
+    /// `unknown` an observation answers goes out without a cause.
     fn of_observation(observation: &meerkat_mob::MobIdleObservation) -> Self {
         use meerkat_contracts::{WireMobStanding as Word, WireMobStandingReason as Reason};
         use meerkat_mob::{MobAdmissionCloseReason, MobFinished, MobStanding};
@@ -758,7 +760,13 @@ impl MobStandingWords {
                 None,
                 unread.causes().map(wire_mob_unknown_cause).collect(),
             ),
-            _ => (Word::Unknown, None, Vec::new()),
+            other => (
+                Word::Unknown,
+                None,
+                vec![meerkat_contracts::WireMobUnknownCause::Unrecognized(
+                    format!("standing_{}", other.as_str()),
+                )],
+            ),
         };
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         Self {
@@ -49222,6 +49230,51 @@ mod tests {
                 idle_observed(&later, &earlier[0]).await,
                 HostedMobIdle::DormantStopped,
                 "the read that opened the store read the stop"
+            );
+        }
+
+        /// A MOB OVER A SESSION SERVICE THAT DOES NOT ANSWER THE READ OF ITS
+        /// REMOVED ACTORS NEVER STANDS IDLE. `MockSessionSvc` does not define
+        /// `removed_actor_exits_read`, as a wrapper that does not forward it
+        /// would not: the trait's default answers "cannot say". A quiet mob
+        /// over it stands `unknown` on the wire and names
+        /// `session_exit_unread`, and never says `idle`. The same quiet mob
+        /// over a service that answers the read stands idle (the rows of the
+        /// in-memory state, the persistent service and the RPC host).
+        #[tokio::test]
+        async fn a_mob_over_a_service_that_does_not_answer_the_exits_read_never_stands_idle() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let lazy = lazy_state(&svc, root.path());
+            inventory(&lazy).await;
+            let quiet = lazy
+                .mob_create_definition(explicit_definition("exits-unread"))
+                .await
+                .expect("create the mob");
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let answered = serde_json::to_value(
+                        lazy.mob_standing(&quiet)
+                            .await
+                            .expect("the standing of the quiet mob"),
+                    )
+                    .expect("the answer as json");
+                    assert_ne!(answered["standing"], "idle", "{answered}");
+                    if answered["standing"] != "busy" {
+                        break answered;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the quiet mob's standing settles");
+            println!("a quiet mob over a service that does not answer the exits read: {settled}");
+            assert_eq!(settled["standing"], "unknown", "{settled}");
+            assert!(
+                settled["causes"].as_array().is_some_and(
+                    |causes| causes.contains(&serde_json::json!("session_exit_unread"))
+                ),
+                "{settled}"
             );
         }
 

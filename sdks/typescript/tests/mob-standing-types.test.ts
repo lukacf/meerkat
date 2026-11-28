@@ -22,21 +22,36 @@ const later: MobStandingResult = {
 
 // The known words are still the type's own: they stay assignable.
 const known: WireMobStanding = "unknown";
+const knownIdle: WireMobStanding = "idle";
 const knownReason: WireMobStandingReason = "completed";
 const knownCause: WireMobUnknownCause = "observation_timed_out";
+const knownUnread: WireMobUnknownCause = "members_placed";
 
-/** A reader's handling: a word it does not know is treated as unknown. */
-function isQuietOrUnknown(answer: MobStandingResult): boolean {
+/**
+ * A reader's handling: only the word `idle` reads as idle. A word it does
+ * not know is treated as unknown, never as idle.
+ */
+function readsAsIdle(answer: MobStandingResult): boolean {
   switch (answer.standing) {
-    case "busy":
-      return false;
-    case "unknown":
+    case "idle":
       return true;
     default:
-      return answer.standing !== "finished";
+      return false;
   }
 }
 
 // @ts-expect-error A standing is a word, not a number.
 const notAWord: WireMobStanding = 7;
-void [standing, reason, cause, later, known, knownReason, knownCause, isQuietOrUnknown, notAWord];
+void [
+  standing,
+  reason,
+  cause,
+  later,
+  known,
+  knownIdle,
+  knownReason,
+  knownCause,
+  knownUnread,
+  readsAsIdle,
+  notAWord,
+];

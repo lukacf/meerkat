@@ -4711,3 +4711,121 @@ async fn the_council_tool_takes_no_convener_argument() {
     );
     fixture.teardown().await;
 }
+
+/// The answer of `mob/standing` for the fixture's source mob, as the wire
+/// carries it: the surface's bounded ask of the mob's actor.
+async fn wire_standing(fixture: &CouncilFixture) -> Value {
+    let answered = fixture
+        .state
+        .mob_standing(&fixture.source_mob_id())
+        .await
+        .expect("the surface answers the mob's standing");
+    serde_json::to_value(&answered).expect("the standing as the wire carries it")
+}
+
+/// [`wire_standing`], asked until it says `idle`: what a create, a spawn or
+/// an ended turn left behind drains on the actor's own loop, and reads
+/// `busy` until then. An `unknown` on the way is a correct answer only with
+/// its cause: one without a cause fails the row.
+async fn idle_wire_standing(fixture: &CouncilFixture, when: &str) -> Value {
+    let mut last = Value::Null;
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answered = wire_standing(fixture).await;
+            if answered["standing"] == json!("idle") {
+                break answered;
+            }
+            if answered["standing"] == json!("unknown") {
+                assert!(
+                    answered["causes"]
+                        .as_array()
+                        .is_some_and(|causes| !causes.is_empty()),
+                    "{when}: an unknown standing names its cause: {answered}"
+                );
+                eprintln!("ROW {when}: unknown on the way to idle: {answered}");
+            }
+            last = answered;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    match waited {
+        Ok(idle) => idle,
+        Err(_) => panic!("{when}: the mob never stood idle on the wire; last answer: {last}"),
+    }
+}
+
+/// A POPULATED MOB STANDS IDLE THROUGH THE SURFACE, AND BUSY WHILE A MEMBER
+/// WORKS. Two members are seated through the surface on the production
+/// persistent session service with a runtime adapter. Asked through the
+/// surface's bounded ask (`MobMcpState::mob_standing`, the answer of
+/// `mob/standing`):
+///
+/// - at rest, before any turn and after a turn has ended, the mob stands
+///   `idle`: nothing in flight, every member read, no cause, and the idle
+///   close's four counts at zero;
+/// - while one member runs a turn the script holds open, the mob stands
+///   `busy`, and its count of runs is not zero.
+///
+/// The row prints each answer as the wire carries it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_populated_mob_stands_idle_through_the_surface_and_busy_while_a_member_works() {
+    const HELD_TASK: &str = "hold this turn for the standing row";
+    const HELD_REPLY: &str = "STANDING-ROW-REPLY";
+    let zero_counts = json!({
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    });
+    let log = RequestLog::default();
+    let gate = TurnGate::new();
+    let _open_on_unwind = OpenOnDrop(gate.clone());
+    let fixture = CouncilFixture::new_runtime_backed(routed_script(
+        log.clone(),
+        vec![(HELD_TASK, ChildReply::Gated(gate.clone(), HELD_REPLY))],
+    ));
+    fixture.seed_source_mob(&["first", "second"]).await;
+
+    let at_rest = idle_wire_standing(&fixture, "at rest before any turn").await;
+    eprintln!("ROW a populated mob through the surface, at rest before any turn: {at_rest}");
+    assert!(at_rest.get("causes").is_none(), "{at_rest}");
+    assert!(at_rest.get("reason").is_none(), "{at_rest}");
+    assert_eq!(at_rest["counts"], zero_counts, "{at_rest}");
+
+    // One member's turn, held open by the script.
+    let handle = source_handle(&fixture).await;
+    let spec = BoundedResultSpec::new("standing-row", 4096).expect("bounded result spec");
+    let work = handle
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("first"),
+            WorkSpec::new(
+                ContentInput::Text(HELD_TASK.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("start the held turn");
+    gate.wait_entered(1).await;
+    let held = wire_standing(&fixture).await;
+    eprintln!("ROW a populated mob through the surface, a member's turn held: {held}");
+    assert_eq!(
+        held["standing"],
+        json!("busy"),
+        "a mob whose member runs a turn stands busy on the wire: {held}"
+    );
+    assert!(held.get("causes").is_none(), "{held}");
+
+    gate.open();
+    tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec))
+        .await
+        .expect("the held turn ends in time")
+        .expect("the held turn ends with its reply");
+    let after = idle_wire_standing(&fixture, "after the turn ended").await;
+    eprintln!("ROW a populated mob through the surface, after the turn ended: {after}");
+    assert!(after.get("causes").is_none(), "{after}");
+    assert_eq!(after["counts"], zero_counts, "{after}");
+    fixture.teardown().await;
+}

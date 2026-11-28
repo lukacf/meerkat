@@ -167,6 +167,64 @@ fn causes_of(observed: &MobIdleObservation) -> Vec<MobUnknownCause> {
     }
 }
 
+/// Whether `observed` is the unknown the scan gives when a non-waiting read
+/// of a member was not available on an attempt: it names
+/// `member_work_unvalidated`, and beside it only `unstable` and the causes
+/// in `also` (the ones the row itself set up). The scan does not repeat
+/// such an attempt, so an observation a row expected idle can end with this
+/// answer: it is a correct one, and never idle.
+fn unknown_for_an_unavailable_read(
+    observed: &MobIdleObservation,
+    also: &[MobUnknownCause],
+) -> bool {
+    let causes = causes_of(observed);
+    causes.contains(&MobUnknownCause::MemberWorkUnvalidated)
+        && causes.iter().all(|cause| {
+            matches!(
+                cause,
+                MobUnknownCause::MemberWorkUnvalidated | MobUnknownCause::Unstable
+            ) || also.contains(cause)
+        })
+}
+
+/// A direct observation a row expects idle, read as the typed answer it is.
+/// Idle is the expected answer. The unknown of an unavailable member read
+/// ([`unknown_for_an_unavailable_read`]), or of evidence that moved under
+/// every attempt (`unstable` alone), is a correct answer too: the row then
+/// asks again within the step bound, and every answer on the way must be
+/// one of those. Any other answer fails the row with the answer it got.
+/// When the scan repeats is the scan's own: nothing here changes it.
+async fn idle_on_a_direct_ask(
+    handle: &MobHandle,
+    what: &str,
+    also: &[MobUnknownCause],
+) -> MobIdleObservation {
+    let waited = tokio::time::timeout(STEP, async {
+        loop {
+            let observed = handle.observe_idle().await.expect("observe");
+            if observed.standing() == MobStanding::Idle {
+                break observed;
+            }
+            let moved_only = causes_of(&observed) == [MobUnknownCause::Unstable];
+            assert!(
+                moved_only || unknown_for_an_unavailable_read(&observed, also),
+                "{what}: expected idle, or unknown for evidence that moved or a member read \
+                 that was not available: {observed:?}"
+            );
+            eprintln!("ROW {what}: a conservative unknown on the way to idle: {observed:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok(observed) = waited else {
+        panic!(
+            "{what}: the mob did not stand idle: {:?}",
+            handle.observe_idle().await
+        );
+    };
+    observed
+}
+
 /// Observe `handle` until the observation satisfies `settled`, within the
 /// step bound.
 async fn observed_on(
@@ -415,20 +473,33 @@ async fn a_guard_taken_between_the_scans_two_passes_stands_unknown_unstable() {
         });
         let moved = scene.handle.observe_idle().await.expect("observe");
         eprintln!("ROW 3 case one, a guard on every attempt: {moved:?}");
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            crate::runtime::actor::idle_scan::IDLE_SCAN_ATTEMPTS,
-            "the scan was repeated to its bound"
-        );
         assert!(
             !matches!(moved.standing(), MobStanding::Idle),
             "a mob whose evidence moved under the scan never stands idle: {moved:?}"
         );
-        assert_eq!(
-            causes_of(&moved),
-            [MobUnknownCause::Unstable],
-            "the mob stands unknown and names exactly `unstable`: {moved:?}"
-        );
+        // The typed answer decides what else holds. Unknown with `unstable`
+        // alone: every attempt found the evidence moving, so the scan was
+        // repeated to its bound. Unknown that also names an unavailable
+        // member read: that attempt is not repeated, so the scan stopped at
+        // it.
+        let made = attempts.load(Ordering::SeqCst);
+        if causes_of(&moved) == [MobUnknownCause::Unstable] {
+            assert_eq!(
+                made,
+                crate::runtime::actor::idle_scan::IDLE_SCAN_ATTEMPTS,
+                "the scan was repeated to its bound: {moved:?}"
+            );
+        } else {
+            assert!(
+                unknown_for_an_unavailable_read(&moved, &[]),
+                "unknown with `unstable` alone, or for a member read that was not \
+                 available: {moved:?}"
+            );
+            assert!(
+                (1..=crate::runtime::actor::idle_scan::IDLE_SCAN_ATTEMPTS).contains(&made),
+                "attempts {made}: {moved:?}"
+            );
+        }
         assert!(moved.accounted.is_none(), "{moved:?}");
         assert!(moved.is_idle(), "the released read is unchanged: {moved:?}");
     }
@@ -447,12 +518,24 @@ async fn a_guard_taken_between_the_scans_two_passes_stands_unknown_unstable() {
         });
         let repeated = scene.handle.observe_idle().await.expect("observe");
         eprintln!("ROW 3 case one, a guard on the first attempt only: {repeated:?}");
-        assert_eq!(attempts.load(Ordering::SeqCst), 2, "one repeat was enough");
-        assert_eq!(
-            repeated.standing(),
-            MobStanding::Idle,
-            "the repeat of the scan reads idle: {repeated:?}"
-        );
+        // Idle: the first attempt found the guard's total moved and the one
+        // repeat read idle. Otherwise the only correct answer is the unknown
+        // of a member read that was not available on an attempt, which the
+        // scan does not repeat.
+        let made = attempts.load(Ordering::SeqCst);
+        if repeated.standing() == MobStanding::Idle {
+            assert_eq!(made, 2, "one repeat was enough: {repeated:?}");
+        } else {
+            assert!(
+                unknown_for_an_unavailable_read(&repeated, &[]),
+                "the repeat reads idle, or unknown for a member read that was not \
+                 available: {repeated:?}"
+            );
+            assert!(
+                (1..=crate::runtime::actor::idle_scan::IDLE_SCAN_ATTEMPTS).contains(&made),
+                "attempts {made}: {repeated:?}"
+            );
+        }
     }
 }
 
@@ -558,7 +641,7 @@ async fn an_unavailable_member_read_stands_unknown_after_one_attempt() {
     );
 
     // The hold ended when the call that made it returned.
-    let after = scene.handle.observe_idle().await.expect("observe");
+    let after = idle_on_a_direct_ask(&scene.handle, "after the hold ended", &[]).await;
     eprintln!("ROW 3 case two, after the hold ended: {after:?}");
     assert_eq!(
         after.standing(),
@@ -641,7 +724,7 @@ async fn a_service_that_cannot_answer_the_exits_read_stands_unknown() {
     );
 
     scene.service.set_removed_actor_exits_unanswered(false);
-    let answered = scene.handle.observe_idle().await.expect("observe");
+    let answered = idle_on_a_direct_ask(&scene.handle, "the exits read answers again", &[]).await;
     eprintln!("ROW 4 the exits read answers again: {answered:?}");
     assert_eq!(answered.standing(), MobStanding::Idle, "{answered:?}");
     let _ = &scene.second_session;
@@ -732,7 +815,7 @@ async fn a_retired_members_pending_exit_is_busy_and_an_unbound_one_is_unknown() 
     assert_eq!(unbound.unread.exits_pending_unbound, 1, "{unbound:?}");
     assert_eq!(unbound.accounted.session_exits_pending, 0, "{unbound:?}");
     scene.service.release_removed_actor_exit(&foreign);
-    let cleared = scene.handle.observe_idle().await.expect("observe");
+    let cleared = idle_on_a_direct_ask(&scene.handle, "the unbound exit has cleared", &[]).await;
     assert_eq!(cleared.standing(), MobStanding::Idle, "{cleared:?}");
 }
 
@@ -857,7 +940,7 @@ async fn an_open_work_guard_is_busy_and_a_lost_one_is_unknown() {
     assert!(open.busy.is_idle(), "{open:?}");
 
     guard.settle();
-    let settled = handle.observe_idle().await.expect("observe");
+    let settled = idle_on_a_direct_ask(&handle, "the guard has settled", &[]).await;
     assert_eq!(settled.standing(), MobStanding::Idle, "{settled:?}");
 
     // A mob-owned guard dropped unsettled.
@@ -913,7 +996,7 @@ async fn an_exit_this_actor_never_bound_and_an_unanswered_read_are_unknown() {
         "the released read does not know the exit: {unbound:?}"
     );
     service.release_removed_actor_exit(&foreign);
-    let finished = handle.observe_idle().await.expect("observe");
+    let finished = idle_on_a_direct_ask(&handle, "the unbound exit has finished", &[]).await;
     assert_eq!(finished.standing(), MobStanding::Idle, "{finished:?}");
 
     service.set_removed_actor_exits_unanswered(true);
@@ -926,7 +1009,7 @@ async fn an_exit_this_actor_never_bound_and_an_unanswered_read_are_unknown() {
     );
     assert_eq!(unanswered.unread.exits_pending_unbound, 0, "{unanswered:?}");
     service.set_removed_actor_exits_unanswered(false);
-    let answered = handle.observe_idle().await.expect("observe");
+    let answered = idle_on_a_direct_ask(&handle, "the exits read answers again", &[]).await;
     assert_eq!(answered.standing(), MobStanding::Idle, "{answered:?}");
 }
 
@@ -996,7 +1079,7 @@ async fn the_scan_does_not_wait_for_the_operations_adapters_bindings() {
 
     release_tx.send(()).expect("release the holder");
     holder.join().expect("the holder ends");
-    let after = scene.handle.observe_idle().await.expect("observe");
+    let after = idle_on_a_direct_ask(&scene.handle, "the bindings are free again", &[]).await;
     eprintln!("ROW the bindings' lock is free again: {after:?}");
     assert_eq!(after.standing(), MobStanding::Idle, "{after:?}");
 }
@@ -1121,7 +1204,8 @@ async fn a_member_whose_drain_serves_another_runtime_is_unknown() {
         .write()
         .await
         .insert(scene.first_session.clone(), served);
-    let restored = scene.handle.observe_idle().await.expect("observe");
+    let restored =
+        idle_on_a_direct_ask(&scene.handle, "the drain serves the runtime again", &[]).await;
     assert_eq!(restored.standing(), MobStanding::Idle, "{restored:?}");
 }
 
@@ -1379,7 +1463,8 @@ async fn a_mob_whose_autonomous_member_is_at_rest_stands_idle() {
         observed.accounted.is_none() && observed.unread.is_none(),
         "{observed:?}"
     );
-    let again = handle.observe_idle().await.expect("observe again");
+    let again =
+        idle_on_a_direct_ask(&handle, "the autonomous member at rest, asked again", &[]).await;
     eprintln!("ROW an autonomous member at rest, asked again: {again:?}");
     assert_eq!(again.standing(), MobStanding::Idle, "{again:?}");
     assert!(
@@ -1430,7 +1515,8 @@ async fn a_hand_over_the_member_accepts_clears_its_mark() {
         "{cleared:?}"
     );
     assert_eq!(marked(&scene.first_session), 0, "the mark has ended");
-    let again = scene.handle.observe_idle().await.expect("observe again");
+    let again =
+        idle_on_a_direct_ask(&scene.handle, "the accepted hand-over, asked again", &[]).await;
     eprintln!("ROW a hand-over the member accepted, asked again: {again:?}");
     assert_eq!(again.standing(), MobStanding::Idle, "{again:?}");
 }
@@ -2327,15 +2413,32 @@ async fn the_first_not_registered_read_ends_no_hand_over_mark() {
         "ROW a hand-over mark of a session the runtime does not hold: (attempt, marks standing between its passes) {standing:?}; the answer: {asked:?}"
     );
     assert_eq!(
-        standing,
-        [(1, 1), (2, 1)],
-        "the first not-registered read ends nothing: a second attempt runs and finds the mark"
+        standing.first(),
+        Some(&(1, 1)),
+        "the first attempt finds the mark standing"
     );
-    assert_eq!(
-        asked.standing(),
-        MobStanding::Idle,
-        "the second not-registered read ends the mark: {asked:?}"
-    );
+    if asked.standing() == MobStanding::Idle {
+        assert_eq!(
+            standing,
+            [(1, 1), (2, 1)],
+            "the first not-registered read ends nothing: a second attempt runs, finds the \
+             mark, and its not-registered read ends it"
+        );
+    } else {
+        // A member read was not available on an attempt: the observation
+        // ended there, unknown, with the mark still standing. One whose
+        // reads are all available ends it.
+        assert!(
+            unknown_for_an_unavailable_read(&asked, &[MobUnknownCause::PeerDeliveryUnconfirmed]),
+            "{asked:?}"
+        );
+        idle_on_a_direct_ask(
+            &scene.handle,
+            "the mark of a session the runtime does not hold",
+            &[MobUnknownCause::PeerDeliveryUnconfirmed],
+        )
+        .await;
+    }
     assert_eq!(marks_of(&scene.handle, &stranger), 0, "no mark is left");
 }
 
@@ -2401,15 +2504,37 @@ async fn the_first_ending_answer_ends_no_session_mark() {
         "ROW three session marks of a session the runtime does not hold: (attempt, marks standing between its passes) {standing:?}; the answer: {asked:?}"
     );
     assert_eq!(
-        standing,
-        [(1, 3), (2, 3)],
-        "the first ending answer ends nothing: a second attempt runs and finds the three marks"
+        standing.first(),
+        Some(&(1, 3)),
+        "the first attempt finds the three marks standing"
     );
-    assert_eq!(
-        asked.standing(),
-        MobStanding::Idle,
-        "the second ending answer ends the marks: {asked:?}"
-    );
+    let the_marks = [
+        MobUnknownCause::AbortedTaskLeftWork,
+        MobUnknownCause::PreviousAttachmentCleanup,
+        MobUnknownCause::InputsOwedToNoRegistration,
+    ];
+    if asked.standing() == MobStanding::Idle {
+        assert_eq!(
+            standing,
+            [(1, 3), (2, 3)],
+            "the first ending answer ends nothing: a second attempt runs, finds the three \
+             marks, and its ending answer ends them"
+        );
+    } else {
+        // A member read was not available on an attempt: the observation
+        // ended there, unknown, with the marks still standing. One whose
+        // reads are all available ends them.
+        assert!(
+            unknown_for_an_unavailable_read(&asked, &the_marks),
+            "{asked:?}"
+        );
+        idle_on_a_direct_ask(
+            &scene.handle,
+            "three marks of a session the runtime does not hold",
+            &the_marks,
+        )
+        .await;
+    }
     let after = marks.snapshot();
     assert!(
         after.aborted_task_sessions.is_empty()
@@ -2532,15 +2657,37 @@ async fn a_first_ending_read_is_forgotten_when_the_next_observation_begins() {
         "ROW the second observation, the other cause lifted: (attempt, marks standing between its passes) {second:?}; the answer: {idle:?}"
     );
     assert_eq!(
-        second,
-        [(1, 2), (2, 2)],
-        "what the first observation read is no read before for the second: its first attempt ends nothing, and a second attempt runs and finds both marks"
+        second.first(),
+        Some(&(1, 2)),
+        "what the first observation read is no read before for the second: its first \
+         attempt finds both marks standing"
     );
-    assert_eq!(
-        idle.standing(),
-        MobStanding::Idle,
-        "the second ending read of this observation ends the marks: {idle:?}"
-    );
+    let the_marks = [
+        MobUnknownCause::PeerDeliveryUnconfirmed,
+        MobUnknownCause::InputsOwedToNoRegistration,
+    ];
+    if idle.standing() == MobStanding::Idle {
+        assert_eq!(
+            second,
+            [(1, 2), (2, 2)],
+            "its first attempt ends nothing, and a second attempt runs, finds both marks, \
+             and its ending read ends them"
+        );
+    } else {
+        // A member read was not available on an attempt: the observation
+        // ended there, unknown, with both marks standing. One whose reads
+        // are all available ends them.
+        assert!(
+            unknown_for_an_unavailable_read(&idle, &the_marks),
+            "{idle:?}"
+        );
+        idle_on_a_direct_ask(
+            &scene.handle,
+            "two marks after a forgotten first read",
+            &the_marks,
+        )
+        .await;
+    }
     assert_eq!(
         marks_of(&scene.handle, &stranger),
         0,
@@ -2549,5 +2696,137 @@ async fn a_first_ending_read_is_forgotten_when_the_next_observation_begins() {
     assert!(
         marks.snapshot().inputs_requeued.is_empty(),
         "the requeued-inputs mark is cleared"
+    );
+}
+
+/// A MEMBER PLACED ON ANOTHER HOST KEEPS A QUIET MOB UNKNOWN. The machine
+/// records a placement for a roster member: it runs on a host, and its work
+/// is not read from here. Beside two members hosted here and at rest the
+/// mob then stands unknown and names `members_placed` with the count,
+/// never idle. With the placed member's roster entry gone the mob stands
+/// idle again.
+#[tokio::test]
+async fn a_member_placed_on_another_host_keeps_a_quiet_mob_unknown() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("placed").await;
+    scene.observed_idle().await;
+
+    // `member-a`, a worker the machine records on `host-a`, and its roster
+    // entry.
+    seed_operator_execution_residency(&scene.handle, "placed-member-session").await;
+    let placed = AgentIdentity::from("member-a");
+    let original = scene.handle.roster.read().await.snapshot();
+    {
+        let mut entry = original
+            .get(&scene.first)
+            .cloned()
+            .expect("the first member's roster entry");
+        entry.agent_identity = placed.clone();
+        entry.agent_runtime_id = AgentRuntimeId::new(placed.clone(), Generation::new(0));
+        entry.member_ref = crate::event::MemberRef::from_bridge_session_id(SessionId::new());
+        let entries = original.list_all().cloned().chain(std::iter::once(entry));
+        *scene.handle.roster.write().await =
+            super::super::roster_authority::RosterAuthority::from_roster(
+                crate::roster::Roster::from_projected_entries(entries),
+            );
+    }
+    assert!(
+        scene
+            .handle
+            .machine_state_watch_rx
+            .borrow()
+            .member_placement
+            .contains_key(&crate::machines::mob_machine::AgentIdentity::from_domain(
+                &placed
+            )),
+        "control: the member is placed"
+    );
+
+    let observed = observed_on(&scene.handle, "unknown by its placed member", |observed| {
+        observed.standing() != MobStanding::Busy
+    })
+    .await;
+    eprintln!("ROW a mob with a member placed on another host: {observed:?}");
+    assert_ne!(
+        observed.standing(),
+        MobStanding::Idle,
+        "a mob with a placed member never stands idle: {observed:?}"
+    );
+    assert_eq!(observed.unread.members_placed, 1, "{observed:?}");
+    assert!(
+        causes_of(&observed).contains(&MobUnknownCause::MembersPlaced),
+        "{observed:?}"
+    );
+
+    *scene.handle.roster.write().await =
+        super::super::roster_authority::RosterAuthority::from_roster(original);
+    let restored = scene.observed_idle().await;
+    eprintln!("ROW the placed member's roster entry gone: {restored:?}");
+}
+
+/// A MOB WITH A DORMANT MEMBER, DECIDED BY WHAT THE MACHINE SHOWS. The
+/// second member's runtime registration is unregistered from outside the
+/// mob and released to it, so the machine holds that member Dormant:
+/// seated, and not materialized in this process.
+///
+/// Whether such a mob may stand idle is decided on the machine's own facts
+/// and nowhere else. A wake that is OWED is boot work the machine holds:
+/// the mob stands busy and the scan does not run. A wake IN FLIGHT holds
+/// the member Waking, not Dormant: it is asked like any member. Only a
+/// member the machine holds Dormant, with no boot work owed, is read from
+/// that fact and not asked: it is counted under no cause, and the answer
+/// is made of what was read of the other member.
+///
+/// So this row waits for the mob to stand idle and then holds the answer
+/// to the machine: nothing accounted, nothing unread, no work the machine
+/// holds (so no wake owed), and the member still Dormant when it is read
+/// again after the answer. The row prints the answer. It drives no wake.
+#[tokio::test]
+async fn a_dormant_member_with_no_wake_owed_is_read_from_the_machine_and_not_asked() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("dormant").await;
+    scene.observed_idle().await;
+
+    unregister_runtime_session_until_complete(
+        scene.service.runtime_adapter.as_ref(),
+        &scene.second_session,
+    )
+    .await
+    .expect("the second member's session unregisters");
+    let key = crate::machines::mob_machine::AgentIdentity::from_domain(&scene.second);
+    let dormant = crate::machines::mob_machine::MemberMaterializationPhase::Dormant;
+    let mut machine = scene.handle.machine_state_watch_rx.clone();
+    tokio::time::timeout(
+        STEP,
+        machine.wait_for(|state| state.member_materialization.get(&key) == Some(&dormant)),
+    )
+    .await
+    .expect("the released registration demotes the member in time")
+    .expect("the machine state stays published");
+
+    // In this file's form for a mob at rest: asked until it stands idle.
+    // What the release left behind drains on the actor's own loop, and an
+    // answer on the way that is busy, or unknown for a read that was not
+    // available on that attempt, is a correct one.
+    let at_rest = scene.observed_idle().await;
+    eprintln!("ROW a mob with a dormant member, at rest: {at_rest:?}");
+    assert!(at_rest.accounted.is_none(), "{at_rest:?}");
+    assert!(
+        at_rest.unread.is_none(),
+        "the dormant member is counted under no cause: {at_rest:?}"
+    );
+    assert!(
+        at_rest.machine_held.is_none(),
+        "the machine holds no work: no wake is owed: {at_rest:?}"
+    );
+    assert!(
+        scene
+            .handle
+            .machine_state_watch_rx
+            .borrow()
+            .member_materialization
+            .get(&key)
+            == Some(&dormant),
+        "the member is still dormant at the answer"
     );
 }

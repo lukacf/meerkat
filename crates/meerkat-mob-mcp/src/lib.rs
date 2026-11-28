@@ -623,13 +623,13 @@ pub const MOB_STANDING_ANSWER_BOUND: std::time::Duration = std::time::Duration::
 /// A mob's standing in the wire's words, rendered from the typed
 /// observation alone: the one rendering every surface of this crate uses,
 /// so that a tool result and a wire answer say the same. The words are the
-/// wire's ([`wire_mob_standing`]); the sentence is for a reader. No word
-/// says "idle": a quiet running mob reads `unknown` with the evidence that
-/// was not read.
+/// wire's ([`wire_mob_standing`]); the sentence is for a reader. `idle` is
+/// said only where the observation itself says idle: a quiet running mob
+/// whose evidence was not all read reads `unknown` with each cause.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct MobStandingView {
-    /// For a served mob: `busy`, `finished`, `closed`, `stopped` or
+    /// For a served mob: `busy`, `idle`, `finished`, `closed`, `stopped` or
     /// `unknown`. For a mob that is not served: `unloading`, `held`,
     /// `quarantined`, `dormant`, `loading`, `changed`, `set_incomplete` or
     /// `absent`; or, where the set's own record says so, `stopped` (not
@@ -719,13 +719,15 @@ impl MobStandingWords {
         }
     }
 
-    /// The words of a served mob, from what its actor observed. A standing
-    /// this crate has no word for reads `unknown`, never anything quieter.
+    /// The words of a served mob, from what its actor observed: idle only
+    /// where the observation itself says idle. A standing this crate has no
+    /// word for reads `unknown`, never anything quieter.
     fn of_observation(observation: &meerkat_mob::MobIdleObservation) -> Self {
         use meerkat_contracts::{WireMobStanding as Word, WireMobStandingReason as Reason};
         use meerkat_mob::{MobAdmissionCloseReason, MobFinished, MobStanding};
         let (standing, reason, causes) = match observation.standing() {
             MobStanding::Busy => (Word::Busy, None, Vec::new()),
+            MobStanding::Idle => (Word::Idle, None, Vec::new()),
             MobStanding::Finished(finished) => (
                 Word::Finished,
                 match finished {
@@ -754,7 +756,7 @@ impl MobStandingWords {
             MobStanding::Unknown(unread) => (
                 Word::Unknown,
                 None,
-                unread.causes().filter_map(wire_mob_unknown_cause).collect(),
+                unread.causes().map(wire_mob_unknown_cause).collect(),
             ),
             _ => (Word::Unknown, None, Vec::new()),
         };
@@ -781,6 +783,10 @@ impl MobStandingWords {
         );
         match &self.standing {
             Word::Busy => "Work is in flight or owed in this mob.".to_string(),
+            Word::Idle => "Nothing is in flight in this mob, and everything this read looks at \
+                           was read and held still: the mob is idle now. It may be busy again \
+                           when you next act."
+                .to_string(),
             Word::Finished => {
                 format!("The mob has finished ({reason}): it takes no more work.")
             }
@@ -807,7 +813,7 @@ impl MobStandingWords {
                 let causes: Vec<&str> = self.causes.iter().map(|cause| cause.as_str()).collect();
                 format!(
                     "Nothing was counted in flight, but this read cannot say that the mob is \
-                     idle: it did not read {}.",
+                     idle: treat it as unknown. What it could not read or validate: {}.",
                     causes.join(", ")
                 )
             }
@@ -856,21 +862,34 @@ impl MobStandingWords {
     }
 }
 
-/// One cause of an unknown standing, on the wire. A cause this crate has no
-/// word for is left out: the standing still reads `unknown`. The wire
-/// vocabulary names three of the causes an observation can give; the
-/// others, and an observation's `Idle`, have no wire word yet and read
-/// `unknown` here, never anything quieter.
+/// One cause of an unknown standing, on the wire. Every cause an observation
+/// gives goes out: a cause this crate has no variant for is sent under the
+/// word the observation's own type gives it, so no `unknown` an observation
+/// answers goes out without its cause.
 fn wire_mob_unknown_cause(
     cause: meerkat_mob::MobUnknownCause,
-) -> Option<meerkat_contracts::WireMobUnknownCause> {
+) -> meerkat_contracts::WireMobUnknownCause {
     use meerkat_contracts::WireMobUnknownCause as Wire;
     use meerkat_mob::MobUnknownCause as Cause;
     match cause {
-        Cause::NoRuntimeAdapter => Some(Wire::NoRuntimeAdapter),
-        Cause::MembersPlaced => Some(Wire::MembersPlaced),
-        Cause::SessionsNotReadable => Some(Wire::SessionsNotReadable),
-        _ => None,
+        Cause::NoRuntimeAdapter => Wire::NoRuntimeAdapter,
+        Cause::MembersPlaced => Wire::MembersPlaced,
+        Cause::SessionsNotReadable => Wire::SessionsNotReadable,
+        Cause::MemberInboxUnread => Wire::MemberInboxUnread,
+        Cause::PeerDeliveryUnconfirmed => Wire::PeerDeliveryUnconfirmed,
+        Cause::Unstable => Wire::Unstable,
+        Cause::MemberWorkUnvalidated => Wire::MemberWorkUnvalidated,
+        Cause::DetachedWorkLost => Wire::DetachedWorkLost,
+        Cause::AbortedTaskLeftWork => Wire::AbortedTaskLeftWork,
+        Cause::SessionExitUnread => Wire::SessionExitUnread,
+        Cause::LiveChannelUnread => Wire::LiveChannelUnread,
+        Cause::RemoteTurnIntentsUnread => Wire::RemoteTurnIntentsUnread,
+        Cause::PreviousAttachmentCleanup => Wire::PreviousAttachmentCleanup,
+        Cause::InputsOwedToNoRegistration => Wire::InputsOwedToNoRegistration,
+        Cause::ScanNotRun => Wire::ScanNotRun,
+        Cause::OwnedMobMembersUnread => Wire::OwnedMobMembersUnread,
+        Cause::MemberOperationMissing => Wire::MemberOperationMissing,
+        other => Wire::Unrecognized(other.as_str().to_string()),
     }
 }
 

@@ -24422,15 +24422,16 @@ mod tests {
         assert!(unknown.error.is_some(), "an unknown id is not found");
     }
 
-    /// `mob/standing` answers one word of its vocabulary and never idle. A
-    /// quiet running mob reads `unknown` and names the evidence that was not read,
-    /// with the idle close's four counts at zero; a stopped mob reads
+    /// `mob/standing` answers one word of its vocabulary. A quiet running
+    /// mob whose evidence was all read stands `idle`, with the idle close's
+    /// four counts at zero and no cause; an `unknown` on the way names its
+    /// cause; a stopped mob reads
     /// `stopped`; a completed one `finished` with its reason. A quarantined
     /// store and an id no mob has answer their own words without an error,
     /// and without counts: nothing was loaded to count.
     #[cfg(feature = "mob")]
     #[tokio::test]
-    async fn mob_standing_answers_a_closed_word_and_never_idle() {
+    async fn mob_standing_answers_idle_for_a_quiet_mob_and_each_other_word() {
         let root = tempfile::tempdir().unwrap();
         let root_path = root.path().to_path_buf();
         std::fs::create_dir_all(root_path.join("mobs")).unwrap();
@@ -24471,7 +24472,14 @@ mod tests {
                 assert!(answered.error.is_none(), "{mob_id}: {:?}", answered.error);
                 let value = result_value(&answered);
                 assert_eq!(value["mob_id"], mob_id, "{value}");
-                assert_ne!(value["standing"], "idle", "{value}");
+                if value["standing"] == "unknown" {
+                    assert!(
+                        value["causes"]
+                            .as_array()
+                            .is_some_and(|causes| !causes.is_empty()),
+                        "an unknown standing names its cause: {value}"
+                    );
+                }
                 value
             }
         };
@@ -24529,11 +24537,10 @@ mod tests {
             }
         };
 
-        let quiet = settled("unknown").await;
-        assert_eq!(quiet["standing"], "unknown", "{quiet}");
+        let quiet = settled("idle").await;
+        assert_eq!(quiet["standing"], "idle", "{quiet}");
         assert!(quiet.get("reason").is_none(), "{quiet}");
-        // The wire has no word yet for what the observation says of a quiet
-        // mob: it reads unknown, never anything quieter, and names no cause.
+        // Idle names no cause: every piece of evidence was read.
         assert!(quiet.get("causes").is_none(), "{quiet}");
         assert_eq!(
             quiet["counts"],
@@ -24548,7 +24555,7 @@ mod tests {
 
         for (action, word, reason) in [
             ("stop", "stopped", None),
-            ("resume", "unknown", None),
+            ("resume", "idle", None),
             ("complete", "finished", Some("completed")),
         ] {
             let changed = router
@@ -24566,8 +24573,8 @@ mod tests {
                 reason,
                 "{action}: {stood}"
             );
-            // No answer of this quiet mob names a cause: the unknown ones
-            // are the wire's word for an observation it has no word for.
+            // None of these settled words is `unknown`, so none names a
+            // cause.
             assert!(stood.get("causes").is_none(), "{action}: {stood}");
         }
     }

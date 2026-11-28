@@ -3731,15 +3731,19 @@ class MeerkatClient:
 
         Wraps the ``mob/standing`` RPC. Answers ``{mob_id, standing,
         reason?, causes?, counts?}``. For a served mob ``standing`` is
-        ``"busy"``, ``"finished"`` (``reason`` ``"completed"`` or
-        ``"destroyed"``), ``"closed"`` (``reason`` says why admission
+        ``"busy"``, ``"idle"``, ``"finished"`` (``reason`` ``"completed"``
+        or ``"destroyed"``), ``"closed"`` (``reason`` says why admission
         closed; closed is not finished), ``"stopped"`` or ``"unknown"``.
-        No word says idle: a quiet running mob answers ``"unknown"``, and
-        ``causes`` names the evidence the read did not have. ``counts`` are
-        the idle close's four counts, as diagnostics: all four at zero is
-        not idle. A mob that is not served answers why (``"dormant"``,
-        ``"loading"``, ``"unloading"``, ``"held"``, ``"quarantined"``,
-        ``"changed"``, ``"set_incomplete"``, ``"absent"``) without counts;
+        ``"idle"`` is said only on evidence: nothing is in flight and
+        every piece of evidence the observation reads was read, found
+        nothing and held still. A quiet running mob whose evidence was not
+        all read answers ``"unknown"``, and ``causes`` names each piece
+        that could not be read, could not be validated or was lost.
+        ``counts`` are the idle close's four counts, as diagnostics: all
+        four at zero is not by itself idle. A mob that is not served
+        answers why (``"dormant"``, ``"loading"``, ``"unloading"``,
+        ``"held"``, ``"quarantined"``, ``"changed"``,
+        ``"set_incomplete"``, ``"absent"``) without counts;
         the read loads nothing. A mob whose actor does not answer within
         the server's bound answers ``"unknown"`` with the cause
         ``"observation_timed_out"``. The three vocabularies may grow: a

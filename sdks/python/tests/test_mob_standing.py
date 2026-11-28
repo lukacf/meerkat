@@ -1,10 +1,11 @@
 """``mob_standing``: where a mob stands, in the words of the wire.
 
-``mob/standing`` answers ``busy``, ``finished``, ``closed``, ``stopped`` or
-``unknown`` for a served mob, or the word for why a mob is not served. No
-word says idle: a quiet running mob answers ``unknown`` with the evidence the
-read did not have. The vocabularies may grow, so the wrapper keeps a word it
-does not know as it was sent.
+``mob/standing`` answers ``busy``, ``idle``, ``finished``, ``closed``,
+``stopped`` or ``unknown`` for a served mob, or the word for why a mob is not
+served. ``idle`` is said only on evidence: a quiet running mob whose evidence
+was not all read answers ``unknown`` with the causes that stand. The
+vocabularies may grow, so the wrapper keeps a word it does not know as it was
+sent.
 """
 
 from __future__ import annotations
@@ -15,11 +16,24 @@ import pytest
 
 from meerkat import MeerkatClient
 
-# A quiet running mob, as a server sends it.
+# A quiet running mob whose evidence was all read, as a server sends it.
 _QUIET: dict[str, Any] = {
     "mob_id": "quiet",
+    "standing": "idle",
+    "counts": {
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    },
+}
+
+# A quiet running mob with a member placed on another host, whose work the
+# observation does not read: unknown, with the cause that stands.
+_UNREAD: dict[str, Any] = {
+    "mob_id": "placed",
     "standing": "unknown",
-    "causes": ["peer_delivery_not_traced", "handoffs_not_tracked"],
+    "causes": ["members_placed"],
     "counts": {
         "roster_transitions": 0,
         "runs": 0,
@@ -48,9 +62,21 @@ async def test_mob_standing_sends_the_mob_id_and_answers_the_standing() -> None:
     answered = await client.mob_standing("quiet")
 
     assert answered == _QUIET
-    assert answered["standing"] == "unknown"
-    assert answered["causes"] == ["peer_delivery_not_traced", "handoffs_not_tracked"]
+    assert answered["standing"] == "idle"
+    assert "causes" not in answered
     assert sent == [("mob/standing", {"mob_id": "quiet"})]
+
+
+@pytest.mark.asyncio
+async def test_mob_standing_answers_unknown_with_the_cause_that_stands() -> None:
+    client, _sent = _answering_client(_UNREAD)
+
+    answered = await client.mob_standing("placed")
+
+    assert answered == _UNREAD
+    assert answered["standing"] == "unknown"
+    assert answered["causes"] == ["members_placed"]
+    assert answered["counts"] == _QUIET["counts"]
 
 
 @pytest.mark.asyncio
@@ -98,7 +124,9 @@ def test_the_generated_types_admit_a_word_this_sdk_does_not_know() -> None:
 
     for alias, known in (
         (generated.WireMobStanding, "unknown"),
+        (generated.WireMobStanding, "idle"),
         (generated.WireMobStandingReason, "completed"),
+        (generated.WireMobUnknownCause, "members_placed"),
         (generated.WireMobUnknownCause, "observation_timed_out"),
     ):
         alternatives = typing.get_args(alias)

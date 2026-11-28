@@ -148060,6 +148060,11 @@
             "type": "string"
           },
           {
+            "const": "idle",
+            "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts.",
+            "type": "string"
+          },
+          {
             "const": "finished",
             "description": "The mob has finished and takes no more work; `reason` says how.\nAlso given, with `destroyed` and no counts, for an id whose mob\nthis host process destroyed, until the process restarts.",
             "type": "string"
@@ -148076,7 +148081,7 @@
           },
           {
             "const": "unknown",
-            "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names the evidence it did not read.",
+            "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names each piece of evidence it could not\nread, could not validate or found lost.",
             "type": "string"
           },
           {
@@ -148124,10 +148129,10 @@
             "type": "string"
           }
         ],
-        "description": "Where a mob stands, as `mob/standing` answers it. The first five words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nfive are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. No word\nsays idle:\na quiet running mob reads `unknown`. The vocabulary may grow: a reader\nkeeps a word it does not know and treats it as unknown, never as idle."
+        "description": "Where a mob stands, as `mob/standing` answers it. The first six words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nsix are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. Only\n`idle` says idle: a quiet running mob whose evidence was not all read\nreads `unknown`. The vocabulary may grow: a reader keeps a word it\ndoes not know and treats it as unknown, never as idle."
       },
       "WireMobStandingCounts": {
-        "description": "The four counts an idle close reads, as diagnostics of a `mob/standing`\nanswer. All four at zero is not idle: see `standing`.",
+        "description": "The four counts an idle close reads, as diagnostics of a `mob/standing`\nanswer. All four at zero is not by itself idle: `standing` says.",
         "properties": {
           "foreground_owners": {
             "description": "Foreground owners of the mob.",
@@ -148220,7 +148225,7 @@
         "anyOf": [
           {
             "const": "no_runtime_adapter",
-            "description": "The mob has no runtime to ask about its members' sessions.",
+            "description": "The mob has no runtime to ask about its members' work.",
             "type": "string"
           },
           {
@@ -148230,17 +148235,77 @@
           },
           {
             "const": "sessions_not_readable",
-            "description": "Members' sessions could not be asked.",
+            "description": "A member's session is not registered with the runtime of this\nprocess, and its store did not say in time whether it holds\ndurable work.",
             "type": "string"
           },
           {
-            "const": "peer_delivery_not_traced",
-            "description": "A peer delivery between members is not followed to its admission.",
+            "const": "member_inbox_unread",
+            "description": "A member's inbox could not be read.",
             "type": "string"
           },
           {
-            "const": "handoffs_not_tracked",
-            "description": "Work the actor hands to a task of its own is not counted.",
+            "const": "peer_delivery_unconfirmed",
+            "description": "The mob handed an item to a member's inbox (a peer message, a\nnotice, an injected event) and what became of it can no longer\nbe read.",
+            "type": "string"
+          },
+          {
+            "const": "unstable",
+            "description": "The evidence moved while it was read, on every attempt of the\nobservation.",
+            "type": "string"
+          },
+          {
+            "const": "member_work_unvalidated",
+            "description": "A member's runtime work could not be read without waiting, or\nwas not complete.",
+            "type": "string"
+          },
+          {
+            "const": "detached_work_lost",
+            "description": "A task the mob owned ended without settling its work: what it\ncarried is lost from view.",
+            "type": "string"
+          },
+          {
+            "const": "aborted_task_left_work",
+            "description": "The mob aborted a task of its own while it kept running, and\nwhat that task had started in a member's runtime is not held by\nanything the observation reads.",
+            "type": "string"
+          },
+          {
+            "const": "session_exit_unread",
+            "description": "Which removed session actors are still exiting could not be\nread, or one is still exiting under a session this mob never\nbound.",
+            "type": "string"
+          },
+          {
+            "const": "live_channel_unread",
+            "description": "A member's live channel work cannot be read.",
+            "type": "string"
+          },
+          {
+            "const": "remote_turn_intents_unread",
+            "description": "The last scan of the remote turn intents could not read its\nstore.",
+            "type": "string"
+          },
+          {
+            "const": "previous_attachment_cleanup",
+            "description": "A member's previous attachment was still stopping when this\nactor took the member over.",
+            "type": "string"
+          },
+          {
+            "const": "inputs_owed_to_no_registration",
+            "description": "A member's resume failed after its inputs were requeued, and its\nrun state has not been read again since.",
+            "type": "string"
+          },
+          {
+            "const": "scan_not_run",
+            "description": "The observation did not make its full read of the members: the\nmob was not quiet when the observation began. Ask again.",
+            "type": "string"
+          },
+          {
+            "const": "owned_mob_members_unread",
+            "description": "A session of this mob seats a member of another mob (one a\nmember of this mob created or owns), whose work is not read.",
+            "type": "string"
+          },
+          {
+            "const": "member_operation_missing",
+            "description": "The mob holds a member as seated whose operation its owner's\nregistry does not hold as running or in flight.",
             "type": "string"
           },
           {
@@ -148258,14 +148323,14 @@
             "type": "string"
           }
         ],
-        "description": "One piece of evidence an observation of a quiet mob did not read, so\nthat it answers `unknown` instead of idle. The vocabulary may grow: a\nreader keeps a cause it does not know."
+        "description": "One piece of evidence an observation of a quiet mob could not read,\ncould not validate or found lost, so that it answers `unknown`\ninstead of idle. An `unknown` an observation gives names at least\none. The vocabulary may grow: a reader keeps a cause it does not\nknow."
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "Response payload for `mob/standing`.",
     "properties": {
       "causes": {
-        "description": "For `unknown`: the evidence the observation did not read.",
+        "description": "For `unknown`: each piece of evidence the observation could not\nread, could not validate or found lost.",
         "items": {
           "$ref": "#/$defs/WireMobUnknownCause"
         },
@@ -208285,6 +208350,11 @@
         "type": "string"
       },
       {
+        "const": "idle",
+        "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts.",
+        "type": "string"
+      },
+      {
         "const": "finished",
         "description": "The mob has finished and takes no more work; `reason` says how.\nAlso given, with `destroyed` and no counts, for an id whose mob\nthis host process destroyed, until the process restarts.",
         "type": "string"
@@ -208301,7 +208371,7 @@
       },
       {
         "const": "unknown",
-        "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names the evidence it did not read.",
+        "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names each piece of evidence it could not\nread, could not validate or found lost.",
         "type": "string"
       },
       {
@@ -208349,12 +208419,12 @@
         "type": "string"
       }
     ],
-    "description": "Where a mob stands, as `mob/standing` answers it. The first five words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nfive are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. No word\nsays idle:\na quiet running mob reads `unknown`. The vocabulary may grow: a reader\nkeeps a word it does not know and treats it as unknown, never as idle.",
+    "description": "Where a mob stands, as `mob/standing` answers it. The first six words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nsix are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. Only\n`idle` says idle: a quiet running mob whose evidence was not all read\nreads `unknown`. The vocabulary may grow: a reader keeps a word it\ndoes not know and treats it as unknown, never as idle.",
     "title": "WireMobStanding"
   },
   "WireMobStandingCounts": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "The four counts an idle close reads, as diagnostics of a `mob/standing`\nanswer. All four at zero is not idle: see `standing`.",
+    "description": "The four counts an idle close reads, as diagnostics of a `mob/standing`\nanswer. All four at zero is not by itself idle: `standing` says.",
     "properties": {
       "foreground_owners": {
         "description": "Foreground owners of the mob.",
@@ -208670,7 +208740,7 @@
     "anyOf": [
       {
         "const": "no_runtime_adapter",
-        "description": "The mob has no runtime to ask about its members' sessions.",
+        "description": "The mob has no runtime to ask about its members' work.",
         "type": "string"
       },
       {
@@ -208680,17 +208750,77 @@
       },
       {
         "const": "sessions_not_readable",
-        "description": "Members' sessions could not be asked.",
+        "description": "A member's session is not registered with the runtime of this\nprocess, and its store did not say in time whether it holds\ndurable work.",
         "type": "string"
       },
       {
-        "const": "peer_delivery_not_traced",
-        "description": "A peer delivery between members is not followed to its admission.",
+        "const": "member_inbox_unread",
+        "description": "A member's inbox could not be read.",
         "type": "string"
       },
       {
-        "const": "handoffs_not_tracked",
-        "description": "Work the actor hands to a task of its own is not counted.",
+        "const": "peer_delivery_unconfirmed",
+        "description": "The mob handed an item to a member's inbox (a peer message, a\nnotice, an injected event) and what became of it can no longer\nbe read.",
+        "type": "string"
+      },
+      {
+        "const": "unstable",
+        "description": "The evidence moved while it was read, on every attempt of the\nobservation.",
+        "type": "string"
+      },
+      {
+        "const": "member_work_unvalidated",
+        "description": "A member's runtime work could not be read without waiting, or\nwas not complete.",
+        "type": "string"
+      },
+      {
+        "const": "detached_work_lost",
+        "description": "A task the mob owned ended without settling its work: what it\ncarried is lost from view.",
+        "type": "string"
+      },
+      {
+        "const": "aborted_task_left_work",
+        "description": "The mob aborted a task of its own while it kept running, and\nwhat that task had started in a member's runtime is not held by\nanything the observation reads.",
+        "type": "string"
+      },
+      {
+        "const": "session_exit_unread",
+        "description": "Which removed session actors are still exiting could not be\nread, or one is still exiting under a session this mob never\nbound.",
+        "type": "string"
+      },
+      {
+        "const": "live_channel_unread",
+        "description": "A member's live channel work cannot be read.",
+        "type": "string"
+      },
+      {
+        "const": "remote_turn_intents_unread",
+        "description": "The last scan of the remote turn intents could not read its\nstore.",
+        "type": "string"
+      },
+      {
+        "const": "previous_attachment_cleanup",
+        "description": "A member's previous attachment was still stopping when this\nactor took the member over.",
+        "type": "string"
+      },
+      {
+        "const": "inputs_owed_to_no_registration",
+        "description": "A member's resume failed after its inputs were requeued, and its\nrun state has not been read again since.",
+        "type": "string"
+      },
+      {
+        "const": "scan_not_run",
+        "description": "The observation did not make its full read of the members: the\nmob was not quiet when the observation began. Ask again.",
+        "type": "string"
+      },
+      {
+        "const": "owned_mob_members_unread",
+        "description": "A session of this mob seats a member of another mob (one a\nmember of this mob created or owns), whose work is not read.",
+        "type": "string"
+      },
+      {
+        "const": "member_operation_missing",
+        "description": "The mob holds a member as seated whose operation its owner's\nregistry does not hold as running or in flight.",
         "type": "string"
       },
       {
@@ -208708,7 +208838,7 @@
         "type": "string"
       }
     ],
-    "description": "One piece of evidence an observation of a quiet mob did not read, so\nthat it answers `unknown` instead of idle. The vocabulary may grow: a\nreader keeps a cause it does not know.",
+    "description": "One piece of evidence an observation of a quiet mob could not read,\ncould not validate or found lost, so that it answers `unknown`\ninstead of idle. An `unknown` an observation gives names at least\none. The vocabulary may grow: a reader keeps a cause it does not\nknow.",
     "title": "WireMobUnknownCause"
   },
   "WireModelRoutingApprovalPhase": {

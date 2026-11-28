@@ -1808,7 +1808,7 @@ longer counted (read from the 0.9.14 source, not run on that release).
 | Task | Methods |
 |------|---------|
 | List and inspect mobs | `mob/list`, `mob/status`, `mob/snapshot` |
-| Read where a mob stands (busy, finished, closed, stopped or unknown; never idle) | `mob/standing` (see [Shutdown, destroy and admission](#shutdown-destroy-and-admission-rust-hosts)) |
+| Read where a mob stands (busy, idle, finished, closed, stopped or unknown) | `mob/standing` (see [Shutdown, destroy and admission](#shutdown-destroy-and-admission-rust-hosts)) |
 | Retry a quarantined mob's restore | `mob/restore_retry` (see [Quarantined mobs and degraded members](#quarantined-mobs-and-degraded-members)) |
 | Inspect roster | `mob/members`, `mob/member_status`, `mob/list_members_matching` |
 | Watch events | `mob/events`, SDK event subscriptions |
@@ -2789,29 +2789,63 @@ Once the actor exits, it can no longer answer the read.
 
 Observing neither closes admission nor reserves the mob for a later action.
 The observation does not cover due schedules, deliveries held by another
-owner, or mobs that members created. A peer message is not guaranteed to
-be counted between the actor handing it off and the member accepting it as
-input.
+owner, or mobs that members created. The counts and `is_idle()` do not
+follow a peer message between the actor handing it off and the member
+accepting it as input; `standing()`, below, accounts for an item the mob
+hands to a member it hosts. From 0.9.20 one read of
+the observation may wait, under a fixed bound: it asks a store about a
+member whose session the runtime does not hold, for two seconds at most in
+one observation.
 
 From 0.9.20, `standing()` on the observation says where the mob stands as one
-value, so that a finished mob is not read as a quiet one:
+value, so that a finished mob, an idle mob and a mob the observation could
+not read to the end are told apart:
 
 | `MobStanding` | Meaning |
 |---------------|---------|
-| `Busy` | Work is in flight or owed: one of the idle close's four counts, or a fact the mob's machine holds (`machine_held`: a member retiring, a flow run open, boot work owed and others), or the mob is still being created |
+| `Busy` | Work is in flight or owed: one of the idle close's four counts, or a fact the mob's machine holds (`machine_held`: a member retiring, a flow run open, boot work owed and others), or work the observation accounted for itself (`accounted`: work the actor handed to a task and has not taken back, a member's unfinished run or non-empty inbox, a removed session actor still exiting, durable work of a member whose session is not registered here, commands queued behind the observation), or the mob is still being created |
+| `Idle` | A running mob with admission open in which nothing is in flight, and every piece of evidence the observation reads was read complete, found nothing, and held still while it was read |
 | `Finished(Completed)` / `Finished(Destroyed)` | The mob has finished and takes no more work |
 | `Closed(reason)` | Admission is closed and this actor takes no more work. Closed is not finished |
 | `Stopped` | The mob is stopped: paused until it is resumed |
-| `Unknown(unread)` | Nothing was counted in flight, but the observation cannot say that the mob is idle |
+| `Unknown(unread)` | Nothing was counted in flight, but some evidence could not be read, could not be validated, or was lost: the observation cannot say that the mob is idle |
 
-No value says idle. `is_idle()` is unchanged and is also true for a stopped
-mob and for a completed mob with nothing in flight; use `standing()` to tell
-them apart. For `Unknown`, `unread.causes()` names each piece of evidence the
-observation did not read: `no_runtime_adapter`, `members_placed`,
-`sessions_not_readable`, `peer_delivery_not_traced` and
-`handoffs_not_tracked`. The last two are named on every such answer: the
-observation does not follow a peer delivery from its hand-off to its
-admission, and does not count work the actor has handed to a task of its own.
+`Idle` is said only on evidence. The actor reads its own accounting, then
+every member twice, then its accounting again, and answers idle only if
+nothing moved between the two passes; a scan that only finds the evidence
+moving is repeated, up to three times in one observation. Idle speaks for
+the mob's own admission and nothing outside it, and the mob may be busy
+again when the caller next acts. `is_idle()` is unchanged: it is true
+wherever the standing is idle, and also for a stopped mob and for a
+completed mob with nothing in flight; use `standing()` to tell them apart.
+
+For `Unknown`, `unread.causes()` names each piece of evidence that stands
+between the observation and idle. There is always at least one, and
+`unread.is_none()` says that everything was read:
+
+| Cause | The observation could not say idle because |
+|-------|--------------------------------------------|
+| `no_runtime_adapter` | The mob has no runtime adapter, so no member's work was read |
+| `members_placed` | A member runs on another host, and its work is not read from here |
+| `sessions_not_readable` | A member's session is not registered with the runtime of this process, and the store did not say within the observation's bound whether it holds durable work |
+| `member_inbox_unread` | A member's inbox could not be read |
+| `peer_delivery_unconfirmed` | The mob handed an item to a member's inbox (a peer message, a lifecycle notice, an injected event) and what became of it can no longer be read |
+| `unstable` | The evidence moved while it was read, on every attempt |
+| `member_work_unvalidated` | A member's runtime work could not be read without waiting, or the read was not complete |
+| `detached_work_lost` | A task the mob owned ended without settling its work (it panicked or was aborted) |
+| `aborted_task_left_work` | The actor aborted a task it had spawned, and what that task had started in a member's runtime is held by nothing the observation reads |
+| `session_exit_unread` | The session service could not say which removed session actors are still exiting |
+| `live_channel_unread` | A member has live channel work that the mob cannot read |
+| `remote_turn_intents_unread` | The last scan of the remote turn intents could not read its store |
+| `previous_attachment_cleanup` | A member's previous attachment was still stopping when this actor took the member over |
+| `inputs_owed_to_no_registration` | A member's resume failed after its inputs were requeued, and its run state has not been read again since |
+| `scan_not_run` | The observation did not make its full read, because the mob was not quiet when the observation began: no member was asked |
+| `owned_mob_members_unread` | A session of this mob holds a seated member of another mob (one that a member of this mob created or owns), whose work this observation does not read |
+| `member_operation_missing` | The mob holds a member as seated, and the session that owns the member's operation does not hold that operation as running or in flight |
+
+`Idle`, `accounted`, the causes after the first three and the fields of
+`machine_held` whose documentation says so are provisional: they serve
+observation only and may change in a later release.
 
 The same answer is on the wire as `mob/standing` (`mob_standing` in the Python
 SDK, `mobStanding` in the TypeScript SDK), which needs the console owner and

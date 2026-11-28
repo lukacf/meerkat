@@ -581,8 +581,9 @@ Lifecycle and identity:
 
 - `mob/create`, `mob/list`, `mob/status`, `mob/lifecycle`, `mob/destroy`, `mob/snapshot`,
   `mob/restore_retry` (`mob/list` names quarantined mobs under `quarantined`),
-  `mob/standing` (where a mob stands: `busy`, `finished`, `closed`, `stopped` or
-  `unknown` with `causes`, or why it is not served; never idle; console owner)
+  `mob/standing` (where a mob stands: `busy`, `idle`, `finished`, `closed`, `stopped`
+  or `unknown` with `causes`, or why it is not served; `idle` only when every piece of
+  evidence was read; console owner)
 - `mob/members`, `mob/list_members_matching`, `mob/member_status`
 - `mob/spawn`, `mob/spawn_many`, `mob/spawn_helper`, `mob/fork_helper`
 - `mob/ensure_member`, `mob/reconcile`
@@ -1258,7 +1259,7 @@ objective/durable-fork prerequisites:
 | `council` | Take a `topic` and existing `{mob_id, member_id, role}` participants; fork them into a bounded temporary discussion mob and clean up; the sealed outcome is recorded once in the convener's transcript as a durable `BackgroundJob` system notice (blocks on one-shot hosts) |
 | `mob_retire_member` | Archive a member and its session; manage scope, or the caller owns the member (retiring a fork child also retires its own forks) |
 | `mob_check_member` | Check a member's execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle; manage scope, or the caller owns the member |
-| `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants. With manage scope and `include_standing: true` the result also carries the mob's own `standing` (`busy`, `finished`, `closed`, `stopped`, `unknown` with `causes`), never idle |
+| `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants. With manage scope and `include_standing: true` the result also carries the mob's own `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`) |
 | `mob_list` | List all mobs |
 | `mob_wire` | Wire a local mob member to a local or typed external peer |
 | `mob_unwire` | Remove a mob wiring relationship |

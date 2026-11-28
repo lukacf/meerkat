@@ -4291,7 +4291,7 @@ class MobStandingResult:
 @dataclass
 class WireMobStandingCounts:
     """The four counts an idle close reads, as diagnostics of a `mob/standing`
-answer. All four at zero is not idle: see `standing`."""
+answer. All four at zero is not by itself idle: `standing` says."""
     foreground_owners: int
     parked_admission: int
     roster_transitions: int
@@ -8378,25 +8378,27 @@ WireMobQuarantineClass = Literal['store_unavailable', 'store_unreadable', 'resum
 # `mob_quarantined` refusal instead.
 WireMobRestoreRetryOutcome = Literal['restored', 'held', 'settled', 'not_quarantined']
 
-# Where a mob stands, as `mob/standing` answers it. The first five words
+# Where a mob stands, as `mob/standing` answers it. The first six words
 # are a served mob's, from what its actor observed; the others say why
 # the mob is not served, and none of them means idle. Two of the first
-# five are also given without counts from the host's own record of a
-# mob that has no actor to ask: see `finished` and `stopped`. No word
-# says idle:
-# a quiet running mob reads `unknown`. The vocabulary may grow: a reader
-# keeps a word it does not know and treats it as unknown, never as idle.
-WireMobStanding = Literal['busy'] | Literal['finished'] | Literal['closed'] | Literal['stopped'] | Literal['unknown'] | Literal['unloading'] | Literal['held'] | Literal['quarantined'] | Literal['dormant'] | Literal['loading'] | Literal['changed'] | Literal['set_incomplete'] | Literal['absent'] | str
+# six are also given without counts from the host's own record of a
+# mob that has no actor to ask: see `finished` and `stopped`. Only
+# `idle` says idle: a quiet running mob whose evidence was not all read
+# reads `unknown`. The vocabulary may grow: a reader keeps a word it
+# does not know and treats it as unknown, never as idle.
+WireMobStanding = Literal['busy'] | Literal['idle'] | Literal['finished'] | Literal['closed'] | Literal['stopped'] | Literal['unknown'] | Literal['unloading'] | Literal['held'] | Literal['quarantined'] | Literal['dormant'] | Literal['loading'] | Literal['changed'] | Literal['set_incomplete'] | Literal['absent'] | str
 
 # How a mob finished (`completed`, `destroyed`) or why its admission
 # closed (every other word). The vocabulary may grow: a reader keeps a
 # word it does not know.
 WireMobStandingReason = Literal['completed'] | Literal['destroyed'] | Literal['idle_close'] | Literal['last_owner_released'] | Literal['stand_down'] | Literal['shutdown'] | Literal['durability_fail_stop'] | Literal['actor_lost'] | Literal['dispatch_failed'] | str
 
-# One piece of evidence an observation of a quiet mob did not read, so
-# that it answers `unknown` instead of idle. The vocabulary may grow: a
-# reader keeps a cause it does not know.
-WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['peer_delivery_not_traced'] | Literal['handoffs_not_tracked'] | Literal['observation_timed_out'] | Literal['observation_failed'] | str
+# One piece of evidence an observation of a quiet mob could not read,
+# could not validate or found lost, so that it answers `unknown`
+# instead of idle. An `unknown` an observation gives names at least
+# one. The vocabulary may grow: a reader keeps a cause it does not
+# know.
+WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['member_inbox_unread'] | Literal['peer_delivery_unconfirmed'] | Literal['unstable'] | Literal['member_work_unvalidated'] | Literal['detached_work_lost'] | Literal['aborted_task_left_work'] | Literal['session_exit_unread'] | Literal['live_channel_unread'] | Literal['remote_turn_intents_unread'] | Literal['previous_attachment_cleanup'] | Literal['inputs_owed_to_no_registration'] | Literal['scan_not_run'] | Literal['owned_mob_members_unread'] | Literal['member_operation_missing'] | Literal['observation_timed_out'] | Literal['observation_failed'] | str
 
 # Lifecycle status of a flow run on the wire. Mirrors
 # `meerkat_mob::MobRunStatus` so consumers branch on a closed type rather than

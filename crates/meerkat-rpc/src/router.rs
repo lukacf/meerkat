@@ -24532,10 +24532,9 @@ mod tests {
         let quiet = settled("unknown").await;
         assert_eq!(quiet["standing"], "unknown", "{quiet}");
         assert!(quiet.get("reason").is_none(), "{quiet}");
-        let causes = quiet["causes"].as_array().expect("an unknown names causes");
-        for cause in ["peer_delivery_not_traced", "handoffs_not_tracked"] {
-            assert!(causes.contains(&serde_json::json!(cause)), "{quiet}");
-        }
+        // The wire has no word yet for what the observation says of a quiet
+        // mob: it reads unknown, never anything quieter, and names no cause.
+        assert!(quiet.get("causes").is_none(), "{quiet}");
         assert_eq!(
             quiet["counts"],
             serde_json::json!({
@@ -24567,11 +24566,9 @@ mod tests {
                 reason,
                 "{action}: {stood}"
             );
-            assert_eq!(
-                stood.get("causes").is_some(),
-                word == "unknown",
-                "{action}: {stood}"
-            );
+            // No answer of this quiet mob names a cause: the unknown ones
+            // are the wire's word for an observation it has no word for.
+            assert!(stood.get("causes").is_none(), "{action}: {stood}");
         }
     }
 

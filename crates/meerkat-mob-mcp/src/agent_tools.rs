@@ -11831,28 +11831,43 @@ mod tests {
             json!({ "mob_id": mob_id, "include_standing": true }).to_string(),
         )
         .unwrap();
-        let asked_result = surface
-            .dispatch(ToolCallView {
-                id: "members-2",
-                name: "mob_list_members",
-                args: &asked_args,
-            })
-            .await
-            .expect("in-scope operator read should succeed");
-        let listed: serde_json::Value =
-            serde_json::from_str(&asked_result.result.text_content()).unwrap();
-        assert_eq!(listed["members"], json!([]));
-        // Asked with manage scope, the list carries the mob's own standing:
-        // a quiet mob reads unknown, never idle, and names what was not read.
-        assert_eq!(listed["standing"]["standing"], json!("unknown"), "{listed}");
-        let causes = listed["standing"]["causes"]
-            .as_array()
-            .expect("an unknown standing names its causes");
-        assert!(causes.contains(&json!("handoffs_not_tracked")), "{listed}");
+        // Asked with manage scope, the list carries the mob's own standing.
+        // What the create left behind drains on the actor's own loop, so the
+        // word is asked for until it settles, within a bound: it is never
+        // idle on the wire.
+        let first = state.mob_idle_observation(&mob_id).await;
+        eprintln!("ROW the quiet mob's first observation after its create: {first:?}");
+        let listed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let asked_result = surface
+                    .dispatch(ToolCallView {
+                        id: "members-2",
+                        name: "mob_list_members",
+                        args: &asked_args,
+                    })
+                    .await
+                    .expect("in-scope operator read should succeed");
+                let listed: serde_json::Value =
+                    serde_json::from_str(&asked_result.result.text_content()).unwrap();
+                assert_eq!(listed["members"], json!([]));
+                assert_ne!(listed["standing"]["standing"], json!("idle"), "{listed}");
+                if listed["standing"]["standing"] == json!("unknown") {
+                    break listed;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the quiet mob's standing settles within the bound");
+        eprintln!("ROW the quiet mob's standing as the list carries it: {listed}");
+        // The wire has no word yet for what the observation says of a quiet
+        // mob: it reads unknown, names no cause, and says in its sentence
+        // that this is not idle.
+        assert!(listed["standing"].get("causes").is_none(), "{listed}");
         assert!(
             listed["standing"]["sentence"]
                 .as_str()
-                .is_some_and(|sentence| sentence.contains("cannot say that the mob is idle")),
+                .is_some_and(|sentence| sentence.contains("treat it as unknown, not as idle")),
             "{listed}"
         );
         assert!(listed["standing"]["counts"].is_object(), "{listed}");

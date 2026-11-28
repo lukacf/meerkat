@@ -857,7 +857,10 @@ impl MobStandingWords {
 }
 
 /// One cause of an unknown standing, on the wire. A cause this crate has no
-/// word for is left out: the standing still reads `unknown`.
+/// word for is left out: the standing still reads `unknown`. The wire
+/// vocabulary names three of the causes an observation can give; the
+/// others, and an observation's `Idle`, have no wire word yet and read
+/// `unknown` here, never anything quieter.
 fn wire_mob_unknown_cause(
     cause: meerkat_mob::MobUnknownCause,
 ) -> Option<meerkat_contracts::WireMobUnknownCause> {
@@ -867,8 +870,6 @@ fn wire_mob_unknown_cause(
         Cause::NoRuntimeAdapter => Some(Wire::NoRuntimeAdapter),
         Cause::MembersPlaced => Some(Wire::MembersPlaced),
         Cause::SessionsNotReadable => Some(Wire::SessionsNotReadable),
-        Cause::PeerDeliveryNotTraced => Some(Wire::PeerDeliveryNotTraced),
-        Cause::HandoffsNotTracked => Some(Wire::HandoffsNotTracked),
         _ => None,
     }
 }

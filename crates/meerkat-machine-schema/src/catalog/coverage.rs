@@ -3725,6 +3725,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "crate-private seam that hands the machine a binding's weighing record, the item's revision, the store's claim observation and the ledger's evidence, and mirrors the first record written with the binding, the verdict, the unweighed mark, the claim binding, the committed turn start and the turn completion; the memory store and the ledger of the durable store, with no caller yet",
                     CoverageClaims::none()
                         .transitions(&[
+                            "ClassifyWeighingOptedOut",
                             "ClassifyWeighingNoRecord",
                             "ClassifyWeighingUntrusted",
                             "ClassifyWeighingUnresolved",
@@ -3745,11 +3746,19 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "BindClaimActive",
                             "TurnStartFirst",
                             "TurnCompletedActive",
+                            "InitializeWeighingUnresolvedNotActivePaused",
+                            "InitializeWeighingUnresolvedNotActiveSuperseded",
+                            "InitializeWeighingUnresolvedNotActiveStopped",
+                            "ReconcileWeighingActive",
+                            "ReconcileWeighingPaused",
+                            "ReconcileWeighingSuperseded",
+                            "ReconcileWeighingStopped",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",
                             "AttentionWeighingRecorded",
                             "AttentionClaimBound",
+                            "AttentionWeighingReconciled",
                         ])
                         .invariants(&[
                             "unrecorded_carries_no_revision",
@@ -3789,6 +3798,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "whether an owed attention turn may start stays under WorkAttentionLifecycleMachine authority: a first record only from no record and only with its binding, exactly one weighing verdict per observation, nothing weighed on a record that is missing, untrusted or unresolved, a start only while the record's claim stands, once per offered count and only from Active, and a completion only of its own start at the revision that turn was started at",
                     CoverageClaims::none()
                         .transitions(&[
+                            "ClassifyWeighingOptedOut",
                             "ClassifyWeighingNoRecord",
                             "ClassifyWeighingUntrusted",
                             "ClassifyWeighingUnresolved",
@@ -3809,11 +3819,19 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "BindClaimActive",
                             "TurnStartFirst",
                             "TurnCompletedActive",
+                            "InitializeWeighingUnresolvedNotActivePaused",
+                            "InitializeWeighingUnresolvedNotActiveSuperseded",
+                            "InitializeWeighingUnresolvedNotActiveStopped",
+                            "ReconcileWeighingActive",
+                            "ReconcileWeighingPaused",
+                            "ReconcileWeighingSuperseded",
+                            "ReconcileWeighingStopped",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",
                             "AttentionWeighingRecorded",
                             "AttentionClaimBound",
+                            "AttentionWeighingReconciled",
                         ])
                         .invariants(&[
                             "unrecorded_carries_no_revision",

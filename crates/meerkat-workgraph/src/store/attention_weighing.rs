@@ -17,11 +17,15 @@
 //! outside tests calls: without it the store writes no record and every call
 //! here answers `AttentionLedgerError::NoLedger`.
 //!
-//! A record comes into being in one place: the transaction that creates its
-//! binding. Nothing brings one into being later, so a binding whose record
-//! is missing has none, and the machine starts nothing for it. A record the
-//! ledger's evidence does not carry, and the record of a binding created
-//! beside an unresolved start of its item, start nothing either. Nothing
+//! A record comes into being with its binding, in the transaction that
+//! creates it. A binding older than the ledger has none; the adoption of
+//! such bindings gives each an unresolved one, and nothing else brings a
+//! record into being. A binding whose record is missing has none, and the
+//! machine starts nothing for it. A record the ledger's evidence does not
+//! carry, and the record of a binding created beside an unresolved start of
+//! its item, start nothing either. The way out of an attempt nobody can
+//! account for, and the way a row is carried into the ledger's epoch after
+//! a declared restore, is one attributed act: the reconciliation. Nothing
 //! reads the ledger in order to start a turn, and nothing calls this module
 //! yet, so no turn is started, withheld or repeated by it.
 
@@ -128,6 +132,9 @@ pub(crate) enum AttentionTurnStartDecision {
     Untrusted,
     /// The binding was created beside an unresolved start of its item.
     Unresolved,
+    /// The host has not opted in to starting attention turns: nothing
+    /// starts and nothing is written, whatever the record says.
+    OptedOut,
     /// A turn is owed and the machine refused this start: the projection is
     /// behind the item, or the offer was made under a count the record has
     /// passed.
@@ -142,6 +149,10 @@ pub(crate) struct AttentionTurnStartOffer {
     pub(crate) expected_binding_revision: u64,
     pub(crate) projected_item_revision: u64,
     pub(crate) offered_starts: u64,
+    /// The host's switch as the caller read it from configuration: starting
+    /// attention turns is opt-in. It is handed to the machine as it is; the
+    /// machine refuses a start while it is off.
+    pub(crate) turn_starts_enabled: bool,
 }
 
 /// The raw claim observations the machine compares. 0 stands for "none".
@@ -297,13 +308,17 @@ fn refused(
     ))
 }
 
-fn classify_input(scene: &WeighingScene) -> attention_dsl::WorkAttentionLifecycleInput {
+fn classify_input(
+    scene: &WeighingScene,
+    turn_starts_enabled: bool,
+) -> attention_dsl::WorkAttentionLifecycleInput {
     attention_dsl::WorkAttentionLifecycleInput::ClassifyAttentionWeighing {
         item_revision: scene.item_revision,
         claimed_at_utc_ms: scene.claim.claimed_at_utc_ms,
         lease_expires_at_utc_ms: scene.claim.lease_expires_at_utc_ms,
         now_utc_ms: scene.claim.now_utc_ms,
         claim_held_elsewhere: scene.claim.held_elsewhere,
+        turn_starts_enabled,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
@@ -351,6 +366,7 @@ fn start_input(
         lease_expires_at_utc_ms: scene.claim.lease_expires_at_utc_ms,
         now_utc_ms: scene.claim.now_utc_ms,
         claim_held_elsewhere: scene.claim.held_elsewhere,
+        turn_starts_enabled: offer.turn_starts_enabled,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
@@ -379,10 +395,15 @@ fn completion_input(
 fn classify_weighing(
     scene: &WeighingScene,
     weighing: AttentionWeighing,
+    turn_starts_enabled: bool,
 ) -> Result<attention_dsl::AttentionWeighingVerdict, WorkGraphError> {
     let binding = &scene.binding;
-    let (_, transition) = apply_weighing(binding, weighing, classify_input(scene))
-        .map_err(|refusal| refused(binding, "the weighing classification", &refusal))?;
+    let (_, transition) = apply_weighing(
+        binding,
+        weighing,
+        classify_input(scene, turn_starts_enabled),
+    )
+    .map_err(|refusal| refused(binding, "the weighing classification", &refusal))?;
     let mut classified = None;
     for effect in transition.effects() {
         if let attention_dsl::WorkAttentionLifecycleEffect::AttentionWeighingClassified { verdict } =
@@ -429,8 +450,10 @@ fn mark_in(
 /// the record to a changed claim (the record's claim time changes then, its
 /// value and its count do not). A record at "started" takes no bind and
 /// answers `AlreadyStarted` whether or not the item or the claim has moved
-/// since: only the completion of that start ends it. The second value is the
-/// record to write, when the decision changed it.
+/// since: only the completion of that start or a reconciliation ends it.
+/// While the host's switch is off the answer is `OptedOut` and nothing is
+/// written, not even a claim bind. The second value is the record to write,
+/// when the decision changed it.
 fn decide_in(
     scene: &WeighingScene,
     offer: AttentionTurnStartOffer,
@@ -438,7 +461,7 @@ fn decide_in(
     let binding = &scene.binding;
     let mut weighing = scene.weighing;
     let mut written = None;
-    let mut verdict = classify_weighing(scene, weighing)?;
+    let mut verdict = classify_weighing(scene, weighing, offer.turn_starts_enabled)?;
     if verdict == attention_dsl::AttentionWeighingVerdict::ClaimChanged {
         // A live claim in the target's key the record is not bound to: the
         // machine binds the record to it, and the verdict is taken once
@@ -447,7 +470,7 @@ fn decide_in(
             .map_err(|refusal| refused(binding, "the claim binding", &refusal))?;
         weighing = bound;
         written = Some(bound);
-        verdict = classify_weighing(scene, weighing)?;
+        verdict = classify_weighing(scene, weighing, offer.turn_starts_enabled)?;
     }
     let decision = match verdict {
         attention_dsl::AttentionWeighingVerdict::Owed => {
@@ -486,6 +509,7 @@ fn decide_in(
         attention_dsl::AttentionWeighingVerdict::Unresolved => {
             AttentionTurnStartDecision::Unresolved
         }
+        attention_dsl::AttentionWeighingVerdict::OptedOut => AttentionTurnStartDecision::OptedOut,
         attention_dsl::AttentionWeighingVerdict::ClaimChanged => {
             return Err(WorkGraphError::Store(format!(
                 "attention binding {} still reads a changed claim after binding it",
@@ -518,6 +542,106 @@ fn complete_in(
     )
     .map(|(weighed, _)| weighed)
     .map_err(|refusal| refused(&scene.binding, "the turn completion", &refusal))
+}
+
+/// A reconciliation as its actor gives it: the binding revision and the item
+/// revision the actor read, the count of the attempt the actor names, the
+/// host's grant, and who reconciles and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttentionReconciliation {
+    pub(crate) expected_binding_revision: u64,
+    /// The item's revision the actor read: the fence. The store reads the
+    /// item's revision itself and the machine compares the two.
+    pub(crate) fenced_item_revision: u64,
+    /// The start count of the attempt the actor names.
+    pub(crate) offered_starts: u64,
+    /// The host's word that the actor may reconcile. The machine refuses
+    /// anything but a grant; what backs a grant is not decided here.
+    pub(crate) grant: attention_dsl::AttentionReconciliationGrant,
+    /// Who reconciles. Kept in the receipt; it decides nothing.
+    pub(crate) principal: String,
+    /// Why. Kept in the receipt; it decides nothing.
+    pub(crate) reason: String,
+}
+
+/// What a reconciliation left behind, kept beside the ledger's rows: which
+/// record it took out of which attempt, at which item revision, by whom and
+/// why. A working form: nothing outside this crate reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttentionReconciliationReceipt {
+    pub(crate) binding_id: String,
+    pub(crate) item_id: String,
+    /// The item's revision the record was left baselined at.
+    pub(crate) item_revision: u64,
+    /// The count of the attempt that was reconciled.
+    pub(crate) starts: u64,
+    /// The record's value before: "started" or "unresolved".
+    pub(crate) reconciled_from: attention_dsl::AttentionWeighingRecord,
+    pub(crate) principal: String,
+    pub(crate) reason: String,
+}
+
+fn reconcile_input(
+    scene: &WeighingScene,
+    reconciliation: &AttentionReconciliation,
+) -> attention_dsl::WorkAttentionLifecycleInput {
+    attention_dsl::WorkAttentionLifecycleInput::ReconcileAttentionWeighing {
+        expected_revision: reconciliation.expected_binding_revision,
+        item_revision: scene.item_revision,
+        fenced_item_revision: reconciliation.fenced_item_revision,
+        offered_starts: reconciliation.offered_starts,
+        grant: reconciliation.grant,
+        record_epoch: scene.evidence.record_epoch,
+        ledger_epoch: scene.evidence.ledger_epoch,
+        record_names_binding: scene.evidence.record_names_binding,
+    }
+}
+
+/// The reconciliation: the attributed act that takes a record out of
+/// "started" or "unresolved", or a record of an older ledger epoch or ahead
+/// of its item whatever its value, and leaves it baselined at the item's
+/// revision, its count kept, in a row of the ledger's current epoch. It
+/// reaches only the reconciliation arms, so it cannot record a start, and
+/// it asks no claim. The machine refuses it with no grant, with a fence
+/// that is not the item's revision, for another attempt than the record's,
+/// on a row that names another binding, and on a record the ledger's
+/// evidence carries that is neither started nor unresolved. An act with no
+/// principal or no reason is refused here, before the machine is asked: it
+/// would leave a receipt that names nobody. Nothing else reconciles: not a
+/// replacement, not a stop, not a released claim.
+fn reconcile_in(
+    scene: &WeighingScene,
+    reconciliation: &AttentionReconciliation,
+) -> Result<(AttentionWeighing, AttentionReconciliationReceipt), WorkGraphError> {
+    if reconciliation.principal.trim().is_empty() {
+        return Err(WorkGraphError::InvalidInput(
+            "an attention reconciliation requires a non-empty principal".to_string(),
+        ));
+    }
+    if reconciliation.reason.trim().is_empty() {
+        return Err(WorkGraphError::InvalidInput(
+            "an attention reconciliation requires a non-empty reason".to_string(),
+        ));
+    }
+    let binding = &scene.binding;
+    let (reconciled, _) = apply_weighing(
+        binding,
+        scene.weighing,
+        reconcile_input(scene, reconciliation),
+    )
+    .map_err(|refusal| refused(binding, "the reconciliation", &refusal))?;
+    Ok((
+        reconciled,
+        AttentionReconciliationReceipt {
+            binding_id: binding.binding_id.as_str().to_string(),
+            item_id: binding.work_ref.item_id.as_str().to_string(),
+            item_revision: scene.item_revision,
+            starts: scene.weighing.starts,
+            reconciled_from: scene.weighing.record,
+            principal: reconciliation.principal.clone(),
+            reason: reconciliation.reason.clone(),
+        },
+    ))
 }
 
 /// The row a write leaves: the record with the row's identity kept, the
@@ -811,6 +935,29 @@ impl MemoryWorkGraphState {
         );
         Ok(weighed)
     }
+
+    fn reconcile_attention_weighing(
+        &mut self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        reconciliation: &AttentionReconciliation,
+        now: DateTime<Utc>,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        let WeighingReading {
+            key,
+            scene,
+            row,
+            ledger_epoch,
+        } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
+        let (reconciled, receipt) = reconcile_in(&scene, reconciliation)?;
+        self.attention_weighing.insert(
+            key,
+            next_row(&scene.binding, row.as_ref(), reconciled, ledger_epoch),
+        );
+        self.attention_reconciliations.push(receipt);
+        Ok(reconciled)
+    }
 }
 
 /// The store's clock is read under the store's lock, so the observation is
@@ -889,6 +1036,25 @@ impl MemoryWorkGraphStore {
         )
     }
 
+    /// Reconcile a binding's record: see `reconcile_in`. The record and the
+    /// receipt are written under the store's one lock.
+    pub(crate) async fn reconcile_attention_weighing(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        reconciliation: &AttentionReconciliation,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        let mut guard = self.inner.write().await;
+        let now = Utc::now();
+        guard.reconcile_attention_weighing(realm_id, namespace, binding_id, reconciliation, now)
+    }
+
+    /// Every reconciliation's receipt, in the order they were made.
+    pub(crate) async fn attention_reconciliations(&self) -> Vec<AttentionReconciliationReceipt> {
+        self.inner.read().await.attention_reconciliations.clone()
+    }
+
     pub(crate) async fn attention_weighing(
         &self,
         realm_id: &str,
@@ -947,12 +1113,16 @@ pub(crate) const ATTENTION_WEIGHING_DOMAIN: meerkat_sqlite::SchemaDomain =
                 kind: meerkat_sqlite::SchemaObjectKind::Table,
                 name: "workgraph_attention_weighing_head",
             },
+            meerkat_sqlite::SchemaObject {
+                kind: meerkat_sqlite::SchemaObjectKind::Table,
+                name: "workgraph_attention_weighing_reconciliation",
+            },
         ],
         retired_objects: &[],
     };
 
-/// One row per attention binding, keyed by plain columns, and the ledger's
-/// one-row head with its epoch.
+/// One row per attention binding, keyed by plain columns, the ledger's
+/// one-row head with its epoch, and one row per reconciliation.
 #[cfg(not(target_arch = "wasm32"))]
 fn migration_0001_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     tx.execute_batch(
@@ -976,6 +1146,20 @@ fn migration_0001_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), 
             epoch INTEGER NOT NULL
         );
         INSERT OR IGNORE INTO workgraph_attention_weighing_head (id, epoch) VALUES (1, 1);
+        CREATE TABLE IF NOT EXISTS workgraph_attention_weighing_reconciliation (
+            realm_id TEXT NOT NULL,
+            namespace TEXT NOT NULL,
+            binding_id TEXT NOT NULL,
+            row_revision INTEGER NOT NULL,
+            item_id TEXT NOT NULL,
+            item_revision INTEGER NOT NULL,
+            starts INTEGER NOT NULL,
+            reconciled_from TEXT NOT NULL,
+            principal TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            at_utc TEXT NOT NULL,
+            PRIMARY KEY (realm_id, namespace, binding_id, row_revision)
+        );
         ",
     )
 }
@@ -1432,6 +1616,62 @@ fn write_first_row(
     })
 }
 
+/// Write a reconciliation's receipt beside the row it reconciled, keyed by
+/// the row's revision after that write.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_reconciliation_receipt(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    receipt: &AttentionReconciliationReceipt,
+    now: DateTime<Utc>,
+) -> Result<(), AttentionLedgerError> {
+    let row =
+        select_ledger_row(conn, realm_id, namespace, &receipt.binding_id)?.ok_or_else(|| {
+            WorkGraphError::Store(format!(
+                "the reconciled weighing record of attention binding {} has no row",
+                receipt.binding_id
+            ))
+        })?;
+    let reconciled_from = record_name(receipt.reconciled_from)?;
+    conn.execute(
+        "INSERT INTO workgraph_attention_weighing_reconciliation
+            (realm_id, namespace, binding_id, row_revision, item_id, item_revision, starts,
+             reconciled_from, principal, reason, at_utc)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            realm_id,
+            namespace.as_str(),
+            receipt.binding_id,
+            ledger_number(row.row_revision)?,
+            receipt.item_id,
+            ledger_number(receipt.item_revision)?,
+            ledger_number(receipt.starts)?,
+            reconciled_from,
+            receipt.principal,
+            receipt.reason,
+            now.to_rfc3339(),
+        ],
+    )
+    .map_err(ledger_store_error)?;
+    Ok(())
+}
+
+/// A record value as the ledger's own tables spell it.
+#[cfg(not(target_arch = "wasm32"))]
+fn record_name(record: attention_dsl::AttentionWeighingRecord) -> Result<String, WorkGraphError> {
+    serde_json::to_value(record)
+        .map_err(ledger_store_error)?
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| ledger_store_error("a weighing record value is not a string"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_from_name(name: &str) -> Result<attention_dsl::AttentionWeighingRecord, WorkGraphError> {
+    serde_json::from_value(serde_json::Value::String(name.to_string())).map_err(ledger_store_error)
+}
+
 /// One weighing call over the durable store: one reading of the binding,
 /// the item, the ledger row and the ledger's head, one answer, and the row
 /// written with a compare-and-set on its revision.
@@ -1493,6 +1733,25 @@ impl SqliteWorkGraphStore {
                 .map(|_| ())
                 .map_err(ledger_store_error)
         })
+    }
+
+    /// The declared restore, for a host's restore procedure: tell the ledger
+    /// that this file was put back from an older copy, before anything is
+    /// started on it. Every row written before now is then of an older
+    /// epoch, starts nothing and is weighed by nothing until it is
+    /// reconciled. Returns the new epoch, or `None` when the file has no
+    /// ledger and there is nothing to close. Nothing inside a file can tell
+    /// a copy of the whole state from an ordinary restart: a restore that
+    /// is not declared is not detected.
+    pub fn declare_attention_ledger_restored(&self) -> Result<Option<u64>, WorkGraphError> {
+        match self.declare_attention_weighing_restored() {
+            Ok(epoch) => Ok(Some(epoch)),
+            Err(AttentionLedgerError::NoLedger) => Ok(None),
+            Err(AttentionLedgerError::Store(error)) => Err(*error),
+            Err(other) => Err(WorkGraphError::Store(format!(
+                "the attention weighing ledger could not be declared restored: {other:?}"
+            ))),
+        }
     }
 
     /// Tell the ledger that this file was put back from an older copy: every
@@ -1587,6 +1846,88 @@ impl SqliteWorkGraphStore {
         })
     }
 
+    /// Reconcile a binding's record: see `reconcile_in`. The record and the
+    /// receipt are written in one transaction.
+    pub(crate) fn reconcile_attention_weighing_at(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        reconciliation: &AttentionReconciliation,
+        now: DateTime<Utc>,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        self.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(ledger_store_error)?;
+            let answer = weigh_in_transaction(&tx, realm_id, namespace, binding_id, now, |scene| {
+                let (reconciled, receipt) = reconcile_in(scene, reconciliation)?;
+                Ok(((reconciled, receipt), Some(reconciled)))
+            })
+            .and_then(|(reconciled, receipt)| {
+                write_reconciliation_receipt(&tx, realm_id, namespace, &receipt, now)?;
+                Ok(reconciled)
+            });
+            if answer.is_ok() {
+                tx.commit().map_err(ledger_store_error)?;
+            }
+            Ok(answer)
+        })?
+    }
+
+    /// Every reconciliation's receipt, in the order they were made.
+    pub(crate) fn attention_reconciliations(
+        &self,
+    ) -> Result<Vec<AttentionReconciliationReceipt>, AttentionLedgerError> {
+        self.with_connection(|conn| {
+            if let Err(error) = require_ledger_epoch(conn) {
+                return Ok(Err(error));
+            }
+            let mut statement = conn
+                .prepare(
+                    "SELECT binding_id, item_id, item_revision, starts, reconciled_from,
+                            principal, reason
+                     FROM workgraph_attention_weighing_reconciliation ORDER BY rowid ASC",
+                )
+                .map_err(ledger_store_error)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(ledger_store_error)?;
+            let mut receipts = Vec::new();
+            for row in rows {
+                let (
+                    binding_id,
+                    item_id,
+                    item_revision,
+                    starts,
+                    reconciled_from,
+                    principal,
+                    reason,
+                ) = row.map_err(ledger_store_error)?;
+                receipts.push(AttentionReconciliationReceipt {
+                    binding_id,
+                    item_id,
+                    item_revision: u64::try_from(item_revision).map_err(ledger_store_error)?,
+                    starts: u64::try_from(starts).map_err(ledger_store_error)?,
+                    reconciled_from: record_from_name(&reconciled_from)?,
+                    principal,
+                    reason,
+                });
+            }
+            Ok(Ok(receipts))
+        })?
+    }
+
     /// The binding's ledger row as it is stored, or `None` when it has none.
     pub(crate) fn attention_ledger_row(
         &self,
@@ -1616,8 +1957,9 @@ mod tests {
     use chrono::{DateTime, Duration, Utc};
 
     use super::{
-        AttentionLedgerError, AttentionLedgerRow, AttentionTurnStartDecision,
-        AttentionTurnStartOffer, AttentionWeighing, WeighingRefusal, attention_dsl,
+        AttentionLedgerError, AttentionLedgerRow, AttentionReconciliation,
+        AttentionReconciliationReceipt, AttentionTurnStartDecision, AttentionTurnStartOffer,
+        AttentionWeighing, WeighingRefusal, attention_dsl,
     };
     use crate::{
         AttentionBindingRequest, AttentionDelegatedAuthority, AttentionPauseRequest,
@@ -1701,6 +2043,7 @@ mod tests {
                 expected_binding_revision: self.binding_revision(),
                 projected_item_revision,
                 offered_starts,
+                turn_starts_enabled: true,
             }
         }
 
@@ -1899,6 +2242,7 @@ mod tests {
                         expected_binding_revision: scene.binding.machine_state.revision,
                         projected_item_revision,
                         offered_starts,
+                        turn_starts_enabled: true,
                     },
                 ),
             )
@@ -2807,6 +3151,7 @@ mod tests {
                         expected_binding_revision: binding.machine_state.revision,
                         projected_item_revision: item.revision,
                         offered_starts,
+                        turn_starts_enabled: true,
                     },
                     Utc::now(),
                 )
@@ -3655,6 +4000,663 @@ mod tests {
                 ..started.weighing
             }
         );
+    }
+
+    /// The granted, attributed reconciliation of `binding`'s attempt
+    /// `offered_starts`, fenced by `item`'s revision.
+    fn reconciliation(
+        binding: &WorkAttentionBinding,
+        item: &WorkItem,
+        offered_starts: u64,
+    ) -> AttentionReconciliation {
+        AttentionReconciliation {
+            expected_binding_revision: binding.machine_state.revision,
+            fenced_item_revision: item.revision,
+            offered_starts,
+            grant: attention_dsl::AttentionReconciliationGrant::HostOperator,
+            principal: "operator".to_string(),
+            reason: "the row reconciles the attempt".to_string(),
+        }
+    }
+
+    fn reconcile(
+        scene: &Durable,
+        binding: &WorkAttentionBinding,
+        reconciliation: &AttentionReconciliation,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        scene.store.reconcile_attention_weighing_at(
+            &binding.work_ref.realm_id,
+            &binding.work_ref.namespace,
+            &binding.binding_id,
+            reconciliation,
+            Utc::now(),
+        )
+    }
+
+    fn receipts(scene: &Durable) -> Vec<AttentionReconciliationReceipt> {
+        scene
+            .store
+            .attention_reconciliations()
+            .expect("the receipts' read")
+    }
+
+    /// The receipt the helper `reconciliation` leaves for `binding`.
+    fn receipt(
+        binding: &WorkAttentionBinding,
+        item_revision: u64,
+        starts: u64,
+        reconciled_from: attention_dsl::AttentionWeighingRecord,
+    ) -> AttentionReconciliationReceipt {
+        AttentionReconciliationReceipt {
+            binding_id: binding.binding_id.as_str().to_string(),
+            item_id: binding.work_ref.item_id.as_str().to_string(),
+            item_revision,
+            starts,
+            reconciled_from,
+            principal: "operator".to_string(),
+            reason: "the row reconciles the attempt".to_string(),
+        }
+    }
+
+    /// The store refused the act before the machine was asked.
+    fn refused_as_invalid_input(answer: &Result<AttentionWeighing, AttentionLedgerError>) -> bool {
+        matches!(
+            answer,
+            Err(AttentionLedgerError::Store(inner))
+                if matches!(**inner, WorkGraphError::InvalidInput(_))
+        )
+    }
+
+    /// RECONCILIATION IS GRANTED, FENCED AND ATTRIBUTED. The way out of
+    /// "started" is one act: granted by the host, fenced by the item's
+    /// revision, naming the attempt's count and the binding's revision, with
+    /// a principal and a reason. An act that differs from the accepted one
+    /// in one of those is refused and writes nothing, before and after the
+    /// item moves; the accepted one leaves the record baselined at the
+    /// item's revision with its count kept, and a receipt.
+    #[tokio::test]
+    async fn attention_reconciliation_needs_a_grant_the_item_revision_and_the_attempt() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("an attempt nobody accounts for").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let started = scene.row(&binding).expect("row");
+        let good = reconciliation(&binding, &item, 1);
+
+        let refused_by_the_machine = [
+            (
+                "no grant",
+                AttentionReconciliation {
+                    grant: attention_dsl::AttentionReconciliationGrant::NotGranted,
+                    ..good.clone()
+                },
+            ),
+            (
+                "an older item revision",
+                AttentionReconciliation {
+                    fenced_item_revision: item.revision - 1,
+                    ..good.clone()
+                },
+            ),
+            (
+                "a newer item revision",
+                AttentionReconciliation {
+                    fenced_item_revision: item.revision + 1,
+                    ..good.clone()
+                },
+            ),
+            (
+                "an earlier attempt",
+                AttentionReconciliation {
+                    offered_starts: 0,
+                    ..good.clone()
+                },
+            ),
+            (
+                "an attempt that was never made",
+                AttentionReconciliation {
+                    offered_starts: 2,
+                    ..good.clone()
+                },
+            ),
+            (
+                "another binding revision",
+                AttentionReconciliation {
+                    expected_binding_revision: good.expected_binding_revision + 1,
+                    ..good.clone()
+                },
+            ),
+        ];
+        for (what, act) in &refused_by_the_machine {
+            assert!(
+                reconcile(&scene, &binding, act)
+                    .as_ref()
+                    .is_err_and(machine_refused_through_the_store),
+                "a reconciliation with {what} is refused by the machine"
+            );
+            assert_eq!(scene.row(&binding), Some(started.clone()), "{what}");
+        }
+        let unattributed = [
+            (
+                "no principal",
+                AttentionReconciliation {
+                    principal: "  ".to_string(),
+                    ..good.clone()
+                },
+            ),
+            (
+                "no reason",
+                AttentionReconciliation {
+                    reason: String::new(),
+                    ..good.clone()
+                },
+            ),
+        ];
+        for (what, act) in &unattributed {
+            assert!(
+                refused_as_invalid_input(&reconcile(&scene, &binding, act)),
+                "a reconciliation with {what} is refused"
+            );
+            assert_eq!(scene.row(&binding), Some(started.clone()), "{what}");
+        }
+        assert!(
+            receipts(&scene).is_empty(),
+            "a refused act leaves no receipt"
+        );
+
+        // The fence follows the item: once the item has moved, the act that
+        // named the revision before is refused and the one that names the
+        // item's revision now is accepted, across a reopen.
+        let moved = scene.move_item(&item).await;
+        assert!(
+            reconcile(&scene, &binding, &good)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "the item moved past the fence"
+        );
+        assert_eq!(scene.row(&binding), Some(started.clone()));
+        let scene = scene.reopen();
+        let reconciled = reconcile(&scene, &binding, &reconciliation(&binding, &moved, 1))
+            .expect("the reconciliation");
+        assert_eq!(
+            reconciled,
+            AttentionWeighing {
+                record: attention_dsl::AttentionWeighingRecord::Baselined,
+                weighed_item_revision: moved.revision,
+                ..started.weighing
+            }
+        );
+        let row = scene.row(&binding).expect("row");
+        assert_eq!(row.weighing, reconciled);
+        assert_eq!(row.row_revision, started.row_revision + 1);
+        assert_eq!(
+            receipts(&scene),
+            vec![receipt(
+                &binding,
+                moved.revision,
+                1,
+                attention_dsl::AttentionWeighingRecord::Started
+            )]
+        );
+    }
+
+    /// NO REPLAY AFTER A RECONCILIATION. The reconciled attempt is not
+    /// started again: at the reconciled revision nothing is owed under any
+    /// count, no mark reopens it, the reconciled start's own completion,
+    /// arriving late, completes nothing, and the same act a second time is
+    /// refused and leaves no second receipt, across a reopen. Only a later
+    /// write owes a turn, and that turn is a new start under the next count.
+    #[tokio::test]
+    async fn attention_reconciliation_starts_nothing_and_is_not_repeated() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("reconciled, then left alone").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let act = reconciliation(&binding, &item, 1);
+        reconcile(&scene, &binding, &act).expect("the reconciliation");
+        let reconciled = scene.row(&binding).expect("row");
+        assert_eq!(
+            reconciled.weighing.record,
+            attention_dsl::AttentionWeighingRecord::Baselined
+        );
+        assert_eq!(reconciled.weighing.starts, 1);
+
+        let scene = scene.reopen();
+        for offered in [0, 1, 2] {
+            assert_eq!(
+                scene.decide(&binding, &item, offered),
+                AttentionTurnStartDecision::UpToDate
+            );
+        }
+        assert!(
+            scene
+                .mark(&binding)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "no mark reopens the reconciled revision"
+        );
+        assert!(
+            scene
+                .complete(&binding, item.revision, 0)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "the reconciled start's completion, arriving late, completes nothing"
+        );
+        assert!(
+            reconcile(&scene, &binding, &act)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "the same act a second time is refused"
+        );
+        assert_eq!(scene.row(&binding), Some(reconciled));
+        assert_eq!(receipts(&scene).len(), 1);
+
+        let moved = scene.move_item(&item).await;
+        scene
+            .mark(&binding)
+            .expect("a mark once the item has moved");
+        assert_eq!(
+            scene.decide(&binding, &moved, 1),
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+        assert!(
+            scene
+                .complete(&binding, item.revision, 0)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "the reconciled start's completion does not complete the new start"
+        );
+        scene
+            .complete(&binding, moved.revision, 1)
+            .expect("the new start's own completion");
+    }
+
+    /// ABANDONMENT ALONE RECONCILES NOTHING, AND EVERY RECORD OF THE ITEM
+    /// COUNTS. A replacement leaves the replaced binding's row at "started"
+    /// and begins unresolved. Reconciling the replacement's record closes
+    /// that record only: while the replaced binding's row stands at
+    /// "started", another binding of the item still begins unresolved. The
+    /// record of the replaced binding, which is no longer Active, is
+    /// reconciled by the same act. Once no record of the item leaves an
+    /// attempt open, the next binding begins baselined and is weighed as
+    /// ever.
+    #[tokio::test]
+    async fn attention_reconciliation_is_per_record_and_abandonment_reconciles_nothing() {
+        let scene = Durable::new(true);
+        let (item, first) = scene.goal("replaced while started").await;
+        let item = scene.start_a_turn(&first, &item).await;
+        let (replaced, second) = scene.reassign(&first, session_target()).await;
+        let started = scene.row(&replaced).expect("row");
+        assert_eq!(
+            started.weighing.record,
+            attention_dsl::AttentionWeighingRecord::Started
+        );
+        assert_closed_unresolved(&scene, &second, &item);
+        assert!(
+            receipts(&scene).is_empty(),
+            "a replacement reconciles nothing"
+        );
+
+        // The replacement's record never started: its attempt count is 0.
+        let item = scene.item(&item).await;
+        let reconciled =
+            reconcile(&scene, &second, &reconciliation(&second, &item, 0)).expect("second");
+        assert_eq!(
+            reconciled,
+            AttentionWeighing {
+                record: attention_dsl::AttentionWeighingRecord::Baselined,
+                weighed_item_revision: item.revision,
+                bound_claimed_at_utc_ms: 0,
+                starts: 0,
+                started_claimed_at_utc_ms: 0,
+            }
+        );
+        assert_eq!(
+            scene.decide(&second, &item, 0),
+            AttentionTurnStartDecision::UpToDate
+        );
+        assert_eq!(
+            scene.row(&replaced),
+            Some(started),
+            "the replaced row stands"
+        );
+
+        let beside = scene.bind(&item, session_target()).await;
+        let item = scene.item(&item).await;
+        assert_closed_unresolved(&scene, &beside, &item);
+
+        reconcile(&scene, &replaced, &reconciliation(&replaced, &item, 1))
+            .expect("the replaced binding's record");
+        reconcile(&scene, &beside, &reconciliation(&beside, &item, 0)).expect("beside");
+        assert_eq!(
+            receipts(&scene)
+                .iter()
+                .map(|receipt| (receipt.binding_id.clone(), receipt.reconciled_from))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    second.binding_id.as_str().to_string(),
+                    attention_dsl::AttentionWeighingRecord::Unresolved
+                ),
+                (
+                    replaced.binding_id.as_str().to_string(),
+                    attention_dsl::AttentionWeighingRecord::Started
+                ),
+                (
+                    beside.binding_id.as_str().to_string(),
+                    attention_dsl::AttentionWeighingRecord::Unresolved
+                ),
+            ]
+        );
+
+        let next = scene.bind(&item, session_target()).await;
+        assert_eq!(
+            scene.row(&next).map(|row| row.weighing.record),
+            Some(attention_dsl::AttentionWeighingRecord::Baselined),
+            "with every record of the item reconciled, the next binding begins baselined"
+        );
+        let item = scene.item(&item).await;
+        scene.start_a_turn(&next, &item).await;
+    }
+
+    /// The memory store reconciles through the same machine: no grant is
+    /// refused and leaves no receipt; the granted act leaves the record
+    /// baselined with its count kept, one receipt, and nothing owed.
+    #[tokio::test]
+    async fn attention_reconciliation_in_the_memory_store_follows_the_same_machine() {
+        let scene = Scene::new("reconciled in memory").await;
+        let now = Utc::now();
+        scene.mark_at(now).await;
+        assert_eq!(
+            scene.decide_at(scene.item.revision, 0, now).await,
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        let good = AttentionReconciliation {
+            expected_binding_revision: scene.binding_revision(),
+            fenced_item_revision: scene.item.revision,
+            offered_starts: 1,
+            grant: attention_dsl::AttentionReconciliationGrant::HostOperator,
+            principal: "operator".to_string(),
+            reason: "the row reconciles the attempt".to_string(),
+        };
+        let not_granted = AttentionReconciliation {
+            grant: attention_dsl::AttentionReconciliationGrant::NotGranted,
+            ..good.clone()
+        };
+        let refused = scene
+            .store
+            .reconcile_attention_weighing(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                &scene.binding.binding_id,
+                &not_granted,
+            )
+            .await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store)
+        );
+        assert!(scene.store.attention_reconciliations().await.is_empty());
+
+        let reconciled = scene
+            .store
+            .reconcile_attention_weighing(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                &scene.binding.binding_id,
+                &good,
+            )
+            .await
+            .expect("the reconciliation");
+        assert_eq!(
+            reconciled.record,
+            attention_dsl::AttentionWeighingRecord::Baselined
+        );
+        assert_eq!(reconciled.weighed_item_revision, scene.item.revision);
+        assert_eq!(reconciled.starts, 1);
+        assert_eq!(
+            scene.store.attention_reconciliations().await,
+            vec![receipt(
+                &scene.binding,
+                scene.item.revision,
+                1,
+                attention_dsl::AttentionWeighingRecord::Started
+            )]
+        );
+        assert_eq!(
+            scene.decide_at(scene.item.revision, 1, now).await,
+            AttentionTurnStartDecision::UpToDate
+        );
+    }
+
+    /// AFTER A DECLARED RESTORE THE RECONCILIATION IS THE WAY BACK. The
+    /// host's restore procedure declares the restore before anything is
+    /// started: every earlier row then reads untrusted, across a reopen. The
+    /// same granted, fenced, attributed act takes such a row whatever its
+    /// record says and carries it into the ledger's epoch, baselined at the
+    /// item's revision with its count kept; from there it is weighed as
+    /// ever. A row that was not reconciled stays closed, and a row that
+    /// names another target is never taken.
+    #[tokio::test]
+    async fn attention_reconciliation_carries_a_row_into_the_epoch_after_a_declared_restore() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("restored, then reconciled").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        scene
+            .complete(&binding, item.revision, 0)
+            .expect("the turn's completion");
+        let weighed = scene.row(&binding).expect("row");
+        assert_eq!(
+            weighed.weighing.record,
+            attention_dsl::AttentionWeighingRecord::Weighed
+        );
+        let (other_item, other) = scene.goal("restored and left alone").await;
+
+        let epoch = scene
+            .store
+            .declare_attention_ledger_restored()
+            .expect("the declared restore")
+            .expect("a ledger");
+        assert_eq!(epoch, weighed.epoch + 1);
+        let scene = scene.reopen();
+        let moved = scene.move_item(&item).await;
+        assert_untrusted(&scene, &binding, &moved);
+        assert_untrusted(&scene, &other, &other_item);
+
+        let act = reconciliation(&binding, &moved, 1);
+        let not_granted = AttentionReconciliation {
+            grant: attention_dsl::AttentionReconciliationGrant::NotGranted,
+            ..act.clone()
+        };
+        assert!(
+            reconcile(&scene, &binding, &not_granted)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "a restored row is not reconciled without the grant"
+        );
+        let reconciled = reconcile(&scene, &binding, &act).expect("the reconciliation");
+        assert_eq!(
+            reconciled,
+            AttentionWeighing {
+                record: attention_dsl::AttentionWeighingRecord::Baselined,
+                weighed_item_revision: moved.revision,
+                ..weighed.weighing
+            }
+        );
+        assert_eq!(scene.row(&binding).expect("row").epoch, epoch);
+        assert_eq!(
+            receipts(&scene),
+            vec![receipt(
+                &binding,
+                moved.revision,
+                1,
+                attention_dsl::AttentionWeighingRecord::Weighed
+            )]
+        );
+        assert_eq!(
+            scene.decide(&binding, &moved, 1),
+            AttentionTurnStartDecision::UpToDate
+        );
+        // Weighed as ever from here: the next write owes one start, under
+        // the next count.
+        let next = scene.move_item(&moved).await;
+        scene
+            .mark(&binding)
+            .expect("a mark once the item has moved");
+        assert_eq!(
+            scene.decide(&binding, &next, 1),
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+
+        // The row that was not reconciled is still closed, and once it names
+        // another target the act does not take it.
+        assert_untrusted(&scene, &other, &other_item);
+        let renamed = scene
+            .raw()
+            .execute(
+                "UPDATE workgraph_attention_weighing SET target_key = 'another target'
+                  WHERE binding_id = ?1",
+                rusqlite::params![other.binding_id.as_str()],
+            )
+            .expect("rename the row's target");
+        assert_eq!(renamed, 1);
+        assert!(
+            reconcile(&scene, &other, &reconciliation(&other, &other_item, 0))
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "a row that names another target is never reconciled"
+        );
+    }
+
+    /// A FIRST RECORD OFF ACTIVE IS UNRESOLVED OR NOTHING. A binding that is
+    /// paused or was replaced has no record when it is older than the
+    /// ledger. The machine gives such a binding an unresolved first record
+    /// and refuses it a baselined one: only an Active binding is baselined.
+    #[tokio::test]
+    async fn attention_first_record_of_a_binding_that_is_not_active_is_unresolved() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("paused before it had a record").await;
+        let paused = scene
+            .service
+            .pause_attention(AttentionPauseRequest {
+                binding_id: binding.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: binding.machine_state.revision,
+                until: None,
+            })
+            .await
+            .expect("pause")
+            .attention;
+        let (replaced, _) = scene.reassign(&paused, session_target()).await;
+        for not_active in [&paused, &replaced] {
+            let first = super::mint_first_record(
+                not_active,
+                item.revision,
+                attention_dsl::AttentionWeighingOrigin::EarlierStartUnresolved,
+            )
+            .expect("an unresolved first record");
+            assert_eq!(first.weighing, unresolved());
+            assert!(
+                matches!(
+                    super::mint_first_record(
+                        not_active,
+                        item.revision,
+                        attention_dsl::AttentionWeighingOrigin::BindingCreated,
+                    ),
+                    Err(WorkGraphError::InvalidTransition(_))
+                ),
+                "a binding that is not Active is never baselined"
+            );
+        }
+    }
+
+    /// The durable store's decision with the host's switch as given.
+    fn decide_with_switch(
+        scene: &Durable,
+        binding: &WorkAttentionBinding,
+        item: &WorkItem,
+        offered_starts: u64,
+        turn_starts_enabled: bool,
+    ) -> AttentionTurnStartDecision {
+        scene
+            .store
+            .decide_attention_turn_start_at(
+                &binding.work_ref.realm_id,
+                &binding.work_ref.namespace,
+                &binding.binding_id,
+                AttentionTurnStartOffer {
+                    expected_binding_revision: binding.machine_state.revision,
+                    projected_item_revision: item.revision,
+                    offered_starts,
+                    turn_starts_enabled,
+                },
+                Utc::now(),
+            )
+            .expect("decision")
+    }
+
+    /// OPT-OUT IS THE MACHINE'S ANSWER. Starting attention turns is opt-in.
+    /// With the host's switch off, an owed turn under a live claim of the
+    /// target answers "opted out" and writes nothing, not even the claim
+    /// bind, before and after a reopen; its twin with the switch on binds
+    /// and starts. The switch does not reach back: a mark still records what
+    /// is owed while it is off, and a turn that was started before it was
+    /// turned off still takes its own completion.
+    #[tokio::test]
+    async fn attention_turn_start_is_opt_in_and_opt_out_writes_nothing() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("owed while the host has not opted in").await;
+        let item = scene.move_item(&item).await;
+        let target = WorkOwner::new(binding.target.owner_key().expect("target key"));
+        let item = scene.claim(&item, target).await;
+        scene
+            .mark(&binding)
+            .expect("a mark while the switch is off");
+        let owed = scene.row(&binding).expect("row");
+        assert_eq!(
+            owed.weighing.record,
+            attention_dsl::AttentionWeighingRecord::NeverWeighed
+        );
+
+        for offered in [0, 1] {
+            assert_eq!(
+                decide_with_switch(&scene, &binding, &item, offered, false),
+                AttentionTurnStartDecision::OptedOut
+            );
+        }
+        assert_eq!(
+            scene.row(&binding),
+            Some(owed.clone()),
+            "nothing was written"
+        );
+        let scene = scene.reopen();
+        assert_eq!(
+            decide_with_switch(&scene, &binding, &item, 0, false),
+            AttentionTurnStartDecision::OptedOut
+        );
+        assert_eq!(scene.row(&binding), Some(owed), "nothing was written");
+
+        // Its twin: the same record, item, claim and offer with the switch on.
+        assert_eq!(
+            decide_with_switch(&scene, &binding, &item, 0, true),
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        let started = scene.row(&binding).expect("row");
+        assert_eq!(
+            started.weighing.record,
+            attention_dsl::AttentionWeighingRecord::Started
+        );
+
+        // The switch is turned off again while that turn runs: a decision
+        // answers "opted out", and the turn's own completion is accepted.
+        assert_eq!(
+            decide_with_switch(&scene, &binding, &item, 1, false),
+            AttentionTurnStartDecision::OptedOut
+        );
+        assert_eq!(scene.row(&binding), Some(started));
+        scene
+            .complete(&binding, item.revision, 0)
+            .expect("the completion of the turn started before the switch went off");
     }
 
     /// NO REPLAY. Opening the file, reading its items and bindings, the

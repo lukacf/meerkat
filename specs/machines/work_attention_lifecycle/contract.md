@@ -24,12 +24,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `Stop`(expected_revision: u64, at_utc_ms: u64)
 - `ClassifyAttentionEligibility`(now_utc_ms: u64)
 - `ClassifyAttentionAuthority`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority)
-- `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
-- `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnCompleted`(expected_revision: u64, item_revision: u64, offered_starts: u64, observed_item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `InitializeAttentionWeighing`(origin: AttentionWeighingOrigin, item_revision: u64)
+- `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 
 ## Signals
 
@@ -43,6 +44,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AttentionWeighingClassified`(verdict: AttentionWeighingVerdict)
 - `AttentionWeighingRecorded`(record: AttentionWeighingRecord, item_revision: u64)
 - `AttentionClaimBound`(claimed_at_utc_ms: u64)
+- `AttentionWeighingReconciled`(item_revision: u64, starts: u64)
 
 ## Helpers
 - `attention_is_adversarial`(mode: WorkAttentionMode) -> `Bool`
@@ -185,18 +187,28 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `AttentionAuthorityClassified`
 - To: `Stopped`
 
+### `ClassifyWeighingOptedOut`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_not_enabled`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
 ### `ClassifyWeighingNoRecord`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `no_record`
 - Emits: `AttentionWeighingClassified`
 - To: `Active`
 
 ### `ClassifyWeighingUntrusted`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `has_record`
   - `record_not_trusted`
 - Emits: `AttentionWeighingClassified`
@@ -204,8 +216,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingUnresolved`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -215,8 +228,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingClaimLost`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -228,8 +242,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingClaimChanged`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -244,8 +259,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingNeverWeighed`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -257,8 +273,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingStartedBehind`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -270,8 +287,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingStartedCurrent`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -283,8 +301,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingBehind`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -297,8 +316,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingCurrent`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -311,19 +331,19 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingNotActivePaused`
 - From: `Paused`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Emits: `AttentionWeighingClassified`
 - To: `Paused`
 
 ### `ClassifyWeighingNotActiveSuperseded`
 - From: `Superseded`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Emits: `AttentionWeighingClassified`
 - To: `Superseded`
 
 ### `ClassifyWeighingNotActiveStopped`
 - From: `Stopped`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Emits: `AttentionWeighingClassified`
 - To: `Stopped`
 
@@ -346,6 +366,36 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `names_a_real_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
+
+### `InitializeWeighingUnresolvedNotActivePaused`
+- From: `Paused`
+- On: `InitializeAttentionWeighing`(origin, item_revision)
+- Guards:
+  - `no_record`
+  - `an_earlier_start_is_unresolved`
+  - `names_a_real_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Paused`
+
+### `InitializeWeighingUnresolvedNotActiveSuperseded`
+- From: `Superseded`
+- On: `InitializeAttentionWeighing`(origin, item_revision)
+- Guards:
+  - `no_record`
+  - `an_earlier_start_is_unresolved`
+  - `names_a_real_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Superseded`
+
+### `InitializeWeighingUnresolvedNotActiveStopped`
+- From: `Stopped`
+- On: `InitializeAttentionWeighing`(origin, item_revision)
+- Guards:
+  - `no_record`
+  - `an_earlier_start_is_unresolved`
+  - `names_a_real_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Stopped`
 
 ### `MarkUnweighedClaimed`
 - From: `Active`
@@ -396,8 +446,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `TurnStartFirst`
 - From: `Active`
-- On: `RecordAttentionTurnStart`(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- On: `RecordAttentionTurnStart`(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `turn_starts_enabled`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -423,6 +474,66 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `completes_its_own_start`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
+
+### `ReconcileWeighingActive`
+- From: `Active`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_names_this_binding`
+  - `revision_current`
+  - `has_record`
+  - `attempt_unaccounted_for_or_record_not_carried`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `names_the_record_attempt`
+- Emits: `AttentionWeighingReconciled`
+- To: `Active`
+
+### `ReconcileWeighingPaused`
+- From: `Paused`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_names_this_binding`
+  - `revision_current`
+  - `has_record`
+  - `attempt_unaccounted_for_or_record_not_carried`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `names_the_record_attempt`
+- Emits: `AttentionWeighingReconciled`
+- To: `Paused`
+
+### `ReconcileWeighingSuperseded`
+- From: `Superseded`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_names_this_binding`
+  - `revision_current`
+  - `has_record`
+  - `attempt_unaccounted_for_or_record_not_carried`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `names_the_record_attempt`
+- Emits: `AttentionWeighingReconciled`
+- To: `Superseded`
+
+### `ReconcileWeighingStopped`
+- From: `Stopped`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_names_this_binding`
+  - `revision_current`
+  - `has_record`
+  - `attempt_unaccounted_for_or_record_not_carried`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `names_the_record_attempt`
+- Emits: `AttentionWeighingReconciled`
+- To: `Stopped`
 
 ## Coverage
 ### Code Anchors

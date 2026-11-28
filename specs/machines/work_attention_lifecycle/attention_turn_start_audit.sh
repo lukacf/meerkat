@@ -1,113 +1,38 @@
 #!/usr/bin/env bash
 # Bounded TLC audit of the decision whether an owed attention turn may start,
-# over the generated WorkAttentionLifecycleMachine model: a record begins
-# with its binding, baselined or unresolved, and by nothing else; a start
-# commits only on a trusted record, only while the record's claim stands
-# (never beside another owner's claim), only once per offered count, only
-# from Active, only when a turn is owed and only for the item's current
-# revision, and keeps the claim it was made under; a record at Started is
-# started again by nothing, takes no claim bind and leaves Started only by
-# the completion of that very start; an unresolved record leaves by nothing;
-# nothing is written on a record that is not trusted; a mark reopens nothing
-# at an unchanged revision; exactly one classification verdict holds for
-# every observation; a completion never moves the count.
+# over the generated WorkAttentionLifecycleMachine model: a record begins by
+# one input only, baselined (an Active binding only) or unresolved; a start
+# commits only while the host has opted in, only on a trusted record, only
+# while the record's claim stands (never beside another owner's claim), only
+# once per offered count, only from Active, only when a turn is owed and
+# only for the item's current revision, and keeps the claim it was made
+# under; a record at Started is started again by nothing, takes no claim
+# bind and leaves Started only by the completion of that very start or by a
+# reconciliation; an unresolved record leaves only by a reconciliation; a
+# reconciliation needs the host's grant, the item's revision as its fence
+# and the count of the attempt it names; nothing is written on a record
+# that is not trusted; a mark reopens nothing at an unchanged revision;
+# exactly one classification verdict holds for every observation; a
+# completion never moves the count.
 #
 # usage: attention_turn_start_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's step
-# bound, its invariant and its seventeen action properties, and checks them
-# over the whole bounded space: one item (its claim, its lease, its
-# revision), a clock that only moves forward and a ledger (its epoch, the
-# record's row), stated by the audit module, with every observation handed
-# to the generated arms read from them. The audit is of the machine alone:
-# it has no store and no reopen (the meerkat-workgraph rows hold those). It
-# then reruns the space once per reachability witness, with that witness's
-# negation as the only audit invariant, and requires TLC to report exactly
-# that violation, so no property holds vacuously:
-#   - a start commits under a live claim in the target's key
-#     (StartUnderALiveClaim);
-#   - the bound claim's lease lapses with no write and the verdict is
-#     ClaimLost (LapsedLeaseReadAsClaimLost);
-#   - the bound claim is released, nobody holds the item, and the verdict is
-#     ClaimLost (ReleasedClaimReadAsClaimLost);
-#   - the item is held under another owner key and the verdict is ClaimLost
-#     (ClaimUnderAnotherKeyReadAsClaimLost);
-#   - a record never bound and owed, the item held under another owner key:
-#     ClaimLost, and no start is enabled (NoStartBesideAnotherOwnersClaim);
-#   - a record never bound and owed, the target's own claim lapsed: ClaimLost,
-#     and no start is enabled (NoStartOnTheTargetsLapsedClaim);
-#   - a record owed again after its completion, the count at 1: an offer
-#     under the passed count starts nothing, the offer under the current
-#     count would (PassedCountStartsNothing);
-#   - an item never claimed under the target's key: the start commits and the
-#     record stays unbound (UnclaimedStartStandsUnbound);
-#   - a second start commits under the next count, at a newer revision, after
-#     the first one's completion (SecondStartUnderTheNextCount);
-#   - a start is outstanding and the item moved: no start is enabled under
-#     any offered count (StartOutstandingStartsNothing);
-#   - a started record under a new live claim of the target: the verdict is
-#     Started and no bind is enabled (StartedUnderANewClaimReadAsStarted);
-#   - a record weighed at the item's revision: no mark is enabled
-#     (MarkAtAnUnchangedRevisionRefused);
-#   - a record marked after the item moved, its count kept
-#     (MarkAfterTheItemMovedAccepted);
-#   - the second start is outstanding: the completion offered under the
-#     passed count is not enabled, its own is (LateCompletionCompletesNothing);
-#   - no record, the item moved: no mark and no start is enabled
-#     (MissingRecordTakesNoMarkAndNoStart);
-#   - an unresolved record: the verdict is Unresolved, and no mark, no bind
-#     and no start is enabled (UnresolvedStartsNothing);
-#   - a record of an older epoch than the ledger's: Untrusted, and no mark
-#     and no start is enabled (OlderEpochReadAsUntrusted);
-#   - a started record ahead of its item: Untrusted, and its own completion
-#     is not enabled (RowAheadOfItsItemReadAsUntrusted).
-# With --mutants it seeds twenty-one defects, each into a copy of the
+# bound, its invariant and its action properties, and checks them over the
+# whole bounded space: one item (its claim, its lease, its revision), a
+# clock that only moves forward, the host's switch and a ledger (its epoch,
+# the record's row), stated by the audit module, with every observation
+# handed to the generated arms read from them. The audit is of the machine
+# alone: it has no store and no reopen (the meerkat-workgraph rows hold
+# those). It then reruns the space once per reachability witness of the
+# list below, with that witness's negation as the only audit invariant, and
+# requires TLC to report exactly that violation, so no property holds
+# vacuously. Each witness is described where the audit module defines it.
+# With --mutants it seeds the defects below, each into a copy of the
 # generated model, and requires TLC to refuse each with the one property it
-# names (the run checks the generated invariants and that property only):
-#   - start_without_claim_guard: the start arm without its claim guard
-#     (AuditStartOnlyWhileTheClaimStands);
-#   - liveness_ignores_lease: the helper calls a claim live whatever its
-#     lease (AuditStartOnlyWhileTheClaimStands);
-#   - start_beside_another_owner: the helper lets a never-bound record's
-#     claim stand whenever the target holds no live claim
-#     (AuditNoStartBesideAnotherOwnersClaim);
-#   - start_without_offer_guard: the start arm without "offer_is_current"
-#     (AuditOneStartPerOfferedCount);
-#   - two_verdicts_at_once: the no-record classification arm without its
-#     record guard (AuditVerdictExactlyOne);
-#   - start_without_active_guard: the start arm without its active guard
-#     (AuditNoStartWhenNotActive);
-#   - completion_raises_count: the completion arm raises the count
-#     (AuditCompletionNeverMovesTheCount);
-#   - completion_without_revision_guard: the completion arm without its
-#     revision guard (AuditCompletionOnlyOfTheStartedRevision);
-#   - completion_of_an_earlier_start: the completion arm without its count
-#     guard (AuditCompletionOnlyOfItsOwnStart);
-#   - start_accepts_a_started_record: the start arm's owed guard also takes
-#     a record at Started (AuditNoSecondStartAtARevision);
-#   - start_accepts_a_started_record_behind: that guard also takes a record
-#     started and behind the item (AuditStartOnlyWhenOwed);
-#   - start_without_owed_guard: the start arm without its owed guard
-#     (AuditStartOnlyWhenOwed);
-#   - start_accepts_an_up_to_date_record: that guard's "behind" made "at or
-#     behind" (AuditStartOnlyWhenOwed);
-#   - start_without_projection_guard: the start arm without
-#     "weighs_the_current_item" (AuditStartOnlyForTheCurrentProjection);
-#   - start_on_an_untrusted_record: the start arm without the guard that the
-#     row names its binding (AuditNothingWrittenOnAnUntrustedRecord);
-#   - start_does_not_keep_its_claim: the start arm leaves the start's claim
-#     member as it was (AuditOnlyAStartWritesItsClaim);
-#   - bind_on_a_started_record: the bind arm without "no_start_outstanding"
-#     (AuditStartedRecordTakesNoBind);
-#   - mark_on_a_started_record: the unclaimed mark arm without
-#     "no_start_outstanding" (AuditStartedLeavesOnlyByItsCompletion);
-#   - mark_at_an_unchanged_revision: the unclaimed mark arm's "behind" made
-#     "at or behind" (AuditNoMarkAtAnUnchangedRevision);
-#   - mark_on_no_record: the unclaimed mark arm without its record guard
-#     (AuditFirstRecordIsBaselinedOrUnresolved);
-#   - unresolved_takes_a_mark: the unclaimed mark arm without its unresolved
-#     guard (AuditUnresolvedLeavesByNothing).
+# names (the run checks the generated invariants and that property only).
+# Each defect is described where it is seeded.
 # A witness or mutant run uses one worker, so the violation TLC reports is
 # the shallowest one and its trace is whole. Such a run ends as expected
 # only when exactly one line of its log is, whole, `Error: Invariant <name>
@@ -162,6 +87,7 @@ MODEL="${spec_dir}/model.tla" python3 - <<'PY'
 import os
 text = open(os.environ["MODEL"]).read()
 arms = [
+    "ClassifyWeighingOptedOut",
     "ClassifyWeighingNoRecord", "ClassifyWeighingUntrusted", "ClassifyWeighingUnresolved",
     "ClassifyWeighingClaimLost", "ClassifyWeighingClaimChanged",
     "ClassifyWeighingNeverWeighed", "ClassifyWeighingStartedBehind",
@@ -169,6 +95,11 @@ arms = [
     "ClassifyWeighingNotActivePaused", "ClassifyWeighingNotActiveSuperseded",
     "ClassifyWeighingNotActiveStopped",
     "InitializeWeighingAtCreation", "InitializeWeighingUnresolved",
+    "InitializeWeighingUnresolvedNotActivePaused",
+    "InitializeWeighingUnresolvedNotActiveSuperseded",
+    "InitializeWeighingUnresolvedNotActiveStopped",
+    "ReconcileWeighingActive", "ReconcileWeighingPaused", "ReconcileWeighingSuperseded",
+    "ReconcileWeighingStopped",
     "MarkUnweighedClaimed", "MarkUnweighedUnclaimed", "BindClaimActive", "TurnStartFirst",
     "TurnCompletedActive", "PauseActive", "ResumePaused", "SupersedeActive",
 ]
@@ -204,6 +135,7 @@ audit_invariants=(
 audit_action_properties=(
   AuditStartOnlyWhileTheClaimStands
   AuditNoStartBesideAnotherOwnersClaim
+  AuditNoStartWhileOptedOut
   AuditOneStartPerOfferedCount
   AuditNoStartWhenNotActive
   AuditCompletionNeverMovesTheCount
@@ -211,14 +143,19 @@ audit_action_properties=(
   AuditCompletionOnlyOfItsOwnStart
   AuditStartOnlyWhenOwed
   AuditStartOnlyForTheCurrentProjection
-  AuditStartedLeavesOnlyByItsCompletion
+  AuditStartedLeavesOnlyByItsCompletionOrAReconciliation
   AuditNoSecondStartAtARevision
   AuditNoMarkAtAnUnchangedRevision
   AuditOnlyAStartWritesItsClaim
   AuditStartedRecordTakesNoBind
   AuditFirstRecordIsBaselinedOrUnresolved
-  AuditUnresolvedLeavesByNothing
+  AuditFirstRecordOffActiveIsUnresolved
+  AuditUnresolvedLeavesOnlyByAReconciliation
   AuditNothingWrittenOnAnUntrustedRecord
+  AuditReconciliationOnlyOfAnOpenOrUncarriedRecord
+  AuditReconciliationOnlyWhenGranted
+  AuditReconciliationOnlyAtTheItemRevision
+  AuditReconciliationOnlyOfTheNamedAttempt
 )
 
 # usage: write_cfg <file> <only>
@@ -336,12 +273,18 @@ fi
 
 for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimReadAsClaimLost \
   ClaimUnderAnotherKeyReadAsClaimLost NoStartBesideAnotherOwnersClaim \
-  NoStartOnTheTargetsLapsedClaim PassedCountStartsNothing UnclaimedStartStandsUnbound \
+  NoStartOnTheTargetsLapsedClaim OptedOutStartsNothing CompletionWhileOptedOut \
+  PassedCountStartsNothing UnclaimedStartStandsUnbound \
   SecondStartUnderTheNextCount StartOutstandingStartsNothing \
   StartedUnderANewClaimReadAsStarted MarkAtAnUnchangedRevisionRefused \
   MarkAfterTheItemMovedAccepted LateCompletionCompletesNothing \
-  MissingRecordTakesNoMarkAndNoStart UnresolvedStartsNothing OlderEpochReadAsUntrusted \
-  RowAheadOfItsItemReadAsUntrusted; do
+  MissingRecordTakesNoMarkAndNoStart UnresolvedStartsNothing \
+  FirstRecordOfASupersededBindingIsUnresolved OlderEpochReadAsUntrusted \
+  RowAheadOfItsItemReadAsUntrusted ReconciliationNeedsGrantFenceAndAttempt \
+  UncarriedRecordReconciled RowOfAnotherBindingTakesNoReconciliation \
+  ReconciledAttemptStartsNothing \
+  StartAfterAReconciliationUnderTheNextCount \
+  ReconciledUnresolvedRecordStartsOnceTheItemMoved SupersededRecordReconciled; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -548,13 +491,45 @@ replace_arm_line(
 )
 PY
 
-  # A start on a record whose row names another binding.
-  mutate start_on_an_untrusted_record AuditNothingWrittenOnAnUntrustedRecord \
-    "Action property AuditNothingWrittenOnAnUntrustedRecord" <<'PY'
+  # A start while the host has not opted in.
+  mutate start_while_opted_out AuditNoStartWhileOptedOut \
+    "Action property AuditNoStartWhileOptedOut" <<'PY'
 replace_arm_line(
-    "TurnStartFirst", "    /\\ (record_names_binding = TRUE)", "    /\\ TRUE", whole_line=True
+    "TurnStartFirst", "    /\\ (turn_starts_enabled = TRUE)", "    /\\ TRUE", whole_line=True
 )
 PY
+
+  # Every trust conjunct of every writing arm, one defect each: the arm
+  # without the conjunct writes on a record the ledger's evidence does not
+  # carry. "Not ahead of its item" has no defect on the start and the two
+  # marks: it is implied there (see the audit module's head).
+  # usage: trust_defect <name> <arm> <the conjunct's generated line>
+  trust_defect() {
+    local name="$1" arm="$2" line="$3"
+    export AUDIT_DEFECT_ARM="${arm}" AUDIT_DEFECT_LINE="${line}"
+    mutate "${name}" AuditNothingWrittenOnAnUntrustedRecord \
+      "Action property AuditNothingWrittenOnAnUntrustedRecord" <<'PY'
+replace_arm_line(
+    os.environ["AUDIT_DEFECT_ARM"], os.environ["AUDIT_DEFECT_LINE"], "    /\\ TRUE", whole_line=True
+)
+PY
+  }
+  epoch_line='    /\ (record_epoch = ledger_epoch)'
+  names_line='    /\ (record_names_binding = TRUE)'
+  ahead_line='    /\ (weighed_item_revision <= item_revision)'
+  ahead_line_of_the_completion='    /\ (weighed_item_revision <= observed_item_revision)'
+  # The reconciliation asks one trust conjunct only, the row's binding: a
+  # record of another epoch or ahead of its item is what it is for.
+  for pair in start:TurnStartFirst claimed_mark:MarkUnweighedClaimed \
+    unclaimed_mark:MarkUnweighedUnclaimed bind:BindClaimActive \
+    completion:TurnCompletedActive; do
+    trust_defect "${pair%%:*}_on_a_row_of_another_epoch" "${pair##*:}" "${epoch_line}"
+    trust_defect "${pair%%:*}_on_a_row_of_another_binding" "${pair##*:}" "${names_line}"
+  done
+  trust_defect reconciliation_on_a_row_of_another_binding ReconcileWeighingActive "${names_line}"
+  trust_defect bind_on_a_record_ahead_of_its_item BindClaimActive "${ahead_line}"
+  trust_defect completion_on_a_record_ahead_of_its_item TurnCompletedActive \
+    "${ahead_line_of_the_completion}"
 
   # A start that leaves the claim member of the start as it was.
   mutate start_does_not_keep_its_claim AuditOnlyAStartWritesItsClaim \
@@ -578,8 +553,8 @@ PY
 
   # The four mark defects edit the unclaimed arm, the one enabled in the
   # audit's first states (no claim is live there).
-  mutate mark_on_a_started_record AuditStartedLeavesOnlyByItsCompletion \
-    "Action property AuditStartedLeavesOnlyByItsCompletion" <<'PY'
+  mutate mark_on_a_started_record AuditStartedLeavesOnlyByItsCompletionOrAReconciliation \
+    "Action property AuditStartedLeavesOnlyByItsCompletionOrAReconciliation" <<'PY'
 replace_arm_line(
     "MarkUnweighedUnclaimed", "    /\\ (weighing_record # \"Started\")", "    /\\ TRUE", whole_line=True
 )
@@ -605,11 +580,54 @@ replace_arm_line(
 PY
 
   # A mark that takes an unresolved record back to never weighed.
-  mutate unresolved_takes_a_mark AuditUnresolvedLeavesByNothing \
-    "Action property AuditUnresolvedLeavesByNothing" <<'PY'
+  mutate unresolved_takes_a_mark AuditUnresolvedLeavesOnlyByAReconciliation \
+    "Action property AuditUnresolvedLeavesOnlyByAReconciliation" <<'PY'
 replace_arm_line(
     "MarkUnweighedUnclaimed", "    /\\ (weighing_record # \"Unresolved\")", "    /\\ TRUE", whole_line=True
 )
+PY
+
+  # A baselined first record for a binding that is not Active.
+  mutate baselined_first_record_off_active AuditFirstRecordOffActiveIsUnresolved \
+    "Action property AuditFirstRecordOffActiveIsUnresolved" <<'PY'
+replace_arm_line(
+    "InitializeWeighingAtCreation", '    /\\ phase = "Active"', "    /\\ TRUE", whole_line=True
+)
+PY
+
+  # The four reconciliation defects edit the Active arm.
+  mutate reconciliation_without_a_grant AuditReconciliationOnlyWhenGranted \
+    "Action property AuditReconciliationOnlyWhenGranted" <<'PY'
+replace_arm_line(
+    "ReconcileWeighingActive", '    /\\ (grant = "HostOperator")', "    /\\ TRUE", whole_line=True
+)
+PY
+
+  mutate reconciliation_without_the_item_fence AuditReconciliationOnlyAtTheItemRevision \
+    "Action property AuditReconciliationOnlyAtTheItemRevision" <<'PY'
+replace_arm_line(
+    "ReconcileWeighingActive",
+    "    /\\ (fenced_item_revision = item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate reconciliation_of_another_attempt AuditReconciliationOnlyOfTheNamedAttempt \
+    "Action property AuditReconciliationOnlyOfTheNamedAttempt" <<'PY'
+replace_arm_line(
+    "ReconcileWeighingActive",
+    "    /\\ (weighing_starts = offered_starts)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # A reconciliation of a record the ledger's evidence carries that is
+  # neither started nor unresolved.
+  mutate reconciliation_of_any_record AuditReconciliationOnlyOfAnOpenOrUncarriedRecord \
+    "Action property AuditReconciliationOnlyOfAnOpenOrUncarriedRecord" <<'PY'
+replace_arm_line("ReconcileWeighingActive", 'weighing_record = "Started"', "    /\\ TRUE")
 PY
 fi
 echo "attention turn start audit passed at model_step_count <= ${max_steps}"

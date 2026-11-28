@@ -6380,11 +6380,16 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "ClaimChanged",
                     "Untrusted",
                     "Unresolved",
+                    "OptedOut",
                 ],
             ),
             NamedTypeBinding::string_enum(
                 "AttentionWeighingOrigin",
                 &["BindingCreated", "EarlierStartUnresolved"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionReconciliationGrant",
+                &["NotGranted", "HostOperator"],
             ),
         ],
         vec![],

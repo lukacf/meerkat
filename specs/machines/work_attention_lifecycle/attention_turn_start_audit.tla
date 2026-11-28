@@ -10,12 +10,14 @@
 \* is handed raw observations with every input that takes them: the
 \* claimed_at of the item's claim when the item is claimed under the binding's
 \* target owner key (else 0), that claim's lease end (0 = none), the store's
-\* clock, whether another owner key holds the item, and the ledger's
-\* evidence for the record (the epoch its row was written in, the ledger's
-\* epoch, whether the row names this binding). It owns what they mean:
+\* clock, whether another owner key holds the item, the host's switch
+\* (starting attention turns is opt-in), and the ledger's evidence for the
+\* record (the epoch its row was written in, the ledger's epoch, whether the
+\* row names this binding). It owns what they mean:
 \*
-\*   - a record begins with its binding and by one input only: baselined at
-\*     the item's revision, or unresolved; nothing else leaves "no record";
+\*   - a record begins by one input only: baselined at the item's revision
+\*     (an Active binding only), or unresolved; nothing else leaves "no
+\*     record";
 \*   - the claim is live when it is in the target's key and its lease has not
 \*     ended by the clock;
 \*   - the record's claim stands when the record was never bound and nobody
@@ -24,51 +26,66 @@
 \*   - a record of another epoch than the ledger's, a record whose row names
 \*     another binding and a record ahead of its item are not trusted, and
 \*     nothing is written on a record that is not trusted;
-\*   - a start commits only on a trusted record, only while the claim stands,
-\*     only for the item's current revision, only when a turn is owed and only
-\*     under the count the hand-over was offered under, and it keeps the claim
-\*     it was made under;
+\*   - a start commits only while the host has opted in, only on a trusted
+\*     record, only while the claim stands, only for the item's current
+\*     revision, only when a turn is owed and only under the count the
+\*     hand-over was offered under, and it keeps the claim it was made under;
 \*   - a record at Started is never owed, takes no claim bind, and leaves
-\*     Started only by the completion of that very start: an attempt whose
-\*     completion never comes is started again by nothing;
-\*   - an unresolved record leaves by nothing;
+\*     Started only by the completion of that very start or by a
+\*     reconciliation: an attempt whose completion never comes is started
+\*     again by nothing;
+\*   - an unresolved record leaves only by a reconciliation;
+\*   - a reconciliation is taken only on a record at Started or unresolved,
+\*     or on a record of an older ledger epoch or ahead of its item whatever
+\*     its value, never on a row that names another binding, only with the
+\*     host's grant, only with the item's revision as its fence and only for
+\*     the count of the attempt it names; it leaves the record baselined at
+\*     the item's revision with its count and its claims kept, in a row of
+\*     the ledger's epoch, so nothing is owed for that revision; it is the
+\*     one write the machine takes on a record that is not trusted;
 \*   - a mark reopens nothing and brings nothing into being: it is refused
 \*     with no record, on an unresolved or started record and on a record
 \*     baselined or weighed at the item's revision;
 \*   - a completion counts only for the revision its turn was started at and
 \*     only for its own start (the count is its offer's plus one), and never
-\*     moves the count.
+\*     moves the count; marks, completions and reconciliations do not ask the
+\*     host's switch.
 \*
 \* The generated model can say none of this about where the observations
 \* come from: it draws each of them freely. This audit keeps the generated
-\* model unchanged and states the item, the clock and the ledger itself: one
-\* item whose revision rises (and may once be read at an older revision than
-\* the record stands at: an item put back under the ledger), which is
-\* unclaimed, claimed under the target's key (each such claim with its own
-\* claimed_at and a lease end of none or AuditLeaseEnd) or claimed under
-\* another key; a clock that only moves forward; and a ledger whose epoch may
-\* be raised and whose row may come to name another binding. Every
-\* observation handed to a generated arm is read from them. The audit states
-\* "the claim stands" and "the record is trusted" in its own words below, not
-\* through the generated helpers and guards, so a wrong one is refused.
+\* model unchanged and states the item, the clock, the host and the ledger
+\* itself: one item whose revision rises (and may be read at an older
+\* revision than the record stands at: an item put back under the ledger),
+\* which is unclaimed, claimed under the target's key (each such claim with
+\* its own claimed_at and a lease end of none or AuditLeaseEnd) or claimed
+\* under another key; a clock that only moves forward; a switch the host
+\* turns on and off; and a ledger whose epoch may be raised and whose row may
+\* come to name another binding. Every observation handed to a generated arm
+\* is read from them. The audit states "the claim stands" and "the record is
+\* trusted" in its own words below, not through the generated helpers and
+\* guards, so a wrong one is refused.
 \*
 \* THIS AUDIT IS OF THE MACHINE ALONE. It has no store, no file and no
 \* reopen: that a record is read back as written, that a missing row reads as
 \* no record, and that the first record is written with its binding and by
-\* nothing else are held by the meerkat-workgraph rows named below, not here.
-\* The runner's observations come from one item and one binding.
+\* nothing else are held by the meerkat-workgraph rows, not here. Its
+\* observations come from one item and one binding, and they are never
+\* contradictory (the target's claim and another owner's at once): the
+\* generated model's own check, which draws every input freely, covers that.
 \*
 \* Steps explored: the item's steps (a claim under the target's key, a
 \* release, a claim under another key, a write, a tick of the clock, the item
-\* read one revision older), the ledger's (the epoch raised, the row naming
-\* another binding) and the machine's (the first record under either origin,
-\* the unweighed mark, the claim binding, the start under any offered count
-\* and a projection at or one behind the item, the completion for any
-\* revision and offered count, a pause, a resume and a supersede). The start
-\* and the completion are offered in every state, whatever a shell would have
-\* asked first: the properties are the machine's own.
+\* read one revision older), the host's (the switch turned on or off), the
+\* ledger's (the epoch raised, the row naming another binding) and the
+\* machine's (the first record under either origin and in any phase, the
+\* unweighed mark, the claim binding, the start under any offered count and
+\* a projection at or one behind the item, the completion for any revision
+\* and offered count, the reconciliation under either grant with any fence
+\* and for any count, a pause, a resume and a supersede). The start, the
+\* completion and the reconciliation are offered in every state, whatever a
+\* shell would have asked first: the properties are the machine's own.
 \*
-\* The thirteen generated classification arms (eleven in the catalog, one of
+\* The fourteen generated classification arms (twelve in the catalog, one of
 \* them for each of three phases) never change state, so the audit takes no
 \* classification step: it asks in every state which of them are enabled for
 \* the current observation (ENABLED). What an arm ANSWERS is an effect, and
@@ -83,6 +100,8 @@
 \*     taken while the item's claim, as this module states it, stands.
 \*   AuditNoStartBesideAnotherOwnersClaim: such a step is never taken while
 \*     another owner key holds the item.
+\*   AuditNoStartWhileOptedOut: such a step is taken only while the host's
+\*     switch is on.
 \*   AuditOneStartPerOfferedCount: such a step raises the count by exactly
 \*     one, from the count it was offered under.
 \*   AuditNoStartWhenNotActive: such a step is taken only from Active.
@@ -91,13 +110,15 @@
 \*   AuditStartOnlyForTheCurrentProjection: such a step carried a projection
 \*     equal to the item's revision.
 \*   AuditNoSecondStartAtARevision: the revision such a step weighs was never
-\*     started before. It is per binding.
+\*     started before, since the last reconciliation (a reconciliation
+\*     accounts for the starts before it). It is per binding.
 \*   AuditOnlyAStartWritesItsClaim: such a step writes the claim the record is
 \*     bound to into the start's own member, and no other step writes it.
 \*   AuditStartedRecordTakesNoBind: no step changes the claim a started record
 \*     is bound to.
-\*   AuditStartedLeavesOnlyByItsCompletion: a step that takes the record out
-\*     of Started takes it to Weighed and leaves its revision.
+\*   AuditStartedLeavesOnlyByItsCompletionOrAReconciliation: a step that takes
+\*     the record out of Started takes it to Weighed and leaves its revision,
+\*     or is a reconciliation and takes it to Baselined.
 \*   AuditCompletionNeverMovesTheCount: a step from Started to Weighed leaves
 \*     the count.
 \*   AuditCompletionOnlyOfTheStartedRevision: such a step carries the revision
@@ -110,16 +131,33 @@
 \*     started or unresolved record.
 \*   AuditFirstRecordIsBaselinedOrUnresolved: a step that leaves "no record"
 \*     leaves it for baselined or unresolved, unbound and with no start.
-\*   AuditUnresolvedLeavesByNothing: no step changes an unresolved record.
+\*   AuditFirstRecordOffActiveIsUnresolved: such a step taken from a binding
+\*     that is not Active leaves it for unresolved.
+\*   AuditUnresolvedLeavesOnlyByAReconciliation: a step that changes an
+\*     unresolved record is a reconciliation, takes it to Baselined and
+\*     leaves its claims and its count.
 \*   AuditNothingWrittenOnAnUntrustedRecord: no step changes a record that is
-\*     not trusted, in this module's own words.
+\*     not trusted, in this module's own words, but a reconciliation of a row
+\*     that names this binding.
+\*   AuditReconciliationOnlyOfAnOpenOrUncarriedRecord: a reconciliation is
+\*     taken from a record whose row names this binding and that is at
+\*     Started or unresolved, of an older ledger epoch, or ahead of its item.
+\*   AuditReconciliationOnlyWhenGranted: it carried the host's grant.
+\*   AuditReconciliationOnlyAtTheItemRevision: its fence was the item's
+\*     revision, and it leaves the record baselined at that revision.
+\*   AuditReconciliationOnlyOfTheNamedAttempt: it named the record's count,
+\*     and it leaves the count.
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. The runner's
-\* --mutants mode seeds twenty-one defects, each into a copy of the generated
-\* model, and requires TLC to refuse each with the one property it names. A
-\* row that names another binding has no witness of its own: the defect
-\* start_on_an_untrusted_record reaches it.
+\* --mutants mode seeds its defects, each into a copy of the generated model,
+\* and requires TLC to refuse each with the one property it names. Every
+\* trust conjunct (the row's epoch, the row's binding, the record not ahead
+\* of its item) of every writing arm has a defect of its own, with one
+\* exception: "not ahead of its item" on the start and on the two marks has
+\* none, because it is implied there (a record ahead of its item is never
+\* owed and never marked, and a never weighed record carries no revision),
+\* so a model without that conjunct is refused by nothing.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* attention_turn_start_audit.sh. Run a deeper bound by hand with:
@@ -133,8 +171,9 @@
 \* item put back under such a record is not seen by this evidence: the audit
 \* takes that step only from a record that stands at the item's revision.
 \* Whether a started turn runs, and what a write does to the record, are not
-\* modelled: no arm of this machine dispatches a turn, and nothing here
-\* resolves an attempt whose completion never comes or an unresolved record.
+\* modelled: no arm of this machine dispatches a turn. What backs the host's
+\* grant of a reconciliation is not modelled either: the grant is a value the
+\* audit draws freely.
 EXTENDS model
 
 CONSTANT AuditMaxSteps
@@ -146,6 +185,7 @@ VARIABLES
     audit_lease,             \* that claim's lease end, 0 = none
     audit_clock,             \* the store's clock
     audit_claims_made,       \* claims made under the target's key so far
+    audit_enabled,           \* the host's switch: starting turns is opted in
     audit_ledger_epoch,      \* the ledger's epoch
     audit_row_epoch,         \* the epoch the record's row was written in
     audit_row_names_binding, \* the row names this binding's item and target
@@ -154,14 +194,23 @@ VARIABLES
     audit_completion_offered, \* the count the last completion was offered under
     audit_started_under,     \* "none", or what the last start was taken under
     audit_projected,         \* the projection the last start carried
-    audit_started_revisions  \* the item revisions a start was committed for
+    audit_started_revisions, \* the item revisions a start was committed for
+    audit_reconciled,        \* how many reconciliations were taken
+    audit_reconcile_grant,   \* the grant the last reconciliation carried
+    audit_reconcile_fence,   \* the item revision the last reconciliation named
+    audit_reconcile_offered, \* the count the last reconciliation named
+    audit_reconciled_from    \* the record's value before the last reconciliation
 
 itemVars == <<audit_item_revision, audit_item_claim, audit_claimed_at, audit_lease,
               audit_clock, audit_claims_made>>
+hostVars == <<audit_enabled>>
 ledgerVars == <<audit_ledger_epoch, audit_row_epoch, audit_row_names_binding>>
-historyVars == <<audit_offered, audit_completed, audit_completion_offered, audit_started_under,
-                 audit_projected, audit_started_revisions>>
-auditVars == <<itemVars, ledgerVars, historyVars>>
+turnVars == <<audit_offered, audit_completed, audit_completion_offered, audit_started_under,
+              audit_projected, audit_started_revisions>>
+reconcileVars == <<audit_reconciled, audit_reconcile_grant, audit_reconcile_fence,
+                   audit_reconcile_offered, audit_reconciled_from>>
+historyVars == <<turnVars, reconcileVars>>
+auditVars == <<itemVars, hostVars, ledgerVars, historyVars>>
 
 \* The five members of the weighing record.
 recordVars == <<weighing_record, weighed_item_revision, bound_claimed_at_utc_ms, weighing_starts,
@@ -170,6 +219,7 @@ recordVars == <<weighing_record, weighed_item_revision, bound_claimed_at_utc_ms,
 AuditBindingKey == "workattentionbindingkey_1"
 AuditItemRevisions == 1..3
 AuditOfferedCounts == 0..2
+AuditGrants == {"NotGranted", "HostOperator"}
 AuditClockMax == 6
 AuditLeaseEnd == 4
 AuditMaxClaims == 2
@@ -254,6 +304,7 @@ AuditTick ==
 
 AuditItemStep ==
     /\ UNCHANGED vars
+    /\ UNCHANGED hostVars
     /\ UNCHANGED ledgerVars
     /\ UNCHANGED historyVars
     /\ \/ AuditClaimUnderTheTargetsKey
@@ -262,6 +313,14 @@ AuditItemStep ==
        \/ AuditItemWrite
        \/ AuditItemReadOlder
        \/ AuditTick
+
+\* The host's step: the switch is turned on or off. Not a machine step.
+AuditHostStep ==
+    /\ UNCHANGED vars
+    /\ UNCHANGED itemVars
+    /\ UNCHANGED ledgerVars
+    /\ UNCHANGED historyVars
+    /\ audit_enabled' = ~audit_enabled
 
 \* The ledger's steps. None of them is a machine step.
 
@@ -281,19 +340,24 @@ AuditRowNamesAnother ==
 AuditLedgerStep ==
     /\ UNCHANGED vars
     /\ UNCHANGED itemVars
+    /\ UNCHANGED hostVars
     /\ UNCHANGED historyVars
     /\ \/ AuditDeclareRestored
        \/ AuditRowNamesAnother
 
-\* The machine's steps, each handed the observations read from the item and
-\* the ledger.
+\* The machine's steps, each handed the observations read from the item, the
+\* host and the ledger.
 
-\* The first record, under either origin, at the item's revision. Its row is
-\* written in the ledger's epoch and names this binding.
+\* The first record, under either origin, at the item's revision, in the
+\* binding's phase. Its row is written in the ledger's epoch and names this
+\* binding.
 AuditInitialize ==
     /\ \E origin \in {"BindingCreated", "EarlierStartUnresolved"} :
          \/ InitializeWeighingAtCreation(origin, audit_item_revision)
          \/ InitializeWeighingUnresolved(origin, audit_item_revision)
+         \/ InitializeWeighingUnresolvedNotActivePaused(origin, audit_item_revision)
+         \/ InitializeWeighingUnresolvedNotActiveSuperseded(origin, audit_item_revision)
+         \/ InitializeWeighingUnresolvedNotActiveStopped(origin, audit_item_revision)
     /\ audit_row_epoch' = audit_ledger_epoch
     /\ audit_row_names_binding' = TRUE
     /\ UNCHANGED audit_ledger_epoch
@@ -321,12 +385,14 @@ AuditStart ==
          \E projected \in {audit_item_revision, audit_item_revision - 1} :
            /\ TurnStartFirst(revision, projected, audit_item_revision, offered,
                              ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
-                             audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                             audit_enabled, audit_row_epoch, audit_ledger_epoch,
+                             audit_row_names_binding)
            /\ audit_offered' = offered
            /\ audit_projected' = projected
     /\ audit_started_under' = IF AuditClaimLive THEN "live" ELSE "unclaimed"
     /\ audit_started_revisions' = audit_started_revisions \cup {audit_item_revision}
     /\ UNCHANGED <<audit_completed, audit_completion_offered>>
+    /\ UNCHANGED reconcileVars
 
 \* The completion, for any revision and offered count.
 AuditComplete ==
@@ -338,6 +404,39 @@ AuditComplete ==
            /\ audit_completion_offered' = offered
     /\ UNCHANGED <<audit_offered, audit_started_under, audit_projected,
                    audit_started_revisions>>
+    /\ UNCHANGED reconcileVars
+
+\* The reconciliation, in the binding's phase, under either grant, with any
+\* fence and for any count. Its row is written in the ledger's epoch.
+AuditReconcile ==
+    /\ \E grant \in AuditGrants :
+         \E fence \in AuditItemRevisions :
+           \E offered \in AuditOfferedCounts :
+             /\ \/ ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant,
+                                           audit_row_epoch, audit_ledger_epoch,
+                                           audit_row_names_binding)
+                \/ ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant,
+                                           audit_row_epoch, audit_ledger_epoch,
+                                           audit_row_names_binding)
+                \/ ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered,
+                                               grant, audit_row_epoch, audit_ledger_epoch,
+                                               audit_row_names_binding)
+                \/ ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant,
+                                            audit_row_epoch, audit_ledger_epoch,
+                                            audit_row_names_binding)
+             /\ audit_reconcile_grant' = grant
+             /\ audit_reconcile_fence' = fence
+             /\ audit_reconcile_offered' = offered
+    /\ audit_reconciled' = audit_reconciled + 1
+    /\ audit_reconciled_from' = weighing_record
+    /\ audit_row_epoch' = audit_ledger_epoch
+    /\ UNCHANGED <<audit_ledger_epoch, audit_row_names_binding>>
+    \* A reconciliation accounts for the starts before it: an item put back
+    \* under the ledger and written again reaches an earlier revision number
+    \* anew.
+    /\ audit_started_revisions' = {}
+    /\ UNCHANGED <<audit_offered, audit_completed, audit_completion_offered, audit_started_under,
+                   audit_projected>>
 
 \* The binding's own lifecycle.
 AuditLifecycle ==
@@ -348,7 +447,9 @@ AuditLifecycle ==
 
 AuditMachineStep ==
     /\ UNCHANGED itemVars
+    /\ UNCHANGED hostVars
     /\ \/ AuditInitialize
+       \/ AuditReconcile
        \/ /\ UNCHANGED ledgerVars
           /\ \/ AuditMark
              \/ AuditBind
@@ -358,6 +459,7 @@ AuditMachineStep ==
 
 AuditNext ==
     \/ AuditItemStep
+    \/ AuditHostStep
     \/ AuditLedgerStep
     \/ AuditMachineStep
 
@@ -369,6 +471,7 @@ AuditInit ==
     /\ audit_lease = 0
     /\ audit_clock = 1
     /\ audit_claims_made = 0
+    /\ audit_enabled = FALSE
     /\ audit_ledger_epoch = 1
     /\ audit_row_epoch = 1
     /\ audit_row_names_binding = TRUE
@@ -378,14 +481,21 @@ AuditInit ==
     /\ audit_started_under = "none"
     /\ audit_projected = 0
     /\ audit_started_revisions = {}
+    /\ audit_reconciled = 0
+    /\ audit_reconcile_grant = "NotGranted"
+    /\ audit_reconcile_fence = 0
+    /\ audit_reconcile_offered = 0
+    /\ audit_reconciled_from = "NoRecord"
 
 AuditSpec == AuditInit /\ [][AuditNext]_<<vars, auditVars>>
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
 
-\* A step that commits a start, and a step that completes a started turn.
+\* A step that commits a start, a step that completes a started turn, and a
+\* step taken through the reconciliation.
 AuditStartStep == weighing_starts' # weighing_starts
 AuditCompletionStep == weighing_record = "Started" /\ weighing_record' = "Weighed"
+AuditReconciliationStep == audit_reconciled' # audit_reconciled
 
 \* A record stands behind the item, and a turn is owed, in this module's own
 \* words.
@@ -399,6 +509,9 @@ AuditStartOnlyWhileTheClaimStands ==
 
 AuditNoStartBesideAnotherOwnersClaim ==
     [][AuditStartStep => audit_item_claim # "other"]_<<vars, auditVars>>
+
+AuditNoStartWhileOptedOut ==
+    [][AuditStartStep => audit_enabled]_<<vars, auditVars>>
 
 AuditOneStartPerOfferedCount ==
     [][AuditStartStep =>
@@ -423,10 +536,12 @@ AuditStartOnlyWhenOwed ==
 AuditStartOnlyForTheCurrentProjection ==
     [][AuditStartStep => audit_projected' = audit_item_revision]_<<vars, auditVars>>
 
-AuditStartedLeavesOnlyByItsCompletion ==
+AuditStartedLeavesOnlyByItsCompletionOrAReconciliation ==
     [][(weighing_record = "Started" /\ weighing_record' # "Started") =>
-         /\ weighing_record' = "Weighed"
-         /\ weighed_item_revision' = weighed_item_revision]_<<vars, auditVars>>
+         \/ /\ weighing_record' = "Weighed"
+            /\ weighed_item_revision' = weighed_item_revision
+         \/ /\ AuditReconciliationStep
+            /\ weighing_record' = "Baselined"]_<<vars, auditVars>>
 
 AuditNoSecondStartAtARevision ==
     [][AuditStartStep => audit_item_revision \notin audit_started_revisions]_<<vars, auditVars>>
@@ -449,61 +564,98 @@ AuditFirstRecordIsBaselinedOrUnresolved ==
          /\ bound_claimed_at_utc_ms' = 0
          /\ weighing_starts' = 0]_<<vars, auditVars>>
 
-AuditUnresolvedLeavesByNothing ==
-    [][weighing_record = "Unresolved" => UNCHANGED recordVars]_<<vars, auditVars>>
+AuditFirstRecordOffActiveIsUnresolved ==
+    [][(weighing_record = "NoRecord" /\ weighing_record' # "NoRecord" /\ phase # "Active") =>
+         weighing_record' = "Unresolved"]_<<vars, auditVars>>
+
+AuditUnresolvedLeavesOnlyByAReconciliation ==
+    [][weighing_record = "Unresolved" =>
+         \/ UNCHANGED recordVars
+         \/ /\ AuditReconciliationStep
+            /\ weighing_record' = "Baselined"
+            /\ UNCHANGED <<bound_claimed_at_utc_ms, weighing_starts,
+                           started_claimed_at_utc_ms>>]_<<vars, auditVars>>
 
 AuditNothingWrittenOnAnUntrustedRecord ==
     [][(weighing_record # "NoRecord" /\ ~AuditRecordTrusted) =>
-         UNCHANGED recordVars]_<<vars, auditVars>>
+         \/ UNCHANGED recordVars
+         \/ (AuditReconciliationStep /\ audit_row_names_binding)]_<<vars, auditVars>>
+
+AuditReconciliationOnlyOfAnOpenOrUncarriedRecord ==
+    [][AuditReconciliationStep =>
+         /\ weighing_record # "NoRecord"
+         /\ audit_row_names_binding
+         /\ \/ weighing_record \in {"Started", "Unresolved"}
+            \/ audit_row_epoch # audit_ledger_epoch
+            \/ weighed_item_revision > audit_item_revision]_<<vars, auditVars>>
+
+AuditReconciliationOnlyWhenGranted ==
+    [][AuditReconciliationStep => audit_reconcile_grant' = "HostOperator"]_<<vars, auditVars>>
+
+AuditReconciliationOnlyAtTheItemRevision ==
+    [][AuditReconciliationStep =>
+         /\ audit_reconcile_fence' = audit_item_revision
+         /\ weighing_record' = "Baselined"
+         /\ weighed_item_revision' = audit_item_revision]_<<vars, auditVars>>
+
+AuditReconciliationOnlyOfTheNamedAttempt ==
+    [][AuditReconciliationStep =>
+         /\ audit_reconcile_offered' = weighing_starts
+         /\ weighing_starts' = weighing_starts]_<<vars, auditVars>>
 
 \* How many classification arms are enabled for the current observation.
 AuditEnabledClassifications ==
-    (IF ENABLED ClassifyWeighingNoRecord(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    (IF ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
        THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNoRecord(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingClaimChanged(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNeverWeighed(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingClaimChanged(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNeverWeighed(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNotActivePaused(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNotActiveSuperseded(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNotActivePaused(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNotActiveStopped(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNotActiveSuperseded(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+         THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyWeighingNotActiveStopped(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
 
 AuditVerdictExactlyOne == AuditEnabledClassifications = 1
 
-\* The verdict for the current observation is ClaimLost, Untrusted,
+\* The verdict for the current observation is OptedOut, ClaimLost, Untrusted,
 \* Unresolved, or Started.
+AuditReadsOptedOut ==
+    ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditReadsClaimLost ==
-    ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditReadsUntrusted ==
-    ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditReadsUnresolved ==
-    ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditReadsStarted ==
-    \/ ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-    \/ ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 
 \* A start at the item's revision under `offered` is enabled now.
 AuditStartEnabledUnder(offered) ==
     ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
                            ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
-                           audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                           audit_enabled, audit_row_epoch, audit_ledger_epoch,
+                           audit_row_names_binding)
 AuditNoStartEnabled == \A offered \in AuditOfferedCounts : ~AuditStartEnabledUnder(offered)
 
 \* A completion of the started revision offered under `offered` is enabled
@@ -525,6 +677,12 @@ AuditMarkEnabled ==
 AuditBindEnabled ==
     ENABLED BindClaimActive(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
                             audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+\* A reconciliation of an Active binding's record is enabled now under
+\* `grant`, with `fence` and for `offered`.
+AuditReconcileEnabled(grant, fence, offered) ==
+    ENABLED ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant,
+                                    audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 
 \* Reachability goals, each checked as an expected violation of its negation.
 \* A start commits under a live claim in the target's key.
@@ -568,6 +726,27 @@ AuditWitnessNoStartOnTheTargetsLapsedClaim ==
     /\ AuditRecordTrusted
     /\ AuditReadsClaimLost
     /\ AuditNoStartEnabled
+\* The host has not opted in: a turn owed on a trusted record whose claim
+\* stands answers OptedOut, no start is enabled under any offered count, and
+\* a mark still is.
+AuditWitnessOptedOutStartsNothing ==
+    /\ ~audit_enabled
+    /\ phase = "Active"
+    /\ AuditOwed
+    /\ AuditClaimStands
+    /\ AuditRecordTrusted
+    /\ AuditReadsOptedOut
+    /\ AuditNoStartEnabled
+    /\ AuditMarkEnabled
+\* The switch is turned off while a turn is outstanding: the turn's own
+\* completion is still enabled.
+AuditWitnessCompletionWhileOptedOut ==
+    /\ ~audit_enabled
+    /\ phase = "Active"
+    /\ weighing_record = "Started"
+    /\ weighing_starts = 1
+    /\ AuditRecordTrusted
+    /\ AuditCompletionEnabledUnder(0)
 \* A record owed again after its completion, the count at 1: an offer under
 \* the passed count starts nothing, the offer under the current count would.
 AuditWitnessPassedCountStartsNothing ==
@@ -577,12 +756,14 @@ AuditWitnessPassedCountStartsNothing ==
     /\ ~AuditStartEnabledUnder(0)
     /\ AuditStartEnabledUnder(1)
 \* A start is outstanding and the item moved, on an Active binding whose
-\* claim stands: no start is enabled under any offered count.
+\* claim stands, the host opted in: no start is enabled under any offered
+\* count.
 AuditWitnessStartOutstandingStartsNothing ==
     /\ weighing_starts = 1
     /\ weighing_record = "Started"
     /\ weighed_item_revision < audit_item_revision
     /\ phase = "Active"
+    /\ audit_enabled
     /\ AuditClaimStands
     /\ AuditRecordTrusted
     /\ AuditNoStartEnabled
@@ -615,11 +796,13 @@ AuditWitnessUnclaimedStartStandsUnbound ==
     /\ audit_started_under = "unclaimed"
     /\ audit_claims_made = 0
     /\ bound_claimed_at_utc_ms = 0
-\* A second start commits under the next count, at a newer revision.
+\* A second start commits under the next count, at a newer revision, with no
+\* reconciliation between.
 AuditWitnessSecondStartUnderTheNextCount ==
     /\ weighing_starts = 2
     /\ weighing_record = "Started"
     /\ weighed_item_revision = 3
+    /\ audit_reconciled = 0
 \* The second start is outstanding: the completion offered under the passed
 \* count (the first start's, arriving late) is not enabled; its own is.
 AuditWitnessLateCompletionCompletesNothing ==
@@ -629,13 +812,14 @@ AuditWitnessLateCompletionCompletesNothing ==
     /\ AuditRecordTrusted
     /\ ~AuditCompletionEnabledUnder(0)
     /\ AuditCompletionEnabledUnder(1)
-\* No record on an Active binding after a machine step, the item moved: no
-\* mark and no start is enabled.
+\* No record on an Active binding after a machine step, the item moved, the
+\* host opted in: no mark and no start is enabled.
 AuditWitnessMissingRecordTakesNoMarkAndNoStart ==
     /\ weighing_record = "NoRecord"
     /\ phase = "Active"
     /\ model_step_count >= 1
     /\ audit_item_revision > 1
+    /\ audit_enabled
     /\ ~AuditMarkEnabled
     /\ AuditNoStartEnabled
 \* An unresolved record on an Active binding, the item moved: the verdict is
@@ -650,6 +834,11 @@ AuditWitnessUnresolvedStartsNothing ==
     /\ ~AuditMarkEnabled
     /\ ~AuditBindEnabled
     /\ AuditNoStartEnabled
+\* A binding that was replaced before it had a record gets an unresolved
+\* one.
+AuditWitnessFirstRecordOfASupersededBindingIsUnresolved ==
+    /\ phase = "Superseded"
+    /\ weighing_record = "Unresolved"
 \* A record of an older epoch than the ledger's, behind the item: the verdict
 \* is Untrusted, and no mark and no start is enabled.
 AuditWitnessOlderEpochReadAsUntrusted ==
@@ -672,6 +861,70 @@ AuditWitnessRowAheadOfItsItemReadAsUntrusted ==
     /\ audit_row_names_binding
     /\ AuditReadsUntrusted
     /\ ~AuditCompletionEnabledUnder(0)
+\* A started record on an Active binding, trusted, the item at revision 2:
+\* the reconciliation is enabled with the grant, the item's revision and the
+\* record's count, and with no other fence, no other count and no missing
+\* grant.
+AuditWitnessReconciliationNeedsGrantFenceAndAttempt ==
+    /\ weighing_record = "Started"
+    /\ weighing_starts = 1
+    /\ phase = "Active"
+    /\ AuditRecordTrusted
+    /\ audit_item_revision = 2
+    /\ AuditReconcileEnabled("HostOperator", 2, 1)
+    /\ \A fence \in AuditItemRevisions \ {2} : ~AuditReconcileEnabled("HostOperator", fence, 1)
+    /\ \A offered \in AuditOfferedCounts \ {1} : ~AuditReconcileEnabled("HostOperator", 2, offered)
+    /\ \A fence \in AuditItemRevisions :
+         \A offered \in AuditOfferedCounts : ~AuditReconcileEnabled("NotGranted", fence, offered)
+\* A weighed record of an older epoch was reconciled: only a record the
+\* ledger's evidence does not carry is taken at "weighed".
+AuditWitnessUncarriedRecordReconciled ==
+    /\ audit_reconciled >= 1
+    /\ audit_reconciled_from = "Weighed"
+    /\ weighing_record = "Baselined"
+    /\ audit_row_epoch = audit_ledger_epoch
+\* A started record whose row names another binding: no reconciliation is
+\* enabled under any grant, fence or count.
+AuditWitnessRowOfAnotherBindingTakesNoReconciliation ==
+    /\ weighing_record = "Started"
+    /\ phase = "Active"
+    /\ ~audit_row_names_binding
+    /\ \A grant \in AuditGrants :
+         \A fence \in AuditItemRevisions :
+           \A offered \in AuditOfferedCounts : ~AuditReconcileEnabled(grant, fence, offered)
+\* A started attempt was reconciled: at the reconciled revision, with the
+\* host opted in and the claim standing, no start, no mark and no completion
+\* of that start is enabled.
+AuditWitnessReconciledAttemptStartsNothing ==
+    /\ audit_reconciled >= 1
+    /\ weighing_record = "Baselined"
+    /\ weighing_starts = 1
+    /\ weighed_item_revision = audit_item_revision
+    /\ phase = "Active"
+    /\ audit_enabled
+    /\ AuditClaimStands
+    /\ AuditRecordTrusted
+    /\ AuditNoStartEnabled
+    /\ ~AuditMarkEnabled
+    /\ ~AuditCompletionEnabledUnder(0)
+\* After a started attempt was reconciled and the item moved, a new start
+\* commits under the next count.
+AuditWitnessStartAfterAReconciliationUnderTheNextCount ==
+    /\ audit_reconciled >= 1
+    /\ weighing_record = "Started"
+    /\ weighing_starts = 2
+\* An unresolved record was reconciled and, once the item moved, its first
+\* start commits.
+AuditWitnessReconciledUnresolvedRecordStartsOnceTheItemMoved ==
+    /\ audit_reconciled >= 1
+    /\ weighing_record = "Started"
+    /\ weighing_starts = 1
+\* The started record of a binding that was replaced is reconciled.
+AuditWitnessSupersededRecordReconciled ==
+    /\ phase = "Superseded"
+    /\ audit_reconciled >= 1
+    /\ weighing_record = "Baselined"
+    /\ weighing_starts = 1
 
 NotAuditWitnessStartUnderALiveClaim == ~AuditWitnessStartUnderALiveClaim
 NotAuditWitnessLapsedLeaseReadAsClaimLost == ~AuditWitnessLapsedLeaseReadAsClaimLost
@@ -680,6 +933,8 @@ NotAuditWitnessClaimUnderAnotherKeyReadAsClaimLost ==
     ~AuditWitnessClaimUnderAnotherKeyReadAsClaimLost
 NotAuditWitnessNoStartBesideAnotherOwnersClaim == ~AuditWitnessNoStartBesideAnotherOwnersClaim
 NotAuditWitnessNoStartOnTheTargetsLapsedClaim == ~AuditWitnessNoStartOnTheTargetsLapsedClaim
+NotAuditWitnessOptedOutStartsNothing == ~AuditWitnessOptedOutStartsNothing
+NotAuditWitnessCompletionWhileOptedOut == ~AuditWitnessCompletionWhileOptedOut
 NotAuditWitnessPassedCountStartsNothing == ~AuditWitnessPassedCountStartsNothing
 NotAuditWitnessUnclaimedStartStandsUnbound == ~AuditWitnessUnclaimedStartStandsUnbound
 NotAuditWitnessSecondStartUnderTheNextCount == ~AuditWitnessSecondStartUnderTheNextCount
@@ -693,6 +948,19 @@ NotAuditWitnessLateCompletionCompletesNothing == ~AuditWitnessLateCompletionComp
 NotAuditWitnessMissingRecordTakesNoMarkAndNoStart ==
     ~AuditWitnessMissingRecordTakesNoMarkAndNoStart
 NotAuditWitnessUnresolvedStartsNothing == ~AuditWitnessUnresolvedStartsNothing
+NotAuditWitnessFirstRecordOfASupersededBindingIsUnresolved ==
+    ~AuditWitnessFirstRecordOfASupersededBindingIsUnresolved
 NotAuditWitnessOlderEpochReadAsUntrusted == ~AuditWitnessOlderEpochReadAsUntrusted
 NotAuditWitnessRowAheadOfItsItemReadAsUntrusted == ~AuditWitnessRowAheadOfItsItemReadAsUntrusted
+NotAuditWitnessReconciliationNeedsGrantFenceAndAttempt ==
+    ~AuditWitnessReconciliationNeedsGrantFenceAndAttempt
+NotAuditWitnessUncarriedRecordReconciled == ~AuditWitnessUncarriedRecordReconciled
+NotAuditWitnessRowOfAnotherBindingTakesNoReconciliation ==
+    ~AuditWitnessRowOfAnotherBindingTakesNoReconciliation
+NotAuditWitnessReconciledAttemptStartsNothing == ~AuditWitnessReconciledAttemptStartsNothing
+NotAuditWitnessStartAfterAReconciliationUnderTheNextCount ==
+    ~AuditWitnessStartAfterAReconciliationUnderTheNextCount
+NotAuditWitnessReconciledUnresolvedRecordStartsOnceTheItemMoved ==
+    ~AuditWitnessReconciledUnresolvedRecordStartsOnceTheItemMoved
+NotAuditWitnessSupersededRecordReconciled == ~AuditWitnessSupersededRecordReconciled
 ====

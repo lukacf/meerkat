@@ -794,6 +794,8 @@ struct MemoryWorkGraphState {
     // which is every store that `ensure_attention_weighing_ledger` was not
     // called on.
     attention_ledger_epoch: Option<u64>,
+    // What each reconciliation of a weighing record left behind, in order.
+    attention_reconciliations: Vec<attention_weighing::AttentionReconciliationReceipt>,
     edges: Vec<WorkEdge>,
     events: Vec<WorkGraphEvent>,
     next_event_seq: i64,

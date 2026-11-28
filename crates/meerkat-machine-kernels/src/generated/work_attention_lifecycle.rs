@@ -87,6 +87,58 @@ impl std::fmt::Display for AttentionDelegatedAuthority {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum AttentionReconciliationGrant {
+    #[default]
+    #[serde(rename = "NotGranted")]
+    NotGranted,
+    #[serde(rename = "HostOperator")]
+    HostOperator,
+}
+impl AttentionReconciliationGrant {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotGranted => "NotGranted",
+            Self::HostOperator => "HostOperator",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionReconciliationGrant {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotGranted" => Ok(Self::NotGranted),
+            "HostOperator" => Ok(Self::HostOperator),
+            other => Err(format!(
+                "invalid AttentionReconciliationGrant value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionReconciliationGrant {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionReconciliationGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum AttentionWeighingOrigin {
     #[default]
     #[serde(rename = "BindingCreated")]
@@ -223,6 +275,8 @@ pub enum AttentionWeighingVerdict {
     Untrusted,
     #[serde(rename = "Unresolved")]
     Unresolved,
+    #[serde(rename = "OptedOut")]
+    OptedOut,
 }
 impl AttentionWeighingVerdict {
     pub fn as_str(&self) -> &'static str {
@@ -236,6 +290,7 @@ impl AttentionWeighingVerdict {
             Self::ClaimChanged => "ClaimChanged",
             Self::Untrusted => "Untrusted",
             Self::Unresolved => "Unresolved",
+            Self::OptedOut => "OptedOut",
         }
     }
 }
@@ -252,6 +307,7 @@ impl std::convert::TryFrom<&str> for AttentionWeighingVerdict {
             "ClaimChanged" => Ok(Self::ClaimChanged),
             "Untrusted" => Ok(Self::Untrusted),
             "Unresolved" => Ok(Self::Unresolved),
+            "OptedOut" => Ok(Self::OptedOut),
             other => Err(format!("invalid AttentionWeighingVerdict value `{other}`")),
         }
     }
@@ -433,6 +489,7 @@ pub mod inputs {
         pub lease_expires_at_utc_ms: u64,
         pub now_utc_ms: u64,
         pub claim_held_elsewhere: bool,
+        pub turn_starts_enabled: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -468,6 +525,7 @@ pub mod inputs {
         pub lease_expires_at_utc_ms: u64,
         pub now_utc_ms: u64,
         pub claim_held_elsewhere: bool,
+        pub turn_starts_enabled: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -487,6 +545,17 @@ pub mod inputs {
         pub origin: AttentionWeighingOrigin,
         pub item_revision: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReconcileAttentionWeighing {
+        pub expected_revision: u64,
+        pub item_revision: u64,
+        pub fenced_item_revision: u64,
+        pub offered_starts: u64,
+        pub grant: AttentionReconciliationGrant,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -503,6 +572,7 @@ pub enum Input {
     RecordAttentionTurnStart(inputs::RecordAttentionTurnStart),
     RecordAttentionTurnCompleted(inputs::RecordAttentionTurnCompleted),
     InitializeAttentionWeighing(inputs::InitializeAttentionWeighing),
+    ReconcileAttentionWeighing(inputs::ReconcileAttentionWeighing),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -519,6 +589,7 @@ impl Input {
             Self::RecordAttentionTurnStart(_) => InputKind::RecordAttentionTurnStart,
             Self::RecordAttentionTurnCompleted(_) => InputKind::RecordAttentionTurnCompleted,
             Self::InitializeAttentionWeighing(_) => InputKind::InitializeAttentionWeighing,
+            Self::ReconcileAttentionWeighing(_) => InputKind::ReconcileAttentionWeighing,
         }
     }
 }
@@ -536,6 +607,7 @@ pub enum InputKind {
     RecordAttentionTurnStart,
     RecordAttentionTurnCompleted,
     InitializeAttentionWeighing,
+    ReconcileAttentionWeighing,
 }
 
 pub mod effects {
@@ -589,6 +661,11 @@ pub mod effects {
     pub struct AttentionClaimBound {
         pub claimed_at_utc_ms: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionWeighingReconciled {
+        pub item_revision: u64,
+        pub starts: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -602,6 +679,7 @@ pub enum Effect {
     AttentionWeighingClassified(effects::AttentionWeighingClassified),
     AttentionWeighingRecorded(effects::AttentionWeighingRecorded),
     AttentionClaimBound(effects::AttentionClaimBound),
+    AttentionWeighingReconciled(effects::AttentionWeighingReconciled),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -614,6 +692,7 @@ pub enum EffectKind {
     AttentionWeighingClassified,
     AttentionWeighingRecorded,
     AttentionClaimBound,
+    AttentionWeighingReconciled,
 }
 
 #[allow(non_camel_case_types)]
@@ -635,6 +714,7 @@ pub enum TransitionId {
     ClassifyAuthorityPaused,
     ClassifyAuthoritySuperseded,
     ClassifyAuthorityStopped,
+    ClassifyWeighingOptedOut,
     ClassifyWeighingNoRecord,
     ClassifyWeighingUntrusted,
     ClassifyWeighingUnresolved,
@@ -650,11 +730,18 @@ pub enum TransitionId {
     ClassifyWeighingNotActiveStopped,
     InitializeWeighingAtCreation,
     InitializeWeighingUnresolved,
+    InitializeWeighingUnresolvedNotActivePaused,
+    InitializeWeighingUnresolvedNotActiveSuperseded,
+    InitializeWeighingUnresolvedNotActiveStopped,
     MarkUnweighedClaimed,
     MarkUnweighedUnclaimed,
     BindClaimActive,
     TurnStartFirst,
     TurnCompletedActive,
+    ReconcileWeighingActive,
+    ReconcileWeighingPaused,
+    ReconcileWeighingSuperseded,
+    ReconcileWeighingStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

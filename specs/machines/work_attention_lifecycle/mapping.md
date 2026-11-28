@@ -64,6 +64,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ClassifyAuthorityStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ClassifyWeighingOptedOut`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 - `ClassifyWeighingNoRecord`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
@@ -109,6 +112,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `InitializeWeighingUnresolved`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingUnresolvedNotActivePaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingUnresolvedNotActiveSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingUnresolvedNotActiveStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 - `MarkUnweighedClaimed`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
@@ -122,6 +134,18 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 - `TurnCompletedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileWeighingActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileWeighingPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileWeighingSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileWeighingStopped`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 
@@ -151,6 +175,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 - `AttentionClaimBound`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionWeighingReconciled`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 

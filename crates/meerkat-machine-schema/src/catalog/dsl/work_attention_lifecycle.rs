@@ -91,7 +91,7 @@ pub enum AttentionWeighingRecord {
     Started,
     /// The binding was created while an earlier binding it concerns left a
     /// start unresolved. Nothing is owed, no mark is taken and nothing
-    /// starts; no arm of this machine leaves it yet.
+    /// starts; it leaves only by a reconciliation.
     Unresolved,
 }
 
@@ -125,11 +125,15 @@ pub enum AttentionWeighingVerdict {
     Untrusted,
     /// The record is unresolved: an earlier start was left behind.
     Unresolved,
+    /// The host has not opted in to starting attention turns: whatever the
+    /// record says, nothing starts.
+    OptedOut,
 }
 
 /// Which fact the store holds when it writes a binding's first weighing
 /// record. The store sets it inside the transaction that creates the
-/// binding; no caller supplies it.
+/// binding, or when it adopts a binding older than the ledger; no caller
+/// supplies it.
 #[derive(
     Debug,
     Clone,
@@ -151,8 +155,34 @@ pub enum AttentionWeighingOrigin {
     BindingCreated,
     /// The binding is created while an earlier binding it concerns stands at
     /// a start with no completion, has no record, or has a record the store
-    /// does not trust.
+    /// does not trust; or the binding itself is older than the ledger and
+    /// is adopted with no record of its own.
     EarlierStartUnresolved,
+}
+
+/// Whether the host grants the act that reconciles an attention weighing
+/// record. The store hands it to the machine as it was given; what backs a
+/// grant is the host's to decide and is not decided here.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionReconciliationGrant {
+    /// No grant: the reconciliation is refused.
+    #[default]
+    NotGranted,
+    /// A host operator's attributed act.
+    HostOperator,
 }
 
 machine! {
@@ -249,12 +279,18 @@ machine! {
             // revision is ahead of the item's are not trusted, and nothing
             // is weighed, marked, bound, started or completed on a record
             // that is not trusted.
+            //
+            // `turn_starts_enabled` is the host's switch as the caller read
+            // it from configuration: starting attention turns is opt-in.
+            // It is a raw fact like the others; this machine owns what it
+            // means: while it is off no start has an arm.
             ClassifyAttentionWeighing {
                 item_revision: u64,
                 claimed_at_utc_ms: u64,
                 lease_expires_at_utc_ms: u64,
                 now_utc_ms: u64,
                 claim_held_elsewhere: bool,
+                turn_starts_enabled: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
@@ -293,6 +329,7 @@ machine! {
                 lease_expires_at_utc_ms: u64,
                 now_utc_ms: u64,
                 claim_held_elsewhere: bool,
+                turn_starts_enabled: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
@@ -309,15 +346,40 @@ machine! {
                 ledger_epoch: u64,
                 record_names_binding: bool,
             },
-            // The first record of a binding. Only the store sends it, inside
-            // the transaction that creates the binding, and only for a
-            // binding with no record: `origin` is the fact the store holds
-            // there and `item_revision` the item's revision as that
-            // transaction reads it. No caller's word brings a record into
-            // being, and nothing brings one into being later.
+            // The first record of a binding. Only the store sends it, and
+            // only for a binding with no record: inside the transaction that
+            // creates the binding, or, for a binding older than the ledger,
+            // when the store adopts it, and then only as unresolved.
+            // `origin` is the fact the store holds there and `item_revision`
+            // the item's revision as that transaction reads it. No caller's
+            // word brings a record into being.
             InitializeAttentionWeighing {
                 origin: Enum<AttentionWeighingOrigin>,
                 item_revision: u64,
+            },
+            // The reconciliation of an attempt nobody can account for: a
+            // record at "started" whose completion never comes, or an
+            // "unresolved" record; and of a record the ledger's evidence
+            // does not carry because it is of an older epoch or ahead of its
+            // item. It is an attributed act of its own, never
+            // a consequence of another: abandoning a binding, replacing it
+            // or releasing a claim reconciles nothing. `grant` is the host's
+            // word that the actor may do it. `fenced_item_revision` is the
+            // item's revision the actor read and names, `item_revision` the
+            // item's revision as the store reads it in the same transaction,
+            // and `offered_starts` the count of the attempt the actor names.
+            // The machine refuses a reconciliation with no grant, one whose
+            // fence is not the item's revision and one that names another
+            // attempt than the record's.
+            ReconcileAttentionWeighing {
+                expected_revision: u64,
+                item_revision: u64,
+                fenced_item_revision: u64,
+                offered_starts: u64,
+                grant: Enum<AttentionReconciliationGrant>,
+                record_epoch: u64,
+                ledger_epoch: u64,
+                record_names_binding: bool,
             },
         }
 
@@ -344,6 +406,7 @@ machine! {
             AttentionWeighingClassified { verdict: Enum<AttentionWeighingVerdict> },
             AttentionWeighingRecorded { record: Enum<AttentionWeighingRecord>, item_revision: u64 },
             AttentionClaimBound { claimed_at_utc_ms: u64 },
+            AttentionWeighingReconciled { item_revision: u64, starts: u64 },
         }
 
         // Adversarial stances must never gain closure authority over the item
@@ -547,6 +610,7 @@ machine! {
         disposition AttentionWeighingClassified => local seam SurfaceResultAlignment,
         disposition AttentionWeighingRecorded => local seam NoOwnerRealization,
         disposition AttentionClaimBound => local seam NoOwnerRealization,
+        disposition AttentionWeighingReconciled => local seam NoOwnerRealization,
 
         transition PauseActive {
             on input Pause { expected_revision, until_utc_ms }
@@ -723,9 +787,10 @@ machine! {
         //
         // The verdict over the weighing record, the item's revision and the
         // claim observation is a machine fact. Classification never mutates
-        // state. Exactly one of the eleven arms below is enabled in every
+        // state. Exactly one of the twelve arms below is enabled in every
         // state for every argument, in this order: a binding that is not
-        // Active is NotActive; an Active one with no record is NoRecord; a
+        // Active is NotActive; an Active one whose host has not opted in to
+        // starting turns is OptedOut; one with no record is NoRecord; a
         // record the store's evidence does not carry is Untrusted; a trusted
         // record that is unresolved is Unresolved; otherwise a record whose
         // claim is lost (its own claim gone, the target's claim lapsed, or
@@ -734,12 +799,33 @@ machine! {
         // at "started" takes no bind and is Started under any claim that is
         // not lost; otherwise the claim stands and the record decides.
 
+        // The host's switch. Starting attention turns is opt-in: while the
+        // host has not opted in, an Active binding answers "opted out"
+        // whatever its record says, no claim is bound and the start has no
+        // arm. Marks, completions and reconciliations do not ask the switch:
+        // what is owed is still recorded, and a turn that was started before
+        // the switch was turned off still completes.
+        transition ClassifyWeighingOptedOut {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_not_enabled" { turn_starts_enabled == false }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::OptedOut }
+        }
+
         transition ClassifyWeighingNoRecord {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
             update {}
             to Active
@@ -753,9 +839,11 @@ machine! {
         transition ClassifyWeighingUntrusted {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "has_record" { self.weighing_record != AttentionWeighingRecord::NoRecord }
             guard "record_not_trusted" {
                 record_epoch != ledger_epoch
@@ -772,9 +860,11 @@ machine! {
         transition ClassifyWeighingUnresolved {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -791,9 +881,11 @@ machine! {
         transition ClassifyWeighingClaimLost {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -824,9 +916,11 @@ machine! {
         transition ClassifyWeighingClaimChanged {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -864,9 +958,11 @@ machine! {
         transition ClassifyWeighingNeverWeighed {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -901,9 +997,11 @@ machine! {
         transition ClassifyWeighingStartedBehind {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -932,9 +1030,11 @@ machine! {
         transition ClassifyWeighingStartedCurrent {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -959,9 +1059,11 @@ machine! {
         transition ClassifyWeighingBehind {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -998,9 +1100,11 @@ machine! {
         transition ClassifyWeighingCurrent {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1038,7 +1142,8 @@ machine! {
             per_phase [Paused, Superseded, Stopped]
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch,
+                record_names_binding
             }
             update {}
             to Paused
@@ -1091,13 +1196,37 @@ machine! {
             }
         }
 
+        // The same first record for a binding that is not Active. A binding
+        // that was paused, replaced or stopped before the ledger existed is
+        // given an unresolved record, never a baselined one. Only the
+        // adoption of bindings older than the ledger sends it: a binding
+        // created with the ledger is Active when its record is written.
+        transition InitializeWeighingUnresolvedNotActive {
+            per_phase [Paused, Superseded, Stopped]
+            on input InitializeAttentionWeighing { origin, item_revision }
+            guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
+            guard "an_earlier_start_is_unresolved" {
+                origin == AttentionWeighingOrigin::EarlierStartUnresolved
+            }
+            guard "names_a_real_revision" { item_revision > 0 }
+            update {
+                self.weighing_record = AttentionWeighingRecord::Unresolved;
+            }
+            to Paused
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::Unresolved,
+                item_revision: 0
+            }
+        }
+
         // The unweighed mark takes a record that exists back to never
         // weighed; it brings no record into being: on "no record" it is
         // refused. Under a live claim it binds the record to that claim; with
         // no live claim it writes no claim, so a record already bound keeps
         // the claim it was bound to. It carries no actor and no reason, so it
         // reopens nothing: a record at "started" leaves only by the
-        // completion of that start, and a record baselined or weighed is
+        // completion of that start or by a reconciliation, and a record
+        // baselined or weighed is
         // marked only once the item has moved past the revision it stands at.
         transition MarkUnweighedClaimed {
             on input MarkAttentionUnweighed {
@@ -1241,11 +1370,13 @@ machine! {
                 lease_expires_at_utc_ms,
                 now_utc_ms,
                 claim_held_elsewhere,
+                turn_starts_enabled,
                 record_epoch,
                 ledger_epoch,
                 record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1315,6 +1446,59 @@ machine! {
             emit AttentionWeighingRecorded {
                 record: AttentionWeighingRecord::Weighed,
                 item_revision: item_revision
+            }
+        }
+
+        // The reconciliation: the only way out of "unresolved" and, beside
+        // the completion of that very start, the only way out of "started".
+        // It is taken in every phase: the record of a binding that was
+        // replaced or stopped still stands in the ledger, and the next
+        // binding of its item begins unresolved until that record is
+        // reconciled. It needs the host's grant, the item's revision as its
+        // fence and the count of the attempt it names, and a row that names
+        // this binding. It also takes a record of an older ledger epoch and
+        // a record ahead of its item, whatever their value: after a declared
+        // restore every earlier row is of an older epoch, and this is the
+        // one act that carries a row into the current one. A row that names
+        // another binding is never taken. The record is left baselined at the
+        // item's revision: nothing is owed for that revision, so the attempt
+        // is not started again, and a turn is owed only once the item has
+        // moved and is marked. The count is kept: a completion of the
+        // reconciled start, arriving late, finds no record at "started" and
+        // completes nothing, and a later start is made under the next count.
+        transition ReconcileWeighing {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input ReconcileAttentionWeighing {
+                expected_revision,
+                item_revision,
+                fenced_item_revision,
+                offered_starts,
+                grant,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "has_record" { self.weighing_record != AttentionWeighingRecord::NoRecord }
+            guard "attempt_unaccounted_for_or_record_not_carried" {
+                self.weighing_record == AttentionWeighingRecord::Started
+                    || self.weighing_record == AttentionWeighingRecord::Unresolved
+                    || record_epoch != ledger_epoch
+                    || item_revision < self.weighed_item_revision
+            }
+            guard "granted" { grant == AttentionReconciliationGrant::HostOperator }
+            guard "fence_is_the_item_revision" { fenced_item_revision == item_revision }
+            guard "reconciles_a_real_revision" { item_revision > 0 }
+            guard "names_the_record_attempt" { self.weighing_starts == offered_starts }
+            update {
+                self.weighing_record = AttentionWeighingRecord::Baselined;
+                self.weighed_item_revision = item_revision;
+            }
+            to Active
+            emit AttentionWeighingReconciled {
+                item_revision: item_revision,
+                starts: offered_starts
             }
         }
     }

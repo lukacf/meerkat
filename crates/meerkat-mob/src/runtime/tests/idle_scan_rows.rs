@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::runtime::actor::idle_scan::test_seam;
+use crate::runtime::idle_marks::HandoverSite;
 use crate::{MobIdleObservation, MobStanding, MobUnknownCause};
 
 /// Bound for steps that must happen promptly; it only turns a hang into a
@@ -1326,7 +1327,12 @@ async fn an_item_in_a_marked_object_is_busy_and_a_gone_object_is_unknown() {
         .await
         .expect("the first member's comms runtime");
     let other_object: Arc<dyn CoreCommsRuntime> = first_comms.clone();
-    marks.note_inbox_handover(&scene.second_session, &other_object, None);
+    marks.note_inbox_handover(
+        &scene.second_session,
+        &other_object,
+        None,
+        HandoverSite::Row,
+    );
     // An item is put into that object's inbox between the passes, so that
     // it still sits there when step 6 reads the marked object.
     let hook = test_seam::between_passes(&mob_id, move |attempt| {
@@ -1372,7 +1378,7 @@ async fn an_item_in_a_marked_object_is_busy_and_a_gone_object_is_unknown() {
         meerkat_comms::CommsRuntime::inproc_only("scan-marked-object-gone")
             .expect("create a comms runtime"),
     );
-    marks.note_inbox_handover(&scene.first_session, &gone, None);
+    marks.note_inbox_handover(&scene.first_session, &gone, None, HandoverSite::Row);
     drop(gone);
     let unknown = scene.handle.observe_idle().await.expect("observe");
     eprintln!("ROW a marked object is gone, UNKNOWN: {unknown:?}");
@@ -1507,4 +1513,347 @@ async fn a_cancelled_flow_run_marks_the_member_it_dispatched_to_and_no_other() {
             .is_some(),
         "the other member is still seated"
     );
+}
+
+/// THE SCAN ITSELF READS A MEMBER'S UNFINISHED RUN. The released counts read
+/// the members' accepted work before the scan runs, so a run the scan alone
+/// can read is one that starts after them: between the scan's two passes an
+/// input is accepted straight at the runtime for a member's session, behind
+/// the mob, and the fixture holds its turn. The released counts of that
+/// observation are idle and the released read is true; the scan's second
+/// pass reads the run and the mob stands busy by `member_work`. Once the
+/// turn has ended the mob stands idle.
+#[tokio::test]
+async fn a_run_that_starts_between_the_passes_is_busy_by_the_scans_own_read() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("behind").await;
+    scene.observed_idle().await;
+    let applied = scene.first_member_prompts().await;
+    let mob_id = scene.handle.mob_id().clone();
+    let failed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let completion = Arc::new(std::sync::Mutex::new(None));
+
+    let hook = {
+        let service = Arc::clone(&scene.service);
+        let session_id = scene.first_session.clone();
+        let failed = Arc::clone(&failed);
+        let completion = Arc::clone(&completion);
+        test_seam::between_passes(&mob_id, move |attempt| {
+            let service = Arc::clone(&service);
+            let session_id = session_id.clone();
+            let failed = Arc::clone(&failed);
+            let completion = Arc::clone(&completion);
+            Box::pin(async move {
+                if attempt != 1 {
+                    return;
+                }
+                let fail = |what: String| {
+                    failed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(what);
+                };
+                service.set_block_runtime_turns(true);
+                let started = service.runtime_turn_started.notified();
+                tokio::pin!(started);
+                started.as_mut().enable();
+                let input = meerkat_runtime::Input::Prompt(meerkat_runtime::PromptInput::new(
+                    "a turn accepted at the runtime between the scan's two passes",
+                    None,
+                ));
+                match service
+                    .runtime_adapter
+                    .accept_input_with_completion(&session_id, input)
+                    .await
+                {
+                    Ok((_, Some(handle))) => {
+                        *completion
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+                    }
+                    Ok((outcome, None)) => {
+                        fail(format!("the input registered no completion: {outcome:?}"));
+                        return;
+                    }
+                    Err(error) => {
+                        fail(format!("the runtime refused the input: {error}"));
+                        return;
+                    }
+                }
+                if tokio::time::timeout(STEP, started).await.is_err() {
+                    fail("the turn between the passes did not start".to_string());
+                }
+            })
+        })
+    };
+    let held = scene.handle.observe_idle().await.expect("observe");
+    drop(hook);
+    eprintln!("ROW a run started between the passes, HELD: {held:?}");
+    assert!(
+        failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "the hook's turn started and is held: {failed:?}"
+    );
+    assert!(
+        held.busy.is_idle() && held.is_idle(),
+        "the released counts were read before the run began: {held:?}"
+    );
+    assert_eq!(held.standing(), MobStanding::Busy, "{held:?}");
+    assert_eq!(
+        held.accounted.member_work, 1,
+        "the scan's own read of the member counts its run: {held:?}"
+    );
+
+    scene.service.set_block_runtime_turns(false);
+    scene.service.release_runtime_turns();
+    let completion = completion
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("the hook kept the turn's completion");
+    tokio::time::timeout(STEP, completion.wait())
+        .await
+        .expect("the released turn ends");
+    scene.first_member_applied(applied + 1).await;
+    let ended = scene.observed_idle().await;
+    eprintln!("ROW the run that started between the passes has ended: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+}
+
+/// AN ITEM THAT REACHES A MEMBER'S INBOX BETWEEN THE TWO PASSES. Between the
+/// scan's two passes an item is put into a member's own inbox, the door a
+/// peer message's delivery ends in (the hook cannot send through the mob:
+/// its actor is inside the scan), with the fixture holding runtime turns so
+/// that the item stays work whichever step has it. No mark is involved. The
+/// second pass reads it: busy by one member's work, never idle. Once the
+/// item's turn has ended the mob stands idle.
+#[tokio::test]
+async fn an_item_that_reaches_a_members_inbox_between_the_passes_is_busy() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("between").await;
+    scene.observed_idle().await;
+    let applied = scene.first_member_prompts().await;
+    let mob_id = scene.handle.mob_id().clone();
+    let first_comms = scene
+        .service
+        .real_comms(&scene.first_session)
+        .await
+        .expect("the first member's comms runtime");
+    assert!(
+        scene
+            .handle
+            .idle_marks
+            .inbox_handovers()
+            .iter()
+            .all(|mark| mark.session_id != scene.first_session),
+        "no hand-over mark stands for the member"
+    );
+
+    scene.service.set_block_runtime_turns(true);
+    let hook = test_seam::between_passes(&mob_id, move |attempt| {
+        if attempt == 1 {
+            let injector = first_comms.event_injector();
+            let _ = meerkat_core::EventInjector::inject(
+                injector.as_ref(),
+                ContentInput::Text("an item that arrives between the passes".to_string()),
+                meerkat_core::config::PlainEventSource::Rpc,
+                HandlingMode::Queue,
+                None,
+            );
+        }
+        Box::pin(async {})
+    });
+    let busy = scene.handle.observe_idle().await.expect("observe");
+    drop(hook);
+    eprintln!("ROW an item arrived between the passes, BUSY: {busy:?}");
+    assert!(
+        busy.busy.is_idle(),
+        "the released counts were read before the item arrived: {busy:?}"
+    );
+    assert_eq!(busy.standing(), MobStanding::Busy, "{busy:?}");
+    assert_eq!(busy.accounted.member_work, 1, "{busy:?}");
+
+    scene.service.set_block_runtime_turns(false);
+    scene.service.release_runtime_turns();
+    scene.first_member_applied(applied + 1).await;
+    let ended = scene.observed_idle().await;
+    eprintln!("ROW the item that arrived between the passes was taken: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+}
+
+/// THE MARKS OF A SESSION NO MEMBER READ COVERS ARE DECIDED BY THE RUNTIME,
+/// ASKED WITHOUT WAITING. Three marks are raised for a session the runtime
+/// does not hold and no roster member names (an aborted task, a previous
+/// attachment's cleanup under a real registration, requeued inputs): the
+/// scan asks the runtime through a member hosted here, the runtime holds no
+/// registration of that session, the three marks end and the mob stands
+/// idle at once. The same cleanup mark for a member's own session under its
+/// current registration stands: unknown with `previous_attachment_cleanup`
+/// alone, asked twice. When that member has retired its session has no
+/// registration left, the mark ends by the runtime's answer through the
+/// other member, and the mob stands idle.
+#[tokio::test]
+async fn the_marks_of_a_session_no_member_read_covers_end_by_the_runtimes_answer() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("probe").await;
+    scene.observed_idle().await;
+    let marks = Arc::clone(&scene.handle.idle_marks);
+    let first_comms: Arc<dyn CoreCommsRuntime> = scene
+        .service
+        .real_comms(&scene.first_session)
+        .await
+        .expect("the first member's comms runtime");
+    let read = scene
+        .service
+        .runtime_adapter
+        .session_quiescence(&scene.first_session, &first_comms);
+    let meerkat_runtime::SessionQuiescenceRead::Registered(read) = read else {
+        panic!("the first member's session reads registered: {read:?}");
+    };
+    let current = read.registration.clone();
+
+    let stranger = SessionId::new();
+    marks.note_aborted_task(&AgentIdentity::from("scan-probe-stranger"), Some(&stranger));
+    marks.note_previous_attachment_cleanup(&stranger, current.clone());
+    marks.note_inputs_requeued(&stranger);
+    let asked = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW three marks of a session the runtime does not hold: {asked:?}");
+    assert_eq!(
+        asked.standing(),
+        MobStanding::Idle,
+        "the runtime holds no registration of the session: the marks end: {asked:?}"
+    );
+    let after = marks.snapshot();
+    assert!(
+        after.aborted_task_sessions.is_empty()
+            && after.previous_attachment_cleanup.is_empty()
+            && after.inputs_requeued.is_empty(),
+        "the three marks are cleared"
+    );
+
+    marks.note_previous_attachment_cleanup(&scene.first_session, current);
+    for ask in ["first", "second"] {
+        let stands = scene.handle.observe_idle().await.expect("observe");
+        eprintln!("ROW a cleanup mark under the current registration, {ask} ask: {stands:?}");
+        assert_eq!(
+            causes_of(&stands),
+            [MobUnknownCause::PreviousAttachmentCleanup],
+            "{stands:?}"
+        );
+        assert_eq!(stands.unread.previous_attachment_cleanup, 1, "{stands:?}");
+        assert!(stands.accounted.is_none(), "{stands:?}");
+    }
+
+    scene
+        .handle
+        .retire(scene.first.clone())
+        .await
+        .expect("retire the first member");
+    let ended = scene.observed_idle().await;
+    eprintln!("ROW the marked member retired, the runtime answered: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+    assert!(
+        marks.snapshot().previous_attachment_cleanup.is_empty(),
+        "the mark of a session with no registration left is cleared"
+    );
+}
+
+/// WHERE THE RUNTIME CANNOT BE ASKED, A MARK STANDS. A mob with no member
+/// hosted here has no comms runtime to ask the runtime through. Marks for a
+/// session no roster member names stand there: the mob stands unknown with
+/// those causes, asked twice, and never idle. A limit of the scan, said in
+/// its text: it is not cured here.
+#[tokio::test]
+async fn a_mark_stands_where_the_runtime_cannot_be_asked_about_its_session() {
+    let _serial = lock_real_comms_tests();
+    let (handle, _service) = mob_with_no_member().await;
+    let stranger = SessionId::new();
+    handle.idle_marks.note_aborted_task(
+        &AgentIdentity::from("scan-unasked-stranger"),
+        Some(&stranger),
+    );
+    handle.idle_marks.note_inputs_requeued(&stranger);
+    for ask in ["first", "second"] {
+        let stands = handle.observe_idle().await.expect("observe");
+        eprintln!("ROW marks where the runtime cannot be asked, {ask} ask: {stands:?}");
+        let causes = causes_of(&stands);
+        assert_eq!(causes.len(), 2, "{stands:?}");
+        assert!(
+            causes.contains(&MobUnknownCause::AbortedTaskLeftWork)
+                && causes.contains(&MobUnknownCause::InputsOwedToNoRegistration),
+            "{stands:?}"
+        );
+        assert!(stands.accounted.is_none(), "{stands:?}");
+    }
+}
+
+/// THE NOTICES OF A RETIREMENT ARE MARKED WHERE THE RETIREMENT RESOLVES ITS
+/// PEERS. A retirement resolves the retiring member's wired peers itself,
+/// off the actor, and addresses its notices to the objects it found there.
+/// That resolution raises the peer's mark (the row reads the site's own
+/// count, since the unwire of the same retirement may mark the same object
+/// through its resolver, and a session and object carry one mark). The
+/// peer's object is marked when the retirement has returned; once the
+/// notice has been taken the mark ends and the mob stands idle.
+#[tokio::test]
+async fn a_retirement_marks_the_peers_its_notices_are_addressed_to() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("retire-notice").await;
+    scene.observed_idle().await;
+    let marks = Arc::clone(&scene.handle.idle_marks);
+    let marked = |session_id: &SessionId| {
+        marks
+            .inbox_handovers()
+            .iter()
+            .filter(|mark| &mark.session_id == session_id)
+            .count()
+    };
+    assert_eq!(
+        marked(&scene.second_session),
+        0,
+        "the marks of the wiring ended at an idle observation"
+    );
+    let notices_before = marks.raised_at(HandoverSite::RetirementNotices);
+    let unwire_before = marks.raised_at(HandoverSite::RetiringUnwireEndpoint);
+
+    scene
+        .handle
+        .retire(scene.first.clone())
+        .await
+        .expect("retire the first member");
+    let notices = marks.raised_at(HandoverSite::RetirementNotices) - notices_before;
+    let unwire = marks.raised_at(HandoverSite::RetiringUnwireEndpoint) - unwire_before;
+    eprintln!(
+        "ROW a retirement's marks: its own resolution raised {notices}, the unwire's resolver \
+         raised {unwire}, marks standing for the peer: {}",
+        marked(&scene.second_session)
+    );
+    assert!(
+        notices >= 1,
+        "the retirement's own resolution of the wired peer raised its mark"
+    );
+    assert_eq!(
+        marked(&scene.second_session),
+        1,
+        "the peer's object is marked, once, whichever site raised it first"
+    );
+
+    let ended = scene.observed_idle().await;
+    eprintln!("ROW the retirement's notice was taken: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+    assert_eq!(marked(&scene.second_session), 0, "the mark has ended");
 }

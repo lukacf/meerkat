@@ -170,6 +170,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `input_runtime_execution_kind`: `Map<String, RecoveredRuntimeExecutionKind>`
 - `input_runtime_peer_response_terminal_apply_intent`: `Map<String, RecoveredPeerResponseTerminalApplyIntent>`
 - `input_is_prompt`: `Map<String, Bool>`
+- `starter_continuation_chain`: `u64`
 - `input_lane`: `Map<String, InputLane>`
 - `input_recovery_lanes`: `Map<String, InputLane>`
 - `admission_authorized_lanes`: `Map<String, InputLane>`
@@ -934,6 +935,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RequestCompaction`
 - `ConsumeCompactionRequest`(run_id: RunId)
 - `AbandonQueuedInput`(input_id: String, reason: InputAbandonReason)
+- `ClassifyOperationStarterContinuation`(operation_id: String, kind: OperationKind, source: Option<OperationSource>, status: OperationStatus, registered_live: Bool)
 
 ## Signals
 - `Initialize`
@@ -1214,6 +1216,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CompactionRequestResolved`(verdict: CompactionRequestVerdict)
 - `CompactionRequestConsumed`(run_id: RunId)
 - `QueuedInputAbandonResolved`(input_id: String, disposition: QueuedInputAbandonDisposition, phase: Option<InputPhase>)
+- `OperationStarterContinuationClassified`(operation_id: String, continues: Bool)
 
 ## Helpers
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
@@ -1254,7 +1257,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ### `AuthorizedAcceptedInputMaterialization`
 - Authority: `AuthorizedAcceptedInputMaterialization`
 - Source Inputs: `ResolveAdmissionPlan`, `QueueAccepted`, `SteerAccepted`
-- Transitions: `ResolveAdmissionPlanRequestedTerminalQueueIdle`, `ResolveAdmissionPlanRequestedTerminalQueueAttached`, `ResolveAdmissionPlanRequestedTerminalQueueRunning`, `ResolveAdmissionPlanRequestedTerminalSteerIdle`, `ResolveAdmissionPlanRequestedTerminalSteerAttached`, `ResolveAdmissionPlanRequestedTerminalSteerRunning`, `ResolveAdmissionPlanRequestedQueueIdle`, `ResolveAdmissionPlanRequestedQueueAttached`, `ResolveAdmissionPlanRequestedQueueRunning`, `ResolveAdmissionPlanRequestedSteerIdle`, `ResolveAdmissionPlanRequestedSteerAttached`, `ResolveAdmissionPlanRequestedSteerRunning`, `ResolveAdmissionPlanDefaultQueueKindIdle`, `ResolveAdmissionPlanDefaultQueueKindAttached`, `ResolveAdmissionPlanDefaultQueueKindRunning`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning`, `ResolveAdmissionPlanPeerResponseProgressIdle`, `ResolveAdmissionPlanPeerResponseProgressAttached`, `ResolveAdmissionPlanPeerResponseProgressRunning`, `ResolveAdmissionPlanDefaultPeerResponseTerminalIdle`, `ResolveAdmissionPlanDefaultPeerResponseTerminalAttached`, `ResolveAdmissionPlanDefaultPeerResponseTerminalRunning`, `ResolveAdmissionPlanDefaultContinuationIdle`, `ResolveAdmissionPlanDefaultContinuationAttached`, `ResolveAdmissionPlanDefaultContinuationRunning`, `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`, `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`, `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`, `ResolveAdmissionPlanOperationIdle`, `ResolveAdmissionPlanOperationAttached`, `ResolveAdmissionPlanOperationRunning`, `QueueAcceptedIdle`, `QueueAcceptedAttached`, `QueueAcceptedRunning`, `QueueAcceptedRetired`, `QueueAcceptedStopped`, `SteerAcceptedIdle`, `SteerAcceptedAttached`, `SteerAcceptedRunning`, `SteerAcceptedRetired`, `SteerAcceptedStopped`
+- Transitions: `ResolveAdmissionPlanRequestedTerminalQueueIdle`, `ResolveAdmissionPlanRequestedTerminalQueueAttached`, `ResolveAdmissionPlanRequestedTerminalQueueRunning`, `ResolveAdmissionPlanRequestedTerminalSteerIdle`, `ResolveAdmissionPlanRequestedTerminalSteerAttached`, `ResolveAdmissionPlanRequestedTerminalSteerRunning`, `ResolveAdmissionPlanRequestedQueueIdle`, `ResolveAdmissionPlanRequestedQueueAttached`, `ResolveAdmissionPlanRequestedQueueRunning`, `ResolveAdmissionPlanRequestedSteerIdle`, `ResolveAdmissionPlanRequestedSteerAttached`, `ResolveAdmissionPlanRequestedSteerRunning`, `ResolveAdmissionPlanDefaultQueueKindIdle`, `ResolveAdmissionPlanDefaultQueueKindAttached`, `ResolveAdmissionPlanDefaultQueueKindRunning`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning`, `ResolveAdmissionPlanPeerResponseProgressIdle`, `ResolveAdmissionPlanPeerResponseProgressAttached`, `ResolveAdmissionPlanPeerResponseProgressRunning`, `ResolveAdmissionPlanDefaultPeerResponseTerminalIdle`, `ResolveAdmissionPlanDefaultPeerResponseTerminalAttached`, `ResolveAdmissionPlanDefaultPeerResponseTerminalRunning`, `ResolveAdmissionPlanDefaultContinuationIdle`, `ResolveAdmissionPlanDefaultContinuationAttached`, `ResolveAdmissionPlanDefaultContinuationRunning`, `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`, `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`, `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`, `ResolveAdmissionPlanStarterJobEndedContinuationIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationRunning`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`, `ResolveAdmissionPlanOperationIdle`, `ResolveAdmissionPlanOperationAttached`, `ResolveAdmissionPlanOperationRunning`, `QueueAcceptedIdle`, `QueueAcceptedAttached`, `QueueAcceptedRunning`, `QueueAcceptedRetired`, `QueueAcceptedStopped`, `SteerAcceptedIdle`, `SteerAcceptedAttached`, `SteerAcceptedRunning`, `SteerAcceptedRetired`, `SteerAcceptedStopped`
 - Guard Expansion:
   - `ResolveAdmissionPlanRequestedTerminalQueueIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `terminal_queue_override`
   - `ResolveAdmissionPlanRequestedTerminalQueueAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `terminal_queue_override`
@@ -1286,6 +1289,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_at_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_at_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_at_bound`
   - `ResolveAdmissionPlanOperationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
   - `ResolveAdmissionPlanOperationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
   - `ResolveAdmissionPlanOperationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
@@ -10918,6 +10927,87 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `AdmissionResolved`
 - To: `Running`
 
+### `ResolveAdmissionPlanStarterJobEndedContinuationIdle`
+- From: `Idle`
+- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `runtime_running_matches_phase`
+  - `turn_append_shape_matches_kind`
+  - `starter_job_ended_continuation`
+  - `chain_below_bound`
+- Emits: `AdmissionResolved`
+- To: `Idle`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationAttached`
+- From: `Attached`
+- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `runtime_running_matches_phase`
+  - `turn_append_shape_matches_kind`
+  - `starter_job_ended_continuation`
+  - `chain_below_bound`
+- Emits: `AdmissionResolved`
+- To: `Attached`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationRunning`
+- From: `Running`
+- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `runtime_running_matches_phase`
+  - `turn_append_shape_matches_kind`
+  - `starter_job_ended_continuation`
+  - `chain_below_bound`
+- Emits: `AdmissionResolved`
+- To: `Running`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
+- From: `Idle`
+- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `governed_live_steer_unavailable`
+  - `runtime_running_matches_phase`
+  - `turn_append_shape_matches_kind`
+  - `starter_job_ended_continuation`
+  - `chain_at_bound`
+- Emits: `AdmissionResolved`
+- To: `Idle`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`
+- From: `Attached`
+- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `governed_live_steer_unavailable`
+  - `runtime_running_matches_phase`
+  - `turn_append_shape_matches_kind`
+  - `starter_job_ended_continuation`
+  - `chain_at_bound`
+- Emits: `AdmissionResolved`
+- To: `Attached`
+
+### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`
+- From: `Running`
+- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- Guards:
+  - `exact_input_authority_binding`
+  - `same_authority_supersession`
+  - `governed_live_steer_unavailable`
+  - `runtime_running_matches_phase`
+  - `turn_append_shape_matches_kind`
+  - `starter_job_ended_continuation`
+  - `chain_at_bound`
+- Emits: `AdmissionResolved`
+- To: `Running`
+
 ### `ResolveAdmissionPlanOperationIdle`
 - From: `Idle`
 - On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
@@ -15669,6 +15759,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `non_wake_completion`
 - Emits: `OperationCompletionWakeClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterContinuationIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterContinuation`(operation_id, kind, source, status, registered_live)
+- Emits: `OperationStarterContinuationClassified`
 - To: `Idle`
 
 ### `ClassifyOperationDurabilityDiscardIdle`

@@ -5453,8 +5453,21 @@ pub(crate) fn try_projected_inputs_to_primitive_with_boundary(
         .iter()
         .zip(projections)
         .zip(semantics.iter().copied())
-        .flat_map(|(((input_id, _), projection), semantics)| {
-            crate::input::projection_conversation_appends(projection, semantics)
+        .flat_map(|(((input_id, input), projection), semantics)| {
+            // Admission withheld this starter continuation's turn (its chain
+            // bound): it runs as an ordinary resume, which is appends-empty,
+            // so the record it carries for a turn of its own stays out. The
+            // job's notice still reaches the agent at its next model call.
+            let withheld_starter_turn = input.continuation_kind()
+                == crate::input::ContinuationKind::StarterJobEnded
+                && semantics.execution_kind
+                    == meerkat_core::lifecycle::RuntimeExecutionKind::ResumePending;
+            let appends = if withheld_starter_turn {
+                Vec::new()
+            } else {
+                crate::input::projection_conversation_appends(projection, semantics)
+            };
+            appends
                 .into_iter()
                 .enumerate()
                 .map(move |(append_ordinal, mut append)| {
@@ -7201,6 +7214,64 @@ fn batch_has_generated_wake_completion(
     Ok(false)
 }
 
+/// The most a starter continuation's durable record keeps of a job's result.
+/// The whole output stays with the job (`shell_job_status`); the record is
+/// transcript history and must stay small.
+const STARTER_JOB_RECORD_DETAIL_MAX_CHARS: usize = 4096;
+
+/// The first not-yet-delivered completion in `batch` that continues the agent
+/// that started it, as the registry's generated classifier answers it, with
+/// the durable record its turn carries.
+///
+/// A registry that cannot answer, or an answer it refuses to give, yields
+/// `None`: the wake then stays the ordinary notice-only continuation.
+fn batch_starter_job_record(
+    batch: &meerkat_core::completion_feed::CompletionBatch,
+    delivered_through: meerkat_core::completion_feed::CompletionSeq,
+    registry: &dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry,
+) -> Option<meerkat_core::types::SystemNoticeMessage> {
+    for entry in batch
+        .entries
+        .iter()
+        .filter(|entry| entry.seq > delivered_through)
+    {
+        let job = match registry.classify_operation_starter_continuation(&entry.operation_id) {
+            Ok(Some(job)) => job,
+            Ok(None) | Err(meerkat_core::ops_lifecycle::OpsLifecycleError::Unsupported(_)) => {
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    operation_id = %entry.operation_id,
+                    error = %err,
+                    "generated starter-continuation authority rejected runtime feed entry; \
+                     the wake stays notice-only"
+                );
+                continue;
+            }
+        };
+        let mut detail = entry.terminal_outcome.owner_detail();
+        if let Some((cut, _)) = detail
+            .char_indices()
+            .nth(STARTER_JOB_RECORD_DETAIL_MAX_CHARS)
+        {
+            detail.truncate(cut);
+            detail.push_str("\n[truncated; the job holds the whole output]");
+        }
+        return Some(
+            meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+                &entry.display_name,
+                &job.job_id,
+                meerkat_core::event::BackgroundJobTerminalStatus::from_terminal_outcome(
+                    &entry.terminal_outcome,
+                ),
+                detail,
+            ),
+        );
+    }
+    None
+}
+
 async fn maybe_inject_feed_wake(
     driver: &crate::meerkat_machine::SharedDriver,
     feed: Option<&dyn meerkat_core::completion_feed::CompletionFeed>,
@@ -7295,8 +7366,15 @@ async fn maybe_inject_feed_wake(
     }
     drop(d);
 
+    // A background job the session's own agent started gives the idle agent
+    // a turn that carries its result; every other wake-worthy completion keeps
+    // the ordinary continuation, which starts no turn of its own. Admission
+    // bounds a chain of such turns and withholds the turn past the bound.
     let input = crate::input::Input::Continuation(
-        crate::input::ContinuationInput::detached_background_op_completed(),
+        match batch_starter_job_record(&batch, delivered_through, registry) {
+            Some(record) => crate::input::ContinuationInput::starter_job_ended(record),
+            None => crate::input::ContinuationInput::detached_background_op_completed(),
+        },
     );
     let mut d = driver.lock().await;
     let injection_succeeded = d.as_driver_mut().accept_input(input).await.is_ok();
@@ -16236,6 +16314,92 @@ mod tests {
             }
             other => panic!("expected inline continuation injection, got {other:?}"),
         }
+    }
+
+    /// The end of a background job the session's own agent started is
+    /// injected as the starter continuation: a queued content turn whose
+    /// append is the job's durable record. The registry's classifier is the
+    /// only thing that selects it.
+    #[tokio::test]
+    async fn maybe_inject_feed_wake_gives_a_starter_job_end_a_turn_that_carries_its_record() {
+        let driver = make_shared_ephemeral_driver("feed-starter");
+        let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::new();
+
+        let spec = OperationSpec {
+            operation_source: Some(meerkat_core::ops_lifecycle::OperationSource::detached_job(
+                "realm-a",
+                "job_feed_starter",
+            )),
+            ..background_spec("shell background job job_feed_starter")
+        };
+        let op_id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&op_id).unwrap();
+        registry
+            .complete_operation(&op_id, op_result(&op_id, "the job's output"))
+            .unwrap();
+
+        let feed = registry.completion_feed_handle();
+        let mut observed_seq = 0;
+        let mut last_injected_seq = 0;
+        let injected = maybe_inject_feed_wake(
+            &driver,
+            Some(feed.as_ref()),
+            &mut observed_seq,
+            &mut last_injected_seq,
+            None,
+            Some(&registry),
+            &RuntimeLoopAuthorityBinding::detached_for_test(),
+        )
+        .await;
+        assert_eq!(injected, FeedWakeOutcome::Injected);
+        assert_eq!(last_injected_seq, feed.watermark());
+
+        let mut guard = driver.lock().await;
+        let crate::meerkat_machine::DriverEntry::Ephemeral(ephemeral) = &mut *guard else {
+            panic!("test uses an ephemeral driver");
+        };
+        let (input_id, input) = ephemeral
+            .peek_next_queued_input_for_test()
+            .expect("the continuation is queued");
+        let Input::Continuation(continuation) = &input else {
+            panic!("expected a continuation, got {input:?}");
+        };
+        assert_eq!(
+            continuation.continuation_kind,
+            crate::input::ContinuationKind::StarterJobEnded
+        );
+        assert_eq!(
+            continuation.handling_mode,
+            meerkat_core::types::HandlingMode::Queue
+        );
+        let append = continuation
+            .turn_append
+            .as_ref()
+            .expect("the starter continuation carries its record");
+        let meerkat_core::lifecycle::run_primitive::CoreRenderable::SystemNotice { blocks, .. } =
+            &append.content
+        else {
+            panic!("the record is a typed system notice: {append:?}");
+        };
+        assert_eq!(
+            blocks.as_slice(),
+            [meerkat_core::types::SystemNoticeBlock::BackgroundJob {
+                job_id: "job_feed_starter".into(),
+                display_name: Some("shell background job job_feed_starter".into()),
+                status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                detail: Some("the job's output".into()),
+                persisted: true,
+            }]
+        );
+        let semantics = ephemeral
+            .admitted_runtime_semantics(&input_id)
+            .expect("admission stamped the continuation's semantics");
+        assert_eq!(
+            semantics.execution_kind,
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+            "admission gives the starter continuation a turn of its own"
+        );
     }
 
     #[tokio::test]

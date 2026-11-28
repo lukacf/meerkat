@@ -35,6 +35,34 @@ The agent-side shell tool submits a durable, non-resumable job when
 The receipt contains a stable `job_id`. Use `shell_job_status`, `shell_jobs`,
 and `shell_job_cancel` from the same shell tool surface.
 
+### When the job ends
+
+A background job that the agent started with its own `shell` call wakes that
+agent when it ends. If the agent is idle when the job completes, fails or is
+cancelled, the runtime starts one turn for it, with no prompt, poll or other
+input. The first model request of that turn holds the job's durable completion
+record: a `BackgroundJob` system notice with the `job_id` of the receipt, the
+terminal status, and the result (its first 4096 characters;
+`shell_job_status` returns the whole output). The record stays in the
+transcript.
+
+Everything else is reported as a notice at the agent's next model request and
+starts no turn of its own:
+
+- A job that ends while a turn of the agent is running. That turn's next
+  model request carries the notice.
+- A job the host started for the session, and a script monitor. A monitor's
+  declared delivery decides how its signals arrive.
+- A job whose worker was lost, and a job that a rebuilt session or a
+  restarted host finds again. Only the registration made by the agent's own
+  start wakes it, and that registration does not survive either.
+- A cancellation that is only requested. The committed cancellation is the
+  end.
+
+Such turns are bounded. After eight in a row with no prompt, peer message or
+request, external event or flow step admitted between them, further job ends
+are reported as notices only, until one of those inputs is admitted.
+
 The job record and its terminal delivery survive restart, but the Unix process
 does not become resumable. If the process is lost, the current attempt becomes
 `worker_lost` after its committed lease expires. Meerkat never silently

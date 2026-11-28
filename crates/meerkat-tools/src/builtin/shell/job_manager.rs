@@ -15,8 +15,8 @@ use meerkat_core::completion_feed::{
     CompletionEnrichment, CompletionEnrichmentData, CompletionEnrichmentProvider,
 };
 use meerkat_core::ops_lifecycle::{
-    OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSpec,
-    OpsLifecycleError, OpsLifecycleRegistry,
+    OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSource,
+    OperationSpec, OpsLifecycleError, OpsLifecycleRegistry,
 };
 use meerkat_core::types::SessionId;
 use meerkat_core::{BlobId, BlobPayload, BlobStore, ExecutionPlacement};
@@ -87,6 +87,22 @@ const MONITOR_START_NOT_PERMITTED: &str = "monitor_start_not_permitted";
 /// `v1` for a monitor whoever started it, and the host's route still does,
 /// so `v1` reads as "the host's, or not known".
 const SESSION_TOOL_MONITOR_VERSION: &str = "v2";
+
+/// Who starts a background shell job.
+///
+/// Only the session's own `shell` tool call registers the job's operation
+/// with its detached-job source, the typed fact from which the operation
+/// registry lets the job's end give that agent a turn of its own. The host's
+/// start, every monitor (its declared delivery governs it) and every
+/// registration made for an existing job (recovery, a re-attached monitor, a
+/// cancellation that found no registration) register none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundJobStarter {
+    /// The session's own `shell` tool call, in a run of its agent.
+    SessionTool,
+    /// The host, or any caller that is not the session's own tool call.
+    Host,
+}
 
 /// Who starts a monitor, as its job records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,7 +665,7 @@ impl JobManager {
                         "job delivery recovery failed for {public_job_id}: {error}"
                     ))
                 })?;
-            let operation_id = self.register_operation(&public_job_id)?;
+            let operation_id = self.register_operation(&public_job_id, None)?;
             if self
                 .ops_registry
                 .snapshot(&operation_id)
@@ -702,7 +718,11 @@ impl JobManager {
         }
     }
 
-    fn register_operation(&self, job_id: &JobId) -> Result<OperationId, ShellError> {
+    fn register_operation(
+        &self,
+        job_id: &JobId,
+        operation_source: Option<OperationSource>,
+    ) -> Result<OperationId, ShellError> {
         let operation_id = operation_id_for_job(job_id);
         if self
             .ops_registry
@@ -724,7 +744,7 @@ impl JobManager {
                     owner_session_id: self.owner_bridge_session_id.clone(),
                     display_name: format!("shell background job {job_id}"),
                     source_label: "durable_shell_job".to_string(),
-                    operation_source: None,
+                    operation_source,
                     child_session_id: None,
                     expect_peer_channel: false,
                 },
@@ -771,6 +791,10 @@ impl JobManager {
 
     /// Like [`Self::spawn_job_for_call`], recording the run the call belongs
     /// to in the job's process custody.
+    ///
+    /// This is the route of every caller that is not the session's own tool
+    /// call (the host, a call without a tool call identity): the job's end is
+    /// a notice for the session and starts no turn of its own.
     pub(crate) async fn spawn_job_for_call_in_run(
         &self,
         command: &str,
@@ -779,20 +803,26 @@ impl JobManager {
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
     ) -> Result<JobId, ShellError> {
-        self.spawn_job_for_call_in_run_entering(
+        self.spawn_runner_for_call(
             command,
             working_dir,
             timeout_secs,
             tool_call_id,
             run_id,
             None,
+            None,
+            Some(BackgroundJobStarter::Host),
+            RestartClass::NonResumable,
+            None,
         )
         .await
     }
 
-    /// Like [`Self::spawn_job_for_call_in_run`], running the call's single
-    /// native entry step immediately before the durable job handoff. A
-    /// refusal publishes no job and spawns nothing.
+    /// The session's own `shell` tool call starts a background job, running
+    /// the call's single native entry step immediately before the durable job
+    /// handoff. A refusal publishes no job and spawns nothing. This is the
+    /// only start whose job, when it ends, gives the session's idle agent a
+    /// turn of its own with the result.
     pub(crate) async fn spawn_job_for_call_in_run_entering(
         &self,
         command: &str,
@@ -810,6 +840,7 @@ impl JobManager {
             run_id,
             None,
             None,
+            Some(BackgroundJobStarter::SessionTool),
             RestartClass::NonResumable,
             entry,
         )
@@ -909,6 +940,7 @@ impl JobManager {
                 delivery: options.delivery,
             }),
             Some(starter),
+            None,
             options.restart_class,
             entry,
         )
@@ -925,6 +957,7 @@ impl JobManager {
         run_id: Option<&meerkat_core::RunId>,
         monitor: Option<MonitorRunnerSpecification>,
         monitor_starter: Option<MonitorStarter>,
+        job_starter: Option<BackgroundJobStarter>,
         restart_class: RestartClass,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<JobId, ShellError> {
@@ -1102,7 +1135,15 @@ impl JobManager {
             Err(error) => return Err(shell_job_error(error)),
         };
         let write = AttemptWriteAuthority::from(&claim);
-        let operation_id = match self.register_operation(&public_job_id) {
+        // The one registration that can carry the starter's source: a fresh
+        // start of a background shell job (never a monitor) by the session's
+        // own tool call.
+        let starter_source = (monitor.is_none()
+            && job_starter == Some(BackgroundJobStarter::SessionTool))
+        .then(|| {
+            OperationSource::detached_job(durable.realm_id.as_str(), public_job_id.to_string())
+        });
+        let operation_id = match self.register_operation(&public_job_id, starter_source) {
             Ok(operation_id) => operation_id,
             Err(error) => {
                 terminal_fail(
@@ -1314,7 +1355,7 @@ impl JobManager {
             .await
             .map_err(shell_job_error)?;
         let write = AttemptWriteAuthority::from(&claim);
-        let operation_id = self.register_operation(&public_job_id)?;
+        let operation_id = self.register_operation(&public_job_id, None)?;
         let redactions = configured_redactions(&self.config);
         let mut environment = super::custody_spawn::environment(&self.config, &resolved_dir);
         environment.insert(
@@ -1529,7 +1570,7 @@ impl JobManager {
                 .project_job(job_id.as_ref())
                 .await
                 .map_err(|error| shell_io(format!("job delivery failed: {error}")))?;
-            let operation_id = self.register_operation(job_id)?;
+            let operation_id = self.register_operation(job_id, None)?;
             project_legacy_operation(
                 &*self.ops_registry,
                 &operation_id,
@@ -1650,7 +1691,7 @@ impl JobManager {
             ));
         }
         let job_id = JobId::new();
-        self.register_operation(&job_id)?;
+        self.register_operation(&job_id, None)?;
         self.projections.lock().await.insert(
             job_id.clone(),
             JobProjection {
@@ -5341,6 +5382,146 @@ mod durable_tests {
         );
     }
 
+    /// Only the session tool's own fresh start of a background shell job
+    /// registers the job's operation with its detached-job source, the fact
+    /// from which the registry lets the job's end give its agent a turn. The
+    /// host's start, the session tool's own monitor, the registration a
+    /// second manager's recovery pass makes for the same ended job on another
+    /// registry, and a job whose worker was lost all register none.
+    #[tokio::test]
+    async fn only_the_session_tools_own_background_start_registers_the_starter_source() {
+        use meerkat_core::ops_lifecycle::{OperationStarterJob, OperationStatus};
+
+        async fn ended(
+            registry: &RuntimeOpsLifecycleRegistry,
+            job_id: &JobId,
+        ) -> OperationLifecycleSnapshot {
+            let operation_id = operation_id_for_job(job_id);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(snapshot) = registry.snapshot(&operation_id).expect("snapshot")
+                        && snapshot.terminal
+                    {
+                        return snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the job's operation ends")
+        }
+        let starter = |registry: &RuntimeOpsLifecycleRegistry, job_id: &JobId| {
+            registry
+                .classify_operation_starter_continuation(&operation_id_for_job(job_id))
+                .expect("classify")
+        };
+
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let manager = JobManager::new(config.clone())
+            .bind_canonical_async_ops(session_id.clone(), registry.clone())
+            .with_durable_job_runtime(runtime.clone());
+
+        // The session tool's own start.
+        let own = manager
+            .spawn_job_for_call_in_run_entering("printf own", None, 5, "own-call", None, None)
+            .await
+            .expect("the session tool's own start");
+        let own_end = ended(&registry, &own).await;
+        assert_eq!(own_end.status, OperationStatus::Completed);
+        assert_eq!(
+            own_end.operation_source,
+            Some(OperationSource::detached_job("test-realm", own.to_string()))
+        );
+        assert_eq!(
+            starter(&registry, &own),
+            Some(OperationStarterJob {
+                realm_id: "test-realm".into(),
+                job_id: own.to_string(),
+            })
+        );
+
+        // The host's start of a background job on the same registry.
+        let hosts = manager
+            .spawn_job_for_call("printf host", None, 5, "host-call")
+            .await
+            .expect("the host's start");
+        let hosts_end = ended(&registry, &hosts).await;
+        assert_eq!(hosts_end.status, OperationStatus::Completed);
+        assert_eq!(hosts_end.operation_source, None);
+        assert_eq!(starter(&registry, &hosts), None);
+
+        // The session tool's own monitor: its declared delivery governs it.
+        let monitor = manager
+            .spawn_monitor_for_call_in_run_entering(
+                "printf '%s\\n' '{\"type\":\"complete\"}'",
+                None,
+                5,
+                "monitor-call",
+                None,
+                MonitorStartOptions::default(),
+                None,
+            )
+            .await
+            .expect("the session tool's own monitor");
+        let monitor_end = ended(&registry, &monitor).await;
+        assert_eq!(monitor_end.operation_source, None);
+        assert_eq!(starter(&registry, &monitor), None);
+
+        // A job of this session whose worker was lost: a claimed attempt
+        // whose lease ran out, as a host crash leaves it.
+        let service = DetachedJobService::new(job_store);
+        let lost = service
+            .submit(test_job_spec(session_id.clone()))
+            .await
+            .expect("submit");
+        service
+            .claim_attempt(
+                &lost.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-before-crash").expect("worker"),
+                    10,
+                    10_000,
+                    RunnerHandleRef::new("pid-before-crash").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let lost_id = JobId::from_string(lost.job_id.as_str());
+
+        // A replaced registration: another registry, another manager on the
+        // same durable jobs. Its recovery pass registers what it finds ended.
+        let replaced_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let replaced = JobManager::new(config)
+            .bind_canonical_async_ops(session_id, replaced_registry.clone())
+            .with_durable_job_runtime(runtime);
+        replaced.ensure_recovered().await.expect("recovery pass");
+
+        let own_again = ended(&replaced_registry, &own).await;
+        assert_eq!(own_again.status, OperationStatus::Completed);
+        assert_eq!(
+            own_again.operation_source, None,
+            "the recovery pass registered the agent's own ended job without the source"
+        );
+        assert_eq!(starter(&replaced_registry, &own), None);
+
+        let lost_end = ended(&replaced_registry, &lost_id).await;
+        assert_eq!(
+            service
+                .get(&lost.job_id)
+                .await
+                .expect("read")
+                .expect("job")
+                .phase,
+            JobPhase::WorkerLost
+        );
+        assert_eq!(lost_end.status, OperationStatus::Failed);
+        assert_eq!(lost_end.operation_source, None);
+        assert_eq!(starter(&replaced_registry, &lost_id), None);
+    }
+
     #[tokio::test]
     async fn completed_shell_result_survives_manager_reconstruction() {
         let temp = TempDir::new().expect("tempdir");
@@ -6498,7 +6679,7 @@ mod durable_tests {
                 .with_durable_job_runtime(runtime.clone());
             let public_job_id = JobId::from_string(receipt.job_id.as_str());
             let operation_id = manager
-                .register_operation(&public_job_id)
+                .register_operation(&public_job_id, None)
                 .expect("register operation");
             manager.projections.lock().await.insert(
                 public_job_id.clone(),

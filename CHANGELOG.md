@@ -35,7 +35,27 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- Behaviour-only (not measured by the gate): a background shell job that an agent started with its own `shell` call now starts a turn for that agent when it ends while the agent is idle (see Added). Before, the end reached the agent as a notice at its next model request and started no turn. A host that counted on an idle session staying idle until its next input now sees one run per such end, at most eight in a row.
+- Rust API: `meerkat_runtime::ContinuationKind` gains the variant `StarterJobEnded`, and `AdmissionContinuationKind` gains the same variant in `meerkat_machine_schema::catalog::dsl::meerkat_machine`, in `meerkat_runtime::meerkat_machine::dsl` and in `meerkat-machine-kernels` (`generated::meerkat::AdmissionContinuationKind`). Code that matches one of them exhaustively adds the arm.
+- Rust API: `MeerkatMachineInput` gains `ClassifyOperationStarterContinuation { operation_id, kind, source, status, registered_live }`, `MeerkatMachineEffect` gains `OperationStarterContinuationClassified { operation_id, continues }`, and the machine's state gains the member `starter_continuation_chain: u64`. This applies to `meerkat_machine_schema::catalog::dsl::meerkat_machine` and `meerkat_runtime::meerkat_machine::dsl`. In `meerkat-machine-kernels`, `generated::meerkat::Input` and `generated::meerkat::InputKind` gain `ClassifyOperationStarterContinuation` (with the struct `generated::meerkat::inputs::ClassifyOperationStarterContinuation`), `generated::meerkat::Effect` and `generated::meerkat::EffectKind` gain `OperationStarterContinuationClassified` (with the struct `generated::meerkat::effects::OperationStarterContinuationClassified`), and `generated::meerkat::State` gains the public field `starter_continuation_chain`.
+- Rust API: `meerkat-machine-kernels` adds seven variants to `generated::meerkat::TransitionId`:
+  - `ResolveAdmissionPlanStarterJobEndedContinuationIdle`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationAttached`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationRunning`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`
+  - `ClassifyOperationStarterContinuationIdle`
+
 ### Added
+
+- **A background job's end wakes the agent that started it.** An agent that starts a background shell job (`shell` with `background: true`) and goes idle now gets one turn when the job completes, fails or is cancelled, with no prompt, poll or other input. The first model request of that turn holds the job's durable completion record: a `BackgroundJob` system notice with the `job_id` of the start receipt, the terminal status and the result (its first 4096 characters; `shell_job_status` returns the whole output). The record stays in the transcript. See [durable jobs](docs/guides/durable-jobs.mdx).
+  - Only the agent's own start does this. A job the host started for the session, a script monitor (its declared delivery governs it), a job whose worker was lost, and a job that a rebuilt session or a restarted host finds again are reported as before: a notice at the agent's next model request, and no turn of their own. A job that ends while a turn of the agent is running is reported in that turn's next request and starts no second turn. A cancellation that is only requested starts nothing; the committed cancellation is the end.
+  - The turns are bounded: after eight in a row with no prompt, peer message or request, external event or flow step admitted between them, further job ends are notices only until one of those inputs is admitted.
+  - The request of such a turn also carries the ordinary completion notice of the same job, as every model request after a job's end does once. Known limitation: the job is therefore named twice in that one request.
+  - Rust API: `meerkat-core` adds `OpsLifecycleRegistry::classify_operation_starter_continuation` (a provided method that answers `Unsupported`; `RuntimeOpsLifecycleRegistry` answers from the generated classifier), `OperationStarterJob` and `OperationTerminalOutcome::owner_detail`. `meerkat-runtime` adds `ContinuationInput::starter_job_ended`. A background tool operation registered with `OperationSource::DetachedJob` is the typed fact the classifier reads; the shell registers it only for the session tool's own start.
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 

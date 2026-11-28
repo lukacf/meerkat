@@ -106,8 +106,30 @@ fn generated_admission_projection(
     runtime_idle: bool,
 ) -> Result<GeneratedAdmissionProjection, String> {
     let mut authority = projection_authority(runtime_idle)?;
-    let transition = mm_dsl::MeerkatMachineMutator::apply(
+    generated_admission_projection_on(
         &mut authority,
+        input_id,
+        input_kind,
+        requested_lane,
+        continuation_kind,
+        turn_append_shape,
+        runtime_idle,
+    )
+}
+
+/// Resolve one admission on `authority`, which keeps what the machine wrote
+/// for it: the counted facts of later admissions build on earlier ones.
+fn generated_admission_projection_on(
+    authority: &mut mm_dsl::MeerkatMachineAuthority,
+    input_id: String,
+    input_kind: InputKind,
+    requested_lane: Option<mm_dsl::InputLane>,
+    continuation_kind: mm_dsl::AdmissionContinuationKind,
+    turn_append_shape: mm_dsl::AdmissionTurnAppendShape,
+    runtime_idle: bool,
+) -> Result<GeneratedAdmissionProjection, String> {
+    let transition = mm_dsl::MeerkatMachineMutator::apply(
+        authority,
         mm_dsl::MeerkatMachineInput::ResolveAdmissionPlan {
             authority_binding: None,
             authority_batch_key: None,
@@ -294,6 +316,133 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A background job's end gives the agent that started it a content turn,
+    /// and the machine counts such turns: eight in a row with no prompt, peer,
+    /// external or flow-step input between them, then the next is admitted as
+    /// an ordinary resume (no turn of its own) until one of those inputs is
+    /// admitted. An ordinary continuation or a peer response between them
+    /// resets nothing.
+    #[test]
+    fn a_chain_of_starter_job_ended_turns_is_bounded_and_a_content_input_resets_it() {
+        use meerkat_core::lifecycle::RuntimeExecutionKind;
+        use meerkat_core::lifecycle::run_primitive::RunApplyBoundary;
+        use mm_dsl::{AdmissionContinuationKind, AdmissionTurnAppendShape, InputLane};
+
+        // Each input is admitted as its producer builds it: the ordinary
+        // detached wake asks for the steer lane
+        // (`ContinuationInput::detached_background_op_completed`), the
+        // starter continuation for the queue lane
+        // (`ContinuationInput::starter_job_ended`), every other input names
+        // no lane.
+        fn admit(
+            authority: &mut mm_dsl::MeerkatMachineAuthority,
+            name: &str,
+            kind: InputKind,
+            continuation_kind: AdmissionContinuationKind,
+        ) -> GeneratedAdmissionProjection {
+            let shape = match kind {
+                InputKind::Prompt
+                | InputKind::PeerMessage
+                | InputKind::PeerRequest
+                | InputKind::ExternalEvent
+                | InputKind::FlowStep => AdmissionTurnAppendShape::FollowUpOnly,
+                _ => AdmissionTurnAppendShape::Untyped,
+            };
+            generated_admission_projection_on(
+                authority,
+                name.to_string(),
+                kind,
+                match (kind, continuation_kind) {
+                    (InputKind::Continuation, AdmissionContinuationKind::StarterJobEnded) => {
+                        Some(InputLane::Queue)
+                    }
+                    (InputKind::Continuation, _) => Some(InputLane::Steer),
+                    _ => None,
+                },
+                continuation_kind,
+                shape,
+                true,
+            )
+            .unwrap_or_else(|error| panic!("{name} was refused: {error}"))
+        }
+        let starter = |authority: &mut mm_dsl::MeerkatMachineAuthority, name: &str| {
+            admit(
+                authority,
+                name,
+                InputKind::Continuation,
+                AdmissionContinuationKind::StarterJobEnded,
+            )
+            .runtime_semantics
+        };
+        let ordinary_resume = admit(
+            &mut projection_authority(true).expect("authority"),
+            "ordinary",
+            InputKind::Continuation,
+            AdmissionContinuationKind::Ordinary,
+        );
+        assert_eq!(
+            ordinary_resume.runtime_semantics.execution_kind,
+            RuntimeExecutionKind::ResumePending
+        );
+
+        for reset_by in [
+            InputKind::Prompt,
+            InputKind::PeerMessage,
+            InputKind::PeerRequest,
+            InputKind::ExternalEvent,
+            InputKind::FlowStep,
+        ] {
+            let mut authority = projection_authority(true).expect("authority");
+            for n in 0..8 {
+                let semantics = starter(&mut authority, &format!("starter-{n}"));
+                assert_eq!(
+                    semantics.execution_kind,
+                    RuntimeExecutionKind::ContentTurn,
+                    "starter turn {n} of the chain is a turn of its own"
+                );
+                assert_eq!(semantics.boundary, RunApplyBoundary::RunStart);
+                // What does not reset the chain: an ordinary continuation and
+                // a peer response.
+                admit(
+                    &mut authority,
+                    &format!("ordinary-{n}"),
+                    InputKind::Continuation,
+                    AdmissionContinuationKind::Ordinary,
+                );
+                admit(
+                    &mut authority,
+                    &format!("peer-response-{n}"),
+                    InputKind::PeerResponseTerminal,
+                    AdmissionContinuationKind::Ordinary,
+                );
+            }
+            for n in 8..11 {
+                let withheld = admit(
+                    &mut authority,
+                    &format!("starter-{n}"),
+                    InputKind::Continuation,
+                    AdmissionContinuationKind::StarterJobEnded,
+                );
+                assert_eq!(
+                    withheld.runtime_semantics, ordinary_resume.runtime_semantics,
+                    "past the bound, starter continuation {n} is today's notice-only wake"
+                );
+                assert_eq!(withheld.policy, ordinary_resume.policy);
+            }
+            admit(
+                &mut authority,
+                "reset",
+                reset_by,
+                AdmissionContinuationKind::Ordinary,
+            );
+            assert_eq!(
+                starter(&mut authority, "starter-after-reset").execution_kind,
+                RuntimeExecutionKind::ContentTurn,
+                "an admitted {reset_by:?} did not reset the chain"
+            );
         }
     }
 

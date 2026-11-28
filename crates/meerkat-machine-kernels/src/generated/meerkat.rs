@@ -33,12 +33,15 @@ pub enum AdmissionContinuationKind {
     Ordinary,
     #[serde(rename = "WorkgraphAttention")]
     WorkgraphAttention,
+    #[serde(rename = "StarterJobEnded")]
+    StarterJobEnded,
 }
 impl AdmissionContinuationKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Ordinary => "Ordinary",
             Self::WorkgraphAttention => "WorkgraphAttention",
+            Self::StarterJobEnded => "StarterJobEnded",
         }
     }
 }
@@ -48,6 +51,7 @@ impl std::convert::TryFrom<&str> for AdmissionContinuationKind {
         match value {
             "Ordinary" => Ok(Self::Ordinary),
             "WorkgraphAttention" => Ok(Self::WorkgraphAttention),
+            "StarterJobEnded" => Ok(Self::StarterJobEnded),
             other => Err(format!("invalid AdmissionContinuationKind value `{other}`")),
         }
     }
@@ -14540,6 +14544,7 @@ pub struct State {
     pub input_runtime_peer_response_terminal_apply_intent:
         std::collections::BTreeMap<String, RecoveredPeerResponseTerminalApplyIntent>,
     pub input_is_prompt: std::collections::BTreeMap<String, bool>,
+    pub starter_continuation_chain: u64,
     pub input_lane: std::collections::BTreeMap<String, InputLane>,
     pub input_recovery_lanes: std::collections::BTreeMap<String, InputLane>,
     pub admission_authorized_lanes: std::collections::BTreeMap<String, InputLane>,
@@ -15393,6 +15398,10 @@ impl std::fmt::Debug for State {
                 &self.input_runtime_peer_response_terminal_apply_intent,
             )
             .field("input_is_prompt", &self.input_is_prompt)
+            .field(
+                "starter_continuation_chain",
+                &self.starter_continuation_chain,
+            )
             .field("input_lane", &self.input_lane)
             .field("input_recovery_lanes", &self.input_recovery_lanes)
             .field(
@@ -19437,6 +19446,14 @@ pub mod inputs {
         pub input_id: String,
         pub reason: InputAbandonReason,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperationStarterContinuation {
+        pub operation_id: String,
+        pub kind: OperationKind,
+        pub source: Option<OperationSource>,
+        pub status: OperationStatus,
+        pub registered_live: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19881,6 +19898,7 @@ pub enum Input {
     RequestCompaction(inputs::RequestCompaction),
     ConsumeCompactionRequest(inputs::ConsumeCompactionRequest),
     AbandonQueuedInput(inputs::AbandonQueuedInput),
+    ClassifyOperationStarterContinuation(inputs::ClassifyOperationStarterContinuation),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20491,6 +20509,9 @@ impl Input {
             Self::RequestCompaction(_) => InputKind::RequestCompaction,
             Self::ConsumeCompactionRequest(_) => InputKind::ConsumeCompactionRequest,
             Self::AbandonQueuedInput(_) => InputKind::AbandonQueuedInput,
+            Self::ClassifyOperationStarterContinuation(_) => {
+                InputKind::ClassifyOperationStarterContinuation
+            }
         }
     }
 }
@@ -20924,6 +20945,7 @@ pub enum InputKind {
     RequestCompaction,
     ConsumeCompactionRequest,
     AbandonQueuedInput,
+    ClassifyOperationStarterContinuation,
 }
 
 pub mod signals {
@@ -22729,6 +22751,11 @@ pub mod effects {
         pub disposition: QueuedInputAbandonDisposition,
         pub phase: Option<InputPhase>,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperationStarterContinuationClassified {
+        pub operation_id: String,
+        pub continues: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23012,6 +23039,7 @@ pub enum Effect {
     CompactionRequestResolved(effects::CompactionRequestResolved),
     CompactionRequestConsumed(effects::CompactionRequestConsumed),
     QueuedInputAbandonResolved(effects::QueuedInputAbandonResolved),
+    OperationStarterContinuationClassified(effects::OperationStarterContinuationClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -23282,6 +23310,7 @@ pub enum EffectKind {
     CompactionRequestResolved,
     CompactionRequestConsumed,
     QueuedInputAbandonResolved,
+    OperationStarterContinuationClassified,
 }
 
 pub mod command_capabilities {
@@ -26645,6 +26674,13 @@ pub enum TransitionId {
     RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle,
     RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached,
     RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning,
+    ResolveAdmissionPlanStarterJobEndedContinuationIdle,
+    ResolveAdmissionPlanStarterJobEndedContinuationAttached,
+    ResolveAdmissionPlanStarterJobEndedContinuationRunning,
+    ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle,
+    ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached,
+    ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning,
+    ClassifyOperationStarterContinuationIdle,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -26881,6 +26917,7 @@ pub fn initial_state() -> State {
         input_runtime_execution_kind: Default::default(),
         input_runtime_peer_response_terminal_apply_intent: Default::default(),
         input_is_prompt: Default::default(),
+        starter_continuation_chain: 0,
         input_lane: Default::default(),
         input_recovery_lanes: Default::default(),
         admission_authorized_lanes: Default::default(),

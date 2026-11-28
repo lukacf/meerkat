@@ -724,6 +724,13 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle",
     "RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached",
     "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning",
+    "ResolveAdmissionPlanStarterJobEndedContinuationIdle",
+    "ResolveAdmissionPlanStarterJobEndedContinuationAttached",
+    "ResolveAdmissionPlanStarterJobEndedContinuationRunning",
+    "ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle",
+    "ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached",
+    "ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning",
+    "ClassifyOperationStarterContinuationIdle",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

@@ -2870,6 +2870,24 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ResolveAdmissionPlanOperationIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4302,6 +4320,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyOperationCompletionWakeIgnoreIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyOperationDurabilityDiscardIdle`
@@ -9491,6 +9512,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `QueuedInputAbandonResolved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OperationStarterContinuationClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

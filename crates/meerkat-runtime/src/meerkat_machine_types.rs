@@ -1572,6 +1572,11 @@ meerkat_machine_runtime_internal_inputs!(
     InputQueueLifecycle => [
         AbandonQueuedInput,
     ],
+    // Whether an ended operation continues the agent that started it,
+    // asked by the operations registry of its own instance.
+    OperationLifecycle => [
+        ClassifyOperationStarterContinuation,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

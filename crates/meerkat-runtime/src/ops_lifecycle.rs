@@ -503,6 +503,10 @@ struct ShellRecord {
     completed_at: Option<Instant>,
     // Wall-clock anchor captured at creation for epoch millis
     created_at_wall: SystemTime,
+    /// Whether this registry instance took the registration itself. A record
+    /// rebuilt from a persisted snapshot after a restart is not one: its
+    /// starter is not the live agent of this instance.
+    registered_live: bool,
 }
 
 #[derive(Debug)]
@@ -532,6 +536,7 @@ impl ShellRecord {
             started_at: None,
             completed_at: None,
             created_at_wall: SystemTime::now(),
+            registered_live: true,
         }
     }
 
@@ -1770,6 +1775,77 @@ impl ShellState {
         })
     }
 
+    /// Ask the generated classifier whether this ended operation continues
+    /// the agent that started it, from the kind, source and status the
+    /// authority holds for it and whether this instance registered it.
+    fn operation_starter_continuation(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<meerkat_core::ops_lifecycle::OperationStarterJob>, OpsLifecycleError> {
+        let Some(record) = self.records.get(operation_id) else {
+            return Ok(None);
+        };
+        let (Some(kind), Some(status)) = (self.kind(operation_id), self.status(operation_id))
+        else {
+            return Ok(None);
+        };
+        let operation_id_key = mm_dsl::OperationId::from_domain(operation_id).0;
+        let source = self
+            .dsl
+            .0
+            .state()
+            .op_sources
+            .get(&operation_id_key)
+            .cloned();
+        let effects = Self::apply_stateless_classifier(
+            mm_dsl::MeerkatMachineInput::ClassifyOperationStarterContinuation {
+                operation_id: operation_id_key.clone(),
+                kind: mm_dsl::OperationKind::from(kind),
+                source,
+                status: mm_dsl::OperationStatus::from(status),
+                registered_live: record.registered_live,
+            },
+            "ClassifyOperationStarterContinuation",
+        )?;
+        let mut continues = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::OperationStarterContinuationClassified {
+                    operation_id,
+                    continues: answer,
+                } if operation_id == operation_id_key => {
+                    continues = Some(answer);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated operation starter-continuation effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        let continues = continues.ok_or_else(|| {
+            OpsLifecycleError::Internal(format!(
+                "generated operation starter-continuation authority emitted no effect for {operation_id}"
+            ))
+        })?;
+        if !continues {
+            return Ok(None);
+        }
+        // The classifier said yes only for a detached-job source; hand back
+        // the job it names. Any other shape here is authority drift.
+        match self.operation_source(operation_id)? {
+            Some(OperationSource::DetachedJob { realm_id, job_id }) => {
+                Ok(Some(meerkat_core::ops_lifecycle::OperationStarterJob {
+                    realm_id,
+                    job_id,
+                }))
+            }
+            other => Err(OpsLifecycleError::Internal(format!(
+                "generated starter-continuation authority accepted {operation_id} without a detached-job source: {other:?}"
+            ))),
+        }
+    }
+
     fn operation_durability_class(
         operation_id: &OperationId,
         kind: OperationKind,
@@ -2719,6 +2795,7 @@ impl RuntimeOpsLifecycleRegistry {
                         started_at: None,
                         completed_at: None,
                         created_at_wall: SystemTime::now(),
+                        registered_live: false,
                     },
                 );
             }
@@ -3551,6 +3628,14 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         ShellState::operation_completion_wake_class(id, kind)
     }
 
+    fn classify_operation_starter_continuation(
+        &self,
+        id: &OperationId,
+    ) -> Result<Option<meerkat_core::ops_lifecycle::OperationStarterJob>, OpsLifecycleError> {
+        let state = self.read_state()?;
+        state.operation_starter_continuation(id)
+    }
+
     fn classify_operation_transition_idempotence(
         &self,
         id: &OperationId,
@@ -3793,6 +3878,171 @@ mod tests {
             child_session_id: None,
             expect_peer_channel: false,
         }
+    }
+
+    /// A background tool operation registered with the detached-job source,
+    /// as the session tool's own fresh start of a background job registers it.
+    fn starter_spec(job_id: &str) -> OperationSpec {
+        OperationSpec {
+            operation_source: Some(OperationSource::detached_job("realm-a", job_id)),
+            ..background_spec(job_id)
+        }
+    }
+
+    fn starter_job(job_id: &str) -> Option<meerkat_core::ops_lifecycle::OperationStarterJob> {
+        Some(meerkat_core::ops_lifecycle::OperationStarterJob {
+            realm_id: "realm-a".into(),
+            job_id: job_id.into(),
+        })
+    }
+
+    #[test]
+    fn an_end_applied_by_its_producer_continues_the_starter_of_a_sourced_background_operation() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let register = |spec: OperationSpec| {
+            let id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&id).unwrap();
+            id
+        };
+
+        // Still running: no end, nothing to continue.
+        let running = register(starter_spec("job-running"));
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&running)
+                .unwrap(),
+            None
+        );
+
+        let completed = register(starter_spec("job-completed"));
+        registry
+            .complete_operation(
+                &completed,
+                OperationResult {
+                    id: completed.clone(),
+                    content: "done".into(),
+                    is_error: false,
+                    duration_ms: 1,
+                    tokens_used: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&completed)
+                .unwrap(),
+            starter_job("job-completed")
+        );
+
+        let failed = register(starter_spec("job-failed"));
+        registry.fail_operation(&failed, "boom".into()).unwrap();
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&failed)
+                .unwrap(),
+            starter_job("job-failed")
+        );
+
+        let cancelled = register(starter_spec("job-cancelled"));
+        registry
+            .cancel_operation(&cancelled, Some("cancelled by caller".into()))
+            .unwrap();
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&cancelled)
+                .unwrap(),
+            starter_job("job-cancelled")
+        );
+
+        // The same ends without the source (the host's start, a monitor, a
+        // recovery registration): nothing.
+        let unsourced = register(background_spec("job-unsourced"));
+        registry.fail_operation(&unsourced, "boom".into()).unwrap();
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&unsourced)
+                .unwrap(),
+            None
+        );
+
+        // Another kind with the same source (an await binding): nothing.
+        let wait = register(OperationSpec {
+            kind: OperationKind::DetachedJobWait,
+            ..starter_spec("job-awaited")
+        });
+        registry.fail_operation(&wait, "boom".into()).unwrap();
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&wait)
+                .unwrap(),
+            None
+        );
+
+        // An operation the registry never held: nothing.
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&OperationId::new())
+                .unwrap(),
+            None
+        );
+
+        // An end the registry made itself: the owner is terminated while the
+        // sourced operation still runs.
+        registry.terminate_owner("owner stopped".into()).unwrap();
+        assert_eq!(
+            registry.snapshot(&running).unwrap().map(|op| op.status),
+            Some(OperationStatus::Terminated)
+        );
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&running)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_record_read_back_after_a_restart_continues_nothing() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let spec = starter_spec("job-before-restart");
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry.fail_operation(&id, "boom".into()).unwrap();
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&id)
+                .unwrap(),
+            starter_job("job-before-restart"),
+            "the live registration continues its starter"
+        );
+
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let snapshot = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(snapshot).unwrap();
+        let read_back = recovered
+            .snapshot(&id)
+            .unwrap()
+            .expect("the terminal record survives the restart");
+        assert_eq!(read_back.status, OperationStatus::Failed);
+        assert_eq!(
+            read_back.operation_source,
+            Some(OperationSource::detached_job(
+                "realm-a",
+                "job-before-restart"
+            )),
+            "the record keeps its source across the restart"
+        );
+        assert_eq!(
+            recovered
+                .classify_operation_starter_continuation(&id)
+                .unwrap(),
+            None,
+            "a record this instance only read back continues nothing"
+        );
     }
 
     #[tokio::test]

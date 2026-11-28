@@ -938,6 +938,12 @@ pub enum ContinuationKind {
     Ordinary,
     /// WorkGraph attention continuation: re-enter as a fresh queued content turn.
     WorkgraphAttention,
+    /// A background job the session's own agent started has ended: re-enter
+    /// as a fresh queued content turn that carries the job's result. The
+    /// operation registry's generated classifier decides which ended
+    /// operations produce one; admission counts them and withholds the turn
+    /// (an ordinary resume) once the chain bound is reached.
+    StarterJobEnded,
 }
 
 /// Explicit continuation request that asks the runtime to keep draining
@@ -999,6 +1005,36 @@ impl ContinuationInput {
             turn_tool_overlay: None,
             turn_append: None,
         }
+    }
+
+    /// Build the continuation that gives an idle session a turn for a
+    /// background job its own agent started.
+    ///
+    /// `record` is the job's durable completion record (a `BackgroundJob`
+    /// notice whose block is `persisted`); it is the turn's content, so the
+    /// model's next request holds the job id, its terminal status and its
+    /// result. Like the ordinary detached wake
+    /// ([`Self::detached_background_op_completed`]) it is `Derived` and never
+    /// replayed after a restart; unlike it, it asks for the queue lane and
+    /// carries the kind [`ContinuationKind::StarterJobEnded`]: admission
+    /// makes it a queued content turn of its own, and past the chain bound
+    /// admits it with the policy and semantics of that ordinary wake.
+    pub fn starter_job_ended(record: meerkat_core::types::SystemNoticeMessage) -> Self {
+        let mut continuation = Self::detached_background_op_completed();
+        continuation.reason = "starter_job_ended".to_string();
+        continuation.continuation_kind = ContinuationKind::StarterJobEnded;
+        continuation.handling_mode = HandlingMode::Queue;
+        continuation.turn_append = Some(ConversationAppend {
+            runtime_source: None,
+            role: ConversationAppendRole::SystemNotice,
+            content: CoreRenderable::SystemNotice {
+                kind: record.kind,
+                body: record.body,
+                blocks: record.blocks,
+            },
+            identity: None,
+        });
+        continuation
     }
 }
 

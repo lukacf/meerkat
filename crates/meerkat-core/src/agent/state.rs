@@ -12037,16 +12037,7 @@ struct CallingLlmToolAdmission {
 
 /// The owner-facing detail carried by a terminal operation outcome.
 fn terminal_outcome_detail(outcome: &crate::ops_lifecycle::OperationTerminalOutcome) -> String {
-    use crate::ops_lifecycle::OperationTerminalOutcome as Outcome;
-    match outcome {
-        Outcome::Completed(result) => result.content.clone(),
-        Outcome::Failed { error } => error.clone(),
-        Outcome::Aborted { reason } | Outcome::Cancelled { reason } => {
-            reason.clone().unwrap_or_default()
-        }
-        Outcome::Terminated { reason } => reason.clone(),
-        Outcome::Retired => String::new(),
-    }
+    outcome.owner_detail()
 }
 
 fn background_job_completion_notice(

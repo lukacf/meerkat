@@ -2590,6 +2590,9 @@ pub enum AdmissionContinuationKind {
     #[default]
     Ordinary,
     WorkgraphAttention,
+    /// The end of a background job the session's own agent started: one
+    /// fresh content turn that carries the job's completion record.
+    StarterJobEnded,
 }
 
 /// Typed shape of the runtime-authored transcript appends carried by one
@@ -4198,6 +4201,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_runtime_execution_kind: Map<String, Enum<RecoveredRuntimeExecutionKind>>,
             input_runtime_peer_response_terminal_apply_intent: Map<String, Enum<RecoveredPeerResponseTerminalApplyIntent>>,
             input_is_prompt: Map<String, bool>,
+            // Consecutive job-end turns admitted with no prompt, peer,
+            // external or flow-step input between them (the chain bound).
+            starter_continuation_chain: u64,
             // Unified work-lane membership for admitted inputs. Mutual
             // exclusion between Queue and Steer is structural: an input
             // maps to exactly one `InputLane` value by construction.
@@ -5043,6 +5049,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_runtime_execution_kind = EmptyMap,
             input_runtime_peer_response_terminal_apply_intent = EmptyMap,
             input_is_prompt = EmptyMap,
+            starter_continuation_chain = 0,
             input_lane = EmptyMap,
             input_recovery_lanes = EmptyMap,
             admission_authorized_lanes = EmptyMap,
@@ -7601,6 +7608,18 @@ macro_rules! meerkat_catalog_machine_dsl {
                 input_id: String,
                 reason: Enum<InputAbandonReason>,
             },
+            // Whether an ended operation continues the agent that started it:
+            // the registry hands back the kind, the source and the status its
+            // own instance holds for the operation, and whether this registry
+            // instance took the registration itself (a record it only read
+            // back after a restart is not one).
+            ClassifyOperationStarterContinuation {
+                operation_id: String,
+                kind: Enum<OperationKind>,
+                source: Option<OperationSource>,
+                status: Enum<OperationStatus>,
+                registered_live: bool,
+            },
         }
 
         surface_only [
@@ -9003,6 +9022,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 disposition: Enum<QueuedInputAbandonDisposition>,
                 phase: Option<Enum<InputPhase>>,
             },
+            // The answer to `ClassifyOperationStarterContinuation`.
+            OperationStarterContinuationClassified { operation_id: String, continues: bool },
         }
 
         // =====================================================================
@@ -9299,6 +9320,8 @@ macro_rules! meerkat_catalog_machine_dsl {
         // The driver that asks the machine to abandon a queued input reads
         // the answer from its own transition.
         disposition QueuedInputAbandonResolved => local seam SurfaceResultAlignment,
+        // The registry that asks reads the answer from its own transition.
+        disposition OperationStarterContinuationClassified => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
@@ -20297,6 +20320,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && silent_intent_match == false
             }
             update {
+                if input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep
+                {
+                    self.starter_continuation_chain = 0;
+                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20396,6 +20427,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && silent_intent_match == false
             }
             update {
+                if input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep
+                {
+                    self.starter_continuation_chain = 0;
+                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20506,6 +20545,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && (silent_intent_match == false || input_kind == AdmissionInputKind::PeerRequest)
             }
             update {
+                if input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep
+                {
+                    self.starter_continuation_chain = 0;
+                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20629,6 +20676,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && (silent_intent_match == false || input_kind == AdmissionInputKind::PeerRequest)
             }
             update {
+                if input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep
+                {
+                    self.starter_continuation_chain = 0;
+                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20774,6 +20829,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                     || input_kind == AdmissionInputKind::ExternalEvent)
             }
             update {
+                if input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep
+                {
+                    self.starter_continuation_chain = 0;
+                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20883,6 +20946,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && (silent_intent_match == false || input_kind == AdmissionInputKind::PeerRequest)
             }
             update {
+                if input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep
+                {
+                    self.starter_continuation_chain = 0;
+                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -21370,6 +21441,234 @@ macro_rules! meerkat_catalog_machine_dsl {
                 execution_handling_mode: None,
                 live_interrupt_required: false,
                 live_boundary_delivery: None
+            }
+        }
+
+        // The end of a background job the session's own agent started re-enters
+        // as a fresh queued content turn, like a WorkGraph attention
+        // continuation: the turn carries the job's completion record. The
+        // chain is bounded: after eight such turns in a row with no prompt,
+        // peer, external or flow-step input between them, the next one is
+        // admitted as an ordinary continuation (no turn of its own) until one
+        // of those inputs is admitted.
+        transition ResolveAdmissionPlanStarterJobEndedContinuation {
+            per_phase [Idle, Attached, Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                (runtime_running == true && self.lifecycle_phase == Phase::Running)
+                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "starter_job_ended_continuation" {
+                input_kind == AdmissionInputKind::Continuation
+                && continuation_kind == AdmissionContinuationKind::StarterJobEnded
+                && silent_intent_match == false
+            }
+            guard "chain_below_bound" { self.starter_continuation_chain < 8 }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain + 1;
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::None
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
+                policy_routing_disposition: AdmissionRoutingDisposition::Queue,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        transition ResolveAdmissionPlanStarterJobEndedContinuationWithheld {
+            per_phase [Idle, Attached, Running]
+            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "governed_live_steer_unavailable" {
+                authority_binding == None || runtime_running == false
+            }
+            guard "runtime_running_matches_phase" {
+                (runtime_running == true && self.lifecycle_phase == Phase::Running)
+                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+            }
+            guard "turn_append_shape_matches_kind" {
+                ((input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
+                || (input_kind != AdmissionInputKind::Prompt
+                    && input_kind != AdmissionInputKind::PeerMessage
+                    && input_kind != AdmissionInputKind::PeerRequest
+                    && input_kind != AdmissionInputKind::ExternalEvent
+                    && input_kind != AdmissionInputKind::FlowStep
+                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
+            }
+            guard "starter_job_ended_continuation" {
+                input_kind == AdmissionInputKind::Continuation
+                && continuation_kind == AdmissionContinuationKind::StarterJobEnded
+                && silent_intent_match == false
+            }
+            guard "chain_at_bound" { self.starter_continuation_chain >= 8 }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.insert(input_id, LiveBoundaryDelivery::RequestOnly);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunCheckpoint);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ResumePending);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunBoundary,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::InterruptYielding
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::SteerBatch,
+                policy_routing_disposition: AdmissionRoutingDisposition::Steer,
+                lane: InputLane::Steer,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunCheckpoint,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ResumePending,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: without_wake == false
+                    && (runtime_running == true || active_turn_boundary_available == true),
+                wake_if_idle: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: true,
+                live_boundary_delivery: Some(LiveBoundaryDelivery::RequestOnly)
             }
         }
 
@@ -29067,6 +29366,32 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit OperationCompletionWakeClassified {
                 operation_id: operation_id,
                 result: OperationCompletionWakeClass::Ignore
+            }
+        }
+
+        // An ended operation continues its starter exactly when it is a
+        // background tool operation registered with a detached-job source
+        // (only the agent's own fresh start registers one), this registry
+        // instance took that registration itself, and its end was applied by
+        // its producer: completed, failed or cancelled. An end the registry
+        // made itself (aborted, retired, terminated) continues nothing, and
+        // neither does a record read back after a restart.
+        transition ClassifyOperationStarterContinuation {
+            per_phase [Idle]
+            on input ClassifyOperationStarterContinuation {
+                operation_id, kind, source, status, registered_live
+            }
+            update {}
+            to Idle
+            emit OperationStarterContinuationClassified {
+                operation_id: operation_id,
+                continues: registered_live
+                    && kind == OperationKind::BackgroundToolOp
+                    && source != None
+                    && source.get("value").kind == OperationSourceKind::DetachedJob
+                    && (status == OperationStatus::Completed
+                        || status == OperationStatus::Failed
+                        || status == OperationStatus::Cancelled)
             }
         }
 

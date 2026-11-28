@@ -2652,3 +2652,1462 @@ mod shell_family_monitor {
         );
     }
 }
+
+/// A background job's end wakes the agent that started it.
+///
+/// Each row runs the product path: a session on a runtime-backed service
+/// (`build_runtime_backed_service`, the composition the surfaces use) on a
+/// persistent realm in a temporary directory, the real `shell` tool and job
+/// runner, and a stand-in model that keeps every request it is sent. The
+/// stand-in takes no instruction from the row after the start turn: when a
+/// request's new part (everything after its last assistant message) holds a
+/// background-job block for a job it has not acted on, it builds one
+/// `shell_job_status` call from that block's job id, and otherwise answers
+/// plain text. No row uses a test-only switch of the product.
+///
+/// - R1: the agent starts a background job in its own turn and goes idle.
+///   The job's end, and nothing else (no prompt, no status read, no other
+///   input), gives that agent one new run whose first request holds the
+///   job's durable record: its id as the start answer named it, its status
+///   and its result. The stand-in's call built from that block is answered.
+/// - R2: the session is taken down while its job runs (its registration
+///   unregistered, its live actor discarded): the end starts no run.
+/// - R3: the session is taken down and built again while its job runs, so
+///   the registration the job was started under is replaced. The job ends;
+///   the rebuilt session's recovery pass runs in a host turn, registers the
+///   ended job with the new registration (the session is told the end
+///   there) and no run follows: no request ever holds a durable record.
+/// - R4: a job of another session wakes no run here.
+/// - R5: a job the host started for the session, through the host's own
+///   route on the session's operation registry and not by the agent's call,
+///   starts no run when it ends.
+/// - R6: a job that ends while its agent's turn is still running starts no
+///   second run: that turn's own next request carries the notice.
+/// - R7: one end starts at most one run, a later turn of the host's is not
+///   given the end again, and the transcript keeps the record once.
+/// - R8: a job of the agent's own that fails (its timeout) starts a run that
+///   says failed. A job of the session whose worker was lost (a claimed
+///   attempt whose lease ran out, as a host crash leaves it) starts none:
+///   the session's recovery pass finds the loss in a host turn, the session
+///   is told the end there, and no run follows.
+/// - R9: the chain is bounded. An agent whose every wake starts another job
+///   gets eight such runs in a row; the ninth end starts none (it is taken
+///   as the notice-only wake every other job end is). After the host
+///   prompts the session again, the next end starts a run again. The reset
+///   by an admitted prompt, peer, external or flow-step input itself is
+///   pinned on the machine (`meerkat-runtime`, `policy_table`).
+/// - R10: a cancellation that is only requested starts no run; the committed
+///   cancellation starts one that says cancelled.
+///
+/// What the rows do not cover: a process restart (the registry's unit rows
+/// pin that a record read back after one continues nothing), a monitor (its
+/// declared delivery governs it; the shell's unit row pins that it registers
+/// no starter source), and a published stock gateway (these rows compose the
+/// service in the test process).
+#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+mod job_end_wakes_starter_rows {
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use futures::StreamExt;
+    use meerkat::surface::{
+        build_runtime_backed_service, default_persistent_executor, materialize_session,
+    };
+    use meerkat::{
+        AgentFactory, Config, CreateSessionRequest, FactoryAgentBuilder, PersistentSessionService,
+        Session, SessionService,
+    };
+    use meerkat_client::types::LlmStream;
+    use meerkat_client::{LlmClient, LlmDoneOutcome, LlmError, LlmEvent, LlmRequest};
+    use meerkat_core::types::SystemNoticeBlock;
+    use meerkat_core::{AgentEvent, Message, SessionBuildOptions};
+    use meerkat_runtime::completion::CompletionOutcome;
+    use meerkat_runtime::{Input, MeerkatMachine, PromptInput, RuntimeDeliveryInbox};
+    use meerkat_tools::builtin::shell::{
+        DurableShellJobRuntime, JobManager, ShellConfig, ShellJobDeliveryProjector,
+    };
+
+    /// A turn the host asks for must return within this.
+    const TURN_BOUND: Duration = Duration::from_secs(20);
+    /// A job's end must show (a new run, or the job's event) within this.
+    const JOB_END_BOUND: Duration = Duration::from_secs(20);
+    /// How long the cancellation row waits for the committed terminal: the
+    /// runner observes a durable cancel request on its lease heartbeat.
+    const CANCEL_BOUND: Duration = Duration::from_secs(40);
+    /// The realm every session of a row is built in.
+    const REALM: &str = "default";
+    /// How long a row keeps watching after the thing it waited for: a second
+    /// run, or a run nobody is owed, would show there.
+    const QUIET_WINDOW: Duration = Duration::from_secs(4);
+    /// The period of a row's reads of its own counters and marker files.
+    const SAMPLE: Duration = Duration::from_millis(20);
+    /// The most characters of one text a row prints.
+    const PRINTED_CHARS: usize = 600;
+    /// The name a row keeps for the end of a session event channel.
+    const CHANNEL_ENDED: &str = "(the event channel ended)";
+    /// The prompt of every row's start turn.
+    const START_PROMPT: &str = "start the job, then wait for it";
+    /// The job the chain row's stand-in starts from a job block. It outlasts
+    /// the turn that starts it, so its end finds the agent idle.
+    const CHAINED_JOB: &str = "sleep 0.4; printf chained";
+
+    type ScriptedCall = (String, &'static str, serde_json::Value);
+    type JobEndStatus = meerkat_core::event::BackgroundJobTerminalStatus;
+
+    fn clip(text: &str) -> String {
+        let mut clipped: String = text.chars().take(PRINTED_CHARS).collect();
+        if text.chars().count() > PRINTED_CHARS {
+            clipped.push_str(" ...(clipped)");
+        }
+        clipped
+    }
+
+    /// One background-job block of a system notice, as a request held it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct JobBlock {
+        job_id: String,
+        status: JobEndStatus,
+        detail: Option<String>,
+        persisted: bool,
+    }
+
+    fn job_blocks(messages: &[Message]) -> Vec<JobBlock> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice) => Some(notice),
+                _ => None,
+            })
+            .flat_map(|notice| notice.blocks.iter())
+            .filter_map(|block| match block {
+                SystemNoticeBlock::BackgroundJob {
+                    job_id,
+                    status,
+                    detail,
+                    persisted,
+                    ..
+                } => Some(JobBlock {
+                    job_id: job_id.clone(),
+                    status: *status,
+                    detail: detail.clone(),
+                    persisted: *persisted,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The part of a request that is new since the model last answered:
+    /// everything after its last assistant message.
+    fn new_part(messages: &[Message]) -> &[Message] {
+        let from = messages
+            .iter()
+            .rposition(|message| matches!(message, Message::BlockAssistant(_)))
+            .map_or(0, |at| at + 1);
+        &messages[from..]
+    }
+
+    fn user_texts(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User(user) => Some(meerkat_core::types::text_content(&user.content)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The tool result that answers `call_id` in `messages`, as JSON text.
+    fn answer_in(messages: &[Message], call_id: &str) -> Option<String> {
+        messages.iter().find_map(|message| match message {
+            Message::ToolResults { results, .. } => results
+                .iter()
+                .find(|result| result.tool_use_id == call_id)
+                .map(|result| serde_json::to_string(result).expect("tool result as json")),
+            _ => None,
+        })
+    }
+
+    /// The job id a tool answer names: `job_` and a hyphenated hex id.
+    fn job_id_in(text: &str) -> Option<String> {
+        text.match_indices("job_").find_map(|(at, _)| {
+            let id: String = text[at + 4..]
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
+                .collect();
+            (id.len() >= 32).then(|| format!("job_{id}"))
+        })
+    }
+
+    /// What the stand-in does with a job block it has not acted on.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OnJobBlock {
+        /// Read the job's status by the id the block names.
+        ReadStatus,
+        /// Start another background job (the chain row).
+        StartAnotherJob,
+    }
+
+    /// One act of the stand-in: the request whose new part held the block,
+    /// the block, and the id of the call it built from it.
+    #[derive(Debug, Clone)]
+    struct Acted {
+        request: usize,
+        block: JobBlock,
+        call_id: String,
+    }
+
+    /// The stand-in model. Calls the row queued come first, one per request;
+    /// with none queued it acts on a job block in the request's new part, or
+    /// answers plain text. Every request is kept.
+    struct StandIn {
+        queue: Mutex<VecDeque<ScriptedCall>>,
+        requests: Mutex<Vec<Vec<Message>>>,
+        acted: Mutex<Vec<Acted>>,
+        on_job_block: Mutex<OnJobBlock>,
+    }
+
+    impl StandIn {
+        fn new() -> Self {
+            Self {
+                queue: Mutex::new(VecDeque::new()),
+                requests: Mutex::new(Vec::new()),
+                acted: Mutex::new(Vec::new()),
+                on_job_block: Mutex::new(OnJobBlock::ReadStatus),
+            }
+        }
+
+        fn push(&self, id: &str, name: &'static str, args: serde_json::Value) {
+            self.queue
+                .lock()
+                .expect("queue")
+                .push_back((id.to_string(), name, args));
+        }
+
+        /// How many model requests were made so far.
+        fn calls(&self) -> usize {
+            self.requests.lock().expect("requests").len()
+        }
+
+        fn request(&self, index: usize) -> Option<Vec<Message>> {
+            self.requests.lock().expect("requests").get(index).cloned()
+        }
+
+        fn acted(&self) -> Vec<Acted> {
+            self.acted.lock().expect("acted").clone()
+        }
+
+        /// The answer to the call `call_id` as the model was sent it.
+        fn answer(&self, call_id: &str) -> Option<String> {
+            let requests = self.requests.lock().expect("requests");
+            requests
+                .iter()
+                .rev()
+                .find_map(|messages| answer_in(messages, call_id))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for StandIn {
+        fn project_replay_messages(&self, messages: &[Message]) -> Result<Vec<Message>, LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+            let index = {
+                let mut requests = self.requests.lock().expect("requests");
+                requests.push(request.messages.clone());
+                requests.len() - 1
+            };
+            let usage = LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    meerkat_core::Provider::OpenAI,
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            };
+            let queued = self.queue.lock().expect("queue").pop_front();
+            let next = queued.or_else(|| {
+                let mut acted = self.acted.lock().expect("acted");
+                let block = job_blocks(new_part(&request.messages))
+                    .into_iter()
+                    .find(|block| acted.iter().all(|done| done.block.job_id != block.job_id))?;
+                let call_id = format!("stand_in_act_{}", acted.len());
+                let call = match *self.on_job_block.lock().expect("on job block") {
+                    OnJobBlock::ReadStatus => (
+                        call_id.clone(),
+                        "shell_job_status",
+                        serde_json::json!({ "job_id": block.job_id }),
+                    ),
+                    OnJobBlock::StartAnotherJob => (
+                        call_id.clone(),
+                        "shell",
+                        serde_json::json!({ "command": CHAINED_JOB, "background": true }),
+                    ),
+                };
+                acted.push(Acted {
+                    request: index,
+                    block,
+                    call_id,
+                });
+                Some(call)
+            });
+            let events = match next {
+                Some((id, name, args)) => vec![
+                    LlmEvent::ToolCallComplete {
+                        id,
+                        name: name.to_string(),
+                        args,
+                        meta: None,
+                    },
+                    usage,
+                    LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
+                    },
+                ],
+                None => vec![
+                    LlmEvent::TextDelta {
+                        delta: "ok".to_string(),
+                        meta: None,
+                    },
+                    usage,
+                    LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+                    },
+                ],
+            };
+            Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Other
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// One event of a session's own event channel.
+    struct SeenEvent {
+        at: Duration,
+        name: String,
+        /// The job id and typed terminal status of a
+        /// `background_job_completed` event.
+        job: Option<(String, JobEndStatus)>,
+    }
+
+    fn session_request() -> CreateSessionRequest {
+        CreateSessionRequest {
+            injected_context: Vec::new(),
+            model: "gpt-5.4".to_string(),
+            prompt: meerkat_core::ContentInput::Text(String::new()),
+            system_prompt: meerkat::SystemPromptOverride::Set(
+                "job end wakes its starting agent".to_string(),
+            ),
+            max_tokens: None,
+            event_tx: None,
+            initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+            deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
+            build: Some(SessionBuildOptions::default()),
+            labels: None,
+        }
+    }
+
+    /// Keeps every event of `stream` with the time it arrived, and the
+    /// moment the channel ends.
+    fn collect_events(
+        mut stream: meerkat_core::comms::EventStream,
+        sink: Arc<Mutex<Vec<SeenEvent>>>,
+        started: Instant,
+    ) {
+        tokio::spawn(async move {
+            while let Some(envelope) = stream.next().await {
+                let job = match &envelope.payload {
+                    AgentEvent::BackgroundJobCompleted {
+                        job_id,
+                        terminal_status,
+                        ..
+                    } => Some((job_id.clone(), *terminal_status)),
+                    _ => None,
+                };
+                sink.lock().expect("events").push(SeenEvent {
+                    at: started.elapsed(),
+                    name: meerkat_core::agent_event_type(&envelope.payload).to_string(),
+                    job,
+                });
+            }
+            sink.lock().expect("events").push(SeenEvent {
+                at: started.elapsed(),
+                name: CHANNEL_ENDED.to_string(),
+                job: None,
+            });
+        });
+    }
+
+    /// The service, runtime and job store every session of a row shares.
+    struct Host {
+        row: &'static str,
+        started: Instant,
+        temp: tempfile::TempDir,
+        adapter: Arc<MeerkatMachine>,
+        service: Arc<PersistentSessionService<FactoryAgentBuilder>>,
+        jobs: meerkat::DetachedJobService,
+        job_store: Arc<dyn meerkat::DetachedJobStore>,
+        blob_store: Arc<dyn meerkat_core::BlobStore>,
+        runtime_inbox: RuntimeDeliveryInbox,
+        shell: meerkat_core::config::ShellDefaults,
+        stand_in: Arc<StandIn>,
+    }
+
+    /// One session of a row, its event channel read from before its first
+    /// turn. Every session of a row is answered by the row's one stand-in.
+    struct Agent<'h> {
+        host: &'h Host,
+        session_id: meerkat::SessionId,
+        events: Arc<Mutex<Vec<SeenEvent>>>,
+    }
+
+    impl Host {
+        async fn open(row: &'static str) -> Self {
+            let started = Instant::now();
+            println!(
+                "OBS {row} row started at {} (UTC wall clock); every later time is milliseconds from here",
+                chrono::Utc::now().to_rfc3339()
+            );
+            let temp = tempfile::tempdir().expect("tempdir");
+            let (_manifest, persistence) = meerkat::open_realm_persistence_in(
+                temp.path(),
+                REALM,
+                Some(meerkat_store::RealmBackend::Sqlite),
+                Some(meerkat_store::RealmOrigin::Explicit),
+            )
+            .await
+            .expect("open realm persistence");
+            let job_store = persistence.job_store();
+            let blob_store = persistence.blob_store();
+            let runtime_inbox = RuntimeDeliveryInbox::new(persistence.runtime_store());
+            let jobs = meerkat::DetachedJobService::new(job_store.clone());
+
+            let stand_in = Arc::new(StandIn::new());
+            let factory = AgentFactory::new(temp.path().join("sessions")).shell(true);
+            let mut config = Config::default();
+            config.shell.program = "sh".to_string();
+            config.shell.security_mode = meerkat_core::types::SecurityMode::Unrestricted;
+            let shell = config.shell.clone();
+            let mut builder = FactoryAgentBuilder::new(factory, config);
+            builder.default_llm_client = Some(stand_in.clone());
+            let (service, adapter) = build_runtime_backed_service(builder, 4, persistence)
+                .expect("compose the runtime-backed service");
+            Self {
+                row,
+                started,
+                temp,
+                adapter,
+                service: Arc::new(service),
+                jobs,
+                job_store,
+                blob_store,
+                runtime_inbox,
+                shell,
+                stand_in,
+            }
+        }
+
+        /// The job's durable record, read from the job store, as one line.
+        async fn durable(&self, job_id: &str) -> (String, Option<meerkat::JobSnapshot>) {
+            let found = self
+                .jobs
+                .get(&meerkat::JobId::new(job_id).expect("job id"))
+                .await
+                .expect("read the job record");
+            match found {
+                None => ("NO RECORD".to_string(), None),
+                Some(snapshot) => (
+                    format!(
+                        "phase={:?} cancel_requested={} terminal_result={:?} attempts={}",
+                        snapshot.phase,
+                        snapshot.cancel_requested,
+                        snapshot.terminal_result,
+                        snapshot.attempt_count
+                    ),
+                    Some(snapshot),
+                ),
+            }
+        }
+
+        /// Waits until the job's durable record holds a terminal result.
+        async fn durable_terminal_within(
+            &self,
+            job_id: &str,
+            bound: Duration,
+        ) -> Option<meerkat::JobTerminalResult> {
+            let deadline = Instant::now() + bound;
+            loop {
+                let (_, snapshot) = self.durable(job_id).await;
+                if let Some(result) = snapshot.and_then(|snapshot| snapshot.terminal_result) {
+                    return Some(result);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(SAMPLE).await;
+            }
+        }
+
+        /// A job manager for `session_id` built as the host's own job route
+        /// builds it: the session's own operation registry, the realm's
+        /// stores, the session as origin.
+        async fn host_route_manager(&self, session_id: &meerkat::SessionId) -> JobManager {
+            let registry = self
+                .adapter
+                .ops_lifecycle_registry(session_id)
+                .await
+                .expect("the session's own operation registry");
+            let projector: Arc<dyn ShellJobDeliveryProjector> =
+                Arc::new(meerkat::JobOutboxProjector::new_for_realm(
+                    self.job_store.clone(),
+                    self.runtime_inbox.clone(),
+                    REALM.to_string(),
+                ));
+            let durable = DurableShellJobRuntime::new(
+                REALM,
+                session_id.clone(),
+                self.job_store.clone(),
+                self.blob_store.clone(),
+                projector,
+            )
+            .expect("the host route's durable runtime");
+            JobManager::new(ShellConfig::from_defaults(
+                &self.shell,
+                self.temp.path().to_path_buf(),
+            ))
+            .bind_canonical_async_ops(session_id.clone(), registry)
+            .with_durable_job_runtime(durable)
+        }
+
+        /// The live session is taken down as a host does it: its runtime
+        /// registration is unregistered and its live actor discarded. The
+        /// stored session stays.
+        async fn take_down(&self, session_id: &meerkat::SessionId) {
+            let row = self.row;
+            let unregistered = self.adapter.unregister_session(session_id).await;
+            let discarded = self.service.discard_live_session(session_id).await;
+            println!(
+                "OBS {row} session {session_id} taken down at +{} ms: unregister {unregistered:?}; discard {discarded:?}",
+                self.now()
+            );
+        }
+
+        /// Builds the stored session again: a new registration for it.
+        async fn rebuild(&self, session_id: &meerkat::SessionId) -> Agent<'_> {
+            let stored = self
+                .service
+                .load_authoritative_session(session_id)
+                .await
+                .expect("load the stored session")
+                .expect("the store holds the session");
+            self.build(stored).await
+        }
+
+        /// Watches for `QUIET_WINDOW`; the model requests made since
+        /// `requests` by then.
+        async fn requests_in_quiet_window(&self, requests: usize) -> usize {
+            tokio::time::sleep(QUIET_WINDOW).await;
+            self.stand_in.calls() - requests
+        }
+
+        fn now(&self) -> u128 {
+            self.started.elapsed().as_millis()
+        }
+
+        /// Builds `session` on the service (a new one, or a stored one built
+        /// again) and reads its event channel.
+        async fn build(&self, session: Session) -> Agent<'_> {
+            let row = self.row;
+            let session_id = session.id().clone();
+            let service_for_executor = Arc::clone(&self.service);
+            let adapter_for_executor = Arc::clone(&self.adapter);
+            Box::pin(materialize_session(
+                &self.service,
+                &self.adapter,
+                session,
+                session_request(),
+                move |session_id| {
+                    default_persistent_executor(
+                        service_for_executor,
+                        adapter_for_executor,
+                        session_id,
+                    )
+                },
+            ))
+            .await
+            .expect("materialize session");
+            let events: Arc<Mutex<Vec<SeenEvent>>> = Arc::new(Mutex::new(Vec::new()));
+            let stream = self
+                .service
+                .subscribe_session_events(&session_id)
+                .await
+                .expect("open the session's event channel");
+            collect_events(stream, Arc::clone(&events), self.started);
+            println!(
+                "OBS {row} session {session_id} built at +{} ms; its event channel is read",
+                self.now()
+            );
+            Agent {
+                host: self,
+                session_id,
+                events,
+            }
+        }
+
+        async fn agent(&self) -> Agent<'_> {
+            self.build(Session::new()).await
+        }
+
+        /// When `path` first exists, within `bound`.
+        async fn wait_for_file(&self, path: &Path, bound: Duration) -> Option<u128> {
+            let deadline = Instant::now() + bound;
+            loop {
+                if path.exists() {
+                    return Some(self.now());
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(SAMPLE).await;
+            }
+        }
+
+        /// Waits until the stand-in was sent more than `requests` requests,
+        /// within `bound`.
+        async fn request_after(&self, requests: usize, bound: Duration) -> bool {
+            let deadline = Instant::now() + bound;
+            while self.stand_in.calls() <= requests && Instant::now() < deadline {
+                tokio::time::sleep(SAMPLE).await;
+            }
+            self.stand_in.calls() > requests
+        }
+    }
+
+    impl Agent<'_> {
+        /// One turn the host asks for, within `TURN_BOUND`; the outcome as
+        /// text.
+        async fn host_prompt(&self, prompt: &str) -> String {
+            let row = self.host.row;
+            let asked = self.host.now();
+            let accepted = self
+                .host
+                .adapter
+                .accept_input_with_completion(
+                    &self.session_id,
+                    Input::Prompt(PromptInput::new(prompt, None)),
+                )
+                .await;
+            let outcome = match accepted {
+                Err(error) => format!("REFUSED at admission: {error:?}"),
+                Ok((_outcome, None)) => "accepted without a completion handle".to_string(),
+                Ok((_outcome, Some(handle))) => {
+                    match tokio::time::timeout(TURN_BOUND, handle.wait()).await {
+                        Ok(Ok(CompletionOutcome::Completed(_))) => "completed".to_string(),
+                        Ok(Ok(other)) => format!("other outcome: {other:?}"),
+                        Ok(Err(error)) => format!("waiter error: {error:?}"),
+                        Err(_) => "timed out".to_string(),
+                    }
+                }
+            };
+            println!(
+                "OBS {row} host prompt {prompt:?}: asked at +{asked} ms, returned at +{} ms: {outcome}; model requests so far {}",
+                self.host.now(),
+                self.host.stand_in.calls()
+            );
+            outcome
+        }
+
+        /// The agent starts one background job by its own `shell` call in a
+        /// turn the host asks for; the job's id from the call's answer as
+        /// the model was sent it.
+        async fn start_job(&self, call_id: &str, command: &str) -> String {
+            self.start_job_with(
+                call_id,
+                serde_json::json!({ "command": command, "background": true }),
+            )
+            .await
+        }
+
+        async fn start_job_with(&self, call_id: &str, call: serde_json::Value) -> String {
+            let row = self.host.row;
+            self.host.stand_in.push(call_id, "shell", call);
+            let outcome = self.host_prompt(START_PROMPT).await;
+            assert_eq!(outcome, "completed", "the start turn did not complete");
+            let answer = self
+                .host
+                .stand_in
+                .answer(call_id)
+                .expect("the start call was not answered");
+            let job_id = job_id_in(&answer).expect("the start call's answer names no job id");
+            println!(
+                "OBS {row} the agent's own shell call {call_id} started {job_id}: {}",
+                clip(&answer)
+            );
+            job_id
+        }
+
+        /// Whether the session runs a turn now, by the service's own read.
+        async fn is_active(&self) -> Option<bool> {
+            self.host
+                .service
+                .read(&self.session_id)
+                .await
+                .ok()
+                .map(|view| view.state.is_active)
+        }
+
+        /// How many events named `name` arrived at or after `from_ms`.
+        fn events_named(&self, name: &str, from_ms: u128) -> usize {
+            self.events
+                .lock()
+                .expect("events")
+                .iter()
+                .filter(|event| event.name == name && event.at.as_millis() >= from_ms)
+                .count()
+        }
+
+        /// Every `background_job_completed` event that names `job_id`.
+        fn job_events(&self, job_id: &str) -> Vec<(u128, JobEndStatus)> {
+            self.events
+                .lock()
+                .expect("events")
+                .iter()
+                .filter_map(|event| match &event.job {
+                    Some((id, status)) if id == job_id => Some((event.at.as_millis(), *status)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn print_events(&self, from_ms: u128) {
+            let row = self.host.row;
+            let events = self.events.lock().expect("events");
+            let line: Vec<String> = events
+                .iter()
+                .filter(|event| event.at.as_millis() >= from_ms)
+                .map(|event| format!("+{} {}", event.at.as_millis(), event.name))
+                .collect();
+            println!(
+                "OBS {row} session {} events from +{from_ms} ms: {}",
+                self.session_id,
+                line.join(", ")
+            );
+        }
+    }
+
+    /// A job that waits for `release` to exist, then prints `token`.
+    fn held_job(release: &Path, token: &str) -> String {
+        format!(
+            "while [ ! -f '{}' ]; do sleep 0.05; done; printf {token}",
+            release.display()
+        )
+    }
+
+    #[tokio::test]
+    async fn an_agents_background_job_end_wakes_it_into_a_turn_that_carries_the_result() {
+        let host = Host::open("R1").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let release = host.temp.path().join("RELEASE");
+        let job_id = agent
+            .start_job("r1_start", &held_job(&release, "r1-result-token"))
+            .await;
+
+        // Idle, by reads that are not the stand-in's: the start turn's own
+        // completion returned above, the service says no turn runs, and for
+        // a window with the job still held nothing asks the model anything.
+        let requests_idle = host.stand_in.calls();
+        let active_before = agent.is_active().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let requests_while_held = host.stand_in.calls() - requests_idle;
+        println!(
+            "OBS {row} before the release: the service says is_active={active_before:?}; model requests in 1 s with the job held: {requests_while_held}"
+        );
+        assert_eq!(active_before, Some(false), "the agent was not idle");
+        assert_eq!(requests_while_held, 0, "the idle agent asked the model");
+
+        // The job's own end is the only thing that happens from here on: the
+        // row sends no input and reads no job status until the new run is
+        // over.
+        let released_at = host.now();
+        std::fs::write(&release, b"go").expect("release the job");
+        let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+        tokio::time::sleep(QUIET_WINDOW).await;
+        agent.print_events(released_at);
+
+        let new_requests = host.stand_in.calls() - requests_idle;
+        let runs_started = agent.events_named("run_started", released_at);
+        let runs_completed = agent.events_named("run_completed", released_at);
+        let first = host.stand_in.request(requests_idle).unwrap_or_default();
+        let blocks = job_blocks(new_part(&first));
+        let acted = host.stand_in.acted();
+        println!(
+            "OBS {row} after the release (+{released_at} ms): woke={woke}; new model requests {new_requests}; runs started {runs_started}, completed {runs_completed}"
+        );
+        println!("OBS {row} job blocks in the new part of the first new request: {blocks:?}");
+        println!(
+            "OBS {row} user messages in that request: {:?}; in its new part: {:?}",
+            user_texts(&first),
+            user_texts(new_part(&first))
+        );
+        println!("OBS {row} the stand-in's acts: {acted:?}");
+
+        assert!(woke, "the job's end started no model request");
+        assert_eq!(runs_started, 1, "the end did not start exactly one run");
+        assert_eq!(runs_completed, 1, "the new run did not complete");
+        let record: Vec<&JobBlock> = blocks.iter().filter(|block| block.persisted).collect();
+        assert_eq!(
+            record.len(),
+            1,
+            "the new run's first request does not hold exactly one durable job record"
+        );
+        assert_eq!(
+            record[0].job_id, job_id,
+            "the record names another job than the start answer"
+        );
+        assert_eq!(record[0].status, JobEndStatus::Completed);
+        assert!(
+            record[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("r1-result-token")),
+            "the record does not carry the job's result"
+        );
+        assert!(
+            blocks.iter().all(|block| block.job_id == job_id),
+            "the request names a job the agent did not start"
+        );
+        assert_eq!(
+            user_texts(&first),
+            [START_PROMPT],
+            "the new request holds a user message other than the start prompt"
+        );
+        assert!(
+            user_texts(new_part(&first)).is_empty(),
+            "a user message is newer than the agent's last answer"
+        );
+        assert_eq!(acted.len(), 1, "the stand-in did not act exactly once");
+        assert_eq!(acted[0].request, requests_idle);
+        assert_eq!(acted[0].block.job_id, job_id);
+        let status_answer = host
+            .stand_in
+            .answer(&acted[0].call_id)
+            .expect("the call built from the block was not answered");
+        println!(
+            "OBS {row} the answer to the call built from the block: {}",
+            clip(&status_answer)
+        );
+        assert!(
+            status_answer.contains("r1-result-token"),
+            "the agent's next action did not reach the job's result"
+        );
+        assert_eq!(
+            new_requests, 2,
+            "the new run made other requests than the block's and the call's answer"
+        );
+    }
+
+    /// A job that waits for `release`, prints `token` and writes `finished`.
+    fn held_job_with_marker(release: &Path, token: &str, finished: &Path) -> String {
+        format!(
+            "while [ ! -f '{}' ]; do sleep 0.05; done; printf {token}; echo done > '{}'",
+            release.display(),
+            finished.display()
+        )
+    }
+
+    /// How many of the requests the stand-in was sent hold a durable job
+    /// record: the content only a job end's own run is given.
+    fn durable_records_in_any_request(host: &Host) -> usize {
+        (0..host.stand_in.calls())
+            .filter_map(|index| host.stand_in.request(index))
+            .filter(|messages| job_blocks(messages).iter().any(|block| block.persisted))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_session_was_taken_down_starts_no_run_when_it_ends() {
+        let host = Host::open("R2").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let release = host.temp.path().join("RELEASE");
+        let finished = host.temp.path().join("FINISHED");
+        let job_id = agent
+            .start_job(
+                "r2_start",
+                &held_job_with_marker(&release, "r2-token", &finished),
+            )
+            .await;
+        let requests_idle = host.stand_in.calls();
+
+        host.take_down(&agent.session_id).await;
+        let (after_take_down, _) = host.durable(&job_id).await;
+        println!("OBS {row} the job's durable record after the take-down: {after_take_down}");
+        std::fs::write(&release, b"go").expect("release the job");
+        let process_finished = host.wait_for_file(&finished, Duration::from_secs(3)).await;
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        let (at_the_end, _) = host.durable(&job_id).await;
+        println!(
+            "OBS {row} after the release: the job's own process finished: {process_finished:?}; model requests {unasked}; the durable record: {at_the_end}"
+        );
+
+        assert_eq!(
+            unasked, 0,
+            "the end of a job whose session was taken down asked the model"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_taken_over_by_a_rebuilt_session_starts_no_run_when_it_ends() {
+        let host = Host::open("R3").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let release = host.temp.path().join("RELEASE");
+        let finished = host.temp.path().join("FINISHED");
+        let job_id = agent
+            .start_job(
+                "r3_start",
+                &held_job_with_marker(&release, "r3-token", &finished),
+            )
+            .await;
+
+        // The registration the agent started the job under is replaced: the
+        // live session is taken down and the stored session is built again.
+        host.take_down(&agent.session_id).await;
+        let rebuilt = host.rebuild(&agent.session_id).await;
+        let (after_rebuild, _) = host.durable(&job_id).await;
+        println!("OBS {row} the job's durable record after the rebuild: {after_rebuild}");
+
+        std::fs::write(&release, b"go").expect("release the job");
+        let process_finished = host.wait_for_file(&finished, Duration::from_secs(3)).await;
+        let terminal = host.durable_terminal_within(&job_id, JOB_END_BOUND).await;
+        println!(
+            "OBS {row} after the release: the job's own process finished: {process_finished:?}; the durable terminal: {terminal:?}"
+        );
+        let requests_before_recovery = host.stand_in.calls();
+        let unasked_before_recovery = host
+            .requests_in_quiet_window(requests_before_recovery)
+            .await;
+        println!(
+            "OBS {row} model requests on the rebuilt session before its recovery pass ran: {unasked_before_recovery}"
+        );
+
+        // The rebuilt session's recovery pass runs when its shell is first
+        // used: one host turn in which the stand-in reads the job's status.
+        // The pass registers the ended job with the new registration.
+        host.stand_in.push(
+            "r3_status",
+            "shell_job_status",
+            serde_json::json!({ "job_id": job_id }),
+        );
+        let recovery_turn_from = host.now();
+        let outcome = rebuilt.host_prompt("read the job's status").await;
+        let status_answer = host.stand_in.answer("r3_status");
+        println!(
+            "OBS {row} the status answer on the rebuilt session: {}",
+            clip(status_answer.as_deref().unwrap_or("NO ANSWER"))
+        );
+        let requests_after_turn = host.stand_in.calls();
+        let unasked = host.requests_in_quiet_window(requests_after_turn).await;
+        rebuilt.print_events(recovery_turn_from);
+        let runs = rebuilt.events_named("run_started", recovery_turn_from);
+        let noticed = rebuilt.events_named("background_job_completed", recovery_turn_from);
+        let records = durable_records_in_any_request(&host);
+        println!(
+            "OBS {row} the rebuilt session: job-end events since the host's turn began {noticed}; runs started since then {runs}; model requests after that turn {unasked}; durable job records in any request {records}"
+        );
+
+        assert!(terminal.is_some(), "the job did not end");
+        assert_eq!(
+            unasked_before_recovery, 0,
+            "the end asked the model before the rebuilt session used its shell"
+        );
+        assert_eq!(outcome, "completed", "the host's turn did not complete");
+        assert!(
+            status_answer.is_some_and(|answer| answer.contains(&job_id)),
+            "the rebuilt session's shell does not know the job: its recovery pass did not run"
+        );
+        assert_eq!(
+            noticed, 1,
+            "the new registration was not told the job's end once: the recovery pass registered nothing"
+        );
+        assert_eq!(
+            records, 0,
+            "a request held a wake's durable record for the taken-over job"
+        );
+        assert_eq!(runs, 1, "a run other than the host's own turn started");
+        assert_eq!(
+            unasked, 0,
+            "the taken-over job's end started a run on the rebuilt session"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_sessions_job_wakes_no_run_here() {
+        let host = Host::open("R4").await;
+        let row = host.row;
+        let here = host.agent().await;
+        let other = host.agent().await;
+        assert_eq!(here.host_prompt("say ok").await, "completed");
+        let release = host.temp.path().join("RELEASE");
+        let job_id = other
+            .start_job("r4_start", &held_job(&release, "r4-token"))
+            .await;
+        let requests_idle = host.stand_in.calls();
+
+        let released_at = host.now();
+        std::fs::write(&release, b"go").expect("release the job");
+        let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+        tokio::time::sleep(QUIET_WINDOW).await;
+        here.print_events(released_at);
+        other.print_events(released_at);
+        let runs_here = here.events_named("run_started", released_at);
+        let runs_other = other.events_named("run_started", released_at);
+        let job_events_here = here.job_events(&job_id).len();
+        println!(
+            "OBS {row} after the release: woke={woke}; runs started here {runs_here}, on the starter {runs_other}; events naming the job here {job_events_here}"
+        );
+
+        assert!(woke, "the job's end woke nobody: the row shows nothing");
+        assert_eq!(runs_other, 1, "the starter did not get its one run");
+        assert_eq!(runs_here, 0, "another session's job started a run here");
+        assert_eq!(job_events_here, 0, "another session's job was noticed here");
+    }
+
+    #[tokio::test]
+    async fn a_job_the_host_started_starts_no_run_when_it_ends() {
+        let host = Host::open("R5").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+        let requests_idle = host.stand_in.calls();
+        let from = host.now();
+
+        // The host's own route: a job manager on the session's own operation
+        // registry, started by the host and not by the session's tool call.
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let job_id = manager
+            .spawn_job_for_call("sleep 1; printf r5-token", None, 30, "r5-host-call")
+            .await
+            .expect("the host starts a background job for the session")
+            .to_string();
+        println!("OBS {row} the host started {job_id} for the session at +{from} ms");
+        let terminal = host.durable_terminal_within(&job_id, JOB_END_BOUND).await;
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        let registered = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .is_some();
+        println!(
+            "OBS {row} the host's job: the durable terminal {terminal:?}; runs started {runs}; model requests {unasked}; the session still has a registration: {registered}"
+        );
+
+        assert!(
+            matches!(terminal, Some(meerkat::JobTerminalResult::Succeeded { .. })),
+            "the host's job did not end"
+        );
+        assert_eq!(runs, 0, "the host's job started a run");
+        assert_eq!(unasked, 0, "the host's job asked the model");
+    }
+
+    #[tokio::test]
+    async fn a_job_that_ends_while_its_agents_turn_runs_starts_no_second_run() {
+        let host = Host::open("R6").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        // One turn: the agent starts a short job, then runs a foreground
+        // command that outlasts it, so the job ends while the turn runs.
+        host.stand_in.push(
+            "r6_start",
+            "shell",
+            serde_json::json!({ "command": "printf r6-token", "background": true }),
+        );
+        host.stand_in.push(
+            "r6_busy",
+            "shell",
+            serde_json::json!({ "command": "sleep 2" }),
+        );
+        let from = host.now();
+        let outcome = agent.host_prompt(START_PROMPT).await;
+        let job_id = job_id_in(&host.stand_in.answer("r6_start").unwrap_or_default())
+            .expect("the start call's answer names no job id");
+        let requests_after_turn = host.stand_in.calls();
+        let unasked = host.requests_in_quiet_window(requests_after_turn).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        // The requests whose new part named the job, with what they held.
+        let told: Vec<(usize, Vec<JobBlock>)> = (0..host.stand_in.calls())
+            .filter_map(|index| {
+                let messages = host.stand_in.request(index)?;
+                let blocks: Vec<JobBlock> = job_blocks(new_part(&messages))
+                    .into_iter()
+                    .filter(|block| block.job_id == job_id)
+                    .collect();
+                (!blocks.is_empty()).then_some((index, blocks))
+            })
+            .collect();
+        let records = durable_records_in_any_request(&host);
+        println!(
+            "OBS {row} job {job_id}: the turn {outcome}; runs started {runs}; model requests after the turn {unasked}; requests whose new part named the job: {told:?}; durable job records in any request {records}"
+        );
+
+        assert_eq!(outcome, "completed");
+        assert_eq!(
+            told.len(),
+            1,
+            "the running turn's own requests did not carry the job's notice once"
+        );
+        assert!(
+            told[0].0 < requests_after_turn,
+            "the notice did not arrive within the running turn"
+        );
+        assert_eq!(told[0].1.len(), 1);
+        assert_eq!(told[0].1[0].status, JobEndStatus::Completed);
+        assert_eq!(
+            records, 0,
+            "the running turn was given a wake's durable record"
+        );
+        assert_eq!(runs, 1, "the job's end started a second run");
+        assert_eq!(unasked, 0, "the job's end asked the model after the turn");
+    }
+
+    #[tokio::test]
+    async fn one_job_end_starts_at_most_one_run_and_leaves_one_record() {
+        let host = Host::open("R7").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let from = host.now();
+        let job_id = agent
+            .start_job("r7_start", "sleep 1; printf r7-token")
+            .await;
+        let requests_idle = host.stand_in.calls();
+        let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+        // Twice the quiet window: a second run for the same end would show.
+        tokio::time::sleep(QUIET_WINDOW * 2).await;
+        let runs_before_prompt = agent.events_named("run_started", from);
+        // A later turn of the host's: the same end must not come again.
+        let outcome = agent.host_prompt("anything else?").await;
+        let last = host
+            .stand_in
+            .request(host.stand_in.calls() - 1)
+            .unwrap_or_default();
+        let records: Vec<JobBlock> = job_blocks(&last)
+            .into_iter()
+            .filter(|block| block.persisted)
+            .collect();
+        let after_prompt = host.stand_in.calls();
+        let unasked = host.requests_in_quiet_window(after_prompt).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        let acted = host.stand_in.acted();
+        println!(
+            "OBS {row} job {job_id}: woke={woke}; runs started before the host's second prompt {runs_before_prompt}, in all {runs}; durable records in the last request {records:?}; acts {}; model requests after the last turn {unasked}",
+            acted.len()
+        );
+
+        assert!(woke, "the job's end started no run");
+        assert_eq!(
+            runs_before_prompt, 2,
+            "the start turn and one run for the end, no more"
+        );
+        assert_eq!(outcome, "completed");
+        assert_eq!(runs, 3, "the host's second prompt and nothing else");
+        assert_eq!(
+            records.len(),
+            1,
+            "the transcript does not hold the job's durable record exactly once"
+        );
+        assert_eq!(records[0].job_id, job_id);
+        assert_eq!(
+            acted.len(),
+            1,
+            "the end reached the stand-in more than once"
+        );
+        assert_eq!(unasked, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_of_the_agents_own_starts_a_run_that_says_failed() {
+        let host = Host::open("R8").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let from = host.now();
+        let job_id = agent
+            .start_job_with(
+                "r8_start",
+                serde_json::json!({ "command": "sleep 60", "background": true, "timeout_secs": 2 }),
+            )
+            .await;
+        let requests_idle = host.stand_in.calls();
+        let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+        tokio::time::sleep(QUIET_WINDOW).await;
+        agent.print_events(from);
+        let first = host.stand_in.request(requests_idle).unwrap_or_default();
+        let blocks = job_blocks(new_part(&first));
+        let runs = agent.events_named("run_started", from);
+        let (durable, _) = host.durable(&job_id).await;
+        println!(
+            "OBS {row} job {job_id}: woke={woke}; runs started {runs}; job blocks in the new run's first request: {blocks:?}; the durable record: {durable}"
+        );
+
+        assert!(woke, "the failed job's end started no run");
+        assert_eq!(runs, 2, "the start turn and one run for the failure");
+        let record: Vec<&JobBlock> = blocks.iter().filter(|block| block.persisted).collect();
+        assert_eq!(record.len(), 1);
+        assert_eq!(record[0].job_id, job_id);
+        assert_eq!(
+            record[0].status,
+            JobEndStatus::Failed,
+            "the run does not say the job failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chain_of_job_end_runs_stops_at_eight_until_a_prompt_is_admitted() {
+        let host = Host::open("R9").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        // Every wake starts another job: an agent that never stops by itself.
+        *host.stand_in.on_job_block.lock().expect("on job block") = OnJobBlock::StartAnotherJob;
+        let from = host.now();
+        agent.start_job("r9_start", CHAINED_JOB).await;
+
+        // The chain runs until an end starts no run: watch until the count
+        // of runs has not moved for the quiet window.
+        let mut runs = agent.events_named("run_started", from);
+        let mut quiet_since = Instant::now();
+        let deadline = Instant::now() + Duration::from_mins(1);
+        while quiet_since.elapsed() < QUIET_WINDOW && Instant::now() < deadline {
+            tokio::time::sleep(SAMPLE).await;
+            let now = agent.events_named("run_started", from);
+            if now != runs {
+                runs = now;
+                quiet_since = Instant::now();
+            }
+        }
+        let chained = host.stand_in.acted().len();
+        let requests_at_the_stop = host.stand_in.calls();
+        println!(
+            "OBS {row} the chain stopped at +{} ms: runs started {runs} (the start turn and {} for job ends); jobs the stand-in started from a job block {chained}",
+            host.now(),
+            runs - 1
+        );
+
+        // The ninth end was taken as the notice-only wake every other job
+        // end is: on this composition that wake's empty resume retires the
+        // session's registration, as it does on main. The host builds the
+        // stored session again and prompts it: the chain may start again.
+        // The stand-in now only reads a job's status, so the row ends.
+        let registered = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .is_some();
+        println!(
+            "OBS {row} after the ninth end the session still has a registration: {registered}"
+        );
+        *host.stand_in.on_job_block.lock().expect("on job block") = OnJobBlock::ReadStatus;
+        let agent = if registered {
+            agent
+        } else {
+            host.rebuild(&agent.session_id).await
+        };
+        let prompt_from = host.now();
+        let job_after_prompt = agent
+            .start_job("r9_again", "sleep 0.4; printf after-the-prompt")
+            .await;
+        let requests_after_prompt = host.stand_in.calls();
+        let woke_again = host
+            .request_after(requests_after_prompt, JOB_END_BOUND)
+            .await;
+        tokio::time::sleep(QUIET_WINDOW).await;
+        agent.print_events(prompt_from);
+        let runs_after_prompt = agent.events_named("run_started", prompt_from);
+        let first_after = host
+            .stand_in
+            .request(requests_after_prompt)
+            .unwrap_or_default();
+        let record_after: Vec<JobBlock> = job_blocks(new_part(&first_after))
+            .into_iter()
+            .filter(|block| block.persisted)
+            .collect();
+        println!(
+            "OBS {row} after the host's prompt: job {job_after_prompt}; its end woke the agent: {woke_again}; runs started since the prompt {runs_after_prompt}; the durable record in the new run's first request: {record_after:?}"
+        );
+
+        assert_eq!(
+            runs, 9,
+            "the start turn and exactly eight runs for job ends, then none"
+        );
+        assert_eq!(chained, 8, "each of the eight runs started one more job");
+        assert!(
+            requests_at_the_stop > 0 && woke_again,
+            "after an admitted prompt a job's end did not start a run again"
+        );
+        assert_eq!(
+            runs_after_prompt, 2,
+            "the host's turn and one run for the job it started"
+        );
+        assert_eq!(record_after.len(), 1);
+        assert_eq!(record_after[0].job_id, job_after_prompt);
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_worker_was_lost_starts_no_run() {
+        let host = Host::open("R8-lost").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+
+        // A background shell job of this session whose worker was lost: its
+        // attempt was claimed and the claim's lease ran out, as a host crash
+        // leaves a job the agent started in an earlier life of the host.
+        let receipt = host
+            .jobs
+            .submit(
+                meerkat::JobSpec::new(
+                    REALM,
+                    agent.session_id.clone(),
+                    meerkat::ExecutionIntentId::new(),
+                    meerkat::InteractionLineageId::new(),
+                    meerkat::ToolIdentity::new("shell", "v1").expect("tool"),
+                    meerkat::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                    meerkat::RestartClass::NonResumable,
+                    meerkat::CanonicalArgumentsHash::new("sha256:lost").expect("hash"),
+                    meerkat::JobSubmissionKey::new("r8-lost-worker").expect("submission key"),
+                )
+                .with_terminal_application(meerkat::JobTerminalApplication::Producer),
+            )
+            .await
+            .expect("submit");
+        host.jobs
+            .claim_attempt(
+                &receipt.job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker-before-crash").expect("worker"),
+                    10,
+                    10_000,
+                    meerkat::RunnerHandleRef::new("pid-before-crash").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let job_id = receipt.job_id.to_string();
+        let (planted, _) = host.durable(&job_id).await;
+        println!("OBS {row} the job as the crash left it: {job_id}: {planted}");
+
+        // The session's recovery pass runs when its shell is next used: one
+        // host turn in which the stand-in reads the job's status.
+        host.stand_in.push(
+            "r8_lost_status",
+            "shell_job_status",
+            serde_json::json!({ "job_id": job_id }),
+        );
+        let from = host.now();
+        let outcome = agent.host_prompt("read the job's status").await;
+        println!(
+            "OBS {row} the status answer: {}",
+            clip(
+                host.stand_in
+                    .answer("r8_lost_status")
+                    .as_deref()
+                    .unwrap_or("NO ANSWER")
+            )
+        );
+        let requests_after_turn = host.stand_in.calls();
+        let unasked = host.requests_in_quiet_window(requests_after_turn).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        let noticed = agent.events_named("background_job_completed", from);
+        let records = durable_records_in_any_request(&host);
+        let (durable, snapshot) = host.durable(&job_id).await;
+        println!(
+            "OBS {row} the durable record after the pass: {durable}; job-end events {noticed}; runs started {runs}; model requests after the turn {unasked}; durable job records in any request {records}"
+        );
+
+        assert_eq!(outcome, "completed");
+        assert_eq!(
+            snapshot.and_then(|snapshot| snapshot.terminal_result),
+            Some(meerkat::JobTerminalResult::WorkerLost),
+            "the recovery pass did not find the worker lost"
+        );
+        assert_eq!(
+            noticed, 1,
+            "the session was not told the lost job's end once"
+        );
+        assert_eq!(runs, 1, "a run other than the host's own turn started");
+        assert_eq!(unasked, 0, "the lost worker's end asked the model");
+        assert_eq!(
+            records, 0,
+            "a request held a wake's durable record for the lost job"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_requested_cancellation_starts_no_run_and_the_committed_one_starts_one() {
+        let host = Host::open("R10").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let from = host.now();
+        let job_id = agent.start_job("r10_start", "sleep 300").await;
+        let requests_idle = host.stand_in.calls();
+
+        // The host records a cancel request in the job store. The request is
+        // not an end: the runner observes it on its lease heartbeat, contains
+        // the process and commits the terminal.
+        let requested = host
+            .jobs
+            .request_cancel(&meerkat::JobId::new(job_id.as_str()).expect("job id"))
+            .await
+            .expect("request the cancel");
+        let requests_at_the_request = host.stand_in.calls() - requests_idle;
+        println!(
+            "OBS {row} cancel requested at +{} ms: cancel_requested={} terminal_result={:?}; model requests by then {requests_at_the_request}",
+            host.now(),
+            requested.cancel_requested,
+            requested.terminal_result
+        );
+        let woke = host.request_after(requests_idle, CANCEL_BOUND).await;
+        let (durable_at_wake, _) = host.durable(&job_id).await;
+        tokio::time::sleep(QUIET_WINDOW).await;
+        agent.print_events(from);
+        let first = host.stand_in.request(requests_idle).unwrap_or_default();
+        let blocks = job_blocks(new_part(&first));
+        let runs = agent.events_named("run_started", from);
+        println!(
+            "OBS {row} job {job_id}: woke={woke} at about +{} ms; the durable record then: {durable_at_wake}; runs started {runs}; job blocks in the new run's first request: {blocks:?}",
+            host.now()
+        );
+
+        assert!(
+            requested.cancel_requested && requested.terminal_result.is_none(),
+            "the request was not a request alone"
+        );
+        assert_eq!(
+            requests_at_the_request, 0,
+            "the request alone asked the model"
+        );
+        assert!(woke, "the committed cancellation started no run");
+        assert!(
+            durable_at_wake.contains("terminal_result=Some(Cancelled)"),
+            "the run started before the cancellation was committed: {durable_at_wake}"
+        );
+        assert_eq!(runs, 2, "the start turn and one run for the cancellation");
+        let record: Vec<&JobBlock> = blocks.iter().filter(|block| block.persisted).collect();
+        assert_eq!(record.len(), 1);
+        assert_eq!(record[0].job_id, job_id);
+        assert_eq!(record[0].status, JobEndStatus::Cancelled);
+    }
+}

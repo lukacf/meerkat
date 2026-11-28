@@ -28,6 +28,9 @@
 \* input_is_prompt, whose values nothing in the generated model reads, so each
 \* kind reaches the Prompt run's states up to that flag (at bound 16 a
 \* PeerMessage-only run reaches exactly as many states as the Prompt run).
+\* The admission's two other reads of the kind (the execution kind, and the
+\* reset of starter_continuation_chain) write one value for every content
+\* kind.
 \* The runner checks both premises on the generated model and fails if either
 \* stops holding; DURABLE_STEER_AUDIT_ALL_KINDS=1 runs the safety run over
 \* every content kind. The runner then requires, once per content kind, that

@@ -183,6 +183,24 @@ pub enum OperationTerminalOutcome {
     },
 }
 
+impl OperationTerminalOutcome {
+    /// The owner-facing detail this outcome carries: a completed operation's
+    /// result content, a failure's error, or the reason of an aborted,
+    /// cancelled or terminated one.
+    #[must_use]
+    pub fn owner_detail(&self) -> String {
+        match self {
+            Self::Completed(result) => result.content.clone(),
+            Self::Failed { error } => error.clone(),
+            Self::Aborted { reason } | Self::Cancelled { reason } => {
+                reason.clone().unwrap_or_default()
+            }
+            Self::Terminated { reason } => reason.clone(),
+            Self::Retired => String::new(),
+        }
+    }
+}
+
 /// Current lifecycle status for an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -255,6 +273,15 @@ impl OperationPublicResultClass {
             Self::Cancelled => "Cancelled",
         }
     }
+}
+
+/// The detached job an ended operation was registered for by the agent that
+/// started it, as the registry's generated classifier answers it
+/// ([`OpsLifecycleRegistry::classify_operation_starter_continuation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationStarterJob {
+    pub realm_id: String,
+    pub job_id: String,
 }
 
 /// Generated classification for completion-feed entries that should wake the
@@ -584,6 +611,25 @@ pub trait OpsLifecycleRegistry: Send + Sync {
     ) -> Result<OperationCompletionWakeClass, OpsLifecycleError> {
         Err(OpsLifecycleError::Unsupported(
             "classify_operation_completion_wake".into(),
+        ))
+    }
+
+    /// Whether an ended operation continues the agent that started it with a
+    /// turn of its own, and for which job.
+    ///
+    /// `Some` only when the registry's generated classifier says so from the
+    /// facts this registry instance holds for the operation: a background
+    /// tool operation that this instance registered itself with a
+    /// detached-job source (the agent's own fresh start of a background job),
+    /// ended by its producer (completed, failed or cancelled). Every other
+    /// operation, a record read back after a restart, and an end the registry
+    /// made itself answer `None`.
+    fn classify_operation_starter_continuation(
+        &self,
+        _id: &OperationId,
+    ) -> Result<Option<OperationStarterJob>, OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "classify_operation_starter_continuation".into(),
         ))
     }
 

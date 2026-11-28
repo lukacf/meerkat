@@ -1621,7 +1621,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         )?;
         // The binding's first weighing record is written with the binding,
         // and only here.
-        let first_row = guard.first_attention_ledger_row(&attention, &item)?;
+        let first_row = guard.first_attention_ledger_row(&attention, &item);
         guard.items.insert(item_key, item.clone());
         guard
             .attention
@@ -1682,7 +1682,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         }
         // The binding's first weighing record is written with the binding,
         // and only here.
-        let first_row = guard.first_attention_ledger_row(&attention, item)?;
+        let first_row = guard.first_attention_ledger_row(&attention, item);
         guard.attention.insert(key.clone(), attention.clone());
         if let Some(first_row) = first_row {
             guard.attention_weighing.insert(key, first_row);
@@ -1777,24 +1777,18 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         }
         // The replacement's first weighing record is written with the
         // replacement, and only here. The replaced binding's row stays as
-        // it is.
+        // it is. The ledger never fails the reassignment: with no item to
+        // read, the replacement gets no record.
         let first_row = {
             let work_ref = &replacement.work_ref;
-            let item = guard
+            guard
                 .items
                 .get(&item_key(
                     &work_ref.realm_id,
                     &work_ref.namespace,
                     &work_ref.item_id,
                 ))
-                .ok_or_else(|| {
-                    WorkGraphError::not_found(
-                        work_ref.realm_id.clone(),
-                        work_ref.namespace.clone(),
-                        work_ref.item_id.clone(),
-                    )
-                })?;
-            guard.first_attention_ledger_row(&replacement, item)?
+                .and_then(|item| guard.first_attention_ledger_row(&replacement, item))
         };
         guard.attention.insert(previous_key, previous.clone());
         guard
@@ -3699,7 +3693,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             insert_attention_tx(&tx, &attention)?;
             // The binding's first weighing record, in this transaction and
             // only when the file has the ledger.
-            attention_weighing::initialize_in_creating_transaction(&tx, &attention, Some(&item))?;
+            attention_weighing::initialize_in_creating_transaction(&tx, &attention, Some(&item));
             insert_event_tx(&tx, &item_event)?;
             insert_event_tx(&tx, &attention_event)?;
             tx.commit()
@@ -3750,7 +3744,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             insert_attention_tx(&tx, &attention)?;
             // The binding's first weighing record, in this transaction and
             // only when the file has the ledger.
-            attention_weighing::initialize_in_creating_transaction(&tx, &attention, Some(&item))?;
+            attention_weighing::initialize_in_creating_transaction(&tx, &attention, Some(&item));
             insert_event_tx(&tx, &event)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -3845,7 +3839,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             // The replacement's first weighing record, in this transaction
             // and only when the file has the ledger. The replaced binding's
             // row stays as it is.
-            attention_weighing::initialize_in_creating_transaction(&tx, &replacement, None)?;
+            attention_weighing::initialize_in_creating_transaction(&tx, &replacement, None);
             insert_event_tx(&tx, &previous_event)?;
             insert_event_tx(&tx, &replacement_event)?;
             tx.commit()

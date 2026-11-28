@@ -23,6 +23,21 @@ use crate::ids::MobId;
 use crate::tokio;
 use std::future::Future;
 
+/// What a task of the actor's sets is: a future with no output that is
+/// `Send` where the platform's tasks are sent between threads. On wasm32
+/// the actor's tasks stay on one thread and are not `Send` (the crate's
+/// async traits are not there either), so the bound is not asked.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait ActorTask: Future<Output = ()> + Send + 'static {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<F> ActorTask for F where F: Future<Output = ()> + Send + 'static {}
+
+/// What a task of the actor's sets is on wasm32: see the other definition.
+#[cfg(target_arch = "wasm32")]
+pub(crate) trait ActorTask: Future<Output = ()> + 'static {}
+#[cfg(target_arch = "wasm32")]
+impl<F> ActorTask for F where F: Future<Output = ()> + 'static {}
+
 /// The actor's two task sets. See the module documentation.
 pub(crate) struct ActorTaskSets {
     /// The mob these sets serve: for the spawn diagnostics and, in tests,
@@ -48,7 +63,7 @@ impl ActorTaskSets {
     /// has joined it.
     pub(crate) fn spawn_work<F>(&mut self, label: &'static str, task: F)
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: ActorTask,
     {
         tracing::trace!(
             mob_id = %self.mob_id,
@@ -72,7 +87,7 @@ impl ActorTaskSets {
     /// static name of the spawn site. The task never counts as work.
     pub(crate) fn spawn_service<F>(&mut self, label: &'static str, task: F)
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: ActorTask,
     {
         tracing::trace!(
             mob_id = %self.mob_id,

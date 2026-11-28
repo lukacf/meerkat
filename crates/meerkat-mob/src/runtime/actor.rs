@@ -17923,7 +17923,7 @@ impl MobActor {
     /// joined it. `label` is the static name of the spawn site.
     pub(super) fn spawn_work<F>(&mut self, label: &'static str, task: F)
     where
-        F: std::future::Future<Output = ()> + Send + 'static,
+        F: super::actor_task_sets::ActorTask,
     {
         self.actor_tasks.spawn_work(label, task);
     }
@@ -17934,7 +17934,7 @@ impl MobActor {
     /// task and never counts as work.
     pub(super) fn spawn_service<F>(&mut self, label: &'static str, task: F)
     where
-        F: std::future::Future<Output = ()> + Send + 'static,
+        F: super::actor_task_sets::ActorTask,
     {
         self.actor_tasks.spawn_service(label, task);
     }

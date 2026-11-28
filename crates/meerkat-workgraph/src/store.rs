@@ -28,6 +28,12 @@ use crate::tokio::sync::RwLock;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::RwLock;
 
+// The decision whether an owed attention turn may start, over the memory
+// store only. Nothing calls it yet: the caller comes with the dispatch of an
+// owed turn, so the module is allowed dead code until then.
+#[allow(dead_code)]
+mod attention_weighing;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkGraphStoreKind {
     Disabled,
@@ -776,6 +782,14 @@ struct MemoryWorkGraphState {
     // (realm, namespace, admission key) -> the one item admitted under it and
     // its recorded request digest.
     item_admissions: BTreeMap<(String, WorkNamespace, String), (WorkItemId, String)>,
+    // (realm, namespace, binding id) -> the binding's attention weighing
+    // record. Read and written only by `attention_weighing`, which nothing
+    // calls yet: the caller comes with the dispatch of an owed turn.
+    #[allow(dead_code)]
+    attention_weighing: BTreeMap<
+        (String, WorkNamespace, WorkAttentionBindingId),
+        attention_weighing::AttentionWeighing,
+    >,
     edges: Vec<WorkEdge>,
     events: Vec<WorkGraphEvent>,
     next_event_seq: i64,

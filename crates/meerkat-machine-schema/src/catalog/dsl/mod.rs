@@ -6357,6 +6357,28 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "CloseIfPolicyAllows",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingRecord",
+                &[
+                    "NoRecord",
+                    "NeverWeighed",
+                    "Baselined",
+                    "Weighed",
+                    "Started",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingVerdict",
+                &[
+                    "NoRecord",
+                    "Owed",
+                    "UpToDate",
+                    "NotActive",
+                    "Started",
+                    "ClaimLost",
+                    "ClaimChanged",
+                ],
+            ),
         ],
         vec![],
     )

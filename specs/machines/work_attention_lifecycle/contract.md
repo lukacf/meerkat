@@ -2,7 +2,7 @@
 
 _Generated from the Rust machine catalog. Do not edit by hand._
 
-- Version: `1`
+- Version: `2`
 - Rust owner: `self` / `catalog::dsl::work_attention_lifecycle`
 
 ## State
@@ -11,6 +11,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `paused_until_utc_ms`: `Option<u64>`
 - `superseded_by_binding_key`: `Option<WorkAttentionBindingKey>`
 - `terminal_at_utc_ms`: `Option<u64>`
+- `weighing_record`: `AttentionWeighingRecord`
+- `weighed_item_revision`: `u64`
+- `bound_claimed_at_utc_ms`: `u64`
+- `weighing_starts`: `u64`
 
 ## Inputs
 - `Pause`(expected_revision: u64, until_utc_ms: Option<u64>)
@@ -19,6 +23,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `Stop`(expected_revision: u64, at_utc_ms: u64)
 - `ClassifyAttentionEligibility`(now_utc_ms: u64)
 - `ClassifyAttentionAuthority`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority)
+- `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
+- `MarkAttentionUnweighed`(expected_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
+- `BindAttentionClaim`(claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
+- `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
+- `RecordAttentionTurnCompleted`(expected_revision: u64, item_revision: u64, offered_starts: u64)
 
 ## Signals
 
@@ -29,6 +38,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AttentionStopped`(revision: u64)
 - `AttentionEligibilityClassified`(eligible: Bool)
 - `AttentionAuthorityClassified`(can_get: Bool, can_add_evidence: Bool, can_release: Bool, can_update: Bool, can_block: Bool, can_create: Bool, can_link: Bool, can_link_parent: Bool, can_link_related: Bool, can_link_derived_from: Bool, can_close_own_review_item: Bool, can_close_if_policy_allows: Bool)
+- `AttentionWeighingClassified`(verdict: AttentionWeighingVerdict)
+- `AttentionWeighingRecorded`(record: AttentionWeighingRecord, item_revision: u64)
+- `AttentionClaimBound`(claimed_at_utc_ms: u64)
 
 ## Helpers
 - `attention_is_adversarial`(mode: WorkAttentionMode) -> `Bool`
@@ -44,11 +56,15 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `attention_can_link_derived_from`(mode: WorkAttentionMode) -> `Bool`
 - `attention_can_close_own_review_item`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority) -> `Bool`
 - `attention_can_close_if_policy_allows`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority) -> `Bool`
+- `attention_claim_live`(claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64) -> `Bool`
+- `attention_claim_stands`(bound_at_utc_ms: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64) -> `Bool`
 
 ## Invariants
 - `live_has_no_terminal_time`
 - `paused_has_pause_state`
 - `superseded_records_successor`
+- `unrecorded_carries_no_revision`
+- `unrecorded_is_unbound`
 
 ## Transitions
 ### `PauseActive`
@@ -165,9 +181,158 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `AttentionAuthorityClassified`
 - To: `Stopped`
 
+### `ClassifyWeighingNoRecord`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `no_record`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingClaimLost`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `has_record`
+  - `bound`
+  - `claim_absent`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingClaimChanged`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `has_record`
+  - `claim_live`
+  - `bound_to_another_claim`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingNeverWeighed`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `never_weighed`
+  - `claim_stands`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingStartedBehind`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `started`
+  - `claim_stands`
+  - `item_moved_since_the_start`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingStartedCurrent`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `started`
+  - `claim_stands`
+  - `started_at_the_item_revision`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingBehind`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `stands_at_a_revision`
+  - `claim_stands`
+  - `item_moved_since_the_weighing`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingCurrent`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `stands_at_a_revision`
+  - `claim_stands`
+  - `weighed_at_the_item_revision`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingNotActivePaused`
+- From: `Paused`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Emits: `AttentionWeighingClassified`
+- To: `Paused`
+
+### `ClassifyWeighingNotActiveSuperseded`
+- From: `Superseded`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Emits: `AttentionWeighingClassified`
+- To: `Superseded`
+
+### `ClassifyWeighingNotActiveStopped`
+- From: `Stopped`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Emits: `AttentionWeighingClassified`
+- To: `Stopped`
+
+### `MarkUnweighedClaimed`
+- From: `Active`
+- On: `MarkAttentionUnweighed`(expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `revision_current`
+  - `claim_live`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `MarkUnweighedUnclaimed`
+- From: `Active`
+- On: `MarkAttentionUnweighed`(expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `revision_current`
+  - `claim_absent`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `BindClaimActive`
+- From: `Active`
+- On: `BindAttentionClaim`(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `has_record`
+  - `claim_live`
+  - `bound_to_another_claim`
+- Emits: `AttentionClaimBound`
+- To: `Active`
+
+### `TurnStartFirst`
+- From: `Active`
+- On: `RecordAttentionTurnStart`(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- Guards:
+  - `revision_current`
+  - `weighs_the_current_item`
+  - `weighs_a_real_revision`
+  - `claim_stands`
+  - `offer_is_current`
+  - `is_owed`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `TurnCompletedActive`
+- From: `Active`
+- On: `RecordAttentionTurnCompleted`(expected_revision, item_revision, offered_starts)
+- Guards:
+  - `revision_current`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_a_start_of_its_offer`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
 ## Coverage
 ### Code Anchors
 - `work_attention_lifecycle` (machine `WorkAttentionLifecycleMachine`): `crates/meerkat-workgraph/src/machine.rs` — WorkAttentionMachine domain-facing lifecycle transition seam over Pause, Resume, Stop, and Supersede; effects AttentionPaused, AttentionResumed, AttentionStopped, AttentionSuperseded; invariants live_has_no_terminal_time, paused_has_pause_state, superseded_records_successor; Paused may have no deadline; revision, timed pause eligibility, stopped state, and supersession target ownership
+- `work_attention_weighing` (machine `WorkAttentionLifecycleMachine`): `crates/meerkat-workgraph/src/store/attention_weighing.rs` — crate-private seam that hands the machine a binding's weighing record, the item's revision and the store's claim observation, and mirrors the verdict, the unweighed mark, the claim binding, the committed turn start and the turn completion; memory store only, with no caller yet
 
 ### Scenarios
 - `work_attention_pause_resume_stop` — PauseActive, PausePaused, ResumePaused, SupersedeActive, SupersedePaused, StopActive, StopPaused, AttentionPaused, AttentionResumed, AttentionSuperseded, AttentionStopped, live_has_no_terminal_time, paused_has_pause_state, superseded_records_successor, timed pause eligibility, CAS revision, and terminal work item attention stop stay under WorkAttentionLifecycleMachine authority
+- `work_attention_turn_start_decision` — whether an owed attention turn may start stays under WorkAttentionLifecycleMachine authority: exactly one weighing verdict per observation, a start only while the record's claim stands, once per offered count and only from Active, and a completion only for the revision its turn was started at

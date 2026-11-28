@@ -2015,7 +2015,9 @@ fn validate_item_machine_projection(item: &WorkItem) -> Result<(), WorkGraphErro
     Ok(())
 }
 
-fn work_owner_key(owner: &crate::types::WorkOwner) -> Result<wg_dsl::WorkOwnerKey, WorkGraphError> {
+pub(crate) fn work_owner_key(
+    owner: &crate::types::WorkOwner,
+) -> Result<wg_dsl::WorkOwnerKey, WorkGraphError> {
     let kind = match owner.key.kind {
         crate::types::WorkOwnerKind::Principal => wg_dsl::WorkOwnerKind::Principal,
         crate::types::WorkOwnerKind::Agent => wg_dsl::WorkOwnerKind::Agent,
@@ -2173,7 +2175,7 @@ fn edge_kind_key(kind: WorkEdgeKind) -> &'static str {
     }
 }
 
-fn datetime_to_millis(dt: DateTime<Utc>) -> u64 {
+pub(crate) fn datetime_to_millis(dt: DateTime<Utc>) -> u64 {
     u64::try_from(dt.timestamp_millis()).unwrap_or(0)
 }
 

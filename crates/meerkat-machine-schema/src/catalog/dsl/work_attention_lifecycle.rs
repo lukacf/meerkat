@@ -66,9 +66,61 @@ pub enum AttentionDelegatedAuthority {
     CloseIfPolicyAllows,
 }
 
+/// Where a binding's attention weighing record stands. `NoRecord` is the init
+/// value and claims nothing: a binding with no record is never called owed.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionWeighingRecord {
+    #[default]
+    NoRecord,
+    NeverWeighed,
+    Baselined,
+    Weighed,
+    Started,
+}
+
+/// The machine's verdict over a binding's weighing record, the item's
+/// revision and the claim observation the store supplies.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionWeighingVerdict {
+    #[default]
+    NoRecord,
+    Owed,
+    UpToDate,
+    NotActive,
+    Started,
+    ClaimLost,
+    ClaimChanged,
+}
+
 machine! {
     machine WorkAttentionLifecycleMachine {
-        version: 1,
+        version: 2,
         rust: "self" / "catalog::dsl::work_attention_lifecycle",
 
         state {
@@ -77,6 +129,15 @@ machine! {
             paused_until_utc_ms: Option<u64>,
             superseded_by_binding_key: Option<WorkAttentionBindingKey>,
             terminal_at_utc_ms: Option<u64>,
+            // The attention weighing record: whether a turn is owed for the
+            // item's revision, the claim the record is bound to (0 = never
+            // bound) and the turn starts committed for this binding. These
+            // four members are not part of the stored binding: the wire
+            // struct below does not carry them.
+            weighing_record: Enum<AttentionWeighingRecord>,
+            weighed_item_revision: u64,
+            bound_claimed_at_utc_ms: u64,
+            weighing_starts: u64,
         }
 
         init(Active) {
@@ -84,6 +145,10 @@ machine! {
             paused_until_utc_ms = None,
             superseded_by_binding_key = None,
             terminal_at_utc_ms = None,
+            weighing_record = AttentionWeighingRecord::NoRecord,
+            weighed_item_revision = 0,
+            bound_claimed_at_utc_ms = 0,
+            weighing_starts = 0,
         }
 
         terminal [Superseded, Stopped]
@@ -120,6 +185,49 @@ machine! {
                 mode: Enum<WorkAttentionMode>,
                 delegated_authority: Enum<AttentionDelegatedAuthority>,
             },
+            // Attention weighing. The three claim values are raw observations
+            // the STORE supplies in the same transaction as everything else
+            // the input is given, never a caller: `claimed_at_utc_ms` is the
+            // item's claim time when the item is claimed under the binding's
+            // target owner key, else 0; `lease_expires_at_utc_ms` is that
+            // claim's lease end, 0 when there is none; `now_utc_ms` is the
+            // store's clock. This machine owns what they mean: whether the
+            // claim is live, whether the record's claim stands, and so
+            // whether a turn is owed and may start.
+            ClassifyAttentionWeighing {
+                item_revision: u64,
+                claimed_at_utc_ms: u64,
+                lease_expires_at_utc_ms: u64,
+                now_utc_ms: u64,
+            },
+            MarkAttentionUnweighed {
+                expected_revision: u64,
+                claimed_at_utc_ms: u64,
+                lease_expires_at_utc_ms: u64,
+                now_utc_ms: u64,
+            },
+            BindAttentionClaim {
+                claimed_at_utc_ms: u64,
+                lease_expires_at_utc_ms: u64,
+                now_utc_ms: u64,
+            },
+            // The committed start of an attention turn. `offered_starts` is
+            // the count the hand-over was offered under: a start commits only
+            // for the current count, so one offer starts at most one turn.
+            RecordAttentionTurnStart {
+                expected_revision: u64,
+                projected_item_revision: u64,
+                item_revision: u64,
+                offered_starts: u64,
+                claimed_at_utc_ms: u64,
+                lease_expires_at_utc_ms: u64,
+                now_utc_ms: u64,
+            },
+            RecordAttentionTurnCompleted {
+                expected_revision: u64,
+                item_revision: u64,
+                offered_starts: u64,
+            },
         }
 
         effect WorkAttentionLifecycleEffect {
@@ -142,6 +250,9 @@ machine! {
                 can_close_own_review_item: bool,
                 can_close_if_policy_allows: bool,
             },
+            AttentionWeighingClassified { verdict: Enum<AttentionWeighingVerdict> },
+            AttentionWeighingRecorded { record: Enum<AttentionWeighingRecord>, item_revision: u64 },
+            AttentionClaimBound { claimed_at_utc_ms: u64 },
         }
 
         // Adversarial stances must never gain closure authority over the item
@@ -233,6 +344,44 @@ machine! {
                 && attention_is_adversarial(mode) == false
         }
 
+        // The claim observation's meaning, stated once. A claim is live when
+        // the item is claimed in the binding's target owner key and its lease
+        // has not ended by the store's clock: the complement of the item
+        // machine's own lapse test (`lease <= now`). A lapsed lease is not
+        // the item's claim whether or not anybody observed the lapse.
+        helper attention_claim_live(
+            claimed_at_utc_ms: u64,
+            lease_expires_at_utc_ms: u64,
+            now_utc_ms: u64
+        ) -> bool {
+            claimed_at_utc_ms > 0
+                && (lease_expires_at_utc_ms == 0 || lease_expires_at_utc_ms > now_utc_ms)
+        }
+
+        // The record's claim stands when the record was never bound and the
+        // target holds no live claim (an unclaimed item is weighed as it is
+        // without a claim), or when it is bound to the very claim that is
+        // live now. A bound record whose claim is gone (released, lapsed or
+        // passed to another owner) does not stand; a live claim the record is
+        // not bound to does not stand until the record is bound to it.
+        helper attention_claim_stands(
+            bound_at_utc_ms: u64,
+            claimed_at_utc_ms: u64,
+            lease_expires_at_utc_ms: u64,
+            now_utc_ms: u64
+        ) -> bool {
+            (bound_at_utc_ms == 0
+                && attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+                    == false)
+                || (bound_at_utc_ms != 0
+                    && attention_claim_live(
+                        claimed_at_utc_ms,
+                        lease_expires_at_utc_ms,
+                        now_utc_ms
+                    )
+                    && bound_at_utc_ms == claimed_at_utc_ms)
+        }
+
         invariant live_has_no_terminal_time {
             (self.lifecycle_phase != Phase::Active && self.lifecycle_phase != Phase::Paused)
                 || self.terminal_at_utc_ms == None
@@ -246,12 +395,26 @@ machine! {
             self.lifecycle_phase != Phase::Superseded || self.superseded_by_binding_key != None
         }
 
+        invariant unrecorded_carries_no_revision {
+            (self.weighing_record != AttentionWeighingRecord::NoRecord
+                && self.weighing_record != AttentionWeighingRecord::NeverWeighed)
+                || self.weighed_item_revision == 0
+        }
+
+        invariant unrecorded_is_unbound {
+            self.weighing_record != AttentionWeighingRecord::NoRecord
+                || (self.bound_claimed_at_utc_ms == 0 && self.weighing_starts == 0)
+        }
+
         disposition AttentionPaused => local seam NoOwnerRealization,
         disposition AttentionResumed => local seam NoOwnerRealization,
         disposition AttentionSuperseded => local seam NoOwnerRealization,
         disposition AttentionStopped => local seam NoOwnerRealization,
         disposition AttentionEligibilityClassified => local seam SurfaceResultAlignment,
         disposition AttentionAuthorityClassified => local seam SurfaceResultAlignment,
+        disposition AttentionWeighingClassified => local seam SurfaceResultAlignment,
+        disposition AttentionWeighingRecorded => local seam NoOwnerRealization,
+        disposition AttentionClaimBound => local seam NoOwnerRealization,
 
         transition PauseActive {
             on input Pause { expected_revision, until_utc_ms }
@@ -423,6 +586,317 @@ machine! {
                 can_close_if_policy_allows: attention_can_close_if_policy_allows(mode, delegated_authority)
             }
         }
+
+        // --- Attention weighing: is a turn owed, and may it start ---
+        //
+        // The verdict over the weighing record, the item's revision and the
+        // claim observation is a machine fact. Classification never mutates
+        // state. Exactly one of the nine arms below is enabled in every state
+        // for every argument: a binding that is not Active is NotActive; an
+        // Active one with no record is NoRecord; with a record, a bound
+        // record whose claim is gone is ClaimLost and a live claim the record
+        // is not bound to is ClaimChanged; otherwise the claim stands and the
+        // record decides.
+
+        transition ClassifyWeighingNoRecord {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::NoRecord }
+        }
+
+        transition ClassifyWeighingClaimLost {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "has_record" { self.weighing_record != AttentionWeighingRecord::NoRecord }
+            guard "bound" { self.bound_claimed_at_utc_ms != 0 }
+            guard "claim_absent" {
+                attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+                    == false
+            }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::ClaimLost }
+        }
+
+        // A live claim the record is not bound to: a record never bound, or
+        // one bound to an earlier claim.
+        transition ClassifyWeighingClaimChanged {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "has_record" { self.weighing_record != AttentionWeighingRecord::NoRecord }
+            guard "claim_live" {
+                attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+            }
+            guard "bound_to_another_claim" {
+                self.bound_claimed_at_utc_ms != claimed_at_utc_ms
+            }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::ClaimChanged }
+        }
+
+        transition ClassifyWeighingNeverWeighed {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "never_weighed" {
+                self.weighing_record == AttentionWeighingRecord::NeverWeighed
+            }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms
+                )
+            }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::Owed }
+        }
+
+        transition ClassifyWeighingStartedBehind {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms
+                )
+            }
+            guard "item_moved_since_the_start" { self.weighed_item_revision < item_revision }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::Owed }
+        }
+
+        // Never UpToDate: the machine cannot know whether the started turn
+        // still runs or was cut.
+        transition ClassifyWeighingStartedCurrent {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms
+                )
+            }
+            guard "started_at_the_item_revision" { self.weighed_item_revision >= item_revision }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::Started }
+        }
+
+        transition ClassifyWeighingBehind {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "stands_at_a_revision" {
+                self.weighing_record == AttentionWeighingRecord::Baselined
+                    || self.weighing_record == AttentionWeighingRecord::Weighed
+            }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms
+                )
+            }
+            guard "item_moved_since_the_weighing" { self.weighed_item_revision < item_revision }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::Owed }
+        }
+
+        transition ClassifyWeighingCurrent {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "stands_at_a_revision" {
+                self.weighing_record == AttentionWeighingRecord::Baselined
+                    || self.weighing_record == AttentionWeighingRecord::Weighed
+            }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms
+                )
+            }
+            guard "weighed_at_the_item_revision" { self.weighed_item_revision >= item_revision }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::UpToDate }
+        }
+
+        transition ClassifyWeighingNotActive {
+            per_phase [Paused, Superseded, Stopped]
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            update {}
+            to Paused
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::NotActive }
+        }
+
+        // The unweighed mark brings a record into being (or back to never
+        // weighed). Under a live claim it binds the record to that claim; with
+        // no live claim it writes no claim, so a record already bound keeps
+        // the claim it was bound to.
+        transition MarkUnweighedClaimed {
+            on input MarkAttentionUnweighed {
+                expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "claim_live" {
+                attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+            }
+            update {
+                self.weighing_record = AttentionWeighingRecord::NeverWeighed;
+                self.weighed_item_revision = 0;
+                self.bound_claimed_at_utc_ms = claimed_at_utc_ms;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::NeverWeighed,
+                item_revision: 0
+            }
+        }
+
+        transition MarkUnweighedUnclaimed {
+            on input MarkAttentionUnweighed {
+                expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "claim_absent" {
+                attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+                    == false
+            }
+            update {
+                self.weighing_record = AttentionWeighingRecord::NeverWeighed;
+                self.weighed_item_revision = 0;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::NeverWeighed,
+                item_revision: 0
+            }
+        }
+
+        // The arm that binds and re-binds: a live claim in the target's own
+        // key that the record is not bound to. It writes the claim and
+        // nothing else, so what was owed stays owed.
+        transition BindClaimActive {
+            on input BindAttentionClaim {
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "has_record" { self.weighing_record != AttentionWeighingRecord::NoRecord }
+            guard "claim_live" {
+                attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+            }
+            guard "bound_to_another_claim" {
+                self.bound_claimed_at_utc_ms != claimed_at_utc_ms
+            }
+            update {
+                self.bound_claimed_at_utc_ms = claimed_at_utc_ms;
+            }
+            to Active
+            emit AttentionClaimBound { claimed_at_utc_ms: claimed_at_utc_ms }
+        }
+
+        // The committed start of an attention turn: only while the record's
+        // claim stands, only for the item's current revision, only when a
+        // turn is owed, and only under the count the hand-over was offered
+        // under. A count the record has passed has no arm: such an offer is
+        // refused and starts nothing.
+        transition TurnStartFirst {
+            on input RecordAttentionTurnStart {
+                expected_revision,
+                projected_item_revision,
+                item_revision,
+                offered_starts,
+                claimed_at_utc_ms,
+                lease_expires_at_utc_ms,
+                now_utc_ms
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "weighs_the_current_item" { projected_item_revision == item_revision }
+            guard "weighs_a_real_revision" { item_revision > 0 }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms
+                )
+            }
+            guard "offer_is_current" { self.weighing_starts == offered_starts }
+            guard "is_owed" {
+                self.weighing_record == AttentionWeighingRecord::NeverWeighed
+                    || ((self.weighing_record == AttentionWeighingRecord::Baselined
+                        || self.weighing_record == AttentionWeighingRecord::Weighed)
+                        && item_revision > self.weighed_item_revision)
+                    || self.weighing_record == AttentionWeighingRecord::Started
+            }
+            update {
+                self.weighing_record = AttentionWeighingRecord::Started;
+                self.weighed_item_revision = item_revision;
+                self.weighing_starts += 1;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::Started,
+                item_revision: item_revision
+            }
+        }
+
+        // The completion of a started turn: at the revision the record was
+        // started at, and for a start of the completion's own offer. It
+        // never moves the count.
+        transition TurnCompletedActive {
+            on input RecordAttentionTurnCompleted { expected_revision, item_revision, offered_starts }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "completes_the_started_revision" { self.weighed_item_revision == item_revision }
+            guard "completes_a_start_of_its_offer" { self.weighing_starts > offered_starts }
+            update {
+                self.weighing_record = AttentionWeighingRecord::Weighed;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::Weighed,
+                item_revision: item_revision
+            }
+        }
     }
 }
 
@@ -490,6 +964,13 @@ impl From<WorkAttentionLifecycleMachineStateWire> for WorkAttentionLifecycleMach
             paused_until_utc_ms: wire.paused_until_utc_ms,
             superseded_by_binding_key: wire.superseded_by_binding_key,
             terminal_at_utc_ms: wire.terminal_at_utc_ms,
+            // The weighing record is not part of the stored binding: a state
+            // read from the wire carries the init values, and the wire form
+            // above never writes the four members.
+            weighing_record: AttentionWeighingRecord::NoRecord,
+            weighed_item_revision: 0,
+            bound_claimed_at_utc_ms: 0,
+            weighing_starts: 0,
         }
     }
 }

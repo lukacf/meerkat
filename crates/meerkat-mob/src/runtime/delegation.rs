@@ -2271,6 +2271,36 @@ impl DelegationExecutionService {
             return false;
         }
 
+        // The notice below goes into the parent's inbox. The parent is wired
+        // as an external peer and this site holds no session of it; where a
+        // member of this mob hosted here carries the parent's peer id, the
+        // parent is that member, and its inbox is marked for the idle scan
+        // (see `idle_marks`): the object handed in with the delegation, and
+        // the member's object as it is looked up before and after the send.
+        // A parent outside this mob is no member of it: nothing is marked.
+        let parent_member_session = self
+            .handle
+            .roster()
+            .await
+            .list()
+            .find(|entry| entry.peer_id() == Some(parent.peer_id))
+            .and_then(|entry| entry.bridge_session_id().cloned());
+        let mark_parent_inbox = |object: &Arc<dyn meerkat_core::agent::CommsRuntime>| {
+            if let Some(session_id) = parent_member_session.as_ref() {
+                self.handle.idle_marks.note_inbox_handover(
+                    session_id,
+                    object,
+                    None,
+                    super::idle_marks::HandoverSite::HelperParentNotice,
+                );
+            }
+        };
+        mark_parent_inbox(&parent.comms_runtime);
+        if let Some(session_id) = parent_member_session.as_ref()
+            && let Some(current) = self.handle.session_service.comms_runtime(session_id).await
+        {
+            mark_parent_inbox(&current);
+        }
         let notify_parent = notify_peer_added(
             &helper_runtime,
             &parent.comms_name,
@@ -2279,15 +2309,37 @@ impl DelegationExecutionService {
             &peer_description,
         )
         .await;
+        if let Some(session_id) = parent_member_session.as_ref()
+            && let Some(current) = self.handle.session_service.comms_runtime(session_id).await
+        {
+            mark_parent_inbox(&current);
+        }
         let (parent_peer, parent_role, parent_description) =
             synthetic_parent_peer_added_fields(&parent.comms_name);
-        // The notice below goes into the helper's inbox, in this object:
-        // marked for the idle scan (see `idle_marks`).
-        self.handle.idle_marks.note_inbox_handover(
-            &helper_bridge_session_id,
-            &helper_runtime,
-            None,
-        );
+        // The notice below goes into the helper's inbox. It is addressed by
+        // the helper's comms name, so it lands in the object that holds the
+        // name when it is sent: the object read above is marked for the idle
+        // scan (see `idle_marks`), and the helper's object is looked up
+        // again before and after the send and marked too (one mark when they
+        // are one object), so a handle replaced once around the send is
+        // covered whichever side it fell on.
+        let mark_helper_inbox = |object: &Arc<dyn meerkat_core::agent::CommsRuntime>| {
+            self.handle.idle_marks.note_inbox_handover(
+                &helper_bridge_session_id,
+                object,
+                None,
+                super::idle_marks::HandoverSite::HelperWiring,
+            );
+        };
+        mark_helper_inbox(&helper_runtime);
+        if let Some(current) = self
+            .handle
+            .session_service
+            .comms_runtime(&helper_bridge_session_id)
+            .await
+        {
+            mark_helper_inbox(&current);
+        }
         let notify_helper = notify_peer_added(
             &parent.comms_runtime,
             &helper_comms_name,
@@ -2296,6 +2348,14 @@ impl DelegationExecutionService {
             &parent_description,
         )
         .await;
+        if let Some(current) = self
+            .handle
+            .session_service
+            .comms_runtime(&helper_bridge_session_id)
+            .await
+        {
+            mark_helper_inbox(&current);
+        }
         if !(notify_parent && notify_helper) {
             tracing::warn!(
                 mob_id = %self.handle.definition().id,

@@ -1834,6 +1834,7 @@ impl MobActor {
             plans.push((identity, plan));
         }
         let provisioner = self.provisioner.clone();
+        let idle_marks = Arc::clone(&self.idle_marks);
         let bridge = self.supervisor_bridge.clone();
         let expected_name = self.comms_name_for(&continuation.entry);
         let rollback_profile = continuation
@@ -1857,6 +1858,17 @@ impl MobActor {
                     RetirementEndpointPlan::Refused(error) => Err(error),
                     RetirementEndpointPlan::Local { entry, member_ref, comms_name, recorded } => async {
                         if let Some(comms) = provisioner.comms_runtime(&member_ref).await {
+                            // The notices of this retirement, or of this spawn rollback, are
+                            // addressed to this object: marked for the idle scan (see
+                            // `idle_marks`), as the wiring resolvers mark theirs.
+                            if let Some(session_id) = entry.bridge_session_id() {
+                                idle_marks.note_inbox_handover(
+                                    session_id,
+                                    &comms,
+                                    None,
+                                    crate::runtime::idle_marks::HandoverSite::RetirementNotices,
+                                );
+                            }
                             let public_key = comms.public_key().ok_or_else(|| MobError::WiringError(format!(
                                 "retirement endpoint requires public key for '{}'", entry.agent_identity,
                             )))?;

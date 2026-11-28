@@ -11812,12 +11812,34 @@ impl MobBuilder {
                     continue;
                 };
                 if plan.realizes_without_a_turn() {
-                    realize_planned_orchestrator_resume_notification(
+                    // The notification is injected into the orchestrator's
+                    // inbox before the actor exists. The marks this build
+                    // hands to its actor are already made (the preview
+                    // handle carries them): the session's object is marked
+                    // for the idle scan before and after, as the actor's own
+                    // resume step marks it (see `idle_marks`).
+                    let notified_session = plan.session_id().clone();
+                    super::idle_marks::note_session_inbox_handover(
+                        &tool_handle.idle_marks,
+                        provisioner,
+                        &notified_session,
+                        super::idle_marks::HandoverSite::ResumeNotification,
+                    )
+                    .await;
+                    let realized = realize_planned_orchestrator_resume_notification(
                         plan,
                         session_service.as_ref(),
                         provisioner,
                     )
-                    .await?;
+                    .await;
+                    super::idle_marks::note_session_inbox_handover(
+                        &tool_handle.idle_marks,
+                        provisioner,
+                        &notified_session,
+                        super::idle_marks::HandoverSite::ResumeNotification,
+                    )
+                    .await;
+                    realized?;
                 } else {
                     deferred_orchestrator_resume_notifications.push(plan);
                 }

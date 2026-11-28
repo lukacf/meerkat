@@ -13,12 +13,21 @@
 //! the provisioner hands out at the observation, which may be another one
 //! (the session handle was replaced since). So wherever the mob learns the
 //! object an item for a member is addressed to, it records the member's
-//! session and a WEAK reference to that object: the two places that resolve
-//! a hosted member's endpoint (every peer message and every lifecycle notice
-//! is addressed from one), the lookup of a session's event injector, and a
-//! helper's wiring to its parent. A mark says "this object's inbox must be
-//! read", not "this item": one mark per session and object. The scan reads
-//! the marked object itself (see `actor::idle_scan`).
+//! session and a WEAK reference to that object. The sites are the variants
+//! of [`HandoverSite`]: the two places that resolve a hosted member's
+//! endpoint (peer messages, the wiring notices and the kickoff notices are
+//! addressed from one), the retirement's own resolution of the wired peers
+//! (the notices of a retirement and of a spawn rollback), the lookup of a
+//! session's event injector, the resume's notification, and a helper's
+//! wiring. A mark says "this object's inbox must be read", not "this
+//! item": one mark per session and object. The scan reads the marked
+//! object itself (see `actor::idle_scan`).
+//!
+//! NOT MARKED, a hand-over: the notice a helper's wiring sends to a PARENT
+//! that is not a member of this mob hosted here (`delegation.rs`). The
+//! parent is wired as an external peer; its inbox is then no member's inbox
+//! of this mob, and this mob's observation does not speak for it. A parent
+//! that is such a member is marked.
 //!
 //! FLOW RUNS. Every turn a flow run starts on a member is recorded under
 //! its run, so that a run whose task is aborted marks exactly the members it
@@ -41,6 +50,37 @@ use meerkat_core::types::SessionId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+
+/// Where the mob raised an inbox hand-over mark. Nothing is decided on it:
+/// it names the site in the trace, and a test reads how often a site
+/// raised a mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum HandoverSite {
+    /// The resolver of a hosted member's endpoint: peer messages, the
+    /// wiring notices and the kickoff notices.
+    WiringEndpoint,
+    /// The resolver of a peer's endpoint for a retiring member's unwire.
+    RetiringUnwireEndpoint,
+    /// The retirement's own resolution of the wired peers: the notices of
+    /// a retirement and of a spawn rollback.
+    RetirementNotices,
+    /// The injected event of an autonomous member's direct turn.
+    DirectTurn,
+    /// The injected orchestrator lifecycle notification.
+    OrchestratorLifecycle,
+    /// The injected autonomous flow step.
+    FlowStep,
+    /// The orchestrator's resume notification.
+    ResumeNotification,
+    /// A helper wiring's notice to the helper.
+    HelperWiring,
+    /// A helper wiring's notice to its parent, where the parent is a member
+    /// of this mob hosted here.
+    HelperParentNotice,
+    /// A test raised the mark itself.
+    #[cfg(test)]
+    Row,
+}
 
 /// One inbox hand-over mark: the comms runtime object an item for the member
 /// of `session_id` was addressed to.
@@ -105,6 +145,9 @@ pub(crate) struct IdleScanMarks {
     /// scan: raised by a failed one, lowered by the next that reads.
     remote_turn_scan_failed: AtomicBool,
     marks: std::sync::Mutex<Marks>,
+    /// How often each site raised an inbox hand-over mark, for the rows.
+    #[cfg(test)]
+    raised: std::sync::Mutex<BTreeMap<HandoverSite, usize>>,
 }
 
 /// What the scan takes from the marks at one observation.
@@ -212,10 +255,21 @@ impl IdleScanMarks {
         self.marks().flow_run_sessions.remove(run_id);
     }
 
+    /// How often `site` raised an inbox hand-over mark on this actor.
+    #[cfg(test)]
+    pub(crate) fn raised_at(&self, site: HandoverSite) -> usize {
+        self.raised
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&site)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// An item for the member whose session is `session_id` is addressed to
     /// `comms`: that object's inbox must be read. `registration` is the
     /// session's registration now, where the caller can read it without
-    /// waiting.
+    /// waiting. `site` names the caller.
     ///
     /// One mark per session and object: a second hand-over to an object
     /// already marked keeps the one mark (found by holding both weak
@@ -227,7 +281,18 @@ impl IdleScanMarks {
         session_id: &SessionId,
         comms: &Arc<dyn CoreCommsRuntime>,
         registration: Option<meerkat_runtime::RuntimeSessionRegistrationWitness>,
+        site: HandoverSite,
     ) {
+        tracing::trace!(session_id = %session_id, ?site, "an inbox hand-over is marked");
+        #[cfg(test)]
+        {
+            *self
+                .raised
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(site)
+                .or_default() += 1;
+        }
         let object = Arc::downgrade(comms);
         let mut marks = self.marks();
         let mut known = false;
@@ -384,12 +449,13 @@ pub(crate) async fn note_session_inbox_handover(
     marks: &IdleScanMarks,
     provisioner: &dyn MobProvisioner,
     session_id: &SessionId,
+    site: HandoverSite,
 ) {
     let member_ref = MemberRef::Session {
         session_id: session_id.clone(),
     };
     if let Some(comms) = provisioner.comms_runtime(&member_ref).await {
-        marks.note_inbox_handover(session_id, &comms, None);
+        marks.note_inbox_handover(session_id, &comms, None, site);
     }
 }
 
@@ -403,11 +469,12 @@ pub(crate) async fn marked_interaction_event_injector(
     marks: &IdleScanMarks,
     provisioner: &dyn MobProvisioner,
     session_id: &SessionId,
+    site: HandoverSite,
 ) -> Option<Arc<dyn SubscribableInjector>> {
-    note_session_inbox_handover(marks, provisioner, session_id).await;
+    note_session_inbox_handover(marks, provisioner, session_id, site).await;
     let injector = provisioner.interaction_event_injector(session_id).await;
     if injector.is_some() {
-        note_session_inbox_handover(marks, provisioner, session_id).await;
+        note_session_inbox_handover(marks, provisioner, session_id, site).await;
     }
     injector
 }

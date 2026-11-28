@@ -4233,6 +4233,7 @@ impl DetachedMemberReadinessContext {
             &self.idle_marks,
             &*self.provisioner,
             &bridge_session_id,
+            super::idle_marks::HandoverSite::DirectTurn,
         )
         .await
         .ok_or_else(|| MobError::MissingMemberCapability {
@@ -18265,6 +18266,7 @@ impl MobActor {
                         &self.idle_marks,
                         &*provisioner,
                         bridge_session_id,
+                        super::idle_marks::HandoverSite::OrchestratorLifecycle,
                     )
                     .await
                     else {
@@ -68117,7 +68119,12 @@ impl MobActor {
     /// carries this object, and its address is this object's own key. The
     /// session's registration is read without waiting, with this same
     /// object, where the runtime answers it.
-    fn note_member_inbox_handover(&self, entry: &RosterEntry, comms: &Arc<dyn CoreCommsRuntime>) {
+    fn note_member_inbox_handover(
+        &self,
+        entry: &RosterEntry,
+        comms: &Arc<dyn CoreCommsRuntime>,
+        site: super::idle_marks::HandoverSite,
+    ) {
         let Some(session_id) = entry.bridge_session_id() else {
             return;
         };
@@ -68131,7 +68138,7 @@ impl MobActor {
         #[cfg(not(feature = "runtime-adapter"))]
         let registration = None;
         self.idle_marks
-            .note_inbox_handover(session_id, comms, registration);
+            .note_inbox_handover(session_id, comms, registration, site);
     }
 
     fn trusted_peer_descriptor_from_machine_endpoint(
@@ -68324,7 +68331,11 @@ impl MobActor {
             let spec = self
                 .local_wiring_spec(entry, &member_ref, &comms, &comms_name, &public_key)
                 .await?;
-            self.note_member_inbox_handover(entry, &comms);
+            self.note_member_inbox_handover(
+                entry,
+                &comms,
+                super::idle_marks::HandoverSite::WiringEndpoint,
+            );
             return Ok(WiringEndpoint::Local {
                 entry: Box::new(entry.clone()),
                 comms,
@@ -68424,7 +68435,11 @@ impl MobActor {
                 let spec = self
                     .local_wiring_spec(entry, &entry.member_ref, &comms, &comms_name, &public_key)
                     .await?;
-                self.note_member_inbox_handover(entry, &comms);
+                self.note_member_inbox_handover(
+                    entry,
+                    &comms,
+                    super::idle_marks::HandoverSite::RetiringUnwireEndpoint,
+                );
                 return Ok(WiringEndpoint::Local {
                     entry: Box::new(entry.clone()),
                     comms,

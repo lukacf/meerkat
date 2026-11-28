@@ -2660,6 +2660,8 @@ impl MobMachineState {
                 .values()
                 .filter(|phase| **phase == HostBindPhase::Requested)
                 .count(),
+            kickoff_callbacks_pending: self.member_kickoff_callback_pending.len(),
+            session_ingress_detaches_pending: self.pending_session_ingress_detach_runtime_ids.len(),
         }
     }
 

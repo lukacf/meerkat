@@ -363,6 +363,7 @@ impl MobActor {
                                     &idle_marks,
                                     provisioner.as_ref(),
                                     &session_id,
+                                    crate::runtime::idle_marks::HandoverSite::ResumeNotification,
                                 )
                                 .await;
                                 let outcome = crate::runtime::builder::realize_planned_orchestrator_resume_notification(
@@ -372,6 +373,7 @@ impl MobActor {
                                     &idle_marks,
                                     provisioner.as_ref(),
                                     &session_id,
+                                    crate::runtime::idle_marks::HandoverSite::ResumeNotification,
                                 )
                                 .await;
                                 outcome

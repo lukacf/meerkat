@@ -201,6 +201,18 @@ pub struct MobMachineHeld {
     pub adaptive_run_open: bool,
     /// Host binds requested and not yet bound.
     pub host_binds_requested: usize,
+    /// Members whose kickoff was started and whose callback the machine
+    /// still waits for.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub kickoff_callbacks_pending: usize,
+    /// Member runtimes whose session ingress the machine still owes a
+    /// detach.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub session_ingress_detaches_pending: usize,
 }
 
 impl MobMachineHeld {
@@ -222,6 +234,8 @@ impl MobMachineHeld {
             && self.constructions_held == 0
             && !self.adaptive_run_open
             && self.host_binds_requested == 0
+            && self.kickoff_callbacks_pending == 0
+            && self.session_ingress_detaches_pending == 0
     }
 }
 
@@ -252,10 +266,11 @@ pub enum MobUnknownCause {
     /// The mob addressed an item to a member's inbox (a peer message, a
     /// lifecycle notice, an injected event) in a comms runtime object that
     /// is gone, so that inbox can no longer be read, and the member's
-    /// incarnation has not ended since: the member is still on the roster
-    /// and its session has not read unregistered or under another
-    /// registration. While the object lives the observation reads its
-    /// inbox itself: an item still in it is that member's work.
+    /// incarnation has not ended since: its session has not read
+    /// unregistered or under another registration (a member that left the
+    /// roster ends the mark only with that evidence of its session). While
+    /// the object lives the observation reads its inbox itself: an item
+    /// still in it is that member's work.
     PeerDeliveryUnconfirmed,
     /// The evidence moved while it was read: a member's generation, the
     /// work guard's total or the retained exits' total differed between the

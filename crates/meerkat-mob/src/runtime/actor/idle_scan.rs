@@ -36,17 +36,24 @@
 //! marked object ITSELF through that reference, once per attempt, whichever
 //! object it is (no object is skipped for being the member's current one,
 //! and no address is compared): its inbox not empty or claimed is that
-//! member's work; empty, the mark has ended; unreadable,
+//! member's work; empty, the mark has ended, unless the mob's own
+//! accounting shows a work task or guarded work in flight (which may still
+//! put an item into an object it resolved earlier): then the mark stands
+//! and counts nothing, the mob's own work answering busy; unreadable,
 //! `member_inbox_unread`. A marked object that is gone can no longer be
 //! read: `peer_delivery_unconfirmed` for that member until its incarnation
 //! has ended, which the scan tells by what it learned of the session in the
-//! same attempt: the member is off the roster, or its session reads not
-//! registered in both passes, or registered under another registration
-//! than the mark's. A mark raised where the registration could not be read
-//! without waiting takes the one the first scan finds, and ends at the
-//! next change. A marked object that is the member's current one has its
-//! inbox counters in that member's generation through the two passes; any
-//! other marked object is read at step 6 only.
+//! same attempt: its session reads not registered (in both passes of a
+//! member read, or by the runtime asked without waiting where no member
+//! read covered it), or registered under another registration than the
+//! mark's. A member being off the roster ends no mark by itself: its
+//! session may still be registered and take what was handed to it, so its
+//! marked object is read like any other until the runtime holds no
+//! registration of the session, or another one. A mark raised where the
+//! registration could not be read without waiting takes the one the first
+//! scan finds, and ends at the next change. A marked object that is the
+//! member's current one has its inbox counters in that member's generation
+//! through the two passes; any other marked object is read at step 6 only.
 //!
 //! THE MEMBERS' OPERATIONS, BY IDENTITY. A seated member is an operation
 //! that stands in the registry of the session that owns it for the member's
@@ -319,37 +326,44 @@ enum HandoverVerdict {
     InboxUnread,
     /// The marked object is gone and the member's incarnation has not ended.
     Unconfirmed,
+    /// The marked object's inbox reads empty while the mob still holds
+    /// work of its own, which may yet put an item there: the mark stands
+    /// and counts nothing (the mob's own work already answers busy).
+    Stands,
 }
 
 /// Decide one inbox hand-over mark. `marked` is the registration the mark
 /// carries; `session` is what this attempt learned of the mark's session,
-/// when a member read covered it: whether both passes found no
-/// registration, and the registration read otherwise.
+/// from a member read that covered it or from the runtime asked without
+/// waiting: whether it holds no registration, and the registration read
+/// otherwise. `None` where neither answered. `mob_holds_work` says that
+/// the mob's own accounting shows a work task or guarded work in flight.
+///
+/// A member being off the roster ends nothing by itself: its session may
+/// still be registered and take what was handed to it. The mark ends there
+/// only once the runtime holds no registration of the session, or another
+/// one than the mark's.
 fn handover_verdict<W: PartialEq>(
     on_roster: bool,
     inbox: MarkedInbox,
     marked: Option<&W>,
     session: Option<(bool, Option<&W>)>,
+    mob_holds_work: bool,
 ) -> HandoverVerdict {
-    // A member that left the roster: its incarnation has ended.
-    if !on_roster {
+    let incarnation_ended = session.is_some_and(|(not_registered, current)| {
+        not_registered
+            || matches!((marked, current), (Some(marked), Some(current)) if marked != current)
+    });
+    if !on_roster && incarnation_ended {
         return HandoverVerdict::Ended;
     }
     match inbox {
+        MarkedInbox::Empty if mob_holds_work => HandoverVerdict::Stands,
         MarkedInbox::Empty => HandoverVerdict::Ended,
         MarkedInbox::Holds => HandoverVerdict::Work,
         MarkedInbox::Unreadable => HandoverVerdict::InboxUnread,
-        MarkedInbox::Gone => {
-            let ended = session.is_some_and(|(not_registered, current)| {
-                not_registered
-                    || matches!((marked, current), (Some(marked), Some(current)) if marked != current)
-            });
-            if ended {
-                HandoverVerdict::Ended
-            } else {
-                HandoverVerdict::Unconfirmed
-            }
-        }
+        MarkedInbox::Gone if incarnation_ended => HandoverVerdict::Ended,
+        MarkedInbox::Gone => HandoverVerdict::Unconfirmed,
     }
 }
 
@@ -720,8 +734,19 @@ impl MobActor {
         let mut ended_handovers = Vec::new();
         let mut witnessed_handovers = Vec::new();
         let mut unconfirmed_sessions: BTreeSet<SessionId> = BTreeSet::new();
+        // The mob's own accounting, both ends read above: a work task or
+        // guarded work in flight may still put an item into an object it
+        // resolved earlier, so an empty read of that object ends no mark.
+        let mob_holds_work = accounted.work_tasks != 0 || accounted.guarded_work != 0;
+        // Any comms runtime of a member hosted here, to ask the runtime
+        // about a session no member read of this attempt covered.
+        let member_probe = members.iter().find_map(|member| match &member.ask {
+            ScanAsk::Local { comms } => Some(comms),
+            _ => None,
+        });
         for mark in self.idle_marks.inbox_handovers() {
-            let inbox = match mark.comms.as_ref().and_then(std::sync::Weak::upgrade) {
+            let object = mark.comms.as_ref().and_then(std::sync::Weak::upgrade);
+            let inbox = match object.as_ref() {
                 Some(object) => match object.peer_ingress_queue_snapshot().await {
                     Ok(inbox) if inbox.total_count == 0 && inbox.outstanding_claim.is_none() => {
                         MarkedInbox::Empty
@@ -731,18 +756,48 @@ impl MobActor {
                 },
                 None => MarkedInbox::Gone,
             };
-            let session = registrations.get(&mark.session_id);
+            // What this attempt knows of the mark's session: a member read
+            // that covered it, or else the runtime asked without waiting,
+            // through the marked object itself and then through a member
+            // hosted here (the read answers `NotRegistered` from its map of
+            // sessions before it looks at the object it was given, and
+            // `Registered` only with the object the session's drain
+            // serves). `None` where the runtime cannot be asked or gave
+            // neither answer.
+            let session = match registrations.get(&mark.session_id) {
+                Some(read) => Some((read.not_registered, read.registration.clone())),
+                None => runtime.as_ref().and_then(|runtime| {
+                    use meerkat_runtime::SessionQuiescenceRead;
+                    object
+                        .as_ref()
+                        .into_iter()
+                        .chain(member_probe)
+                        .find_map(|probe| {
+                            match runtime.session_quiescence(&mark.session_id, probe) {
+                                SessionQuiescenceRead::NotRegistered => Some((true, None)),
+                                SessionQuiescenceRead::Registered(read) => {
+                                    Some((false, Some(read.registration)))
+                                }
+                                _ => None,
+                            }
+                        })
+                }),
+            };
             let verdict = handover_verdict(
                 on_roster.contains(&mark.session_id),
                 inbox,
                 mark.registration.as_ref(),
-                session.map(|read| (read.not_registered, read.registration.as_ref())),
+                session
+                    .as_ref()
+                    .map(|(not_registered, current)| (*not_registered, current.as_ref())),
+                mob_holds_work,
             );
             match verdict {
                 HandoverVerdict::Ended => {
                     ended_handovers.push(mark.id);
                     continue;
                 }
+                HandoverVerdict::Stands => {}
                 HandoverVerdict::Work => {
                     if work_sessions.insert(mark.session_id.clone()) {
                         accounted.member_work = accounted.member_work.saturating_add(1);
@@ -763,7 +818,7 @@ impl MobActor {
             // A mark that stands and carries no registration takes the one
             // this attempt read for its session.
             if mark.registration.is_none()
-                && let Some(current) = session.and_then(|read| read.registration.clone())
+                && let Some((_, Some(current))) = session
             {
                 witnessed_handovers.push((mark.id, current));
             }
@@ -1405,68 +1460,106 @@ mod tests {
         assert_eq!(after.inputs_requeued.iter().collect::<Vec<_>>(), [&left]);
     }
 
-    /// One inbox hand-over mark, decided: a member off the roster ends the
-    /// mark whatever its object reads; an empty inbox ends it; an item or a
-    /// claim is the member's work; an inbox that does not answer is unread;
-    /// a gone object is unconfirmed until the session reads not registered,
-    /// or registered under another registration than the mark's.
+    /// One inbox hand-over mark, decided. An empty inbox ends it, unless the
+    /// mob holds work of its own: then it stands and counts nothing. An item
+    /// or a claim is the member's work; an inbox that does not answer is
+    /// unread; a gone object is unconfirmed until the session reads not
+    /// registered, or registered under another registration than the
+    /// mark's. A member off the roster ends the mark only with that same
+    /// evidence of its session: without it the marked object is read like
+    /// any other.
     #[test]
     fn a_hand_over_mark_is_decided_by_its_objects_inbox_and_the_members_incarnation() {
-        use HandoverVerdict::{Ended, InboxUnread, Unconfirmed, Work};
+        use HandoverVerdict::{Ended, InboxUnread, Stands, Unconfirmed, Work};
         let registered = |current: &'static u8| Some((false, Some(current)));
-        for inbox in [
+        let all = [
             MarkedInbox::Empty,
             MarkedInbox::Holds,
             MarkedInbox::Unreadable,
             MarkedInbox::Gone,
-        ] {
-            assert_eq!(
-                handover_verdict(false, inbox, Some(&1_u8), registered(&1)),
-                Ended,
-                "off the roster: {inbox:?}"
-            );
+        ];
+        // Off the roster, and the session's incarnation has ended: the mark
+        // ends whatever its object reads and whatever the mob holds.
+        for inbox in all {
+            for mob_holds_work in [false, true] {
+                assert_eq!(
+                    handover_verdict(
+                        false,
+                        inbox,
+                        Some(&1_u8),
+                        Some((true, None)),
+                        mob_holds_work
+                    ),
+                    Ended,
+                    "off the roster, not registered: {inbox:?}"
+                );
+                assert_eq!(
+                    handover_verdict(false, inbox, Some(&1_u8), registered(&2), mob_holds_work),
+                    Ended,
+                    "off the roster, another registration: {inbox:?}"
+                );
+            }
+        }
+        // Off the roster, and the session still holds the mark's
+        // registration, or nothing answered for it: the object decides, as
+        // for a member on the roster.
+        for session in [registered(&1), None] {
+            for on_roster in [false, true] {
+                let verdict = |inbox, mob_holds_work| {
+                    handover_verdict(on_roster, inbox, Some(&1_u8), session, mob_holds_work)
+                };
+                assert_eq!(verdict(MarkedInbox::Empty, false), Ended, "{on_roster}");
+                assert_eq!(
+                    verdict(MarkedInbox::Empty, true),
+                    Stands,
+                    "an empty read ends no mark while the mob holds work: {on_roster}"
+                );
+                for mob_holds_work in [false, true] {
+                    assert_eq!(verdict(MarkedInbox::Holds, mob_holds_work), Work);
+                    assert_eq!(
+                        verdict(MarkedInbox::Unreadable, mob_holds_work),
+                        InboxUnread
+                    );
+                    assert_eq!(
+                        verdict(MarkedInbox::Gone, mob_holds_work),
+                        Unconfirmed,
+                        "gone, and the incarnation has not ended: {on_roster}"
+                    );
+                }
+            }
         }
         assert_eq!(
-            handover_verdict(true, MarkedInbox::Empty, Some(&1_u8), registered(&1)),
-            Ended
-        );
-        assert_eq!(
-            handover_verdict(true, MarkedInbox::Holds, Some(&1_u8), registered(&1)),
-            Work
-        );
-        assert_eq!(
-            handover_verdict(true, MarkedInbox::Holds, None::<&u8>, None),
+            handover_verdict(true, MarkedInbox::Holds, None::<&u8>, None, false),
             Work,
             "an item counts whatever is known of the session"
         );
+        // On the roster, a gone object: the session's evidence ends it.
         assert_eq!(
-            handover_verdict(true, MarkedInbox::Unreadable, Some(&1_u8), registered(&1)),
-            InboxUnread
-        );
-        assert_eq!(
-            handover_verdict(true, MarkedInbox::Gone, Some(&1_u8), registered(&1)),
-            Unconfirmed,
-            "gone, and the registration is the mark's"
-        );
-        assert_eq!(
-            handover_verdict(true, MarkedInbox::Gone, Some(&1_u8), registered(&2)),
+            handover_verdict(true, MarkedInbox::Gone, Some(&1_u8), registered(&2), false),
             Ended,
             "gone, and the session has another registration"
         );
         assert_eq!(
-            handover_verdict(true, MarkedInbox::Gone, Some(&1_u8), Some((true, None))),
+            handover_verdict(
+                true,
+                MarkedInbox::Gone,
+                Some(&1_u8),
+                Some((true, None)),
+                true
+            ),
             Ended,
             "gone, and the session reads not registered"
         );
         assert_eq!(
-            handover_verdict(true, MarkedInbox::Gone, None::<&u8>, registered(&2)),
+            handover_verdict(true, MarkedInbox::Gone, None::<&u8>, registered(&2), false),
             Unconfirmed,
             "gone, and the mark carries no registration yet"
         );
+        // On the roster with another registration than the mark's, the
+        // object still alive: the object decides.
         assert_eq!(
-            handover_verdict(true, MarkedInbox::Gone, Some(&1_u8), None),
-            Unconfirmed,
-            "gone, and no read of this attempt covered the session"
+            handover_verdict(true, MarkedInbox::Holds, Some(&1_u8), registered(&2), false),
+            Work
         );
     }
 
@@ -1524,12 +1617,14 @@ mod tests {
             )
         }
         let marks = IdleScanMarks::default();
+        const ROW: crate::runtime::idle_marks::HandoverSite =
+            crate::runtime::idle_marks::HandoverSite::Row;
         let session = SessionId::new();
         let other_session = SessionId::new();
         let first = object("marks-bounded-first");
-        marks.note_inbox_handover(&session, &first, None);
-        marks.note_inbox_handover(&session, &first, None);
-        marks.note_inbox_handover(&other_session, &first, None);
+        marks.note_inbox_handover(&session, &first, None, ROW);
+        marks.note_inbox_handover(&session, &first, None, ROW);
+        marks.note_inbox_handover(&other_session, &first, None, ROW);
         assert_eq!(
             marks.inbox_handovers().len(),
             2,
@@ -1540,12 +1635,12 @@ mod tests {
         // gone object stands for the session, beside the live one's.
         let second = object("marks-bounded-second");
         let third = object("marks-bounded-third");
-        marks.note_inbox_handover(&session, &second, None);
+        marks.note_inbox_handover(&session, &second, None, ROW);
         drop(second);
-        marks.note_inbox_handover(&session, &third, None);
+        marks.note_inbox_handover(&session, &third, None, ROW);
         drop(third);
         let fourth = object("marks-bounded-fourth");
-        marks.note_inbox_handover(&session, &fourth, None);
+        marks.note_inbox_handover(&session, &fourth, None, ROW);
         let standing = marks.inbox_handovers();
         let of_session: Vec<_> = standing
             .iter()

@@ -365,6 +365,7 @@ impl ActorFlowTurnExecutor {
                     &self.handle.idle_marks,
                     &*self.provisioner,
                     &bridge_session_id,
+                    super::idle_marks::HandoverSite::FlowStep,
                 )
                 .await
                 .ok_or_else(|| MobError::MissingMemberCapability {

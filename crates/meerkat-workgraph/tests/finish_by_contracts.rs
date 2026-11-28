@@ -325,6 +325,54 @@ fn future_finish_by_does_not_prevent_claim_now() {
     );
 }
 
+#[test]
+fn item_without_finish_by_serializes_reads_claims_and_gates_as_before() {
+    // No target: the item's serialized form carries no finish_by member, so
+    // a reader that predates the field sees the form it always saw.
+    let item = create(json!({}));
+    assert_eq!(item.finish_by, None);
+    let serialized = serde_json::to_value(&item).expect("item");
+    assert!(serialized.get("finish_by").is_none());
+    let restored: WorkItem = serde_json::from_value(serialized).expect("restore");
+    assert_eq!(restored.finish_by, None);
+    assert!(WorkGraphMachine::classify_readiness(&restored, now()).expect("readiness"));
+
+    // An update that names no target adds none and advances one revision.
+    let revision = restored.revision;
+    let updated = update(restored, json!({"title":"Still no target"})).expect("update");
+    assert_eq!(updated.finish_by, None);
+    assert_eq!(updated.revision, revision + 1);
+    assert!(
+        serde_json::to_value(&updated)
+            .expect("item")
+            .get("finish_by")
+            .is_none()
+    );
+
+    // The claim is taken now, and the claimed item still has no target.
+    let request = meerkat_workgraph::ClaimWorkItemRequest {
+        id: updated.id.clone(),
+        realm_id: None,
+        namespace: None,
+        expected_revision: updated.revision,
+        owner: meerkat_workgraph::WorkOwner::new(
+            meerkat_workgraph::WorkOwnerKey::agent("claimant").expect("key"),
+        ),
+        lease_seconds: None,
+        lease_expires_at: None,
+    };
+    let (claimed, _) = WorkGraphMachine::claim_item(updated, request, now()).expect("claim now");
+    assert_eq!(claimed.status, meerkat_workgraph::WorkStatus::InProgress);
+    assert_eq!(claimed.finish_by, None);
+
+    // The dates that gate still gate with no target beside them.
+    for field in ["due_at", "not_before", "snoozed_until"] {
+        let gated = create(json!({(field):"2026-11-19T08:00:00Z"}));
+        assert_eq!(gated.finish_by, None);
+        assert!(!WorkGraphMachine::classify_readiness(&gated, now()).expect("readiness"));
+    }
+}
+
 #[tokio::test]
 async fn finish_by_does_not_reorder_ready_items() {
     use meerkat_workgraph::WorkGraphStore;

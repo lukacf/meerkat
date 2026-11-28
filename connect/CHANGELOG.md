@@ -33,6 +33,29 @@ guides give the conditional wording for Connect 0.9.14.
 
 ## [Unreleased]
 
+### Security
+
+- `cookie` is updated from 0.18.2 to 0.18.3 for RUSTSEC-2026-0594.
+  `meerkat-connect` depends on `cookie` directly and now requires exactly
+  0.18.3; it is also taken through the `cookies` feature of `reqwest` and
+  through `cookie_store`. Of the workspace's packages only
+  `meerkat-connect` asks for it; a Cargo build of any other package alone
+  does not hold `cookie`. A build that unifies features across the
+  workspace does: a whole-workspace Cargo build and the Bazel graph build
+  one `reqwest` with the `cookies` feature, so `cookie` is linked wherever
+  `reqwest` is, as before this change and also without the `private`
+  feature. The advisory is about private cookies:
+  `PrivateJar::add` and `PrivateJar::add_original` took the nonce from a
+  generator whose state a process copies when it forks, so two processes
+  forked from one thread and using the same key could encrypt with the
+  same nonce. 0.18.3 takes the nonce from the operating system. Connect
+  does not use private cookies: no Connect crate names `PrivateJar`, and
+  the `private` feature of `cookie`, which holds that code, is off in
+  every Connect build, so the affected code was not compiled into Connect.
+  That code is also the only source difference between the two versions:
+  the parsing, building and attribute functions Connect calls are
+  unchanged.
+
 ## [0.9.17] - 2026-11-18
 
 ### Breaking

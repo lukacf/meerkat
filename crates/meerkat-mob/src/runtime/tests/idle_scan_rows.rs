@@ -882,7 +882,13 @@ async fn an_item_in_a_members_inbox_is_busy() {
 
     let injected = Arc::new(std::sync::Mutex::new(None::<String>));
     let hook_injected = Arc::clone(&injected);
+    // The inbox's own evidence: its snapshot, taken between the passes
+    // right after the item went in, through the object the scan reads.
+    let inbox_between_passes = Arc::new(std::sync::Mutex::new(None::<String>));
+    let hook_inbox = Arc::clone(&inbox_between_passes);
     let hook = test_seam::between_passes(&mob_id, move |attempt| {
+        let read: Arc<dyn CoreCommsRuntime> = comms.clone();
+        let hook_inbox = Arc::clone(&hook_inbox);
         if attempt == 1 {
             let injector = comms.event_injector();
             let outcome = meerkat_core::EventInjector::inject(
@@ -896,14 +902,45 @@ async fn an_item_in_a_members_inbox_is_busy() {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{outcome:?}"));
         }
-        Box::pin(async {})
+        Box::pin(async move {
+            if attempt == 1 {
+                let snapshot = read
+                    .peer_ingress_queue_snapshot()
+                    .await
+                    .map(|inbox| (inbox.total_count, inbox.outstanding_claim.is_some()));
+                *hook_inbox
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(format!("{snapshot:?}"));
+            }
+        })
     });
     let observed = scene.handle.observe_idle().await.expect("observe");
     drop(hook);
     eprintln!("ROW an item is in a member's inbox: {observed:?} (inject: {injected:?})");
+    let inbox_read = inbox_between_passes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    eprintln!("ROW the inbox's snapshot between the passes: {inbox_read:?}");
+    assert_eq!(
+        inbox_read.as_deref(),
+        Some("Ok((1, false))"),
+        "the inbox itself shows one item queued and no claim when pass two reads it"
+    );
+    assert_eq!(
+        observed.accounted.member_work, 1,
+        "the member's inbox item is accounted for as its work, and only that member: \
+         {observed:?}"
+    );
+    // The item went in between the passes, so the member's inbox counters
+    // moved: the attempt is unstable too, and nothing else is unread.
+    let mut beside_unstable = observed.unread;
+    beside_unstable.unstable = false;
+    assert!(beside_unstable.is_none(), "{observed:?}");
     assert!(
-        observed.accounted.member_work >= 1,
-        "the member's inbox item is accounted for as its work: {observed:?}"
+        observed.busy.is_idle(),
+        "the released counts do not know the item: {observed:?}"
     );
     assert_eq!(observed.standing(), MobStanding::Busy, "{observed:?}");
     // The member's drain takes the item, the runtime runs it, and the mob

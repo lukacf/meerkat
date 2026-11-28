@@ -1613,9 +1613,14 @@ async fn a_run_that_starts_between_the_passes_is_busy_by_the_scans_own_read() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
         .expect("the hook kept the turn's completion");
-    tokio::time::timeout(STEP, completion.wait())
+    let outcome = tokio::time::timeout(STEP, completion.wait())
         .await
         .expect("the released turn ends");
+    assert!(
+        outcome.is_ok(),
+        "the turn's completion resolves: {:?}",
+        outcome.as_ref().err()
+    );
     scene.first_member_applied(applied + 1).await;
     let ended = scene.observed_idle().await;
     eprintln!("ROW the run that started between the passes has ended: {ended:?}");
@@ -1856,4 +1861,283 @@ async fn a_retirement_marks_the_peers_its_notices_are_addressed_to() {
         "{ended:?}"
     );
     assert_eq!(marked(&scene.second_session), 0, "the mark has ended");
+}
+
+/// Wait, within the step bound, until `site` has raised more marks on
+/// `handle`'s actor than `before`.
+async fn raised_since(handle: &MobHandle, site: HandoverSite, before: usize) -> usize {
+    let marks = Arc::clone(&handle.idle_marks);
+    let waited = tokio::time::timeout(STEP, async {
+        loop {
+            let raised = marks.raised_at(site);
+            if raised > before {
+                break raised - before;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok(raised) = waited else {
+        panic!("{site:?} raised no mark: {:?}", handle.observe_idle().await);
+    };
+    raised
+}
+
+fn marks_of(handle: &MobHandle, session_id: &SessionId) -> usize {
+    handle
+        .idle_marks
+        .inbox_handovers()
+        .iter()
+        .filter(|mark| &mark.session_id == session_id)
+        .count()
+}
+
+/// THE WIRING'S NOTICES ARE MARKED AT THE WIRE. Two members are wired and
+/// no observation has run yet: the resolver of a hosted member's endpoint
+/// has raised a mark for each of them, and each member's object carries
+/// one. The first idle observation ends both.
+#[tokio::test]
+async fn a_wire_marks_both_members_inboxes() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("wire-marks").await;
+    let raised = scene
+        .handle
+        .idle_marks
+        .raised_at(HandoverSite::WiringEndpoint);
+    eprintln!(
+        "ROW a wire's marks: the endpoint resolver raised {raised}, standing for the first \
+         member {}, for the second {}",
+        marks_of(&scene.handle, &scene.first_session),
+        marks_of(&scene.handle, &scene.second_session)
+    );
+    assert!(raised >= 2, "the wire resolved both members' endpoints");
+    assert_eq!(marks_of(&scene.handle, &scene.first_session), 1);
+    assert_eq!(marks_of(&scene.handle, &scene.second_session), 1);
+    scene.observed_idle().await;
+    assert_eq!(marks_of(&scene.handle, &scene.first_session), 0);
+    assert_eq!(marks_of(&scene.handle, &scene.second_session), 0);
+}
+
+/// A TURN SUBMITTED TO AN AUTONOMOUS MEMBER IS INJECTED INTO A MARKED
+/// OBJECT. The member is at rest (the fixture's switch lets a keep-alive
+/// turn end). A turn submitted to it is handed over as an injected event:
+/// the direct turn's site raises the member's mark, and once the event has
+/// been taken and its turn has ended the mark ends and the mob stands idle.
+#[tokio::test]
+async fn a_turn_submitted_to_an_autonomous_member_marks_its_inbox() {
+    let _serial = lock_real_comms_tests();
+    let name = "scan-direct-turn";
+    let (handle, _service, session_id) = mob_with_one_autonomous_member(name, true).await;
+    handle
+        .wait_for_kickoff_complete(Some(STEP))
+        .await
+        .expect("the member's kickoff completes");
+    observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    assert_eq!(marks_of(&handle, &session_id), 0);
+    let before = handle.idle_marks.raised_at(HandoverSite::DirectTurn);
+
+    let entry = handle
+        .get_member(&AgentIdentity::from(name))
+        .await
+        .expect("read the member")
+        .expect("the member's roster entry");
+    handle
+        .submit_work(
+            entry.agent_runtime_id.clone(),
+            entry.fence_token,
+            WorkRef::new(),
+            WorkSpec::new(
+                "a turn submitted to the autonomous member".to_string(),
+                WorkOrigin::Internal,
+            ),
+        )
+        .await
+        .expect("the member's turn is admitted");
+    let raised = raised_since(&handle, HandoverSite::DirectTurn, before).await;
+    eprintln!("ROW a direct turn's marks: the site raised {raised}");
+
+    let ended = observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    eprintln!("ROW the direct turn has ended: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+    assert_eq!(marks_of(&handle, &session_id), 0, "the mark has ended");
+}
+
+/// AN ORCHESTRATOR LIFECYCLE NOTIFICATION IS INJECTED INTO A MARKED OBJECT.
+/// The notification has one caller in the crate, a command of the tests;
+/// the row drives it for an autonomous orchestrator at rest. Its site
+/// raises the orchestrator's mark before the injection is spawned; once
+/// the event has been taken the mark ends and the mob stands idle.
+#[tokio::test]
+async fn an_orchestrator_lifecycle_notice_marks_the_orchestrators_inbox() {
+    let _serial = lock_real_comms_tests();
+    let (handle, _service, session_id) =
+        mob_with_one_autonomous_member("scan-lifecycle-notice", true).await;
+    handle
+        .wait_for_kickoff_complete(Some(STEP))
+        .await
+        .expect("the member's kickoff completes");
+    observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    assert_eq!(marks_of(&handle, &session_id), 0);
+    let before = handle
+        .idle_marks
+        .raised_at(HandoverSite::OrchestratorLifecycle);
+
+    handle
+        .debug_lifecycle_notification_burst(1, "a lifecycle notice")
+        .await
+        .expect("the notification is handed over");
+    let raised = handle
+        .idle_marks
+        .raised_at(HandoverSite::OrchestratorLifecycle)
+        - before;
+    eprintln!("ROW a lifecycle notice's marks: the site raised {raised}");
+    assert!(
+        raised >= 1,
+        "the site marks before it hands the injection to its task"
+    );
+
+    let ended = observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    eprintln!("ROW the lifecycle notice was taken: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+    assert_eq!(marks_of(&handle, &session_id), 0, "the mark has ended");
+}
+
+/// A RESUME'S NOTIFICATION TO AN AUTONOMOUS ORCHESTRATOR IS INJECTED INTO A
+/// MARKED OBJECT. The mob is stopped and resumed: the resume's own step
+/// injects its notification into the orchestrator's inbox and its site
+/// raises the orchestrator's mark. Once the resume has settled and the
+/// event has been taken the mark ends and the mob stands idle.
+#[tokio::test]
+async fn a_resume_notification_marks_the_orchestrators_inbox() {
+    let _serial = lock_real_comms_tests();
+    let (handle, _service, session_id) =
+        mob_with_one_autonomous_member("scan-resume-notice", true).await;
+    handle
+        .wait_for_kickoff_complete(Some(STEP))
+        .await
+        .expect("the member's kickoff completes");
+    observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    let before = handle
+        .idle_marks
+        .raised_at(HandoverSite::ResumeNotification);
+
+    handle.stop().await.expect("stop the mob");
+    handle.resume().await.expect("resume the mob");
+    let raised = raised_since(&handle, HandoverSite::ResumeNotification, before).await;
+    eprintln!("ROW a resume notification's marks: the site raised {raised}");
+
+    let ended = observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    eprintln!("ROW the resume's notification was taken: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+    assert_eq!(marks_of(&handle, &session_id), 0, "the mark has ended");
+}
+
+/// A FLOW STEP ON AN AUTONOMOUS MEMBER IS INJECTED INTO A MARKED OBJECT. A
+/// flow run dispatches its one step to an autonomous member: the step is
+/// handed over as an injected event and the flow step's site raises the
+/// member's mark. The run is then cancelled; once it has ended and the
+/// member has retired the mob stands idle with no mark left.
+#[tokio::test]
+async fn a_flow_step_on_an_autonomous_member_marks_its_inbox() {
+    let _serial = lock_real_comms_tests();
+    let mut definition =
+        with_cancel_grace_timeout(sample_definition_with_single_step_flow(60_000, 8), 25);
+    definition.id = MobId::from(format!("{}-scan-flow-step", definition.id));
+    let (handle, service) = create_test_mob_with_runtime_backed_real_comms(definition).await;
+    service.set_keep_alive_turns_complete_immediately(true);
+    let driven = AgentIdentity::from("scan-flow-step-driven");
+    let session_id = handle
+        .spawn_with_options(
+            ProfileName::from("worker"),
+            driven.clone(),
+            None,
+            Some(crate::MobRuntimeMode::AutonomousHost),
+            None,
+        )
+        .await
+        .expect("spawn an autonomous member")
+        .bridge_session_id()
+        .expect("a member hosted here has a session")
+        .clone();
+    // A second member hosted here stays: the scan asks the runtime about
+    // the retired member's session through it.
+    handle
+        .spawn_with_options(
+            ProfileName::from("lead"),
+            AgentIdentity::from("scan-flow-step-other"),
+            None,
+            Some(crate::MobRuntimeMode::TurnDriven),
+            None,
+        )
+        .await
+        .expect("spawn a turn-driven member");
+    handle
+        .wait_for_ready(Some(STEP))
+        .await
+        .expect("the member settles ready");
+    handle
+        .wait_for_kickoff_complete(Some(STEP))
+        .await
+        .expect("the member's kickoff completes");
+    observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    assert_eq!(marks_of(&handle, &session_id), 0);
+    let before = handle.idle_marks.raised_at(HandoverSite::FlowStep);
+
+    let run_id = handle
+        .run_flow(FlowId::from("demo"), serde_json::json!({}))
+        .await
+        .expect("run the flow");
+    let raised = raised_since(&handle, HandoverSite::FlowStep, before).await;
+    eprintln!("ROW a flow step's marks: the site raised {raised}");
+
+    let cancelled = handle.cancel_flow(run_id.clone()).await;
+    let terminal = wait_for_run_terminal(&handle, &run_id, STEP).await;
+    eprintln!(
+        "ROW the flow run after its step was handed over: cancel {cancelled:?}, terminal {:?}",
+        terminal.status
+    );
+    handle
+        .retire(driven.clone())
+        .await
+        .expect("retire the member the run dispatched to");
+    let ended = observed_on(&handle, "idle", |observed| {
+        observed.standing() == MobStanding::Idle
+    })
+    .await;
+    eprintln!("ROW the flow's member has retired: {ended:?}");
+    assert!(
+        ended.accounted.is_none() && ended.unread.is_none(),
+        "{ended:?}"
+    );
+    assert_eq!(marks_of(&handle, &session_id), 0, "no mark is left");
 }

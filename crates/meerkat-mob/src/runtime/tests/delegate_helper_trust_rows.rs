@@ -1183,3 +1183,44 @@ async fn a_returned_delegation_asks_its_helpers_retirement_no_second_time() {
         "nothing asks the helper's retirement again once the call has returned"
     );
 }
+
+/// A WIRED DELEGATE HELPER'S INBOX IS MARKED FOR THE IDLE SCAN. The notice a
+/// helper's wiring sends to the helper is addressed by the helper's comms
+/// name: the wiring's site marks the helper's object (the one it read, and
+/// the helper's object as looked up around the send; one mark when they
+/// are one object). The delegating side is wired as an external peer and is
+/// no member of the helper's mob: nothing is marked for it.
+#[tokio::test]
+async fn a_wired_delegate_helpers_inbox_is_marked_where_its_wiring_notice_is_sent() {
+    use crate::runtime::idle_marks::HandoverSite;
+    let (handle, _service) = delegation_mob("helper-trust-marked").await;
+    let caller_name = "caller/lead/marked";
+    let caller = caller_runtime(caller_name);
+    let caller_dyn: Arc<dyn CoreCommsRuntime> = caller.clone();
+    let helper = AgentIdentity::from("helper-marked");
+
+    let outcome = DelegationExecutionService::new(handle.clone())
+        .execute(delegation_from(&helper, caller_name, &caller_dyn))
+        .await
+        .expect("the delegation succeeds");
+    assert!(
+        outcome.wired(),
+        "a delegation that names its caller is wired to it"
+    );
+    let helper_site = handle.idle_marks.raised_at(HandoverSite::HelperWiring);
+    let parent_site = handle
+        .idle_marks
+        .raised_at(HandoverSite::HelperParentNotice);
+    eprintln!(
+        "ROW a helper wiring's marks: the helper's site raised {helper_site}, the parent's \
+         site raised {parent_site}"
+    );
+    assert!(
+        helper_site >= 1,
+        "the notice to the helper is marked where the wiring sends it"
+    );
+    assert_eq!(
+        parent_site, 0,
+        "the delegating side is an external peer, not a member of the helper's mob"
+    );
+}

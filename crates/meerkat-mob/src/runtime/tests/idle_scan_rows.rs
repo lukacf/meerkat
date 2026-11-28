@@ -2141,3 +2141,144 @@ async fn a_flow_step_on_an_autonomous_member_marks_its_inbox() {
     );
     assert_eq!(marks_of(&handle, &session_id), 0, "no mark is left");
 }
+
+/// THE FIRST "NOT REGISTERED" ENDS NO HAND-OVER MARK. A hand-over mark for a
+/// session no member read covers, whose object is live and empty and which
+/// the runtime does not hold. The runtime's answer for such a session is
+/// one sample taken after the two passes, so the first one ends nothing:
+/// the attempt that reads it keeps the mark and the scan repeats; the next
+/// attempt reads the members again in both passes, reads "not registered"
+/// again, and ends the mark. Between the passes of each attempt the row
+/// reads what stands for that session: the mark stands in the first
+/// attempt and still in the second.
+#[tokio::test]
+async fn the_first_not_registered_read_ends_no_hand_over_mark() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("unreg").await;
+    scene.observed_idle().await;
+    let mob_id = scene.handle.mob_id().clone();
+    let marks = Arc::clone(&scene.handle.idle_marks);
+    let stranger = SessionId::new();
+    let object: Arc<dyn CoreCommsRuntime> = Arc::new(
+        meerkat_comms::CommsRuntime::inproc_only("scan-unregistered-marked-object")
+            .expect("create a comms runtime"),
+    );
+    marks.note_inbox_handover(&stranger, &object, None, HandoverSite::Row);
+
+    let standing = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+    let asked = {
+        let hook_marks = Arc::clone(&marks);
+        let session_id = stranger.clone();
+        let seen = Arc::clone(&standing);
+        let _hook = test_seam::between_passes(&mob_id, move |attempt| {
+            let stands = hook_marks
+                .inbox_handovers()
+                .iter()
+                .filter(|mark| mark.session_id == session_id)
+                .count();
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((attempt, stands));
+            Box::pin(async {})
+        });
+        scene.handle.observe_idle().await.expect("observe")
+    };
+    let standing = standing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    eprintln!(
+        "ROW a hand-over mark of a session the runtime does not hold: (attempt, marks standing between its passes) {standing:?}; the answer: {asked:?}"
+    );
+    assert_eq!(
+        standing,
+        [(1, 1), (2, 1)],
+        "the first not-registered read ends nothing: a second attempt runs and finds the mark"
+    );
+    assert_eq!(
+        asked.standing(),
+        MobStanding::Idle,
+        "the second not-registered read ends the mark: {asked:?}"
+    );
+    assert_eq!(marks_of(&scene.handle, &stranger), 0, "no mark is left");
+}
+
+/// THE FIRST ENDING ANSWER ENDS NO SESSION MARK. The three marks of a
+/// session (an aborted task's, a previous attachment's cleanup, requeued
+/// inputs) for a session no member read covers and the runtime does not
+/// hold. As for a hand-over mark, the runtime's answer for such a session
+/// is one sample taken after the two passes, so the first one ends
+/// nothing: the scan repeats, and the next attempt, which reads the same
+/// answer again, ends the three. Between the passes of each attempt the
+/// row counts the three marks: three in the first attempt and still three
+/// in the second.
+#[tokio::test]
+async fn the_first_ending_answer_ends_no_session_mark() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("ending").await;
+    scene.observed_idle().await;
+    let mob_id = scene.handle.mob_id().clone();
+    let marks = Arc::clone(&scene.handle.idle_marks);
+    let first_comms: Arc<dyn CoreCommsRuntime> = scene
+        .service
+        .real_comms(&scene.first_session)
+        .await
+        .expect("the first member's comms runtime");
+    let read = scene
+        .service
+        .runtime_adapter
+        .session_quiescence(&scene.first_session, &first_comms);
+    let meerkat_runtime::SessionQuiescenceRead::Registered(read) = read else {
+        panic!("the first member's session reads registered: {read:?}");
+    };
+
+    let stranger = SessionId::new();
+    marks.note_aborted_task(
+        &AgentIdentity::from("scan-ending-stranger"),
+        Some(&stranger),
+    );
+    marks.note_previous_attachment_cleanup(&stranger, read.registration);
+    marks.note_inputs_requeued(&stranger);
+
+    let standing = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+    let asked = {
+        let hook_marks = Arc::clone(&marks);
+        let session_id = stranger.clone();
+        let seen = Arc::clone(&standing);
+        let _hook = test_seam::between_passes(&mob_id, move |attempt| {
+            let noted = hook_marks.snapshot();
+            let stands = usize::from(noted.aborted_task_sessions.contains(&session_id))
+                + usize::from(noted.previous_attachment_cleanup.contains_key(&session_id))
+                + usize::from(noted.inputs_requeued.contains(&session_id));
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((attempt, stands));
+            Box::pin(async {})
+        });
+        scene.handle.observe_idle().await.expect("observe")
+    };
+    let standing = standing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    eprintln!(
+        "ROW three session marks of a session the runtime does not hold: (attempt, marks standing between its passes) {standing:?}; the answer: {asked:?}"
+    );
+    assert_eq!(
+        standing,
+        [(1, 3), (2, 3)],
+        "the first ending answer ends nothing: a second attempt runs and finds the three marks"
+    );
+    assert_eq!(
+        asked.standing(),
+        MobStanding::Idle,
+        "the second ending answer ends the marks: {asked:?}"
+    );
+    let after = marks.snapshot();
+    assert!(
+        after.aborted_task_sessions.is_empty()
+            && after.previous_attachment_cleanup.is_empty()
+            && after.inputs_requeued.is_empty(),
+        "the three marks are cleared"
+    );
+}

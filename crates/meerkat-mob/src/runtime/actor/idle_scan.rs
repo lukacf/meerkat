@@ -59,7 +59,12 @@
 //! handed to it, so its marked object is read like any other until the
 //! runtime holds no registration of the session. And no mark ends that
 //! the mob raised again after the attempt read the marks: that hand-over
-//! came after what the attempt read of the object. A mark raised where the
+//! came after what the attempt read of the object. And for a session no
+//! member read covers no mark of any kind ends at the runtime's FIRST
+//! ending answer: that answer is one sample taken after the two passes,
+//! so the attempt that reads it keeps the mark and repeats, and the next
+//! attempt, whose passes read every member again, ends the mark when it
+//! reads the same. A mark raised where the
 //! registration could not be read without waiting takes the one the first
 //! scan finds, and ends at the next change. A marked object that is the
 //! member's current one has its inbox counters in that member's generation
@@ -113,7 +118,7 @@
 
 use super::*;
 use crate::runtime::admission_close::{MobAccountedWork, MobUnread};
-use crate::runtime::idle_marks::{IdleScanMarks, IdleScanMarksSnapshot};
+use crate::runtime::idle_marks::{IdleScanMarks, IdleScanMarksSnapshot, SessionMarkKind};
 use meerkat_core::ops_lifecycle::OperationSource;
 
 /// How many times one observation runs the scan while the only thing that
@@ -343,6 +348,11 @@ enum HandoverVerdict {
     /// work of its own, which may yet put an item there: the mark stands
     /// and counts nothing (the mob's own work already answers busy).
     Stands,
+    /// The runtime answered "not registered" for a session no member read
+    /// covered, and no earlier attempt had read that for this mark: the
+    /// mark would have ended. It stands for this attempt, which repeats,
+    /// and ends when the next attempt reads the same.
+    EndsOnTheNextRead,
 }
 
 /// What one attempt knows of an inbox hand-over mark's session.
@@ -355,8 +365,9 @@ enum MarkSession<'a, W> {
         registration: Option<&'a W>,
     },
     /// No member read covered it, and the runtime, asked without waiting,
-    /// holds no registration of the session.
-    NotRegistered,
+    /// holds no registration of the session. `read_before`: an earlier
+    /// attempt read the same for this mark at its present count of raises.
+    NotRegistered { read_before: bool },
     /// No member read covered it, and the runtime's read, asked with the
     /// marked object, answered registered: that object is the registered
     /// session's inbox, whatever the registration. Quiet, or with
@@ -390,7 +401,10 @@ impl<W> Copy for MarkSession<'_, W> {}
 /// Where no member read covered the session, the runtime's one answer is
 /// taken after the two passes and is no part of their comparison, so it
 /// ends a mark only by saying NOT REGISTERED (the one answer the second
-/// probe, a member's object, can give too). While it answers registered
+/// probe, a member's object, can give too), and only the second time:
+/// the first such answer for a mark ends nothing, the attempt repeats,
+/// and the next attempt, whose passes read every member again, ends the
+/// mark when it reads the same. While it answers registered
 /// (it does so only when asked with the object the session's drain
 /// serves, so the marked object is that session's inbox under whatever
 /// registration), the mark never ends. An item and an unreadable inbox
@@ -417,27 +431,37 @@ fn handover_verdict<W: PartialEq>(
             not_registered
                 || matches!((marked, registration), (Some(marked), Some(current)) if marked != current)
         }
-        MarkSession::NotRegistered => true,
+        MarkSession::NotRegistered { .. } => true,
         MarkSession::Registered { .. } | MarkSession::Unanswered => false,
     };
-    if !on_roster && incarnation_ended {
-        return HandoverVerdict::Ended;
+    let verdict = if !on_roster && incarnation_ended {
+        HandoverVerdict::Ended
+    } else {
+        match inbox {
+            MarkedInbox::Empty if mob_holds_work => HandoverVerdict::Stands,
+            MarkedInbox::Empty if incarnation_ended => HandoverVerdict::Ended,
+            MarkedInbox::Empty => match session {
+                MarkSession::Covered { .. } | MarkSession::NotRegistered { .. } => {
+                    HandoverVerdict::Ended
+                }
+                MarkSession::Registered { quiet: false } => HandoverVerdict::Work,
+                MarkSession::Registered { quiet: true } | MarkSession::Unanswered => {
+                    HandoverVerdict::Unconfirmed
+                }
+            },
+            MarkedInbox::Holds => HandoverVerdict::Work,
+            MarkedInbox::Unreadable => HandoverVerdict::InboxUnread,
+            MarkedInbox::Gone if incarnation_ended => HandoverVerdict::Ended,
+            MarkedInbox::Gone => HandoverVerdict::Unconfirmed,
+        }
+    };
+    // The runtime's first "not registered" ends nothing in its own attempt.
+    if verdict == HandoverVerdict::Ended
+        && matches!(session, MarkSession::NotRegistered { read_before: false })
+    {
+        return HandoverVerdict::EndsOnTheNextRead;
     }
-    match inbox {
-        MarkedInbox::Empty if mob_holds_work => HandoverVerdict::Stands,
-        MarkedInbox::Empty if incarnation_ended => HandoverVerdict::Ended,
-        MarkedInbox::Empty => match session {
-            MarkSession::Covered { .. } | MarkSession::NotRegistered => HandoverVerdict::Ended,
-            MarkSession::Registered { quiet: false } => HandoverVerdict::Work,
-            MarkSession::Registered { quiet: true } | MarkSession::Unanswered => {
-                HandoverVerdict::Unconfirmed
-            }
-        },
-        MarkedInbox::Holds => HandoverVerdict::Work,
-        MarkedInbox::Unreadable => HandoverVerdict::InboxUnread,
-        MarkedInbox::Gone if incarnation_ended => HandoverVerdict::Ended,
-        MarkedInbox::Gone => HandoverVerdict::Unconfirmed,
-    }
+    verdict
 }
 
 /// What one attempt learned of one local member's registration, for the
@@ -458,16 +482,23 @@ struct ScanAttempt {
     /// The try of the operations adapter's bindings missed, so the members'
     /// operations of a session that read registered were not matched.
     bindings_missed: bool,
+    /// The marks that stand in this attempt only because the runtime's
+    /// answer that would end them was read for the first time, for a
+    /// session no member read covered: each under its own cause. The
+    /// next attempt that reads the same ends them.
+    first_reads: MobUnread,
 }
 
 impl ScanAttempt {
     /// Whether the only thing between this answer and idle is one a repeat
-    /// can cure: evidence that moved under the scan (`unstable`), or a
-    /// missed try of the adapter's bindings.
+    /// can cure: evidence that moved under the scan (`unstable`), a missed
+    /// try of the adapter's bindings, or a mark's first ending read.
     fn only_passing(&self) -> bool {
         let mut rest = self.unread;
         rest.unstable = false;
-        (self.unread.unstable || self.bindings_missed) && rest.is_none() && self.accounted.is_none()
+        (self.unread.unstable || self.bindings_missed || !self.first_reads.is_none())
+            && rest.is_none()
+            && self.accounted.is_none()
     }
 }
 
@@ -534,6 +565,22 @@ impl MobActor {
             // The members' operations were not matched: not validated.
             unread.member_work_unvalidated = unread.member_work_unvalidated.saturating_add(1);
         }
+        // The marks a first ending read kept standing in the last attempt
+        // (the attempts ran out, or another obstacle stands beside them):
+        // each under its own cause.
+        let first = answer.first_reads;
+        unread.aborted_task_left_work = unread
+            .aborted_task_left_work
+            .saturating_add(first.aborted_task_left_work);
+        unread.previous_attachment_cleanup = unread
+            .previous_attachment_cleanup
+            .saturating_add(first.previous_attachment_cleanup);
+        unread.inputs_owed_to_no_registration = unread
+            .inputs_owed_to_no_registration
+            .saturating_add(first.inputs_owed_to_no_registration);
+        unread.peer_delivery_unconfirmed = unread
+            .peer_delivery_unconfirmed
+            .saturating_add(first.peer_delivery_unconfirmed);
         for (session_id, input_id) in refused_inputs {
             tracing::warn!(
                 mob_id = %self.definition.id,
@@ -663,6 +710,8 @@ impl MobActor {
         // that a hand-over mark of the same member does not count twice.
         let mut work_sessions: BTreeSet<SessionId> = BTreeSet::new();
         let mut inbox_unread_sessions: BTreeSet<SessionId> = BTreeSet::new();
+        // The marks a first ending read keeps standing (see `ScanAttempt`).
+        let mut first_reads = MobUnread::default();
         for (member, (one, two)) in members.iter().zip(pass_one.iter().zip(pass_two.iter())) {
             let (session_id, one, two) = match (&member.ask, &member.session_id, one, two) {
                 (ScanAsk::Placed, _, _, _) => {
@@ -806,6 +855,7 @@ impl MobActor {
             .collect();
         let mut ended_handovers = Vec::new();
         let mut witnessed_handovers = Vec::new();
+        let mut unregistered_reads = Vec::new();
         let mut unconfirmed_sessions: BTreeSet<SessionId> = BTreeSet::new();
         // The mob's own accounting, both ends read above: a work task or
         // guarded work in flight may still put an item into an object it
@@ -877,7 +927,9 @@ impl MobActor {
                     not_registered: *not_registered,
                     registration: registration.as_ref(),
                 },
-                Learned::NotRegistered => MarkSession::NotRegistered,
+                Learned::NotRegistered => MarkSession::NotRegistered {
+                    read_before: mark.unregistered_read_before(),
+                },
                 Learned::Registered(_, quiet) => MarkSession::Registered { quiet: *quiet },
                 Learned::Unanswered => MarkSession::Unanswered,
             };
@@ -910,6 +962,17 @@ impl MobActor {
                             unread.peer_delivery_unconfirmed.saturating_add(1);
                     }
                 }
+                HandoverVerdict::EndsOnTheNextRead => {
+                    if unconfirmed_sessions.insert(mark.session_id.clone()) {
+                        first_reads.peer_delivery_unconfirmed =
+                            first_reads.peer_delivery_unconfirmed.saturating_add(1);
+                    }
+                }
+            }
+            // A mark that stands on the runtime's answer "not registered"
+            // remembers that read, at its present count of raises.
+            if matches!(learned, Learned::NotRegistered) {
+                unregistered_reads.push((mark.id, mark.raises));
             }
             // A mark that stands and carries no registration takes the one
             // this attempt read for its session.
@@ -920,8 +983,11 @@ impl MobActor {
                 witnessed_handovers.push((mark.id, current));
             }
         }
-        self.idle_marks
-            .settle_inbox_handovers(&ended_handovers, witnessed_handovers);
+        self.idle_marks.settle_inbox_handovers(
+            &ended_handovers,
+            witnessed_handovers,
+            &unregistered_reads,
+        );
         let marks = self.idle_marks.snapshot();
         idle_scan_marks(
             &self.idle_marks,
@@ -930,6 +996,7 @@ impl MobActor {
             members,
             &registrations,
             &mut unread,
+            &mut first_reads,
         );
         accounted.actor_tables = self.idle_scan_actor_tables();
 
@@ -942,6 +1009,7 @@ impl MobActor {
             accounted,
             unread,
             bindings_missed,
+            first_reads,
         }
     }
 
@@ -966,8 +1034,38 @@ impl MobActor {
     }
 }
 
+/// What the scan decides for one session mark in one attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionMarkEnd {
+    /// The mark stands and is counted under its cause.
+    Stands,
+    /// The mark has ended and is cleared.
+    Ends,
+    /// The runtime's own answer would end the mark and no earlier attempt
+    /// had read such an answer for it: it stands for this attempt, which
+    /// repeats, and ends when the next attempt reads the same.
+    EndsOnTheNextRead,
+}
+
+/// Decide one session mark. `ending`: this attempt's evidence says the
+/// mark has ended. A member read's evidence is part of the two passes and
+/// ends it at once. The runtime's own answer for a session no member read
+/// covered (`by_the_runtime_alone`) is one sample taken after the passes:
+/// it ends the mark only when an earlier attempt read an ending answer for
+/// it too (`read_before`).
+fn session_mark_end(ending: bool, by_the_runtime_alone: bool, read_before: bool) -> SessionMarkEnd {
+    match (ending, by_the_runtime_alone, read_before) {
+        (false, _, _) => SessionMarkEnd::Stands,
+        (true, true, false) => SessionMarkEnd::EndsOnTheNextRead,
+        (true, _, _) => SessionMarkEnd::Ends,
+    }
+}
+
 /// Read the recorded marks against what this attempt learned, count the
-/// ones that stand into `unread`, and clear the ones that ended.
+/// ones that stand into `unread`, and clear the ones that ended. A mark of
+/// a session no member read covered, which only the runtime's own answer
+/// would end, does not end at the first such answer: it is counted into
+/// `first_reads` and ends when the next attempt reads the same.
 fn idle_scan_marks(
     marks: &IdleScanMarks,
     noted: &IdleScanMarksSnapshot,
@@ -975,6 +1073,7 @@ fn idle_scan_marks(
     members: &[ScanMember],
     registrations: &BTreeMap<SessionId, MemberRegistration>,
     unread: &mut MobUnread,
+    first_reads: &mut MobUnread,
 ) {
     use meerkat_runtime::SessionQuiescenceRead;
 
@@ -1000,19 +1099,35 @@ fn idle_scan_marks(
     // `aborted_task_left_work`: a mark stands until the runtime holds no
     // registration of its session any more. Where the runtime cannot be
     // asked without waiting, the mark stands.
+    // The ending answers this attempt read from the runtime alone, kept
+    // for the next attempt (`session_mark_end`).
+    let mut read_once = BTreeSet::new();
     let mut ended_aborted = Vec::new();
     for session_id in &noted.aborted_task_sessions {
-        let ended = match registrations.get(session_id) {
-            Some(registration) => registration.not_registered,
-            None => matches!(
-                probed(session_id),
-                Some(SessionQuiescenceRead::NotRegistered)
+        let (ending, by_the_runtime_alone) = match registrations.get(session_id) {
+            Some(registration) => (registration.not_registered, false),
+            None => (
+                matches!(
+                    probed(session_id),
+                    Some(SessionQuiescenceRead::NotRegistered)
+                ),
+                true,
             ),
         };
-        if ended {
-            ended_aborted.push(session_id.clone());
-        } else {
-            unread.aborted_task_left_work = unread.aborted_task_left_work.saturating_add(1);
+        let key = (SessionMarkKind::AbortedTask, session_id.clone());
+        let read_before = noted.ending_read_once.contains(&key);
+        match session_mark_end(ending, by_the_runtime_alone, read_before) {
+            SessionMarkEnd::Ends => ended_aborted.push(session_id.clone()),
+            SessionMarkEnd::EndsOnTheNextRead => {
+                first_reads.aborted_task_left_work =
+                    first_reads.aborted_task_left_work.saturating_add(1);
+            }
+            SessionMarkEnd::Stands => {
+                unread.aborted_task_left_work = unread.aborted_task_left_work.saturating_add(1);
+            }
+        }
+        if ending && by_the_runtime_alone {
+            read_once.insert(key);
         }
     }
 
@@ -1023,25 +1138,42 @@ fn idle_scan_marks(
     // cannot be asked without waiting, the mark stands.
     let mut ended_cleanup = Vec::new();
     for (session_id, marked) in &noted.previous_attachment_cleanup {
-        let ended = match registrations.get(session_id) {
-            Some(registration) => {
+        let (ending, by_the_runtime_alone) = match registrations.get(session_id) {
+            Some(registration) => (
                 registration.not_registered
                     || registration
                         .registration
                         .as_ref()
-                        .is_some_and(|current| current != marked)
-            }
-            None => match probed(session_id) {
-                Some(SessionQuiescenceRead::NotRegistered) => true,
-                Some(SessionQuiescenceRead::Registered(read)) => &read.registration != marked,
-                _ => false,
-            },
+                        .is_some_and(|current| current != marked),
+                false,
+            ),
+            None => (
+                match probed(session_id) {
+                    Some(SessionQuiescenceRead::NotRegistered) => true,
+                    Some(SessionQuiescenceRead::Registered(read)) => &read.registration != marked,
+                    _ => false,
+                },
+                true,
+            ),
         };
-        if ended {
-            ended_cleanup.push(session_id.clone());
-        } else {
-            unread.previous_attachment_cleanup =
-                unread.previous_attachment_cleanup.saturating_add(1);
+        let key = (
+            SessionMarkKind::PreviousAttachmentCleanup,
+            session_id.clone(),
+        );
+        let read_before = noted.ending_read_once.contains(&key);
+        match session_mark_end(ending, by_the_runtime_alone, read_before) {
+            SessionMarkEnd::Ends => ended_cleanup.push(session_id.clone()),
+            SessionMarkEnd::EndsOnTheNextRead => {
+                first_reads.previous_attachment_cleanup =
+                    first_reads.previous_attachment_cleanup.saturating_add(1);
+            }
+            SessionMarkEnd::Stands => {
+                unread.previous_attachment_cleanup =
+                    unread.previous_attachment_cleanup.saturating_add(1);
+            }
+        }
+        if ending && by_the_runtime_alone {
+            read_once.insert(key);
         }
     }
 
@@ -1053,25 +1185,45 @@ fn idle_scan_marks(
     // the runtime cannot be asked without waiting, the mark stands.
     let mut ended_requeue = Vec::new();
     for session_id in &noted.inputs_requeued {
-        let ended = match registrations.get(session_id) {
-            Some(registration) => {
+        let (ending, by_the_runtime_alone) = match registrations.get(session_id) {
+            Some(registration) => (
                 registration.registration.is_some()
-                    || registration.store == Some(UnregisteredWork::HoldsWork)
-            }
-            None => matches!(
-                probed(session_id),
-                Some(SessionQuiescenceRead::NotRegistered)
+                    || registration.store == Some(UnregisteredWork::HoldsWork),
+                false,
+            ),
+            None => (
+                matches!(
+                    probed(session_id),
+                    Some(SessionQuiescenceRead::NotRegistered)
+                ),
+                true,
             ),
         };
-        if ended {
-            ended_requeue.push(session_id.clone());
-        } else {
-            unread.inputs_owed_to_no_registration =
-                unread.inputs_owed_to_no_registration.saturating_add(1);
+        let key = (SessionMarkKind::InputsRequeued, session_id.clone());
+        let read_before = noted.ending_read_once.contains(&key);
+        match session_mark_end(ending, by_the_runtime_alone, read_before) {
+            SessionMarkEnd::Ends => ended_requeue.push(session_id.clone()),
+            SessionMarkEnd::EndsOnTheNextRead => {
+                first_reads.inputs_owed_to_no_registration =
+                    first_reads.inputs_owed_to_no_registration.saturating_add(1);
+            }
+            SessionMarkEnd::Stands => {
+                unread.inputs_owed_to_no_registration =
+                    unread.inputs_owed_to_no_registration.saturating_add(1);
+            }
+        }
+        if ending && by_the_runtime_alone {
+            read_once.insert(key);
         }
     }
 
-    marks.clear(&[], &ended_aborted, &ended_cleanup, &ended_requeue);
+    marks.settle_session_marks(
+        noted.session_marks_raised,
+        &ended_aborted,
+        &ended_cleanup,
+        &ended_requeue,
+        read_once,
+    );
 }
 
 /// One pass over the members: `None` for a member that is not read.
@@ -1458,8 +1610,9 @@ mod tests {
     }
 
     /// An attempt whose only obstacle is one a repeat can cure is repeated:
-    /// evidence that moved, or a missed try of the adapter's bindings. Any
-    /// other obstacle, or accounted work, ends the observation's scan.
+    /// evidence that moved, a missed try of the adapter's bindings, or a
+    /// mark's first ending read. Any other obstacle, or accounted work,
+    /// ends the observation's scan.
     #[test]
     fn only_a_passing_obstacle_repeats_the_scan() {
         let attempt = |unstable: bool, bindings_missed: bool| ScanAttempt {
@@ -1469,7 +1622,16 @@ mod tests {
                 ..MobUnread::default()
             },
             bindings_missed,
+            first_reads: MobUnread::default(),
         };
+        let mut first_read = attempt(false, false);
+        first_read.first_reads.peer_delivery_unconfirmed = 1;
+        assert!(
+            first_read.only_passing(),
+            "a mark's first ending read is cured by a repeat"
+        );
+        first_read.unread.member_inbox_unread = 1;
+        assert!(!first_read.only_passing(), "another cause stands beside it");
         assert!(!attempt(false, false).only_passing(), "nothing to cure");
         assert!(attempt(true, false).only_passing());
         assert!(attempt(false, true).only_passing());
@@ -1510,6 +1672,7 @@ mod tests {
             read_as(true, Some(UnregisteredWork::Nothing)),
         );
         let mut unread = MobUnread::default();
+        let mut first_reads = MobUnread::default();
         idle_scan_marks(
             &marks,
             &marks.snapshot(),
@@ -1517,6 +1680,7 @@ mod tests {
             &members,
             &registrations,
             &mut unread,
+            &mut first_reads,
         );
         assert_eq!(unread.aborted_task_left_work, 1, "{unread:?}");
         assert_eq!(
@@ -1545,6 +1709,11 @@ mod tests {
             &members,
             &registrations,
             &mut unread,
+            &mut first_reads,
+        );
+        assert!(
+            first_reads.is_none(),
+            "a member read's evidence ends a mark at once: {first_reads:?}"
         );
         assert_eq!(unread.aborted_task_left_work, 0, "{unread:?}");
         assert!(!unread.remote_turn_intents_unread, "{unread:?}");
@@ -1555,6 +1724,68 @@ mod tests {
         let after = marks.snapshot();
         assert!(after.aborted_task_sessions.is_empty());
         assert_eq!(after.inputs_requeued.iter().collect::<Vec<_>>(), [&left]);
+
+        // One session mark, decided: evidence that it has not ended keeps
+        // it; a member read's ending evidence ends it at once; the
+        // runtime's own ending answer ends it only the second time.
+        for read_before in [false, true] {
+            for by_the_runtime_alone in [false, true] {
+                assert_eq!(
+                    session_mark_end(false, by_the_runtime_alone, read_before),
+                    SessionMarkEnd::Stands
+                );
+            }
+            assert_eq!(
+                session_mark_end(true, false, read_before),
+                SessionMarkEnd::Ends
+            );
+        }
+        assert_eq!(
+            session_mark_end(true, true, false),
+            SessionMarkEnd::EndsOnTheNextRead
+        );
+        assert_eq!(session_mark_end(true, true, true), SessionMarkEnd::Ends);
+
+        // The settle of the session marks: an attempt's first ending reads
+        // are remembered for the next attempt, a raise of that mark drops
+        // its memory, and an attempt whose marks were raised again since it
+        // took them clears nothing and remembers nothing.
+        let key = (SessionMarkKind::InputsRequeued, left.clone());
+        let taken = marks.snapshot();
+        marks.settle_session_marks(
+            taken.session_marks_raised,
+            &[],
+            &[],
+            &[],
+            BTreeSet::from([key.clone()]),
+        );
+        assert!(marks.snapshot().ending_read_once.contains(&key));
+        marks.note_inputs_requeued(&left);
+        assert!(
+            marks.snapshot().ending_read_once.is_empty(),
+            "a raise of the mark starts over"
+        );
+        let stale = taken.session_marks_raised;
+        marks.settle_session_marks(
+            stale,
+            &[],
+            &[],
+            std::slice::from_ref(&left),
+            BTreeSet::from([key]),
+        );
+        let kept = marks.snapshot();
+        assert!(
+            kept.inputs_requeued.contains(&left) && kept.ending_read_once.is_empty(),
+            "an attempt older than a raise settles nothing"
+        );
+        marks.settle_session_marks(
+            kept.session_marks_raised,
+            &[],
+            &[],
+            std::slice::from_ref(&left),
+            BTreeSet::new(),
+        );
+        assert!(marks.snapshot().inputs_requeued.is_empty());
     }
 
     /// One inbox hand-over mark, decided, over every kind of evidence of its
@@ -1567,10 +1798,12 @@ mod tests {
     /// covered it, or by the runtime's answer NOT REGISTERED. The runtime's
     /// answer registered ends no mark, whatever the mark's registration and
     /// on or off the roster: not quiet is the session's work, quiet is
-    /// unconfirmed; no answer is unconfirmed.
+    /// unconfirmed; no answer is unconfirmed. And the runtime's FIRST "not
+    /// registered" for a mark ends nothing: wherever the second ends the
+    /// mark, the first keeps it for the next read.
     #[test]
     fn a_hand_over_mark_is_decided_by_its_objects_inbox_and_the_members_incarnation() {
-        use HandoverVerdict::{Ended, InboxUnread, Stands, Unconfirmed, Work};
+        use HandoverVerdict::{Ended, EndsOnTheNextRead, InboxUnread, Stands, Unconfirmed, Work};
         use MarkSession::{Covered, NotRegistered, Registered, Unanswered};
         let all = [
             MarkedInbox::Empty,
@@ -1586,8 +1819,11 @@ mod tests {
 
         // The incarnation ended: a member read found no registration or
         // another one than the mark's, or the runtime holds none.
-        let ended: [MarkSession<'_, u8>; 3] =
-            [covered(true, None), covered(false, Some(&2)), NotRegistered];
+        let ended: [MarkSession<'_, u8>; 3] = [
+            covered(true, None),
+            covered(false, Some(&2)),
+            NotRegistered { read_before: true },
+        ];
         for session in ended {
             for inbox in all {
                 for mob_holds_work in [false, true] {
@@ -1728,8 +1964,57 @@ mod tests {
             Unconfirmed
         );
         assert_eq!(
-            handover_verdict(true, MarkedInbox::Gone, unmarked, NotRegistered, false),
+            handover_verdict(
+                true,
+                MarkedInbox::Gone,
+                unmarked,
+                NotRegistered { read_before: true },
+                false
+            ),
             Ended
+        );
+
+        // The runtime's FIRST "not registered" for a mark: wherever the
+        // second read ends the mark, the first keeps it for the next read;
+        // every other cell is the same.
+        for mark in [marked, unmarked] {
+            for on_roster in [false, true] {
+                for inbox in all {
+                    for mob_holds_work in [false, true] {
+                        let verdict = |read_before| {
+                            handover_verdict(
+                                on_roster,
+                                inbox,
+                                mark,
+                                NotRegistered { read_before },
+                                mob_holds_work,
+                            )
+                        };
+                        let again = verdict(true);
+                        let expected = if again == Ended {
+                            EndsOnTheNextRead
+                        } else {
+                            again
+                        };
+                        assert_eq!(
+                            verdict(false),
+                            expected,
+                            "{on_roster} {inbox:?} {mob_holds_work}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            handover_verdict(
+                false,
+                MarkedInbox::Empty,
+                marked,
+                NotRegistered { read_before: false },
+                false
+            ),
+            EndsOnTheNextRead,
+            "the shape itself: off the roster, an empty object, not registered"
         );
         assert_eq!(
             handover_verdict(true, MarkedInbox::Holds, unmarked, Unanswered, false),
@@ -1852,7 +2137,7 @@ mod tests {
             .max()
             .expect("the mark of the object marked last");
         marks.note_inbox_handover(&session, &fourth, None, ROW);
-        marks.settle_inbox_handovers(&ended, Vec::new());
+        marks.settle_inbox_handovers(&ended, Vec::new(), &[]);
         let kept: Vec<(u64, u64)> = marks
             .inbox_handovers()
             .iter()
@@ -1864,8 +2149,33 @@ mod tests {
             [(raised_again, 2)],
             "only the mark raised again since the attempt read it stands"
         );
+        // A first "not registered" read is remembered at the mark's count of
+        // raises: a raise starts over, and so does an attempt that read
+        // another answer.
+        let read_before = |marks: &IdleScanMarks| {
+            marks
+                .inbox_handovers()
+                .iter()
+                .filter(|mark| mark.session_id == session)
+                .map(|mark| mark.unregistered_read_before())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read_before(&marks), [false]);
+        marks.settle_inbox_handovers(&[], Vec::new(), &kept);
+        assert_eq!(read_before(&marks), [true]);
+        marks.note_inbox_handover(&session, &fourth, None, ROW);
+        assert_eq!(read_before(&marks), [false], "a raise starts over");
+        marks.settle_inbox_handovers(&[], Vec::new(), &[(raised_again, 3)]);
+        assert_eq!(read_before(&marks), [true]);
+        marks.settle_inbox_handovers(&[], Vec::new(), &[]);
+        assert_eq!(
+            read_before(&marks),
+            [false],
+            "an attempt that read another answer forgets the first read"
+        );
         // The next attempt reads the new count and clears it.
-        marks.settle_inbox_handovers(&kept, Vec::new());
+        let kept = [(raised_again, 3)];
+        marks.settle_inbox_handovers(&kept, Vec::new(), &[]);
         assert!(
             marks
                 .inbox_handovers()

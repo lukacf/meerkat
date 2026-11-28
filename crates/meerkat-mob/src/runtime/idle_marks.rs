@@ -102,6 +102,29 @@ pub(crate) struct InboxHandoverMark {
     /// more for every later hand-over to the same object. The scan ends a
     /// mark only while this is still the count its attempt read.
     pub(crate) raises: u64,
+    /// The count of raises at which an attempt of the scan read the
+    /// runtime's answer "not registered" for this mark's session, where no
+    /// member read covered it. That first read ends nothing: the mark ends
+    /// when the next attempt reads the same at the same count. Any attempt
+    /// that reads another answer forgets it.
+    pub(crate) unregistered_read_at: Option<u64>,
+}
+
+impl InboxHandoverMark {
+    /// Whether an earlier attempt read "not registered" for this mark as it
+    /// stands now (no raise since).
+    pub(crate) fn unregistered_read_before(&self) -> bool {
+        self.unregistered_read_at == Some(self.raises)
+    }
+}
+
+/// The three kinds of session mark the scan ends by what it reads of the
+/// session's registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SessionMarkKind {
+    AbortedTask,
+    PreviousAttachmentCleanup,
+    InputsRequeued,
 }
 
 #[derive(Default)]
@@ -131,6 +154,15 @@ struct Marks {
     /// registration`). A mark stands until the session reads registered
     /// again or its store shows the work it holds.
     inputs_requeued: BTreeSet<SessionId>,
+    /// How often a session mark of the three kinds above was raised. The
+    /// scan settles those marks only while this is still the count its
+    /// attempt read: a raise since is newer than what the attempt read.
+    session_marks_raised: u64,
+    /// The session marks whose ending answer an attempt of the scan read
+    /// from the runtime alone, for a session no member read covered. That
+    /// first read ends nothing; the next attempt that reads the same ends
+    /// the mark. Replaced by every attempt; a raise of the mark drops it.
+    ending_read_once: BTreeSet<(SessionMarkKind, SessionId)>,
     /// The inbox hand-over marks (`peer_delivery_unconfirmed`): see the
     /// module documentation and [`InboxHandoverMark`].
     inbox_handovers: Vec<InboxHandoverMark>,
@@ -139,6 +171,15 @@ struct Marks {
     /// dropped when the actor drops the run after its end, or taken when
     /// the run's task is aborted.
     flow_run_sessions: BTreeMap<RunId, BTreeSet<SessionId>>,
+}
+
+impl Marks {
+    /// A session mark was raised: the count moves, and a remembered first
+    /// ending read of that mark is dropped (it starts over).
+    fn session_mark_raised(&mut self, kind: SessionMarkKind, session_id: &SessionId) {
+        self.session_marks_raised = self.session_marks_raised.wrapping_add(1);
+        self.ending_read_once.remove(&(kind, session_id.clone()));
+    }
 }
 
 /// The marks of one actor. See the module documentation.
@@ -164,6 +205,10 @@ pub(crate) struct IdleScanMarksSnapshot {
         BTreeMap<SessionId, meerkat_runtime::RuntimeSessionRegistrationWitness>,
     pub(crate) inputs_requeued: BTreeSet<SessionId>,
     pub(crate) remote_turn_scan_failed: bool,
+    /// The count of session mark raises when this was taken.
+    pub(crate) session_marks_raised: u64,
+    /// The session marks whose ending answer an earlier attempt read once.
+    pub(crate) ending_read_once: BTreeSet<(SessionMarkKind, SessionId)>,
 }
 
 impl IdleScanMarks {
@@ -196,9 +241,9 @@ impl IdleScanMarks {
              accounted for until that session's registration has ended"
         );
         if let Some(session_id) = session_id {
-            self.marks()
-                .aborted_task_sessions
-                .insert(session_id.clone());
+            let mut marks = self.marks();
+            marks.aborted_task_sessions.insert(session_id.clone());
+            marks.session_mark_raised(SessionMarkKind::AbortedTask, session_id);
         }
     }
 
@@ -247,7 +292,10 @@ impl IdleScanMarks {
                      members it dispatched to is not accounted for until those sessions' \
                      registrations have ended"
                 );
-                marks.aborted_task_sessions.extend(sessions);
+                for session_id in sessions {
+                    marks.session_mark_raised(SessionMarkKind::AbortedTask, &session_id);
+                    marks.aborted_task_sessions.insert(session_id);
+                }
             }
             None => marks.aborted_task_concerns_every_member = true,
         }
@@ -353,6 +401,7 @@ impl IdleScanMarks {
             comms: Some(object),
             registration,
             raises: 1,
+            unregistered_read_at: None,
         });
     }
 
@@ -367,15 +416,25 @@ impl IdleScanMarks {
     /// where the mark had none. A mark the mob raised again since the
     /// attempt read it (its count moved) is not cleared: the hand-over that
     /// raised it came after what the attempt read of its object.
+    /// `unregistered_reads` are the marks for which the attempt read the
+    /// runtime's "not registered" (by id and count of raises): a standing
+    /// mark remembers that read, and every other mark forgets an earlier
+    /// one.
     pub(crate) fn settle_inbox_handovers(
         &self,
         ended: &[(u64, u64)],
         witnessed: Vec<(u64, meerkat_runtime::RuntimeSessionRegistrationWitness)>,
+        unregistered_reads: &[(u64, u64)],
     ) {
         let mut marks = self.marks();
         marks
             .inbox_handovers
             .retain(|mark| !ended.contains(&(mark.id, mark.raises)));
+        for mark in &mut marks.inbox_handovers {
+            mark.unregistered_read_at = unregistered_reads
+                .contains(&(mark.id, mark.raises))
+                .then_some(mark.raises);
+        }
         for (id, registration) in witnessed {
             if let Some(mark) = marks
                 .inbox_handovers
@@ -394,15 +453,19 @@ impl IdleScanMarks {
         session_id: &SessionId,
         registration: meerkat_runtime::RuntimeSessionRegistrationWitness,
     ) {
-        self.marks()
+        let mut marks = self.marks();
+        marks
             .previous_attachment_cleanup
             .insert(session_id.clone(), registration);
+        marks.session_mark_raised(SessionMarkKind::PreviousAttachmentCleanup, session_id);
     }
 
     /// An explicit resume retired `session_id`'s live attachment and its
     /// queued inputs were requeued for the rebuild that is to follow.
     pub(crate) fn note_inputs_requeued(&self, session_id: &SessionId) {
-        self.marks().inputs_requeued.insert(session_id.clone());
+        let mut marks = self.marks();
+        marks.inputs_requeued.insert(session_id.clone());
+        marks.session_mark_raised(SessionMarkKind::InputsRequeued, session_id);
     }
 
     /// The remote turn loop's last scan read its store, or could not.
@@ -420,6 +483,8 @@ impl IdleScanMarks {
             previous_attachment_cleanup: marks.previous_attachment_cleanup.clone(),
             inputs_requeued: marks.inputs_requeued.clone(),
             remote_turn_scan_failed: self.remote_turn_scan_failed.load(Ordering::SeqCst),
+            session_marks_raised: marks.session_marks_raised,
+            ending_read_once: marks.ending_read_once.clone(),
         }
     }
 
@@ -427,7 +492,10 @@ impl IdleScanMarks {
     pub(crate) fn resolve_aborted_task_members(&self, sessions: impl Iterator<Item = SessionId>) {
         let mut marks = self.marks();
         marks.aborted_task_concerns_every_member = false;
-        marks.aborted_task_sessions.extend(sessions);
+        for session_id in sessions {
+            marks.session_mark_raised(SessionMarkKind::AbortedTask, &session_id);
+            marks.aborted_task_sessions.insert(session_id);
+        }
     }
 
     /// The scan found these marks no longer standing.
@@ -451,6 +519,38 @@ impl IdleScanMarks {
         for session_id in inputs_requeued {
             marks.inputs_requeued.remove(session_id);
         }
+    }
+
+    /// One attempt of the scan settled the session marks it took at the
+    /// count `raised`: the ended ones are cleared, and `read_once` (the
+    /// marks whose ending answer it read from the runtime alone) replaces
+    /// what earlier attempts remembered. Both only while no session mark
+    /// was raised since the attempt took them: otherwise a raise is newer
+    /// than what the attempt read, nothing is cleared, nothing is
+    /// remembered, and the next attempt starts over.
+    pub(crate) fn settle_session_marks(
+        &self,
+        raised: u64,
+        aborted_task_sessions: &[SessionId],
+        previous_attachment_cleanup: &[SessionId],
+        inputs_requeued: &[SessionId],
+        read_once: BTreeSet<(SessionMarkKind, SessionId)>,
+    ) {
+        let mut marks = self.marks();
+        if marks.session_marks_raised != raised {
+            marks.ending_read_once.clear();
+            return;
+        }
+        for session_id in aborted_task_sessions {
+            marks.aborted_task_sessions.remove(session_id);
+        }
+        for session_id in previous_attachment_cleanup {
+            marks.previous_attachment_cleanup.remove(session_id);
+        }
+        for session_id in inputs_requeued {
+            marks.inputs_requeued.remove(session_id);
+        }
+        marks.ending_read_once = read_once;
     }
 }
 

@@ -244,6 +244,11 @@ impl MobMachineHeld {
 /// validate, or that was lost. Each cause is a fact of its own, never
 /// worked out from another.
 ///
+/// A mark of a session no member read of the observation covered, which
+/// only the runtime's own answer would end, stands under its cause through
+/// the first such answer and ends at the second: one sample taken after
+/// the reads of the members ends nothing.
+///
 /// Provisional: observation-only; not a stable contract; may change or be
 /// removed in any release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

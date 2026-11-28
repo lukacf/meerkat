@@ -267,14 +267,15 @@ pub enum MobUnknownCause {
     /// lifecycle notice, an injected event) and what became of it can no
     /// longer be read. Either the comms runtime object it went to is gone,
     /// so that inbox cannot be read, and the member's incarnation has not
-    /// ended since: its session has not read unregistered or under another
-    /// registration (a member that left the roster ends the mark only with
-    /// that evidence of its session). Or the object reads empty, but no
-    /// member read of this observation covered the session and the runtime
-    /// could not be asked about it without waiting: an empty inbox alone
-    /// does not say whether the session took the item and is working on
-    /// it. While the object lives the observation reads its inbox itself:
-    /// an item still in it is that member's work.
+    /// ended since: its session has not read unregistered, nor, by a member
+    /// read, under another registration (a member that left the roster ends
+    /// the mark only once its session reads unregistered). Or the object
+    /// reads empty, but no member read of this observation covered the
+    /// session, and the runtime could not be asked about it without
+    /// waiting or still holds it, quiet: an empty inbox and one read taken
+    /// after the others do not say that the session took nothing and sent
+    /// nothing on. While the object lives the observation reads its inbox
+    /// itself: an item still in it is that member's work.
     PeerDeliveryUnconfirmed,
     /// The evidence moved while it was read: a member's generation, the
     /// work guard's total or the retained exits' total differed between the

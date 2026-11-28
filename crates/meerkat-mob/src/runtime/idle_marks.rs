@@ -98,6 +98,10 @@ pub(crate) struct InboxHandoverMark {
     /// that read the session registered found. A gone object's mark ends
     /// when the session has another registration, or none.
     pub(crate) registration: Option<meerkat_runtime::RuntimeSessionRegistrationWitness>,
+    /// How often the mob raised this mark: once when it was made, and once
+    /// more for every later hand-over to the same object. The scan ends a
+    /// mark only while this is still the count its attempt read.
+    pub(crate) raises: u64,
 }
 
 #[derive(Default)]
@@ -273,7 +277,9 @@ impl IdleScanMarks {
     ///
     /// One mark per session and object: a second hand-over to an object
     /// already marked keeps the one mark (found by holding both weak
-    /// references; nothing is decided on it). A mark whose object is gone
+    /// references; nothing is decided on it) and counts one more raise, so
+    /// that a scan which read the mark before does not end it. A mark
+    /// whose object is gone
     /// drops its weak reference here, and one such mark is kept per session,
     /// so the marks of a mob that is never observed stay small.
     pub(crate) fn note_inbox_handover(
@@ -314,6 +320,7 @@ impl IdleScanMarks {
                 .is_some_and(|held| Weak::ptr_eq(held, &object))
             {
                 known = true;
+                mark.raises = mark.raises.wrapping_add(1);
                 if mark.registration.is_none() {
                     mark.registration.clone_from(&registration);
                 }
@@ -345,6 +352,7 @@ impl IdleScanMarks {
             session_id: session_id.clone(),
             comms: Some(object),
             registration,
+            raises: 1,
         });
     }
 
@@ -353,18 +361,21 @@ impl IdleScanMarks {
         self.marks().inbox_handovers.clone()
     }
 
-    /// The scan settled these hand-over marks: `ended` are cleared, and each
-    /// of `witnessed` gets the registration the scan read for its session,
-    /// where the mark had none.
+    /// The scan settled these hand-over marks: `ended` are cleared, each by
+    /// its id and the count of raises the attempt read, and each of
+    /// `witnessed` gets the registration the scan read for its session,
+    /// where the mark had none. A mark the mob raised again since the
+    /// attempt read it (its count moved) is not cleared: the hand-over that
+    /// raised it came after what the attempt read of its object.
     pub(crate) fn settle_inbox_handovers(
         &self,
-        ended: &[u64],
+        ended: &[(u64, u64)],
         witnessed: Vec<(u64, meerkat_runtime::RuntimeSessionRegistrationWitness)>,
     ) {
         let mut marks = self.marks();
         marks
             .inbox_handovers
-            .retain(|mark| !ended.contains(&mark.id));
+            .retain(|mark| !ended.contains(&(mark.id, mark.raises)));
         for (id, registration) in witnessed {
             if let Some(mark) = marks
                 .inbox_handovers

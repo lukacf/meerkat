@@ -388,43 +388,33 @@ async fn run_one_turn_between_passes(
     }
 }
 
-/// ROW 3, UNKNOWN `unstable` WHEN A TRANSFER HAPPENS BETWEEN THE TWO
-/// SAMPLES. A hook between the scan's two passes runs one real turn of a
-/// member to its end. When it fires on every attempt the mob stands unknown
-/// and names exactly `unstable`, never idle; when it fires only on the first
-/// attempt the repeat of the scan reads idle.
+/// ROW 3, CASE ONE: UNKNOWN `unstable` WHEN THE EVIDENCE MOVES BETWEEN THE
+/// TWO SAMPLES, AND THE REPEAT WHEN IT IS OWED. A hook between the scan's
+/// two passes takes one of the mob's own work guards and settles it at
+/// once: the guard's total moves under the attempt and nothing is open at
+/// either end. No member and no lock of the runtime is touched, so every
+/// member read stays as it is at rest. When the hook fires on every attempt
+/// the mob stands unknown and names exactly `unstable`, never idle; when it
+/// fires only on the first attempt the repeat of the scan reads idle.
 #[tokio::test]
-async fn a_transfer_between_the_scans_two_passes_stands_unknown_unstable() {
+async fn a_guard_taken_between_the_scans_two_passes_stands_unknown_unstable() {
     let _serial = lock_real_comms_tests();
     let scene = Scene::two_wired_members("unstable").await;
     scene.observed_idle().await;
     let mob_id = scene.handle.mob_id().clone();
-    let failed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let attempts = Arc::new(AtomicUsize::new(0));
 
     // On every attempt.
     {
-        let service = Arc::clone(&scene.service);
-        let session_id = scene.first_session.clone();
-        let hook_failed = Arc::clone(&failed);
+        let guards = scene.handle.work_guards.clone();
         let hook_attempts = Arc::clone(&attempts);
         let _hook = test_seam::between_passes(&mob_id, move |_attempt| {
             hook_attempts.fetch_add(1, Ordering::SeqCst);
-            Box::pin(run_one_turn_between_passes(
-                Arc::clone(&service),
-                session_id.clone(),
-                Arc::clone(&hook_failed),
-            ))
+            guards.take("row_guard_between_passes").settle();
+            Box::pin(async {})
         });
         let moved = scene.handle.observe_idle().await.expect("observe");
-        eprintln!("ROW 3 a transfer on every attempt: {moved:?}");
-        assert!(
-            failed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "the hook's turn ran to its end: {failed:?}"
-        );
+        eprintln!("ROW 3 case one, a guard on every attempt: {moved:?}");
         assert_eq!(
             attempts.load(Ordering::SeqCst),
             crate::runtime::actor::idle_scan::IDLE_SCAN_ATTEMPTS,
@@ -446,31 +436,17 @@ async fn a_transfer_between_the_scans_two_passes_stands_unknown_unstable() {
     // Only on the first attempt: the repeat reads idle.
     attempts.store(0, Ordering::SeqCst);
     {
-        let service = Arc::clone(&scene.service);
-        let session_id = scene.first_session.clone();
-        let hook_failed = Arc::clone(&failed);
+        let guards = scene.handle.work_guards.clone();
         let hook_attempts = Arc::clone(&attempts);
         let _hook = test_seam::between_passes(&mob_id, move |attempt| {
             hook_attempts.fetch_add(1, Ordering::SeqCst);
             if attempt == 1 {
-                Box::pin(run_one_turn_between_passes(
-                    Arc::clone(&service),
-                    session_id.clone(),
-                    Arc::clone(&hook_failed),
-                ))
-            } else {
-                Box::pin(async {})
+                guards.take("row_guard_between_passes").settle();
             }
+            Box::pin(async {})
         });
         let repeated = scene.handle.observe_idle().await.expect("observe");
-        eprintln!("ROW 3 a transfer on the first attempt only: {repeated:?}");
-        assert!(
-            failed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "the hook's turn ran to its end: {failed:?}"
-        );
+        eprintln!("ROW 3 case one, a guard on the first attempt only: {repeated:?}");
         assert_eq!(attempts.load(Ordering::SeqCst), 2, "one repeat was enough");
         assert_eq!(
             repeated.standing(),
@@ -478,6 +454,166 @@ async fn a_transfer_between_the_scans_two_passes_stands_unknown_unstable() {
             "the repeat of the scan reads idle: {repeated:?}"
         );
     }
+}
+
+/// ROW 3, CASE TWO: UNKNOWN AFTER ONE ATTEMPT WHEN A MEMBER'S READ IS
+/// UNAVAILABLE. Between the passes of the first attempt the runtime's map
+/// of sessions is taken for writing and held until the observation has
+/// answered: the runtime's non-waiting read then answers unavailable for
+/// every member, so the second pass validates no member's work. As the scan
+/// is built that attempt is not repeated: the mob stands unknown after it,
+/// with `member_work_unvalidated` for both members and `unstable` (each
+/// member's second sample has no runtime reading), and never idle. Once the
+/// hold has ended the next observation reads idle. The hold's start and end
+/// are awaited, not timed: the hook reports that the scan is between its
+/// passes and waits until the hold stands, and the hold ends when the call
+/// that made it returns.
+#[tokio::test]
+async fn an_unavailable_member_read_stands_unknown_after_one_attempt() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("unavail").await;
+    scene.observed_idle().await;
+    let mob_id = scene.handle.mob_id().clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (between_tx, between_rx) = tokio::sync::oneshot::channel::<()>();
+    let (stands_tx, stands_rx) = tokio::sync::oneshot::channel::<()>();
+    let between_tx = Arc::new(std::sync::Mutex::new(Some(between_tx)));
+    let stands_rx = Arc::new(std::sync::Mutex::new(Some(stands_rx)));
+
+    let unknown = {
+        let hook_attempts = Arc::clone(&attempts);
+        let _hook = test_seam::between_passes(&mob_id, move |_attempt| {
+            hook_attempts.fetch_add(1, Ordering::SeqCst);
+            // Only the first attempt finds both ends to take.
+            let between = between_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let stands = stands_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            Box::pin(async move {
+                if let (Some(between), Some(stands)) = (between, stands) {
+                    let _ = between.send(());
+                    let _ = stands.await;
+                }
+            })
+        });
+        let machine = Arc::clone(&scene.service.runtime_adapter);
+        let observation = scene.handle.observe_idle();
+        tokio::pin!(observation);
+        // The bound stands around the whole of it, the taking of the map
+        // included: a step that waited for the map would fail here.
+        tokio::time::timeout(STEP, async {
+            tokio::select! {
+                biased;
+                reached = between_rx => {
+                    reached.expect("the hook reports that the scan is between its passes");
+                }
+                early = &mut observation => {
+                    panic!("the observation answered before its scan reached the hook: {early:?}")
+                }
+            }
+            machine
+                .test_with_session_map_write_held(async {
+                    let _ = stands_tx.send(());
+                    (&mut observation).await
+                })
+                .await
+        })
+        .await
+        .expect("the observation answers under the hold: no step of the scan waits for the map")
+        .expect("observe")
+    };
+    eprintln!(
+        "ROW 3 case two, the session map write-held from between the passes: attempts {}, the answer: {unknown:?}",
+        attempts.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "one attempt: as the scan is built an unavailable member read is not repeated"
+    );
+    assert!(
+        !matches!(unknown.standing(), MobStanding::Idle),
+        "a mob whose member reads were unavailable never stands idle: {unknown:?}"
+    );
+    assert_eq!(
+        unknown.unread.member_work_unvalidated, 2,
+        "both members' reads were unavailable in the second pass: {unknown:?}"
+    );
+    assert!(
+        unknown.unread.unstable,
+        "each member's second sample has no runtime reading: {unknown:?}"
+    );
+    let mut rest = unknown.unread;
+    rest.unstable = false;
+    rest.member_work_unvalidated = 0;
+    assert!(rest.is_none(), "no other cause stands: {unknown:?}");
+    assert!(unknown.accounted.is_none(), "{unknown:?}");
+    assert!(
+        unknown.is_idle(),
+        "the released read is unchanged: {unknown:?}"
+    );
+
+    // The hold ended when the call that made it returned.
+    let after = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW 3 case two, after the hold ended: {after:?}");
+    assert_eq!(
+        after.standing(),
+        MobStanding::Idle,
+        "the hold left nothing behind: {after:?}"
+    );
+}
+
+/// ROW 3, THE REAL TURN: NEVER IDLE WHILE A MEMBER'S TURN RUNS BETWEEN THE
+/// TWO SAMPLES. A hook between the scan's two passes runs one real turn of
+/// a member to its end, on every attempt. Whatever the reads around that
+/// turn answer, the mob does not stand idle. The row asserts that, and that
+/// the hook's turn ran; the count of attempts and the causes are exact in
+/// the two cases above, whose movers leave every member read as it is.
+#[tokio::test]
+async fn a_real_turn_between_the_scans_two_passes_never_stands_idle() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("turn").await;
+    scene.observed_idle().await;
+    let mob_id = scene.handle.mob_id().clone();
+    let failed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+
+    let service = Arc::clone(&scene.service);
+    let session_id = scene.first_session.clone();
+    let hook_failed = Arc::clone(&failed);
+    let hook_attempts = Arc::clone(&attempts);
+    let _hook = test_seam::between_passes(&mob_id, move |_attempt| {
+        hook_attempts.fetch_add(1, Ordering::SeqCst);
+        Box::pin(run_one_turn_between_passes(
+            Arc::clone(&service),
+            session_id.clone(),
+            Arc::clone(&hook_failed),
+        ))
+    });
+    let moved = scene.handle.observe_idle().await.expect("observe");
+    eprintln!(
+        "ROW 3 the real turn, a turn on every attempt: attempts {}, the answer: {moved:?}",
+        attempts.load(Ordering::SeqCst)
+    );
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 1,
+        "the hook ran: the scan reached the place between its passes"
+    );
+    assert!(
+        failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "the hook's turn ran to its end: {failed:?}"
+    );
+    assert!(
+        !matches!(moved.standing(), MobStanding::Idle),
+        "a mob whose evidence moved under the scan never stands idle: {moved:?}"
+    );
 }
 
 /// ROW 4, UNKNOWN WHEN A READ IS MISSING. While the session service cannot

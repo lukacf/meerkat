@@ -1648,6 +1648,12 @@ mod tests {
         let mut other_cause = attempt(true, true);
         other_cause.unread.member_inbox_unread = 1;
         assert!(!other_cause.only_passing(), "another cause stands");
+        let mut unvalidated = attempt(true, false);
+        unvalidated.unread.member_work_unvalidated = 1;
+        assert!(
+            !unvalidated.only_passing(),
+            "evidence that moved beside a member whose work was not validated is not repeated"
+        );
         let mut work = attempt(true, true);
         work.accounted.guarded_work = 1;
         assert!(!work.only_passing(), "work is accounted");

@@ -13653,6 +13653,26 @@ Ok::<(), RuntimeDriverError>(())
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grace);
     }
 
+    /// Hold this machine's map of sessions for writing while `body` runs:
+    /// the map is taken, `body` is awaited, and the map is let go before
+    /// this returns `body`'s output. While the hold stands the non-waiting
+    /// quiescence read (`session_quiescence`) answers unavailable with the
+    /// session map's reason for every session, as it does while a
+    /// registration or an executor claim holds the map. A fixture's seam for
+    /// that answer: the hold starts and ends where the caller's future says,
+    /// with no task and no timer of its own. Whatever waits for the map
+    /// waits until `body` has ended, so `body` must not wait for it.
+    #[cfg(feature = "test-support")]
+    pub async fn test_with_session_map_write_held<F>(&self, body: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        let held = self.sessions.write().await;
+        let output = body.await;
+        drop(held);
+        output
+    }
+
     /// Witness the wait the next caller dispatches on once it has started or
     /// joined an unregister teardown saga and is about to wait on it. The
     /// report is sent at the dispatch itself, before any waiting, so a test

@@ -264,13 +264,17 @@ pub enum MobUnknownCause {
     /// task of its session serves the runtime that was read.
     MemberInboxUnread,
     /// The mob addressed an item to a member's inbox (a peer message, a
-    /// lifecycle notice, an injected event) in a comms runtime object that
-    /// is gone, so that inbox can no longer be read, and the member's
-    /// incarnation has not ended since: its session has not read
-    /// unregistered or under another registration (a member that left the
-    /// roster ends the mark only with that evidence of its session). While
-    /// the object lives the observation reads its inbox itself: an item
-    /// still in it is that member's work.
+    /// lifecycle notice, an injected event) and what became of it can no
+    /// longer be read. Either the comms runtime object it went to is gone,
+    /// so that inbox cannot be read, and the member's incarnation has not
+    /// ended since: its session has not read unregistered or under another
+    /// registration (a member that left the roster ends the mark only with
+    /// that evidence of its session). Or the object reads empty, but no
+    /// member read of this observation covered the session and the runtime
+    /// could not be asked about it without waiting: an empty inbox alone
+    /// does not say whether the session took the item and is working on
+    /// it. While the object lives the observation reads its inbox itself:
+    /// an item still in it is that member's work.
     PeerDeliveryUnconfirmed,
     /// The evidence moved while it was read: a member's generation, the
     /// work guard's total or the retained exits' total differed between the

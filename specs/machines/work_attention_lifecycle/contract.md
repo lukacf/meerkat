@@ -15,6 +15,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `weighed_item_revision`: `u64`
 - `bound_claimed_at_utc_ms`: `u64`
 - `weighing_starts`: `u64`
+- `started_claimed_at_utc_ms`: `u64`
 
 ## Inputs
 - `Pause`(expected_revision: u64, until_utc_ms: Option<u64>)
@@ -23,11 +24,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `Stop`(expected_revision: u64, at_utc_ms: u64)
 - `ClassifyAttentionEligibility`(now_utc_ms: u64)
 - `ClassifyAttentionAuthority`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority)
-- `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
-- `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
-- `BindAttentionClaim`(claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
-- `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
-- `RecordAttentionTurnCompleted`(expected_revision: u64, item_revision: u64, offered_starts: u64)
+- `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `RecordAttentionTurnCompleted`(expected_revision: u64, item_revision: u64, offered_starts: u64, observed_item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `InitializeAttentionWeighing`(origin: AttentionWeighingOrigin, item_revision: u64)
 
 ## Signals
 
@@ -57,7 +59,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `attention_can_close_own_review_item`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority) -> `Bool`
 - `attention_can_close_if_policy_allows`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority) -> `Bool`
 - `attention_claim_live`(claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64) -> `Bool`
-- `attention_claim_stands`(bound_at_utc_ms: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64) -> `Bool`
+- `attention_claim_not_lost`(bound_at_utc_ms: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool) -> `Bool`
+- `attention_claim_stands`(bound_at_utc_ms: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool) -> `Bool`
 
 ## Invariants
 - `live_has_no_terminal_time`
@@ -65,6 +68,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `superseded_records_successor`
 - `unrecorded_carries_no_revision`
 - `unrecorded_is_unbound`
+- `no_start_counted_means_no_start_claim`
 
 ## Transitions
 ### `PauseActive`
@@ -183,27 +187,56 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingNoRecord`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `no_record`
 - Emits: `AttentionWeighingClassified`
 - To: `Active`
 
-### `ClassifyWeighingClaimLost`
+### `ClassifyWeighingUntrusted`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `has_record`
-  - `bound`
-  - `claim_absent`
+  - `record_not_trusted`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingUnresolved`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `unresolved`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingClaimLost`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `has_record`
+  - `not_unresolved`
+  - `claim_lost`
 - Emits: `AttentionWeighingClassified`
 - To: `Active`
 
 ### `ClassifyWeighingClaimChanged`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `has_record`
+  - `not_unresolved`
+  - `no_start_outstanding`
+  - `claim_not_lost`
   - `claim_live`
   - `bound_to_another_claim`
 - Emits: `AttentionWeighingClassified`
@@ -211,38 +244,52 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingNeverWeighed`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `never_weighed`
+  - `claim_not_lost`
   - `claim_stands`
 - Emits: `AttentionWeighingClassified`
 - To: `Active`
 
 ### `ClassifyWeighingStartedBehind`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `started`
-  - `claim_stands`
+  - `claim_not_lost`
   - `item_moved_since_the_start`
 - Emits: `AttentionWeighingClassified`
 - To: `Active`
 
 ### `ClassifyWeighingStartedCurrent`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `started`
-  - `claim_stands`
+  - `claim_not_lost`
   - `started_at_the_item_revision`
 - Emits: `AttentionWeighingClassified`
 - To: `Active`
 
 ### `ClassifyWeighingBehind`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `stands_at_a_revision`
+  - `claim_not_lost`
   - `claim_stands`
   - `item_moved_since_the_weighing`
 - Emits: `AttentionWeighingClassified`
@@ -250,9 +297,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingCurrent`
 - From: `Active`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `stands_at_a_revision`
+  - `claim_not_lost`
   - `claim_stands`
   - `weighed_at_the_item_revision`
 - Emits: `AttentionWeighingClassified`
@@ -260,27 +311,52 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyWeighingNotActivePaused`
 - From: `Paused`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Emits: `AttentionWeighingClassified`
 - To: `Paused`
 
 ### `ClassifyWeighingNotActiveSuperseded`
 - From: `Superseded`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Emits: `AttentionWeighingClassified`
 - To: `Superseded`
 
 ### `ClassifyWeighingNotActiveStopped`
 - From: `Stopped`
-- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Emits: `AttentionWeighingClassified`
 - To: `Stopped`
 
+### `InitializeWeighingAtCreation`
+- From: `Active`
+- On: `InitializeAttentionWeighing`(origin, item_revision)
+- Guards:
+  - `no_record`
+  - `nothing_unresolved_before_it`
+  - `baselines_a_real_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `InitializeWeighingUnresolved`
+- From: `Active`
+- On: `InitializeAttentionWeighing`(origin, item_revision)
+- Guards:
+  - `no_record`
+  - `an_earlier_start_is_unresolved`
+  - `names_a_real_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
 ### `MarkUnweighedClaimed`
 - From: `Active`
-- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `revision_current`
+  - `has_record`
+  - `not_unresolved`
   - `claim_live`
   - `no_start_outstanding`
   - `reopens_nothing_at_an_unchanged_revision`
@@ -289,9 +365,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `MarkUnweighedUnclaimed`
 - From: `Active`
-- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `revision_current`
+  - `has_record`
+  - `not_unresolved`
   - `claim_absent`
   - `no_start_outstanding`
   - `reopens_nothing_at_an_unchanged_revision`
@@ -300,9 +381,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `BindClaimActive`
 - From: `Active`
-- On: `BindAttentionClaim`(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `BindAttentionClaim`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `has_record`
+  - `not_unresolved`
+  - `no_start_outstanding`
   - `claim_live`
   - `bound_to_another_claim`
 - Emits: `AttentionClaimBound`
@@ -310,8 +396,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `TurnStartFirst`
 - From: `Active`
-- On: `RecordAttentionTurnStart`(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `RecordAttentionTurnStart`(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `revision_current`
   - `weighs_the_current_item`
   - `weighs_a_real_revision`
@@ -323,20 +412,23 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `TurnCompletedActive`
 - From: `Active`
-- On: `RecordAttentionTurnCompleted`(expected_revision, item_revision, offered_starts)
+- On: `RecordAttentionTurnCompleted`(expected_revision, item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
   - `revision_current`
   - `started`
   - `completes_the_started_revision`
-  - `completes_a_start_of_its_offer`
+  - `completes_its_own_start`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 
 ## Coverage
 ### Code Anchors
 - `work_attention_lifecycle` (machine `WorkAttentionLifecycleMachine`): `crates/meerkat-workgraph/src/machine.rs` — WorkAttentionMachine domain-facing lifecycle transition seam over Pause, Resume, Stop, and Supersede; effects AttentionPaused, AttentionResumed, AttentionStopped, AttentionSuperseded; invariants live_has_no_terminal_time, paused_has_pause_state, superseded_records_successor; Paused may have no deadline; revision, timed pause eligibility, stopped state, and supersession target ownership
-- `work_attention_weighing` (machine `WorkAttentionLifecycleMachine`): `crates/meerkat-workgraph/src/store/attention_weighing.rs` — crate-private seam that hands the machine a binding's weighing record, the item's revision and the store's claim observation, and mirrors the verdict, the unweighed mark, the claim binding, the committed turn start and the turn completion; memory store only, with no caller yet
+- `work_attention_weighing` (machine `WorkAttentionLifecycleMachine`): `crates/meerkat-workgraph/src/store/attention_weighing.rs` — crate-private seam that hands the machine a binding's weighing record, the item's revision, the store's claim observation and the ledger's evidence, and mirrors the first record written with the binding, the verdict, the unweighed mark, the claim binding, the committed turn start and the turn completion; the memory store and the ledger of the durable store, with no caller yet
 
 ### Scenarios
 - `work_attention_pause_resume_stop` — PauseActive, PausePaused, ResumePaused, SupersedeActive, SupersedePaused, StopActive, StopPaused, AttentionPaused, AttentionResumed, AttentionSuperseded, AttentionStopped, live_has_no_terminal_time, paused_has_pause_state, superseded_records_successor, timed pause eligibility, CAS revision, and terminal work item attention stop stay under WorkAttentionLifecycleMachine authority
-- `work_attention_turn_start_decision` — whether an owed attention turn may start stays under WorkAttentionLifecycleMachine authority: exactly one weighing verdict per observation, a start only while the record's claim stands, once per offered count and only from Active, and a completion only for the revision its turn was started at
+- `work_attention_turn_start_decision` — whether an owed attention turn may start stays under WorkAttentionLifecycleMachine authority: a first record only from no record and only with its binding, exactly one weighing verdict per observation, nothing weighed on a record that is missing, untrusted or unresolved, a start only while the record's claim stands, once per offered count and only from Active, and a completion only of its own start at the revision that turn was started at

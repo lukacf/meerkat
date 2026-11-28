@@ -6365,6 +6365,7 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "Baselined",
                     "Weighed",
                     "Started",
+                    "Unresolved",
                 ],
             ),
             NamedTypeBinding::string_enum(
@@ -6377,7 +6378,13 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "Started",
                     "ClaimLost",
                     "ClaimChanged",
+                    "Untrusted",
+                    "Unresolved",
                 ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWeighingOrigin",
+                &["BindingCreated", "EarlierStartUnresolved"],
             ),
         ],
         vec![],

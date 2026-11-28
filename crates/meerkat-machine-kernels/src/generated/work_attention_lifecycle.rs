@@ -87,6 +87,56 @@ impl std::fmt::Display for AttentionDelegatedAuthority {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum AttentionWeighingOrigin {
+    #[default]
+    #[serde(rename = "BindingCreated")]
+    BindingCreated,
+    #[serde(rename = "EarlierStartUnresolved")]
+    EarlierStartUnresolved,
+}
+impl AttentionWeighingOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BindingCreated => "BindingCreated",
+            Self::EarlierStartUnresolved => "EarlierStartUnresolved",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionWeighingOrigin {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "BindingCreated" => Ok(Self::BindingCreated),
+            "EarlierStartUnresolved" => Ok(Self::EarlierStartUnresolved),
+            other => Err(format!("invalid AttentionWeighingOrigin value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionWeighingOrigin {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionWeighingOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum AttentionWeighingRecord {
     #[default]
     #[serde(rename = "NoRecord")]
@@ -99,6 +149,8 @@ pub enum AttentionWeighingRecord {
     Weighed,
     #[serde(rename = "Started")]
     Started,
+    #[serde(rename = "Unresolved")]
+    Unresolved,
 }
 impl AttentionWeighingRecord {
     pub fn as_str(&self) -> &'static str {
@@ -108,6 +160,7 @@ impl AttentionWeighingRecord {
             Self::Baselined => "Baselined",
             Self::Weighed => "Weighed",
             Self::Started => "Started",
+            Self::Unresolved => "Unresolved",
         }
     }
 }
@@ -120,6 +173,7 @@ impl std::convert::TryFrom<&str> for AttentionWeighingRecord {
             "Baselined" => Ok(Self::Baselined),
             "Weighed" => Ok(Self::Weighed),
             "Started" => Ok(Self::Started),
+            "Unresolved" => Ok(Self::Unresolved),
             other => Err(format!("invalid AttentionWeighingRecord value `{other}`")),
         }
     }
@@ -165,6 +219,10 @@ pub enum AttentionWeighingVerdict {
     ClaimLost,
     #[serde(rename = "ClaimChanged")]
     ClaimChanged,
+    #[serde(rename = "Untrusted")]
+    Untrusted,
+    #[serde(rename = "Unresolved")]
+    Unresolved,
 }
 impl AttentionWeighingVerdict {
     pub fn as_str(&self) -> &'static str {
@@ -176,6 +234,8 @@ impl AttentionWeighingVerdict {
             Self::Started => "Started",
             Self::ClaimLost => "ClaimLost",
             Self::ClaimChanged => "ClaimChanged",
+            Self::Untrusted => "Untrusted",
+            Self::Unresolved => "Unresolved",
         }
     }
 }
@@ -190,6 +250,8 @@ impl std::convert::TryFrom<&str> for AttentionWeighingVerdict {
             "Started" => Ok(Self::Started),
             "ClaimLost" => Ok(Self::ClaimLost),
             "ClaimChanged" => Ok(Self::ClaimChanged),
+            "Untrusted" => Ok(Self::Untrusted),
+            "Unresolved" => Ok(Self::Unresolved),
             other => Err(format!("invalid AttentionWeighingVerdict value `{other}`")),
         }
     }
@@ -324,6 +386,7 @@ pub struct State {
     pub weighed_item_revision: u64,
     pub bound_claimed_at_utc_ms: u64,
     pub weighing_starts: u64,
+    pub started_claimed_at_utc_ms: u64,
 }
 impl Default for State {
     fn default() -> Self {
@@ -369,6 +432,10 @@ pub mod inputs {
         pub claimed_at_utc_ms: u64,
         pub lease_expires_at_utc_ms: u64,
         pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct MarkAttentionUnweighed {
@@ -377,12 +444,19 @@ pub mod inputs {
         pub claimed_at_utc_ms: u64,
         pub lease_expires_at_utc_ms: u64,
         pub now_utc_ms: u64,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct BindAttentionClaim {
+        pub item_revision: u64,
         pub claimed_at_utc_ms: u64,
         pub lease_expires_at_utc_ms: u64,
         pub now_utc_ms: u64,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordAttentionTurnStart {
@@ -393,12 +467,25 @@ pub mod inputs {
         pub claimed_at_utc_ms: u64,
         pub lease_expires_at_utc_ms: u64,
         pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordAttentionTurnCompleted {
         pub expected_revision: u64,
         pub item_revision: u64,
         pub offered_starts: u64,
+        pub observed_item_revision: u64,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct InitializeAttentionWeighing {
+        pub origin: AttentionWeighingOrigin,
+        pub item_revision: u64,
     }
 }
 
@@ -415,6 +502,7 @@ pub enum Input {
     BindAttentionClaim(inputs::BindAttentionClaim),
     RecordAttentionTurnStart(inputs::RecordAttentionTurnStart),
     RecordAttentionTurnCompleted(inputs::RecordAttentionTurnCompleted),
+    InitializeAttentionWeighing(inputs::InitializeAttentionWeighing),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -430,6 +518,7 @@ impl Input {
             Self::BindAttentionClaim(_) => InputKind::BindAttentionClaim,
             Self::RecordAttentionTurnStart(_) => InputKind::RecordAttentionTurnStart,
             Self::RecordAttentionTurnCompleted(_) => InputKind::RecordAttentionTurnCompleted,
+            Self::InitializeAttentionWeighing(_) => InputKind::InitializeAttentionWeighing,
         }
     }
 }
@@ -446,6 +535,7 @@ pub enum InputKind {
     BindAttentionClaim,
     RecordAttentionTurnStart,
     RecordAttentionTurnCompleted,
+    InitializeAttentionWeighing,
 }
 
 pub mod effects {
@@ -546,6 +636,8 @@ pub enum TransitionId {
     ClassifyAuthoritySuperseded,
     ClassifyAuthorityStopped,
     ClassifyWeighingNoRecord,
+    ClassifyWeighingUntrusted,
+    ClassifyWeighingUnresolved,
     ClassifyWeighingClaimLost,
     ClassifyWeighingClaimChanged,
     ClassifyWeighingNeverWeighed,
@@ -556,6 +648,8 @@ pub enum TransitionId {
     ClassifyWeighingNotActivePaused,
     ClassifyWeighingNotActiveSuperseded,
     ClassifyWeighingNotActiveStopped,
+    InitializeWeighingAtCreation,
+    InitializeWeighingUnresolved,
     MarkUnweighedClaimed,
     MarkUnweighedUnclaimed,
     BindClaimActive,
@@ -641,5 +735,6 @@ pub fn initial_state() -> State {
         weighed_item_revision: 0,
         bound_claimed_at_utc_ms: 0,
         weighing_starts: 0,
+        started_claimed_at_utc_ms: 0,
     }
 }

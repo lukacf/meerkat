@@ -1,0 +1,1155 @@
+//! The idle scan: the reads of one idle observation that may let it say that
+//! a running mob is idle.
+//!
+//! The observation runs the scan only on a running mob with admission open
+//! whose released busy counts are idle and whose machine holds nothing. The
+//! released path (the busy counts, the native work read, the idle close's
+//! decision) reads none of this evidence: an idle close closes exactly as it
+//! did.
+//!
+//! ONE ATTEMPT, in this order:
+//!
+//! 1. the session service's read of removed session actors, the work guard's
+//!    reading and the work set's length;
+//! 2. PASS ONE over every roster member: its inbox snapshot, then the
+//!    runtime's quiescence read of its session with the same comms runtime
+//!    object;
+//! 3. PASS TWO, the same reads of the same objects;
+//! 4. the work guard's reading and the work set's length again, the removed
+//!    session actors again, and the members' operations as the mob's
+//!    operations adapter binds them (a try of its lock, never a wait);
+//! 5. for a member whose session is not registered with the runtime, the
+//!    store's answer for that session, under the observation's one bound;
+//! 6. the facts the actor, its tasks and its loops recorded for the scan
+//!    (`idle_marks`), and the actor's own tables;
+//! 7. LAST, the commands queued behind the observation.
+//!
+//! THE MEMBERS' OPERATIONS, BY IDENTITY. A seated member is an operation
+//! that stands in the registry of the session that owns it for the member's
+//! whole life. It is no work of that session, and the runtime's read leaves
+//! it out of the open operations and returns it by its source. For every
+//! session the scan reads as registered, in both passes, those sources are
+//! matched against the sources of the members this mob's adapter binds to
+//! that session ([`match_member_operations`]): a standing operation that is
+//! no member's of this mob is a member of another mob whose work this
+//! observation does not read (`owned_mob_members_unread`); a member of this
+//! mob with no standing operation, where the session shows no operation in
+//! flight either, is `member_operation_missing`. The adapter's bindings are
+//! taken by a try of their lock: holders of that lock call the operations
+//! registry under it, which can wait behind a store write. A miss leaves the
+//! match unmade for the attempt, the attempt is repeated like an unstable
+//! one, and a miss the repeats do not cure answers `member_work_unvalidated`.
+//!
+//! A member's GENERATION is what only moves forward: the four counters of
+//! its inbox (entries ever enqueued, entries handed off, claims acquired,
+//! runtime handovers), its registration witness and the runtime's quiescence
+//! generation. The answer may be idle only if every read found nothing, each
+//! member's generation is the same in both passes, the guard's total is
+//! unchanged with nothing open at either end, and the retained exits' total
+//! is unchanged: then each member's state held from the end of pass one to
+//! the start of pass two, one interval common to all members. Anything that
+//! moved answers `unstable`. An attempt whose only obstacle is `unstable`
+//! (or a missed try of the adapter's bindings) is repeated,
+//! [`IDLE_SCAN_ATTEMPTS`] attempts at most in one observation.
+//!
+//! NO STEP WAITS WITHOUT A BOUND, and one step reads a store, under a bound:
+//! the quiescence read never waits; the store read of step 5 runs under what
+//! is left of [`UNREGISTERED_MEMBER_WORK_READ_BOUND`], one deadline for the
+//! whole observation, repeats included. The other awaits are the roster
+//! read, the lookup of each member's comms runtime (once per observation)
+//! and the inbox snapshot.
+//!
+//! REMOVED SESSION ACTORS. A session actor that was removed may still be
+//! exiting; that is work until it has exited. The service-wide read is asked
+//! at both ends of every attempt of every observation, so it covers an exit
+//! that was pending when this actor was born and a removal made later by a
+//! task that is not this actor's: no separate read at the actor's birth and
+//! no remembered total are needed. A pending exit under a session this actor
+//! bound, or tried to bind, to an identity is accounted work; any other
+//! pending exit cannot be told from another mob's and answers
+//! `session_exit_unread`, with one log line per such session for this
+//! actor's life.
+
+use super::*;
+use crate::runtime::admission_close::{MobAccountedWork, MobUnread};
+use crate::runtime::idle_marks::{IdleScanMarks, IdleScanMarksSnapshot};
+use meerkat_core::ops_lifecycle::OperationSource;
+
+/// How many times one observation runs the scan while the only thing that
+/// keeps its answer from idle is evidence that moved under it, or a missed
+/// try of the operations adapter's bindings.
+pub(in crate::runtime) const IDLE_SCAN_ATTEMPTS: usize = 3;
+
+/// The bound of the store reads of ONE observation: every read of a member
+/// whose session is not registered with the runtime runs under what is left
+/// of it, and a repeat of the scan gets no fresh bound.
+pub(in crate::runtime) const UNREGISTERED_MEMBER_WORK_READ_BOUND: Duration = Duration::from_secs(2);
+
+/// What the scan keeps on the actor between observations.
+#[derive(Default)]
+pub(in crate::runtime) struct IdleScanState {
+    /// Every session this actor has bound, or tried to bind, to an identity
+    /// and whose removed actor may still be exiting. An id enters: at each
+    /// observation, for every session on the roster; where a spawn names
+    /// the session it is admitted for, before it completes; and where the
+    /// machine's published state records a session bound to a member (the
+    /// last two through [`IdleScanMarks::note_bound_session`]). It is
+    /// dropped only by a scan that finds the session off the roster, no
+    /// exit pending under it, and no work task or guarded work open (so no
+    /// owner of this actor is still removing it).
+    bound_sessions: BTreeSet<SessionId>,
+    /// Sessions of pending exits this actor never bound that were logged
+    /// already: one line per session for this actor's life.
+    logged_unbound_exits: BTreeSet<SessionId>,
+}
+
+/// The one store-read deadline of an observation.
+#[derive(Debug, Default)]
+pub(in crate::runtime) struct StoreReadBudget {
+    deadline: Option<Instant>,
+}
+
+impl StoreReadBudget {
+    /// What is left of the bound at `now`, taking the deadline at the first
+    /// ask. `None` once it is spent: the store is not asked again.
+    pub(in crate::runtime) fn remaining(&mut self, now: Instant) -> Option<Duration> {
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| now + UNREGISTERED_MEMBER_WORK_READ_BOUND);
+        let remaining = deadline.saturating_duration_since(now);
+        (!remaining.is_zero()).then_some(remaining)
+    }
+}
+
+/// One roster member as the scan asks it.
+struct ScanMember {
+    /// The session the roster names for the member, hosted here or not.
+    session_id: Option<SessionId>,
+    ask: ScanAsk,
+}
+
+enum ScanAsk {
+    /// The machine records a placement: the member runs on a host.
+    Placed,
+    /// The machine holds the member Dormant (its materialization phase).
+    /// The scan runs only when the machine owes no boot work and no wake is
+    /// in flight, so no wake is owed: the member is not asked.
+    Dormant,
+    /// The mob has no runtime adapter: no member is read.
+    NoRuntime,
+    /// A member hosted here with no session, or whose comms runtime the
+    /// provisioner does not hand out: its inbox cannot be read.
+    NoInbox,
+    /// A member hosted here: the ONE comms runtime object both passes read.
+    Local { comms: Arc<dyn CoreCommsRuntime> },
+}
+
+/// What only moves forward for one member.
+#[derive(Clone, PartialEq, Default)]
+struct MemberGeneration {
+    /// Entries ever enqueued (`total_count + handed_off_count`), entries
+    /// handed off, claims acquired, runtime handovers.
+    inbox: Option<[u64; 4]>,
+    /// The runtime's registration witness of the session, when registered.
+    registration: Option<meerkat_runtime::RuntimeSessionRegistrationWitness>,
+    /// The runtime's quiescence generation, when registered.
+    runtime: Option<u64>,
+}
+
+/// One pass's read of one local member.
+#[derive(Default)]
+struct MemberSample {
+    generation: MemberGeneration,
+    /// The inbox is not empty, or the runtime shows unfinished work.
+    work: bool,
+    /// The inbox did not answer, or no drain task serves this runtime.
+    inbox_unread: bool,
+    /// The runtime's read was unavailable or incomplete.
+    work_unvalidated: bool,
+    /// The runtime holds no registration of the session.
+    not_registered: bool,
+    /// The session's registration ever admitted a live open.
+    live_opens_admitted: bool,
+    /// The member operations standing in the session's registry, when the
+    /// session read registered.
+    standing: Option<StandingRead>,
+}
+
+/// What a registered session's read says of the member operations its
+/// registry holds.
+struct StandingRead {
+    /// The source of every member operation standing (running) there; `None`
+    /// for one the registry holds without a source.
+    sources: Vec<Option<OperationSource>>,
+    /// The session shows an operation in flight (provisioning, running or
+    /// retiring; a standing member operation is none of them).
+    operations_open: bool,
+}
+
+/// What the match of one session's standing member operations against this
+/// mob's members found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MemberMatch {
+    /// Standing operations that are no member's of this mob, or have no
+    /// source: members of another mob seated under the session.
+    owned_mob_members: usize,
+    /// Members of this mob bound to the session whose operation is not
+    /// standing there, while the session shows no operation in flight.
+    operations_missing: usize,
+}
+
+impl MemberMatch {
+    fn max(self, other: Self) -> Self {
+        Self {
+            owned_mob_members: self.owned_mob_members.max(other.owned_mob_members),
+            operations_missing: self.operations_missing.max(other.operations_missing),
+        }
+    }
+}
+
+/// Match, by identity, the member operations standing in one session's
+/// registry against `expected`, the sources of the members this mob's
+/// adapter binds to that session.
+///
+/// A member of this mob whose operation is not standing is not counted
+/// missing while the session shows an operation in flight: a member being
+/// provisioned or retired is such an operation, and the session then reads
+/// as work.
+fn match_member_operations(expected: &[&OperationSource], standing: &StandingRead) -> MemberMatch {
+    let owned_mob_members = standing
+        .sources
+        .iter()
+        .filter(|source| match source {
+            Some(source) => !expected.contains(&source),
+            None => true,
+        })
+        .count();
+    let operations_missing = if standing.operations_open {
+        0
+    } else {
+        expected
+            .iter()
+            .filter(|member| {
+                !standing
+                    .sources
+                    .iter()
+                    .any(|source| source.as_ref() == Some(**member))
+            })
+            .count()
+    };
+    MemberMatch {
+        owned_mob_members,
+        operations_missing,
+    }
+}
+
+/// What the store answered for a session the runtime does not hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnregisteredWork {
+    HoldsWork,
+    Nothing,
+    /// The session is registered after all: it changed under the scan.
+    Changed,
+    NotReadable,
+}
+
+/// What one attempt learned of one local member's registration, for the
+/// marks that stand or clear on it.
+struct MemberRegistration {
+    /// The witness of pass two, when the session read registered.
+    registration: Option<meerkat_runtime::RuntimeSessionRegistrationWitness>,
+    /// Both passes found no registration.
+    not_registered: bool,
+    /// The store's answer, when it was asked.
+    store: Option<UnregisteredWork>,
+}
+
+/// One attempt's answer.
+struct ScanAttempt {
+    accounted: MobAccountedWork,
+    unread: MobUnread,
+    /// The try of the operations adapter's bindings missed, so the members'
+    /// operations of a session that read registered were not matched.
+    bindings_missed: bool,
+}
+
+impl ScanAttempt {
+    /// Whether the only thing between this answer and idle is one a repeat
+    /// can cure: evidence that moved under the scan (`unstable`), or a
+    /// missed try of the adapter's bindings.
+    fn only_passing(&self) -> bool {
+        let mut rest = self.unread;
+        rest.unstable = false;
+        (self.unread.unstable || self.bindings_missed) && rest.is_none() && self.accounted.is_none()
+    }
+}
+
+impl MobActor {
+    /// Run the idle scan (see the module documentation) and answer what it
+    /// accounted for and what it could not read. `command_rx` is the actor's
+    /// own queue: its length is read last.
+    ///
+    /// Without a runtime adapter no member is read (`no_runtime_adapter`);
+    /// the actor's own accounting is read all the same, so work it shows
+    /// still answers busy.
+    pub(super) async fn idle_scan(
+        &mut self,
+        command_rx: &mpsc::Receiver<RoutedMobCommand>,
+    ) -> (MobAccountedWork, MobUnread) {
+        let runtime = self.runtime_adapter.clone();
+        let members = self.idle_scan_members(runtime.is_some()).await;
+        // Every session on the roster is one this actor bound, and so is
+        // every session recorded bound since the last observation.
+        let marks = Arc::clone(&self.idle_marks);
+        let noted = marks.snapshot();
+        self.idle_scan_state.bound_sessions.extend(
+            members
+                .iter()
+                .filter_map(|member| member.session_id.clone()),
+        );
+        self.idle_scan_state
+            .bound_sessions
+            .extend(noted.bound_sessions.iter().cloned());
+        let taken: Vec<SessionId> = noted.bound_sessions.iter().cloned().collect();
+        marks.clear(&taken, &[], &[], &[]);
+        if noted.aborted_task_concerns_every_member {
+            // An aborted task whose members its abort site could not name:
+            // every member hosted here now is concerned.
+            marks.resolve_aborted_task_members(members.iter().filter_map(|member| {
+                match (&member.ask, &member.session_id) {
+                    (ScanAsk::Local { .. }, Some(session_id)) => Some(session_id.clone()),
+                    _ => None,
+                }
+            }));
+        }
+        let mut budget = StoreReadBudget::default();
+        let mut refused_inputs = BTreeSet::new();
+        let mut attempt = 1;
+        let answer = loop {
+            let answer = self
+                .idle_scan_attempt(
+                    &runtime,
+                    &members,
+                    attempt,
+                    &mut budget,
+                    &mut refused_inputs,
+                    command_rx,
+                )
+                .await;
+            if attempt >= IDLE_SCAN_ATTEMPTS || !answer.only_passing() {
+                break answer;
+            }
+            attempt += 1;
+        };
+        let mut unread = answer.unread;
+        if answer.bindings_missed {
+            // The members' operations were not matched: not validated.
+            unread.member_work_unvalidated = unread.member_work_unvalidated.saturating_add(1);
+        }
+        for (session_id, input_id) in refused_inputs {
+            tracing::warn!(
+                mob_id = %self.definition.id,
+                session_id = %session_id,
+                input_id = %input_id,
+                "the idle scan could not validate a member's work: the session authority \
+                 refused the terminality of an input it holds"
+            );
+        }
+        (answer.accounted, unread)
+    }
+
+    /// The roster's members as the scan asks them, each local member with
+    /// the one comms runtime object the whole observation reads.
+    async fn idle_scan_members(&self, has_runtime: bool) -> Vec<ScanMember> {
+        let entries: Vec<(MemberRef, Option<SessionId>, bool, bool)> = {
+            let roster = self.roster.read().await;
+            let state = self.dsl_authority.state();
+            roster
+                .list()
+                .map(|entry| {
+                    let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
+                    (
+                        entry.member_ref.clone(),
+                        entry.bridge_session_id().cloned(),
+                        state.member_placement.contains_key(&identity),
+                        super::super::boot_plan::member_is_dormant(state, &identity),
+                    )
+                })
+                .collect()
+        };
+        let mut members = Vec::with_capacity(entries.len());
+        for (member_ref, session_id, placed, dormant) in entries {
+            let ask = if placed {
+                ScanAsk::Placed
+            } else if dormant {
+                ScanAsk::Dormant
+            } else if !has_runtime {
+                ScanAsk::NoRuntime
+            } else if session_id.is_none() {
+                ScanAsk::NoInbox
+            } else {
+                match self.provisioner.comms_runtime(&member_ref).await {
+                    Some(comms) => ScanAsk::Local { comms },
+                    None => ScanAsk::NoInbox,
+                }
+            };
+            members.push(ScanMember { session_id, ask });
+        }
+        members
+    }
+
+    /// One attempt of the scan.
+    async fn idle_scan_attempt(
+        &mut self,
+        runtime: &Option<Arc<meerkat_runtime::MeerkatMachine>>,
+        members: &[ScanMember],
+        attempt: usize,
+        budget: &mut StoreReadBudget,
+        refused_inputs: &mut BTreeSet<(SessionId, String)>,
+        command_rx: &mpsc::Receiver<RoutedMobCommand>,
+    ) -> ScanAttempt {
+        let mut accounted = MobAccountedWork::default();
+        let mut unread = MobUnread {
+            no_runtime_adapter: runtime.is_none(),
+            ..MobUnread::default()
+        };
+
+        // (1) The accounting's first end.
+        let exits_before = self.session_service.removed_actor_exits_read();
+        let guard_before = self.work_guards.reading();
+        let work_before = self.actor_tasks.work_len();
+
+        // (2) and (3): pass one, then pass two, over the same objects.
+        let pass_one = idle_scan_pass(runtime, members, refused_inputs).await;
+        #[cfg(test)]
+        test_seam::run_between_passes(&self.definition.id, attempt).await;
+        #[cfg(not(test))]
+        let _ = attempt;
+        let pass_two = idle_scan_pass(runtime, members, refused_inputs).await;
+
+        // (4) The accounting's second end.
+        let guard_after = self.work_guards.reading();
+        let work_after = self.actor_tasks.work_len();
+        let exits_after = self.session_service.removed_actor_exits_read();
+        // The members' operations as the adapter binds them: for each
+        // session that owns a member's operation, the sources of those
+        // members. A try: `None` when the bindings' lock is held.
+        #[cfg(test)]
+        test_seam::offer_ops_adapter(&self.definition.id, &self.session_ops_adapter);
+        let member_owners = self.session_ops_adapter.try_member_operation_owners();
+        let mut bound_members: BTreeMap<&SessionId, Vec<&OperationSource>> = BTreeMap::new();
+        for (owner, source) in member_owners.iter().flatten() {
+            bound_members.entry(owner).or_default().push(source);
+        }
+        let mut bindings_missed = false;
+
+        if guard_before.total != guard_after.total {
+            unread.unstable = true;
+        }
+        accounted.guarded_work =
+            usize::try_from(guard_before.open.max(guard_after.open)).unwrap_or(usize::MAX);
+        unread.detached_work_lost = guard_before.lost != 0 || guard_after.lost != 0;
+        accounted.work_tasks = work_before.max(work_after);
+
+        // What each local member's session read as, for the marks below.
+        let mut registrations: BTreeMap<SessionId, MemberRegistration> = BTreeMap::new();
+        for (member, (one, two)) in members.iter().zip(pass_one.iter().zip(pass_two.iter())) {
+            let (session_id, one, two) = match (&member.ask, &member.session_id, one, two) {
+                (ScanAsk::Placed, _, _, _) => {
+                    unread.members_placed = unread.members_placed.saturating_add(1);
+                    continue;
+                }
+                (ScanAsk::Dormant | ScanAsk::NoRuntime, _, _, _) => continue,
+                (ScanAsk::Local { .. }, Some(session_id), Some(one), Some(two)) => {
+                    (session_id, one, two)
+                }
+                (ScanAsk::NoInbox | ScanAsk::Local { .. }, _, _, _) => {
+                    unread.member_inbox_unread = unread.member_inbox_unread.saturating_add(1);
+                    continue;
+                }
+            };
+            let moved =
+                one.generation != two.generation || one.not_registered != two.not_registered;
+            if moved {
+                unread.unstable = true;
+            }
+            if one.work || two.work {
+                accounted.member_work = accounted.member_work.saturating_add(1);
+            }
+            if one.inbox_unread || two.inbox_unread {
+                unread.member_inbox_unread = unread.member_inbox_unread.saturating_add(1);
+            }
+            if one.work_unvalidated || two.work_unvalidated {
+                unread.member_work_unvalidated = unread.member_work_unvalidated.saturating_add(1);
+            }
+            if one.live_opens_admitted || two.live_opens_admitted {
+                unread.live_channel_unread = unread.live_channel_unread.saturating_add(1);
+            }
+            // The member operations standing under this session, in each
+            // pass that read it registered, against this mob's members.
+            if one.standing.is_some() || two.standing.is_some() {
+                if member_owners.is_some() {
+                    let expected = bound_members
+                        .get(session_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let found = [one, two]
+                        .into_iter()
+                        .filter_map(|sample| sample.standing.as_ref())
+                        .map(|standing| match_member_operations(expected, standing))
+                        .fold(MemberMatch::default(), MemberMatch::max);
+                    unread.owned_mob_members_unread = unread
+                        .owned_mob_members_unread
+                        .saturating_add(found.owned_mob_members);
+                    unread.member_operation_missing = unread
+                        .member_operation_missing
+                        .saturating_add(found.operations_missing);
+                } else {
+                    bindings_missed = true;
+                }
+            }
+            let mut registration = MemberRegistration {
+                registration: two.generation.registration.clone(),
+                not_registered: one.not_registered && two.not_registered,
+                store: None,
+            };
+            // (5) A session the runtime does not hold, in both passes: the
+            // store says whether it holds durable work. The one step that
+            // reads a store, under the observation's one bound.
+            if registration.not_registered
+                && let Some(runtime) = runtime.as_ref()
+            {
+                let answer = idle_scan_unregistered_work(runtime, session_id, budget).await;
+                registration.store = Some(answer);
+                match answer {
+                    UnregisteredWork::HoldsWork => {
+                        accounted.durable_unregistered_work =
+                            accounted.durable_unregistered_work.saturating_add(1);
+                    }
+                    UnregisteredWork::Nothing => {}
+                    UnregisteredWork::Changed => unread.unstable = true,
+                    UnregisteredWork::NotReadable => {
+                        unread.sessions_not_readable =
+                            unread.sessions_not_readable.saturating_add(1);
+                    }
+                }
+            }
+            registrations.insert(session_id.clone(), registration);
+        }
+
+        // The removed session actors, read at both ends.
+        match (exits_before, exits_after) {
+            (Some(before), Some(after)) => {
+                if before.retained_total != after.retained_total {
+                    unread.unstable = true;
+                }
+                for session_id in &after.pending {
+                    if self.idle_scan_state.bound_sessions.contains(session_id) {
+                        accounted.session_exits_pending =
+                            accounted.session_exits_pending.saturating_add(1);
+                    } else {
+                        unread.exits_pending_unbound =
+                            unread.exits_pending_unbound.saturating_add(1);
+                        unread.session_exit_unread = true;
+                        if self
+                            .idle_scan_state
+                            .logged_unbound_exits
+                            .insert(session_id.clone())
+                        {
+                            tracing::info!(
+                                mob_id = %self.definition.id,
+                                session_id = %session_id,
+                                bound_by_this_actor = false,
+                                "a removed session actor is still exiting under a session this \
+                                 mob's actor never bound: the mob cannot be observed idle until \
+                                 it has exited"
+                            );
+                        }
+                    }
+                }
+                // A bound session leaves the set once it is off the roster
+                // with no exit pending, and no owner of this actor can still
+                // be removing it (no work task and no guarded work open).
+                if accounted.work_tasks == 0 && accounted.guarded_work == 0 {
+                    let on_roster: BTreeSet<&SessionId> = members
+                        .iter()
+                        .filter_map(|member| member.session_id.as_ref())
+                        .collect();
+                    self.idle_scan_state.bound_sessions.retain(|session_id| {
+                        on_roster.contains(session_id) || after.pending_for(session_id) > 0
+                    });
+                }
+            }
+            // The service cannot say: never read as "nothing pending".
+            _ => unread.session_exit_unread = true,
+        }
+
+        // (6) The facts recorded for the scan, then the actor's own tables.
+        // TODO(owner): M8. The marks of what the actor handed to a member's
+        // inbox without seeing its acceptance are read here, against the
+        // comms runtime object this scan holds for that member
+        // (`peer_delivery_unconfirmed`). The scan does not hold them yet.
+        let marks = self.idle_marks.snapshot();
+        idle_scan_marks(
+            &self.idle_marks,
+            &marks,
+            runtime,
+            members,
+            &registrations,
+            &mut unread,
+        );
+        accounted.actor_tables = self.idle_scan_actor_tables();
+
+        // (7) LAST: the commands queued behind the observation. This actor
+        // is the queue's only consumer and is inside this step, so the queue
+        // can only grow meanwhile: empty here means empty at this instant.
+        accounted.queued_commands = command_rx.len();
+
+        ScanAttempt {
+            accounted,
+            unread,
+            bindings_missed,
+        }
+    }
+
+    /// The entries of the actor's tables of work it owes or retries, as
+    /// they stand. Not read: the autonomous initial turns (an entry outlives
+    /// its handled outcome), the spawn cleanup waiters (observers) and the
+    /// startup member recoveries (emptied once into counted tasks).
+    fn idle_scan_actor_tables(&self) -> usize {
+        self.identity_reconcile_backoff
+            .len()
+            .saturating_add(self.deferred_member_custody.entries.len())
+            .saturating_add(self.retained_spawn_activation_cleanups.len())
+            .saturating_add(self.pending_spawn_cleanup_anchors.len())
+            .saturating_add(self.host_preparation_holds.len())
+            .saturating_add(self.stuck_retirements.len())
+            .saturating_add(self.pending_stuck_redrives.len())
+            .saturating_add(self.orphan_release_reservations.len())
+            .saturating_add(self.resume_post_commit_member_tasks.len())
+            .saturating_add(self.autonomous_stop_interrupts.len())
+            .saturating_add(self.retained_resume_cleanup.len())
+            .saturating_add(self.retained_resume_topology_effects.len())
+    }
+}
+
+/// Read the recorded marks against what this attempt learned, count the
+/// ones that stand into `unread`, and clear the ones that ended.
+fn idle_scan_marks(
+    marks: &IdleScanMarks,
+    noted: &IdleScanMarksSnapshot,
+    runtime: &Option<Arc<meerkat_runtime::MeerkatMachine>>,
+    members: &[ScanMember],
+    registrations: &BTreeMap<SessionId, MemberRegistration>,
+    unread: &mut MobUnread,
+) {
+    use meerkat_runtime::SessionQuiescenceRead;
+
+    unread.remote_turn_intents_unread = noted.remote_turn_scan_failed;
+
+    // Any comms runtime of a member hosted here, to ask the runtime whether
+    // it holds a registration of a session that is off the roster: the
+    // quiescence read answers `NotRegistered` from its map of sessions
+    // before it looks at the comms runtime it was given.
+    let probe = members.iter().find_map(|member| match &member.ask {
+        ScanAsk::Local { comms } => Some(comms),
+        _ => None,
+    });
+
+    // `aborted_task_left_work`: a mark stands until the runtime holds no
+    // registration of its session any more. Where the runtime cannot be
+    // asked without waiting, the mark stands.
+    let mut ended_aborted = Vec::new();
+    for session_id in &noted.aborted_task_sessions {
+        let ended = match registrations.get(session_id) {
+            Some(registration) => registration.not_registered,
+            None => match (runtime.as_ref(), probe) {
+                (Some(runtime), Some(probe)) => matches!(
+                    runtime.session_quiescence(session_id, probe),
+                    SessionQuiescenceRead::NotRegistered
+                ),
+                _ => false,
+            },
+        };
+        if ended {
+            ended_aborted.push(session_id.clone());
+        } else {
+            unread.aborted_task_left_work = unread.aborted_task_left_work.saturating_add(1);
+        }
+    }
+
+    // `previous_attachment_cleanup`: a mark stands until the member's
+    // session has another registration, or none; a member that left the
+    // roster has none.
+    let mut ended_cleanup = Vec::new();
+    for (session_id, marked) in &noted.previous_attachment_cleanup {
+        let on_roster = members
+            .iter()
+            .any(|member| member.session_id.as_ref() == Some(session_id));
+        let ended = match registrations.get(session_id) {
+            Some(registration) => {
+                registration.not_registered
+                    || registration
+                        .registration
+                        .as_ref()
+                        .is_some_and(|current| current != marked)
+            }
+            None => !on_roster,
+        };
+        if ended {
+            ended_cleanup.push(session_id.clone());
+        } else {
+            unread.previous_attachment_cleanup =
+                unread.previous_attachment_cleanup.saturating_add(1);
+        }
+    }
+
+    // `inputs_owed_to_no_registration`: a mark stands until the session
+    // reads registered again, or the store shows the work it holds (which
+    // is then accounted as durable work); a member that left the roster
+    // owes nothing.
+    let mut ended_requeue = Vec::new();
+    for session_id in &noted.inputs_requeued {
+        let on_roster = members
+            .iter()
+            .any(|member| member.session_id.as_ref() == Some(session_id));
+        let ended = match registrations.get(session_id) {
+            Some(registration) => {
+                registration.registration.is_some()
+                    || registration.store == Some(UnregisteredWork::HoldsWork)
+            }
+            None => !on_roster,
+        };
+        if ended {
+            ended_requeue.push(session_id.clone());
+        } else {
+            unread.inputs_owed_to_no_registration =
+                unread.inputs_owed_to_no_registration.saturating_add(1);
+        }
+    }
+
+    marks.clear(&[], &ended_aborted, &ended_cleanup, &ended_requeue);
+}
+
+/// One pass over the members: `None` for a member that is not read.
+async fn idle_scan_pass(
+    runtime: &Option<Arc<meerkat_runtime::MeerkatMachine>>,
+    members: &[ScanMember],
+    refused_inputs: &mut BTreeSet<(SessionId, String)>,
+) -> Vec<Option<MemberSample>> {
+    let mut samples = Vec::with_capacity(members.len());
+    for member in members {
+        let sample = match (&member.ask, &member.session_id, runtime.as_ref()) {
+            (ScanAsk::Local { comms }, Some(session_id), Some(runtime)) => {
+                Some(idle_scan_member(runtime, session_id, comms, refused_inputs).await)
+            }
+            _ => None,
+        };
+        samples.push(sample);
+    }
+    samples
+}
+
+/// One member's read in one pass: its inbox first, then the runtime's
+/// quiescence read with the same comms runtime object.
+async fn idle_scan_member(
+    runtime: &Arc<meerkat_runtime::MeerkatMachine>,
+    session_id: &SessionId,
+    comms: &Arc<dyn CoreCommsRuntime>,
+    refused_inputs: &mut BTreeSet<(SessionId, String)>,
+) -> MemberSample {
+    use meerkat_runtime::{SessionQuiescenceRead, SessionQuiescenceUnavailable};
+    let mut sample = MemberSample::default();
+    match comms.peer_ingress_queue_snapshot().await {
+        Ok(inbox) => {
+            let handed_off = inbox.handed_off_count;
+            let enqueued = u64::try_from(inbox.total_count)
+                .unwrap_or(u64::MAX)
+                .saturating_add(handed_off);
+            sample.generation.inbox = Some([
+                enqueued,
+                handed_off,
+                inbox.claim_acquired_count,
+                inbox.runtime_handover_count,
+            ]);
+            if inbox.total_count != 0 || inbox.outstanding_claim.is_some() {
+                sample.work = true;
+            }
+        }
+        Err(_) => sample.inbox_unread = true,
+    }
+    match runtime.session_quiescence(session_id, comms) {
+        SessionQuiescenceRead::Registered(quiescence) => {
+            // `is_quiet` is the runtime's own conjunction of every fact it
+            // reads: a fact added to it there is read here with no change.
+            if !quiescence.is_quiet() {
+                sample.work = true;
+            }
+            // A live open admitted for this registration, ever: history,
+            // not part of `is_quiet`. What a live channel's close leaves
+            // behind is not read by this observation.
+            sample.live_opens_admitted = quiescence.live_opens_admitted > 0;
+            // The members seated under this session, by the child each
+            // names: not work of this session, and not counted among its
+            // open operations.
+            sample.standing = Some(StandingRead {
+                sources: quiescence
+                    .standing_member_operations
+                    .iter()
+                    .map(|operation| operation.source.clone())
+                    .collect(),
+                operations_open: quiescence.operations_open != 0,
+            });
+            sample.generation.registration = Some(quiescence.registration);
+            sample.generation.runtime = Some(quiescence.generation);
+        }
+        SessionQuiescenceRead::NotRegistered => sample.not_registered = true,
+        SessionQuiescenceRead::Unavailable(SessionQuiescenceUnavailable::DrainRuntimeMismatch) => {
+            sample.inbox_unread = true;
+        }
+        SessionQuiescenceRead::Unavailable(
+            SessionQuiescenceUnavailable::InputTerminalityRefused { input_id },
+        ) => {
+            sample.work_unvalidated = true;
+            refused_inputs.insert((session_id.clone(), input_id));
+        }
+        // Every other reason, and any the runtime adds: not validated.
+        _ => sample.work_unvalidated = true,
+    }
+    sample
+}
+
+/// The store's answer for a session the runtime does not hold, under what
+/// is left of the observation's one bound. Once the bound is spent the
+/// store is not asked.
+async fn idle_scan_unregistered_work(
+    runtime: &Arc<meerkat_runtime::MeerkatMachine>,
+    session_id: &SessionId,
+    budget: &mut StoreReadBudget,
+) -> UnregisteredWork {
+    use meerkat_runtime::SessionWorkState;
+    let Some(remaining) = budget.remaining(Instant::now()) else {
+        return UnregisteredWork::NotReadable;
+    };
+    match tokio::time::timeout(remaining, runtime.session_work_state(session_id)).await {
+        Ok(Ok(SessionWorkState::HoldsWork(_))) => UnregisteredWork::HoldsWork,
+        Ok(Ok(SessionWorkState::Idle)) => UnregisteredWork::Nothing,
+        Ok(Ok(SessionWorkState::Registered)) => UnregisteredWork::Changed,
+        // Unobserved, a state the runtime adds, a store error, or the bound.
+        Ok(Ok(_) | Err(_)) | Err(_) => UnregisteredWork::NotReadable,
+    }
+}
+
+/// Test-only: a hook a row installs that runs between the scan's two
+/// passes, once per attempt, with the attempt's number (from 1).
+#[cfg(test)]
+pub(in crate::runtime) mod test_seam {
+    use crate::ids::MobId;
+    use std::sync::{Arc, Mutex};
+
+    type BetweenPasses =
+        Arc<dyn Fn(usize) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+    static BETWEEN_PASSES: Mutex<Vec<(MobId, BetweenPasses)>> = Mutex::new(Vec::new());
+
+    fn hooks() -> std::sync::MutexGuard<'static, Vec<(MobId, BetweenPasses)>> {
+        BETWEEN_PASSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A row's hook between the passes of `mob_id`'s scans, until dropped.
+    pub(in crate::runtime) struct BetweenPassesHook {
+        mob_id: MobId,
+    }
+
+    /// Run `hook` between the two passes of every attempt of `mob_id`'s
+    /// scans, while the returned value lives.
+    pub(in crate::runtime) fn between_passes<F>(mob_id: &MobId, hook: F) -> BetweenPassesHook
+    where
+        F: Fn(usize) -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
+    {
+        hooks().push((mob_id.clone(), Arc::new(hook)));
+        BetweenPassesHook {
+            mob_id: mob_id.clone(),
+        }
+    }
+
+    impl Drop for BetweenPassesHook {
+        fn drop(&mut self) {
+            hooks().retain(|(mob_id, _)| mob_id != &self.mob_id);
+        }
+    }
+
+    pub(super) async fn run_between_passes(mob_id: &MobId, attempt: usize) {
+        let hook = hooks()
+            .iter()
+            .find(|(hooked, _)| hooked == mob_id)
+            .map(|(_, hook)| Arc::clone(hook));
+        if let Some(hook) = hook {
+            hook(attempt).await;
+        }
+    }
+
+    pub(in crate::runtime) type OpsAdapter = Arc<crate::runtime::ops_adapter::MobOpsAdapter>;
+
+    static OPS_ADAPTER_ASKS: Mutex<Vec<(MobId, Option<OpsAdapter>)>> = Mutex::new(Vec::new());
+
+    fn ops_adapter_asks() -> std::sync::MutexGuard<'static, Vec<(MobId, Option<OpsAdapter>)>> {
+        OPS_ADAPTER_ASKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ask the scans of `mob_id` to hand out their actor's operations
+    /// adapter, for a row that holds its bindings' lock.
+    pub(in crate::runtime) fn ask_ops_adapter(mob_id: &MobId) {
+        ops_adapter_asks().push((mob_id.clone(), None));
+    }
+
+    /// The adapter a scan of `mob_id` handed out since the ask; the ask
+    /// ends.
+    pub(in crate::runtime) fn take_ops_adapter(mob_id: &MobId) -> Option<OpsAdapter> {
+        let mut asks = ops_adapter_asks();
+        let index = asks.iter().position(|(asked, _)| asked == mob_id)?;
+        asks.swap_remove(index).1
+    }
+
+    pub(super) fn offer_ops_adapter(mob_id: &MobId, adapter: &OpsAdapter) {
+        if let Some((_, slot)) = ops_adapter_asks()
+            .iter_mut()
+            .find(|(asked, _)| asked == mob_id)
+        {
+            *slot = Some(Arc::clone(adapter));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The store bound is one deadline for the observation: taken at the
+    /// first ask, shared by every later ask, and spent for good.
+    #[test]
+    fn the_store_read_budget_is_one_deadline_for_the_whole_observation() {
+        let start = Instant::now();
+        let mut budget = StoreReadBudget::default();
+        assert_eq!(
+            budget.remaining(start),
+            Some(UNREGISTERED_MEMBER_WORK_READ_BOUND),
+            "the first ask takes the whole bound"
+        );
+        let later = start + Duration::from_millis(1500);
+        assert_eq!(
+            budget.remaining(later),
+            Some(Duration::from_millis(500)),
+            "a second member's read gets what is left, not a bound of its own"
+        );
+        let spent = start + UNREGISTERED_MEMBER_WORK_READ_BOUND;
+        assert_eq!(budget.remaining(spent), None, "the bound is spent");
+        assert_eq!(
+            budget.remaining(spent + Duration::from_mins(1)),
+            None,
+            "a repeat of the scan gets no fresh bound"
+        );
+    }
+
+    fn member_source() -> OperationSource {
+        OperationSource::session_child(SessionId::new())
+    }
+
+    fn standing(sources: &[Option<&OperationSource>], operations_open: bool) -> StandingRead {
+        StandingRead {
+            sources: sources.iter().map(|source| source.cloned()).collect(),
+            operations_open,
+        }
+    }
+
+    /// The match of a session's standing member operations is by identity:
+    /// equal sets find nothing; a standing operation that is no member's of
+    /// this mob, or has no source, is another mob's member; a member with no
+    /// standing operation is missing unless the session shows an operation
+    /// in flight. Equal counts with another composition do not match.
+    #[test]
+    fn the_member_operations_of_a_session_are_matched_by_identity() {
+        let first = member_source();
+        let second = member_source();
+        let foreign = member_source();
+        let nothing = MemberMatch::default();
+
+        assert_eq!(
+            match_member_operations(&[], &standing(&[], false)),
+            nothing,
+            "a session that owns no member and holds no standing operation"
+        );
+        assert_eq!(
+            match_member_operations(
+                &[&first, &second],
+                &standing(&[Some(&second), Some(&first)], false)
+            ),
+            nothing,
+            "the same members on both sides, in any order"
+        );
+        assert_eq!(
+            match_member_operations(&[&first], &standing(&[Some(&first), Some(&first)], false)),
+            nothing,
+            "two standing operations that name one member (a repoint)"
+        );
+        assert_eq!(
+            match_member_operations(&[&first], &standing(&[Some(&first), Some(&foreign)], false)),
+            MemberMatch {
+                owned_mob_members: 1,
+                operations_missing: 0
+            },
+            "a standing operation that is no member's of this mob"
+        );
+        assert_eq!(
+            match_member_operations(&[&first], &standing(&[Some(&first), None], false)),
+            MemberMatch {
+                owned_mob_members: 1,
+                operations_missing: 0
+            },
+            "a standing operation with no source matches nothing"
+        );
+        assert_eq!(
+            match_member_operations(&[&first, &second], &standing(&[Some(&first)], false)),
+            MemberMatch {
+                owned_mob_members: 0,
+                operations_missing: 1
+            },
+            "a member whose operation is not standing, with nothing in flight"
+        );
+        assert_eq!(
+            match_member_operations(&[&first, &second], &standing(&[Some(&first)], true)),
+            nothing,
+            "a member whose operation is not standing while one is in flight: the session \
+             reads as work"
+        );
+        assert_eq!(
+            match_member_operations(&[&first], &standing(&[Some(&foreign)], false)),
+            MemberMatch {
+                owned_mob_members: 1,
+                operations_missing: 1
+            },
+            "one member on each side, and not the same one: equal counts do not match"
+        );
+        assert_eq!(
+            match_member_operations(&[&first], &standing(&[Some(&foreign)], true)),
+            MemberMatch {
+                owned_mob_members: 1,
+                operations_missing: 0
+            },
+            "another mob's member stays unread whatever is in flight"
+        );
+    }
+
+    fn roster_member(session_id: &SessionId) -> ScanMember {
+        ScanMember {
+            session_id: Some(session_id.clone()),
+            ask: ScanAsk::NoInbox,
+        }
+    }
+
+    fn read_as(not_registered: bool, store: Option<UnregisteredWork>) -> MemberRegistration {
+        MemberRegistration {
+            registration: None,
+            not_registered,
+            store,
+        }
+    }
+
+    /// An attempt whose only obstacle is one a repeat can cure is repeated:
+    /// evidence that moved, or a missed try of the adapter's bindings. Any
+    /// other obstacle, or accounted work, ends the observation's scan.
+    #[test]
+    fn only_a_passing_obstacle_repeats_the_scan() {
+        let attempt = |unstable: bool, bindings_missed: bool| ScanAttempt {
+            accounted: MobAccountedWork::default(),
+            unread: MobUnread {
+                unstable,
+                ..MobUnread::default()
+            },
+            bindings_missed,
+        };
+        assert!(!attempt(false, false).only_passing(), "nothing to cure");
+        assert!(attempt(true, false).only_passing());
+        assert!(attempt(false, true).only_passing());
+        assert!(attempt(true, true).only_passing());
+
+        let mut other_cause = attempt(true, true);
+        other_cause.unread.member_inbox_unread = 1;
+        assert!(!other_cause.only_passing(), "another cause stands");
+        let mut work = attempt(true, true);
+        work.accounted.guarded_work = 1;
+        assert!(!work.only_passing(), "work is accounted");
+    }
+
+    /// The recorded marks against one attempt's reads: `aborted_task_left_
+    /// work` stands while its session has a registration and clears once it
+    /// has none; `inputs_owed_to_no_registration` stands while its session
+    /// reads unregistered with no durable work shown, and clears once the
+    /// store shows the work or the member has left the roster; `remote_
+    /// turn_intents_unread` follows the loop's last scan. A mark that
+    /// cleared does not stand at the next reading.
+    #[test]
+    fn the_recorded_marks_stand_and_clear_by_what_the_scan_reads() {
+        let aborted = SessionId::new();
+        let requeued = SessionId::new();
+        let left = SessionId::new();
+        let members = [roster_member(&aborted), roster_member(&requeued)];
+        let marks = IdleScanMarks::default();
+        marks.note_aborted_task(&AgentIdentity::from("marks-aborted"), Some(&aborted));
+        marks.note_inputs_requeued(&requeued);
+        marks.note_inputs_requeued(&left);
+        marks.set_remote_turn_scan_failed(true);
+
+        // Both sessions are still as the marks found them.
+        let mut registrations = BTreeMap::new();
+        registrations.insert(aborted.clone(), read_as(false, None));
+        registrations.insert(
+            requeued.clone(),
+            read_as(true, Some(UnregisteredWork::Nothing)),
+        );
+        let mut unread = MobUnread::default();
+        idle_scan_marks(
+            &marks,
+            &marks.snapshot(),
+            &None,
+            &members,
+            &registrations,
+            &mut unread,
+        );
+        assert_eq!(unread.aborted_task_left_work, 1, "{unread:?}");
+        assert_eq!(
+            unread.inputs_owed_to_no_registration, 1,
+            "the member that left the roster owes nothing: {unread:?}"
+        );
+        assert!(unread.remote_turn_intents_unread, "{unread:?}");
+
+        // The aborted task's session has no registration any more; the
+        // store shows the requeued session's work; the loop's scan read.
+        registrations.insert(
+            aborted.clone(),
+            read_as(true, Some(UnregisteredWork::Nothing)),
+        );
+        registrations.insert(
+            requeued.clone(),
+            read_as(true, Some(UnregisteredWork::HoldsWork)),
+        );
+        marks.set_remote_turn_scan_failed(false);
+        let mut unread = MobUnread::default();
+        idle_scan_marks(
+            &marks,
+            &marks.snapshot(),
+            &None,
+            &members,
+            &registrations,
+            &mut unread,
+        );
+        assert!(unread.is_none(), "{unread:?}");
+        let after = marks.snapshot();
+        assert!(after.aborted_task_sessions.is_empty());
+        assert!(after.inputs_requeued.is_empty());
+    }
+}

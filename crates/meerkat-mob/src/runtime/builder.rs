@@ -12403,6 +12403,9 @@ impl MobBuilder {
                 pending_lifecycle_delivery_error: None,
                 actor_tasks: super::actor_task_sets::ActorTaskSets::new(actor_task_sets_mob_id),
                 work_guards,
+                #[cfg(feature = "runtime-adapter")]
+                idle_scan_state: Default::default(),
+                idle_marks: Arc::default(),
                 member_status_observations: BTreeMap::new(),
                 member_status_observation_capacity: Arc::new(tokio::sync::Semaphore::new(
                     super::actor::member_status_lane::MAX_CONCURRENT_MEMBER_STATUS_OBSERVATIONS,
@@ -12849,6 +12852,7 @@ impl MobBuilder {
                         remote_turn_event_seed,
                         // Taken here, before the loop is handed to its task.
                         actor.work_guards.take("remote_turn_intent_reconciler"),
+                        Arc::clone(&actor.idle_marks),
                     );
                 actor.spawn_service("remote_turn_intent_reconciler_loop", async move {
                     #[cfg(test)]

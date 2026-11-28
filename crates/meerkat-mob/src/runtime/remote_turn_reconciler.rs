@@ -1136,6 +1136,8 @@ pub(crate) struct RemoteTurnIntentReconciler {
 }
 
 impl RemoteTurnIntentReconciler {
+    // The loop's owned parts, each handed over once by its spawner.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_owned(
         mob_id: MobId,
         handle: MobHandle,
@@ -1147,6 +1149,9 @@ impl RemoteTurnIntentReconciler {
         // spawner before the loop is handed to its task, so the rows a
         // start recovered count before the first scan has read them.
         first_scan_guard: super::work_guard::WorkGuard,
+        // Where the loop records, after every scan, whether that scan could
+        // read its store: the idle scan reads it.
+        idle_marks: Arc<super::idle_marks::IdleScanMarks>,
     ) {
         let events_cache = EpochEventCache::from_seed(mob_id.clone(), event_seed);
         let reconciler = Self {
@@ -1156,13 +1161,16 @@ impl RemoteTurnIntentReconciler {
             tickets,
             recovered_runs,
         };
-        reconciler.run(events_cache, first_scan_guard).await;
+        reconciler
+            .run(events_cache, first_scan_guard, idle_marks)
+            .await;
     }
 
     async fn run(
         self,
         mut events_cache: EpochEventCache,
         first_scan_guard: super::work_guard::WorkGuard,
+        idle_marks: Arc<super::idle_marks::IdleScanMarks>,
     ) {
         // The loop's work guard (see `work_guard`): held from the spawn to
         // the end of the first scan that proves the loop quiescent (durable
@@ -1292,6 +1300,9 @@ impl RemoteTurnIntentReconciler {
                     for adoption in new_adoptions {
                         completion_waiters.push(adoption.into_future());
                     }
+                    // What the idle scan reads of this loop: whether its
+                    // last scan could read its store.
+                    idle_marks.set_remote_turn_scan_failed(scan_result.is_err());
                     match scan_result {
                         Ok(summary) => {
                             let scan_completed_at = Instant::now();

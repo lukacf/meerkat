@@ -6108,6 +6108,14 @@ impl MockSessionService {
 
 #[async_trait]
 impl MobSessionService for MockSessionService {
+    /// This double keeps no session actor task: its only two spawns
+    /// simulate the events of one flow turn and own no session. So no
+    /// removed actor is ever still exiting, and the truthful answer is the
+    /// empty read.
+    fn removed_actor_exits_read(&self) -> Option<meerkat_session::RemovedActorExitsRead> {
+        Some(meerkat_session::RemovedActorExitsRead::default())
+    }
+
     /// Records the snapshot in the session's committed document (and in its
     /// live copy, when it has one), as the persistent owner does. It never
     /// creates or materializes a session.
@@ -14624,6 +14632,7 @@ async fn a_placement_reopens_the_remote_turn_scan() {
             BTreeSet::new(),
             event_seed,
             handle.work_guards.take("remote_turn_intent_reconciler"),
+            Arc::default(),
         ),
     );
     let after_first_scan = wait_for_run_listings(&run_store, 1).await;
@@ -75536,6 +75545,12 @@ struct RuntimeBackedRealCommsSessionService {
     /// Exact-run boundary cancels, latched for their run (see
     /// `MockSessionService::pending_runtime_boundary_cancels`).
     pending_runtime_boundary_cancels: RwLock<HashSet<(SessionId, meerkat_core::RunId)>>,
+    /// While set, the read of removed session actors answers `None`: a
+    /// service that cannot say which removed actors are still exiting.
+    removed_actor_exits_unanswered: AtomicBool,
+    /// The pending exits a row holds: how many were ever held (the read's
+    /// total, which only grows) and the sessions still held.
+    held_removed_actor_exits: std::sync::Mutex<(u64, Vec<SessionId>)>,
 }
 
 impl RuntimeBackedRealCommsSessionService {
@@ -75580,6 +75595,37 @@ impl RuntimeBackedRealCommsSessionService {
             turn_finalization_guard_requests: tokio::sync::watch::channel(0).0,
             active_runtime_runs: RwLock::new(HashMap::new()),
             pending_runtime_boundary_cancels: RwLock::new(HashSet::new()),
+            removed_actor_exits_unanswered: AtomicBool::new(false),
+            held_removed_actor_exits: std::sync::Mutex::new((0, Vec::new())),
+        }
+    }
+
+    /// Make the read of removed session actors answer `None` (a service
+    /// that cannot say), or answer again.
+    fn set_removed_actor_exits_unanswered(&self, unanswered: bool) {
+        self.removed_actor_exits_unanswered
+            .store(unanswered, Ordering::Relaxed);
+    }
+
+    /// Hold a removed session actor of `session_id` as still exiting: the
+    /// read names it pending and its total moves, as a real retention does.
+    fn hold_removed_actor_exit(&self, session_id: &SessionId) {
+        let mut held = self
+            .held_removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.0 += 1;
+        held.1.push(session_id.clone());
+    }
+
+    /// The held exit of `session_id` has finished.
+    fn release_removed_actor_exit(&self, session_id: &SessionId) {
+        let mut held = self
+            .held_removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(position) = held.1.iter().position(|held| held == session_id) {
+            held.1.remove(position);
         }
     }
 
@@ -76216,6 +76262,26 @@ impl SessionServiceControlExt for RuntimeBackedRealCommsSessionService {
 impl MobSessionService for RuntimeBackedRealCommsSessionService {
     fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
         meerkat_core::SessionCommsIdentityRoot::NotKept
+    }
+
+    /// This fixture keeps no session actor task: a session here is a comms
+    /// runtime in a map, and its removal takes it out of that map in place
+    /// (`discard_exact_actor`). So no removed actor is ever still exiting,
+    /// and the truthful answer is the empty read. A row can hold a pending
+    /// exit (`hold_removed_actor_exit`) or make the service unable to
+    /// answer (`set_removed_actor_exits_unanswered`).
+    fn removed_actor_exits_read(&self) -> Option<meerkat_session::RemovedActorExitsRead> {
+        if self.removed_actor_exits_unanswered.load(Ordering::Relaxed) {
+            return None;
+        }
+        let held = self
+            .held_removed_actor_exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut read = meerkat_session::RemovedActorExitsRead::default();
+        read.retained_total = held.0;
+        read.pending.clone_from(&held.1);
+        Some(read)
     }
 
     async fn predecessor_tool_restrictions(

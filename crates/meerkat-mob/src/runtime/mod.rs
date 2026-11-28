@@ -274,6 +274,7 @@ mod identity_incarnation_custody;
 mod identity_local_services;
 #[cfg(any(test, feature = "test-support"))]
 mod identity_recovery_test_support;
+mod idle_marks;
 mod lifecycle_observation;
 mod live_actor_binding;
 #[cfg(feature = "openai-live")]
@@ -485,8 +486,8 @@ use tools::compose_external_tools_for_profile;
 
 pub use crate::roster::{MobMemberKickoffPhase, MobMemberKickoffSnapshot};
 pub use admission_close::{
-    CloseIfIdleOutcome, MobAdmissionCloseReason, MobBusy, MobFinished, MobIdleObservation,
-    MobMachineHeld, MobStanding, MobUnknownCause, MobUnread,
+    CloseIfIdleOutcome, MobAccountedWork, MobAdmissionCloseReason, MobBusy, MobFinished,
+    MobIdleObservation, MobMachineHeld, MobStanding, MobUnknownCause, MobUnread,
 };
 pub(crate) use builder::owner_bridge_binding_from_history;
 pub(crate) use builder::recovered_lifecycle_quiesce_intent;

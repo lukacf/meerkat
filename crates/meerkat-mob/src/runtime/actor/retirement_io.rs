@@ -1106,6 +1106,13 @@ impl MobActor {
         continuation.pending_slots = slots.into();
         for slot in &continuation.pending_slots {
             if let Some(task) = slot.task.as_ref() {
+                // A retirement over a spawn still in flight: the mob keeps
+                // running, and what the aborted task started is unaccounted
+                // until its session's registration has ended.
+                self.idle_marks.note_aborted_task(
+                    &slot.spawn.agent_identity,
+                    Some(&slot.spawn.admitted_bridge_session_id),
+                );
                 task.abort();
             }
         }

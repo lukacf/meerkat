@@ -25,6 +25,8 @@ mod host_preparation_hold;
 mod identity_change;
 mod identity_entry_admission;
 mod identity_preparation;
+#[cfg(feature = "runtime-adapter")]
+pub(super) mod idle_scan;
 pub(super) mod kickoff_notice;
 #[cfg(feature = "openai-live")]
 pub(super) mod live_durable_source_loads;
@@ -9458,6 +9460,9 @@ struct ExplicitResumePreparationContext {
     /// at a time): another member's unreadable session never fails a
     /// member's search.
     member_bound_sessions: HashSet<SessionId>,
+    /// The actor's marks for the idle scan: a live attachment retired with
+    /// its queued inputs requeued is recorded there.
+    idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 /// What the explicit resume's preparation does for one member, before the
@@ -9746,6 +9751,9 @@ struct ResumeOperationBindingIo {
     session_service: Arc<dyn MobSessionService>,
     runtime_metadata: Arc<dyn crate::store::MobRuntimeMetadataStore>,
     mob_id: MobId,
+    /// The actor's marks for the idle scan: a take over that met a stop
+    /// cleanup still running records it there.
+    idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9953,6 +9961,14 @@ pub(super) struct MobActor {
     /// lifetime loops); `mob_handle_for_tools` hands it on. This actor reads
     /// `open()`, `total()` and `lost()`.
     pub(super) work_guards: super::work_guard::WorkGuardCounter,
+    /// What the idle scan keeps between observations (see `idle_scan`): the
+    /// sessions this actor bound, and the pending exits it already logged.
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) idle_scan_state: idle_scan::IdleScanState,
+    /// The facts this actor, its tasks and its loops record for the idle
+    /// scan (see `idle_marks`), shared with the code that learns them. Only
+    /// the scan reads them.
+    pub(super) idle_marks: Arc<super::idle_marks::IdleScanMarks>,
     /// The member-status observation in flight for each member; a second
     /// request for the same member joins it (see `member_status_lane`).
     pub(super) member_status_observations:
@@ -14019,9 +14035,12 @@ impl MobActor {
         });
         let feed = self.lifecycle_observations.materialization_feed();
         let mut moved_members = None;
+        let mut session_bindings_changed = false;
         self.machine_state_watch_tx.send_if_modified(|published| {
             let state_changed = published != state;
             if state_changed {
+                session_bindings_changed =
+                    published.member_session_bindings != state.member_session_bindings;
                 moved_members = feed.changes_between(published, state);
                 published.clone_from(state);
             }
@@ -14031,6 +14050,15 @@ impl MobActor {
         // member's wake reads the state the change names.
         if let Some(moved_members) = moved_members {
             feed.publish(moved_members);
+        }
+        // Every session the machine records bound to a member is one this
+        // actor bound: recorded for the idle scan when the bindings moved.
+        if session_bindings_changed {
+            for session_id in state.member_session_bindings.values() {
+                if let Ok(session_id) = SessionId::parse(&session_id.0) {
+                    self.idle_marks.note_bound_session(&session_id);
+                }
+            }
         }
     }
 
@@ -18421,6 +18449,10 @@ impl MobActor {
             started.generated_started,
             generated_mob_command_capabilities::CommandPlanKind::SpawnStarted
         );
+        // The spawn names the session it is admitted for: this actor has
+        // tried to bind that session, whether or not the spawn completes.
+        self.idle_marks
+            .note_bound_session(&pending.admitted_bridge_session_id);
         let impact = self.pending_spawns.insert(spawn_ticket, pending, task);
         if let PendingSpawnInsertImpact::Collided { replaced } = impact {
             let mut replaced = *replaced;
@@ -18430,6 +18462,12 @@ impl MobActor {
             let mut cleanup_errors = Vec::new();
 
             if let Some(task) = replaced.task.take() {
+                // The mob keeps running: what the aborted task started is
+                // unaccounted until its session's registration has ended.
+                self.idle_marks.note_aborted_task(
+                    &replaced.spawn.agent_identity,
+                    Some(&replaced.spawn.admitted_bridge_session_id),
+                );
                 task.abort();
                 let _ = task.await;
             }
@@ -22512,65 +22550,77 @@ impl MobActor {
     /// members' native accepted work when those are idle, the foreground
     /// leases and why admission is closed when it is. Nothing is closed,
     /// and no owner is taken.
+    ///
+    /// On a running mob with admission open, whose released counts are idle
+    /// and whose machine holds nothing, the observation also runs the idle
+    /// scan (`idle_scan`): the evidence on which its typed answer may say
+    /// idle. Every other observation carries no accounted work and only
+    /// what it knows without asking a member: the placed members and a
+    /// missing runtime adapter. `command_rx` is the actor's own queue, whose
+    /// length the scan reads last. The idle close reads none of this.
     async fn observe_admission_idle(
-        &self,
+        &mut self,
         deferred_commands: &VecDeque<RoutedMobCommand>,
+        command_rx: &mpsc::Receiver<RoutedMobCommand>,
     ) -> super::admission_close::MobIdleObservation {
         let busy = self.admission_in_flight(deferred_commands).await;
         let machine_held = self.dsl_authority.state().held_work_for_idle_observation();
-        let unread = self.observation_unread().await;
-        self.ownership
-            .observe(busy, self.state(), machine_held, unread)
-    }
-
-    /// What an idle observation does not read, each as the fact it is: the
-    /// members the machine records a placement for, the members with no
-    /// session the runtime of this process holds, whether there is a
-    /// runtime adapter at all, and the two stretches no observation of this
-    /// release reads (a peer message between its delivery and the member's
-    /// accepted input, and work handed to a task of the actor's own that
-    /// has not come back). Reads only; the idle close is not decided on it.
-    async fn observation_unread(&self) -> super::admission_close::MobUnread {
-        let (members_placed, local_sessions) = {
-            let roster = self.roster.read().await;
-            let state = self.dsl_authority.state();
-            let mut members_placed = 0_usize;
-            let mut local_sessions: Vec<Option<SessionId>> = Vec::new();
-            for entry in roster.list() {
-                let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
-                if state.member_placement.contains_key(&identity) {
-                    members_placed = members_placed.saturating_add(1);
-                } else {
-                    local_sessions.push(entry.bridge_session_id().cloned());
-                }
-            }
-            (members_placed, local_sessions)
-        };
-        let sessionless = local_sessions
-            .iter()
-            .filter(|session| session.is_none())
-            .count();
+        let phase = self.state();
+        let (closed, leases) = self.ownership.closed_and_leases();
+        let scan = phase == MobState::Running
+            && closed.is_none()
+            && leases == 0
+            && busy.is_idle()
+            && machine_held.is_none();
         #[cfg(feature = "runtime-adapter")]
-        let (no_runtime_adapter, unregistered) = match self.runtime_adapter.as_ref() {
-            Some(runtime) => {
-                let mut unregistered = 0_usize;
-                for session_id in local_sessions.iter().flatten() {
-                    if !runtime.contains_session(session_id).await {
-                        unregistered = unregistered.saturating_add(1);
-                    }
-                }
-                (false, unregistered)
-            }
-            None => (true, 0_usize),
+        let (accounted, unread) = if scan {
+            self.idle_scan(command_rx).await
+        } else {
+            (
+                super::admission_close::MobAccountedWork::default(),
+                self.observation_cheap_unread().await,
+            )
         };
         #[cfg(not(feature = "runtime-adapter"))]
-        let (no_runtime_adapter, unregistered) = (true, 0_usize);
+        let (accounted, unread) = {
+            let _ = (scan, command_rx);
+            (
+                super::admission_close::MobAccountedWork::default(),
+                self.observation_cheap_unread().await,
+            )
+        };
+        // The leases and the close are read again here, under the ownership
+        // lock, as the answer's own: a lease taken during the scan reads
+        // busy.
+        self.ownership
+            .observe(busy, phase, machine_held, accounted, unread)
+    }
+
+    /// What an observation knows it did not read without asking a member:
+    /// the members the machine records a placement for, and whether there
+    /// is a runtime adapter at all. Reads only; the idle close is not
+    /// decided on it.
+    async fn observation_cheap_unread(&self) -> super::admission_close::MobUnread {
+        let members_placed = {
+            let roster = self.roster.read().await;
+            let state = self.dsl_authority.state();
+            roster
+                .list()
+                .filter(|entry| {
+                    state
+                        .member_placement
+                        .contains_key(&mob_dsl::AgentIdentity::from_domain(&entry.agent_identity))
+                })
+                .count()
+        };
+        #[cfg(feature = "runtime-adapter")]
+        let no_runtime_adapter = self.runtime_adapter.is_none();
+        #[cfg(not(feature = "runtime-adapter"))]
+        let no_runtime_adapter = true;
         super::admission_close::MobUnread {
             no_runtime_adapter,
             members_placed,
-            sessions_not_readable: sessionless.saturating_add(unregistered),
-            peer_delivery_not_traced: true,
-            handoffs_not_tracked: true,
+            ..super::admission_close::MobUnread::default()
         }
     }
 
@@ -23251,6 +23301,7 @@ impl MobActor {
             session_service: Arc::clone(&self.session_service),
             spawn_member_customizer: self.spawn_member_customizer.clone(),
             member_bound_sessions,
+            idle_marks: Arc::clone(&self.idle_marks),
         }
     }
 }
@@ -23412,6 +23463,12 @@ impl ExplicitResumePreparationContext {
                                     + super::provisioner::EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT,
                             )
                             .await?;
+                        if retired {
+                            // The attachment is gone and its queued inputs
+                            // were requeued for the rebuild: owed to no
+                            // registration until the member is read again.
+                            self.idle_marks.note_inputs_requeued(&session_id);
+                        }
                         tracing::info!(
                             agent_identity = %entry.agent_identity,
                             %session_id,
@@ -24070,6 +24127,7 @@ impl MobActor {
         let definition = Arc::clone(&self.definition);
         let profiles = self.realm_profile_store.clone();
         let command_tx = self.command_tx.clone();
+        let idle_marks = Arc::clone(&self.idle_marks);
         self.spawn_work("explicit_resume_member_observation", async move {
             // The lift never closes its permits; were they closed, the
             // observation would run unbounded rather than not at all.
@@ -24111,6 +24169,12 @@ impl MobActor {
                                     + super::provisioner::EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT,
                             )
                             .await?;
+                        if retired {
+                            // The attachment is gone and its queued inputs
+                            // were requeued for the rebuild: owed to no
+                            // registration until the member is read again.
+                            idle_marks.note_inputs_requeued(session_id);
+                        }
                         if !retired {
                             if let Err(error) =
                                 super::live_actor_binding::retire_conflicting_live_actor(
@@ -34098,7 +34162,10 @@ impl MobActor {
                     let _ = reply_tx.send(self.drain_runs_snapshot().await);
                 }
                 MobCommand::ObserveIdle { reply_tx } => {
-                    let _ = reply_tx.send(Ok(self.observe_admission_idle(deferred_commands).await));
+                    let observed = self
+                        .observe_admission_idle(deferred_commands, command_rx)
+                        .await;
+                    let _ = reply_tx.send(Ok(observed));
                 }
                 MobCommand::CloseIfIdle { reply_tx } => {
                     // A caller that stopped waiting has already read the
@@ -35733,6 +35800,7 @@ impl MobActor {
                 session_service: Arc::clone(&self.session_service),
                 runtime_metadata: Arc::clone(&self.runtime_metadata),
                 mob_id: self.definition.id.clone(),
+                idle_marks: Arc::clone(&self.idle_marks),
             })
     }
 
@@ -35976,6 +36044,7 @@ impl MobActor {
             return Ok(None);
         };
         let adapter = Arc::clone(&io.adapter);
+        let found_registration = registration.clone();
         // The unregister saga is owned by the runtime once admitted, so a
         // late completion after a cancelled start is harmless.
         let takeover = meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
@@ -36014,6 +36083,11 @@ impl MobActor {
                     session_id = %session_id,
                     "the mob start did not take over a member whose stop cleanup was still running at its bound; the restore goes on as before"
                 );
+                // The previous attachment's cleanup goes on under this
+                // actor: recorded for the idle scan until that registration
+                // has ended.
+                io.idle_marks
+                    .note_previous_attachment_cleanup(session_id, found_registration);
                 Ok(None)
             }
             // Not the completed residue of a stopped attachment, or no longer
@@ -37317,6 +37391,14 @@ impl MobActor {
             // await ensures the task has fully stopped before destroy commits).
             let task_handle = slot.task.take();
             if let Some(handle) = task_handle {
+                // Where the mob keeps running after this (a reset, a stop,
+                // a retirement of every member), what the aborted task
+                // started is unaccounted until its session's registration
+                // has ended.
+                self.idle_marks.note_aborted_task(
+                    &slot.spawn.agent_identity,
+                    Some(&slot.spawn.admitted_bridge_session_id),
+                );
                 handle.abort();
                 let _ = handle.await;
             }
@@ -66794,6 +66876,7 @@ impl MobActor {
             );
         let cleanup_run_tracker = run_id.clone();
         let cleanup_run_id_for_error = run_id.clone();
+        let cleanup_idle_marks = Arc::clone(&self.idle_marks);
         let cleanup_handle = tokio::spawn(async move {
             let cleanup_run_id = run_id.clone();
             let completed = tokio::select! {
@@ -66829,6 +66912,10 @@ impl MobActor {
                 return;
             }
 
+            // The run did not end within its grace: its task is aborted
+            // while the mob keeps running, and what it started on its
+            // members is unaccounted until their registrations have ended.
+            cleanup_idle_marks.note_aborted_task_of_unnamed_members();
             handle.abort();
             let mut terminalized = true;
             if let Err(error) = flow_engine
@@ -67453,6 +67540,10 @@ impl MobActor {
 
             token.cancel();
             if let Some(handle) = self.run_tasks.remove(&run_id) {
+                // A flow run's task is aborted while the mob may keep
+                // running (a stop, a reset): what it started on its members
+                // is unaccounted until their registrations have ended.
+                self.idle_marks.note_aborted_task_of_unnamed_members();
                 handle.abort();
             }
             self.flow_streams.lock().await.remove(&run_id);

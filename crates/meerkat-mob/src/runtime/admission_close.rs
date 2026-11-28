@@ -118,15 +118,53 @@ pub enum CloseIfIdleOutcome {
 pub struct MobMachineHeld {
     /// Member incarnations the machine marks as retiring.
     pub members_retiring: usize,
+    /// Sessions whose runtime retirement the machine holds pending.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub retire_sessions_pending: usize,
     /// Flow runs the machine holds pending or running.
     pub flow_runs_open: usize,
     /// Members that are not materialized and are owed a wake.
     pub boot_work_owed: usize,
+    /// Members the machine holds for a host preparation, each with its
+    /// cause. A member can stand here for long with no work behind it: until
+    /// its host declares the role, or prepares it.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub host_preparations_held: usize,
+    /// Members owed the delivery of their operator instruction snapshot.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub instructions_owed: usize,
     /// Completions and turn outcomes still owed for members placed on a
     /// host.
     pub placed_obligations: usize,
+    /// Placed completions with a cancel requested, or resolved and not yet
+    /// closed.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub placed_completions_settling: usize,
+    /// Placed kickoffs pending, or resolved and not yet closed.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub placed_kickoffs_open: usize,
+    /// Remote turn outcomes committed, or resolved and not yet closed.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub remote_turns_settling: usize,
     /// Route installs, recipient trust and edge repairs still owed.
     pub wiring_obligations: usize,
+    /// Repairs still owed for an external peer edge of a local member.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub external_edge_repairs_owed: usize,
     /// A declared apply is between its first and its last step.
     pub declared_apply_open: bool,
     /// Constructions of identity members that are held or activating.
@@ -141,10 +179,17 @@ impl MobMachineHeld {
     /// Whether the machine records none of these.
     pub fn is_none(&self) -> bool {
         self.members_retiring == 0
+            && self.retire_sessions_pending == 0
             && self.flow_runs_open == 0
             && self.boot_work_owed == 0
+            && self.host_preparations_held == 0
+            && self.instructions_owed == 0
             && self.placed_obligations == 0
+            && self.placed_completions_settling == 0
+            && self.placed_kickoffs_open == 0
+            && self.remote_turns_settling == 0
             && self.wiring_obligations == 0
+            && self.external_edge_repairs_owed == 0
             && !self.declared_apply_open
             && self.constructions_held == 0
             && !self.adaptive_run_open
@@ -153,26 +198,71 @@ impl MobMachineHeld {
 }
 
 /// One reason an observation that counted nothing in flight still cannot
-/// say that nothing is: a piece of evidence it did not read. Each cause is a
-/// fact of its own, never worked out from another.
+/// say that nothing is: a piece of evidence it could not read, could not
+/// validate, or that was lost. Each cause is a fact of its own, never
+/// worked out from another.
+///
+/// Provisional: observation-only; not a stable contract; may change or be
+/// removed in any release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MobUnknownCause {
     /// The mob has no runtime adapter (or the build has none), so no
-    /// member's accepted work or live channel was read.
+    /// member's work was read.
     NoRuntimeAdapter,
     /// The mob machine records a placement for a member: it runs on a host,
     /// and its own work is not read from here.
     MembersPlaced,
-    /// A member has no session the runtime of this process holds, so its
-    /// accepted work was not read.
+    /// A member's session is not registered with the runtime of this
+    /// process, and the store could not say within the observation's bound
+    /// whether it holds durable work.
     SessionsNotReadable,
-    /// The step between the actor's delivery of a peer message and the
-    /// member's accepted input is not traced.
-    PeerDeliveryNotTraced,
-    /// Work the actor handed to a task of its own, and has not yet taken
-    /// back, is not tracked.
-    HandoffsNotTracked,
+    /// A member's inbox could not be read: the member has no session or no
+    /// comms runtime here, its inbox does not answer a snapshot, or no drain
+    /// task of its session serves the runtime that was read.
+    MemberInboxUnread,
+    /// The actor handed an item to a member's inbox without seeing its
+    /// acceptance, and the runtime it handed the item to is gone or
+    /// replaced, so that inbox can no longer be read.
+    PeerDeliveryUnconfirmed,
+    /// The evidence moved while it was read: a member's generation, the
+    /// work guard's total or the retained exits' total differed between the
+    /// two passes of the scan, on every attempt.
+    Unstable,
+    /// A member's runtime work could not be read without waiting, or was
+    /// not complete.
+    MemberWorkUnvalidated,
+    /// A task the mob owned ended without settling its work guard (it
+    /// panicked or was aborted): what it carried is lost from view until
+    /// the actor is replaced.
+    DetachedWorkLost,
+    /// The actor aborted a task it had spawned while the mob kept running,
+    /// and what that task had started in a member's runtime is not held by
+    /// anything the observation reads, until the incarnations it concerned
+    /// have ended.
+    AbortedTaskLeftWork,
+    /// The session service could not say which removed session actors are
+    /// still exiting, or one is still exiting under a session this actor
+    /// never bound ([`MobUnread::exits_pending_unbound`]).
+    SessionExitUnread,
+    /// A member's live channel work that the mob cannot read.
+    LiveChannelUnread,
+    /// The last scan of the remote turn intents could not read its store.
+    RemoteTurnIntentsUnread,
+    /// A member's previous attachment was still stopping when this actor
+    /// took the member over.
+    PreviousAttachmentCleanup,
+    /// A member's resume failed after its inputs were requeued, and its run
+    /// state has not been read again since.
+    InputsOwedToNoRegistration,
+    /// A session of this mob holds a seated member that is not a member of
+    /// this mob (a member of a mob that a member of this one created or
+    /// owns): that member's work is not read by this observation.
+    OwnedMobMembersUnread,
+    /// The mob holds a member as seated, and the registry of the session
+    /// that owns the member's operation does not hold that operation as
+    /// running or in flight.
+    MemberOperationMissing,
 }
 
 impl MobUnknownCause {
@@ -182,15 +272,31 @@ impl MobUnknownCause {
             Self::NoRuntimeAdapter => "no_runtime_adapter",
             Self::MembersPlaced => "members_placed",
             Self::SessionsNotReadable => "sessions_not_readable",
-            Self::PeerDeliveryNotTraced => "peer_delivery_not_traced",
-            Self::HandoffsNotTracked => "handoffs_not_tracked",
+            Self::MemberInboxUnread => "member_inbox_unread",
+            Self::PeerDeliveryUnconfirmed => "peer_delivery_unconfirmed",
+            Self::Unstable => "unstable",
+            Self::MemberWorkUnvalidated => "member_work_unvalidated",
+            Self::DetachedWorkLost => "detached_work_lost",
+            Self::AbortedTaskLeftWork => "aborted_task_left_work",
+            Self::SessionExitUnread => "session_exit_unread",
+            Self::LiveChannelUnread => "live_channel_unread",
+            Self::RemoteTurnIntentsUnread => "remote_turn_intents_unread",
+            Self::PreviousAttachmentCleanup => "previous_attachment_cleanup",
+            Self::InputsOwedToNoRegistration => "inputs_owed_to_no_registration",
+            Self::OwnedMobMembersUnread => "owned_mob_members_unread",
+            Self::MemberOperationMissing => "member_operation_missing",
         }
     }
 }
 
-/// What one observation did not read. Each field is recorded by the actor
-/// as the fact it is; [`Self::causes`] names the ones that stand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What one observation could not read, could not validate, or found lost.
+/// Each field is recorded by the actor as the fact it is: a count where the
+/// cause is per member, a flag where it is one fact. [`Self::causes`] names
+/// the ones that stand. The default reads everything.
+///
+/// Provisional: observation-only; not a stable contract; may change or be
+/// removed in any release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct MobUnread {
     /// [`MobUnknownCause::NoRuntimeAdapter`].
@@ -198,15 +304,49 @@ pub struct MobUnread {
     /// Members the machine records a placement for
     /// ([`MobUnknownCause::MembersPlaced`]).
     pub members_placed: usize,
-    /// Members with no session the runtime of this process holds
-    /// ([`MobUnknownCause::SessionsNotReadable`]).
+    /// Members whose session is not registered here and whose durable work
+    /// the store did not answer for ([`MobUnknownCause::SessionsNotReadable`]).
     pub sessions_not_readable: usize,
-    /// [`MobUnknownCause::PeerDeliveryNotTraced`]. True of every
-    /// observation in this release.
-    pub peer_delivery_not_traced: bool,
-    /// [`MobUnknownCause::HandoffsNotTracked`]. True of every observation
-    /// in this release.
-    pub handoffs_not_tracked: bool,
+    /// Members whose inbox could not be read
+    /// ([`MobUnknownCause::MemberInboxUnread`]).
+    pub member_inbox_unread: usize,
+    /// Members handed an item whose acceptance can no longer be read
+    /// ([`MobUnknownCause::PeerDeliveryUnconfirmed`]).
+    pub peer_delivery_unconfirmed: usize,
+    /// [`MobUnknownCause::Unstable`].
+    pub unstable: bool,
+    /// Members whose runtime work could not be read or was not complete
+    /// ([`MobUnknownCause::MemberWorkUnvalidated`]).
+    pub member_work_unvalidated: usize,
+    /// [`MobUnknownCause::DetachedWorkLost`].
+    pub detached_work_lost: bool,
+    /// Members an aborted task of the actor concerned
+    /// ([`MobUnknownCause::AbortedTaskLeftWork`]).
+    pub aborted_task_left_work: usize,
+    /// [`MobUnknownCause::SessionExitUnread`].
+    pub session_exit_unread: bool,
+    /// Removed session actors still exiting under a session this actor
+    /// never bound: the evidence behind
+    /// [`MobUnknownCause::SessionExitUnread`] when the read itself answered.
+    pub exits_pending_unbound: usize,
+    /// Members whose live channel work cannot be read
+    /// ([`MobUnknownCause::LiveChannelUnread`]).
+    pub live_channel_unread: usize,
+    /// [`MobUnknownCause::RemoteTurnIntentsUnread`].
+    pub remote_turn_intents_unread: bool,
+    /// Members whose previous attachment was still stopping at the take
+    /// over ([`MobUnknownCause::PreviousAttachmentCleanup`]).
+    pub previous_attachment_cleanup: usize,
+    /// Members whose resume failed after a requeue
+    /// ([`MobUnknownCause::InputsOwedToNoRegistration`]).
+    pub inputs_owed_to_no_registration: usize,
+    /// Seated members of another mob found under a session of this one
+    /// ([`MobUnknownCause::OwnedMobMembersUnread`]).
+    pub owned_mob_members_unread: usize,
+    /// Seated members of this mob whose operation its owner's registry
+    /// does not hold as running or in flight
+    /// ([`MobUnknownCause::MemberOperationMissing`]).
+    pub member_operation_missing: usize,
 }
 
 impl MobUnread {
@@ -220,16 +360,108 @@ impl MobUnread {
                 MobUnknownCause::SessionsNotReadable,
             ),
             (
-                self.peer_delivery_not_traced,
-                MobUnknownCause::PeerDeliveryNotTraced,
+                self.member_inbox_unread > 0,
+                MobUnknownCause::MemberInboxUnread,
             ),
             (
-                self.handoffs_not_tracked,
-                MobUnknownCause::HandoffsNotTracked,
+                self.peer_delivery_unconfirmed > 0,
+                MobUnknownCause::PeerDeliveryUnconfirmed,
+            ),
+            (self.unstable, MobUnknownCause::Unstable),
+            (
+                self.member_work_unvalidated > 0,
+                MobUnknownCause::MemberWorkUnvalidated,
+            ),
+            (self.detached_work_lost, MobUnknownCause::DetachedWorkLost),
+            (
+                self.aborted_task_left_work > 0,
+                MobUnknownCause::AbortedTaskLeftWork,
+            ),
+            (
+                self.session_exit_unread || self.exits_pending_unbound > 0,
+                MobUnknownCause::SessionExitUnread,
+            ),
+            (
+                self.live_channel_unread > 0,
+                MobUnknownCause::LiveChannelUnread,
+            ),
+            (
+                self.remote_turn_intents_unread,
+                MobUnknownCause::RemoteTurnIntentsUnread,
+            ),
+            (
+                self.previous_attachment_cleanup > 0,
+                MobUnknownCause::PreviousAttachmentCleanup,
+            ),
+            (
+                self.inputs_owed_to_no_registration > 0,
+                MobUnknownCause::InputsOwedToNoRegistration,
+            ),
+            (
+                self.owned_mob_members_unread > 0,
+                MobUnknownCause::OwnedMobMembersUnread,
+            ),
+            (
+                self.member_operation_missing > 0,
+                MobUnknownCause::MemberOperationMissing,
             ),
         ]
         .into_iter()
         .filter_map(|(stands, cause)| stands.then_some(cause))
+    }
+
+    /// Whether every piece of evidence was read: no cause stands.
+    pub fn is_none(&self) -> bool {
+        self.causes().next().is_none()
+    }
+}
+
+/// Work one observation accounted for beyond the idle close's counts
+/// ([`MobBusy`]) and the machine's held work ([`MobMachineHeld`]): what the
+/// actor handed off and has not taken back, and what its members hold. The
+/// actor reads it only on a running mob with admission open whose released
+/// counts are idle and whose machine holds nothing; otherwise it is the
+/// default, which accounts for nothing. The idle close is not decided on it.
+///
+/// Provisional: observation-only; not a stable contract; may change or be
+/// removed in any release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct MobAccountedWork {
+    /// Tasks carrying work of the mob that the actor has spawned and not
+    /// yet joined.
+    pub work_tasks: usize,
+    /// Work that left its caller under a work guard and has not ended.
+    pub guarded_work: usize,
+    /// Entries of the actor's own tables of work it owes or retries. Two of
+    /// them (releases reserved for a host's orphaned member, and members
+    /// held for a host preparation) can stand for long with no work behind
+    /// them.
+    pub actor_tables: usize,
+    /// Members whose runtime shows unfinished work, or whose inbox is not
+    /// empty.
+    pub member_work: usize,
+    /// Removed session actors still exiting under a session this actor
+    /// bound.
+    pub session_exits_pending: usize,
+    /// Members whose session is not registered here and whose store holds
+    /// durable work.
+    pub durable_unregistered_work: usize,
+    /// Commands queued behind the observation in the actor's queue. A
+    /// caller's command counts like any other.
+    pub queued_commands: usize,
+}
+
+impl MobAccountedWork {
+    /// Whether nothing was accounted for.
+    pub fn is_none(&self) -> bool {
+        self.work_tasks == 0
+            && self.guarded_work == 0
+            && self.actor_tables == 0
+            && self.member_work == 0
+            && self.session_exits_pending == 0
+            && self.durable_unregistered_work == 0
+            && self.queued_commands == 0
     }
 }
 
@@ -244,21 +476,37 @@ pub enum MobFinished {
 }
 
 /// What one observation says about the mob as a whole
-/// ([`MobIdleObservation::standing`]). A match on it keeps a wildcard arm:
-/// a later release adds the answer for a mob that is observed idle.
+/// ([`MobIdleObservation::standing`]). A match on it keeps a wildcard arm.
 ///
-/// No value of this release says that the mob is idle. An observation that
-/// counted nothing in flight, on a running mob with admission open, answers
-/// [`Self::Unknown`] with the evidence it did not read: the released
-/// [`MobIdleObservation::is_idle`] is true of the same observation and keeps
-/// its meaning (the mob an idle close would have closed at that instant).
+/// [`Self::Idle`] is said only when every piece of evidence was read
+/// complete, found nothing, and was validated over one interval: the actor
+/// reads its own accounting, then every member twice, then its accounting
+/// again, and answers idle only if nothing moved between the two passes. A
+/// scan that only finds the evidence moving is repeated, up to
+/// `IDLE_SCAN_ATTEMPTS` (3) times in one observation. A member whose
+/// session is not registered with the runtime here is asked of the store,
+/// and all such reads of one observation share one bound,
+/// `UNREGISTERED_MEMBER_WORK_READ_BOUND` (two seconds); no bound turns
+/// anything into idle. Evidence that could not be read, could not be
+/// validated or was lost answers [`Self::Unknown`] with each cause as its
+/// own value. The released [`MobIdleObservation::is_idle`] keeps its
+/// meaning (the mob an idle close would have closed at that instant) and
+/// is true wherever the standing is idle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MobStanding {
     /// Work is in flight: a count of [`MobBusy`] is not zero, the mob
-    /// machine records work it holds or owes ([`MobMachineHeld`]), or the
-    /// mob is still being created.
+    /// machine records work it holds or owes ([`MobMachineHeld`]), the
+    /// observation accounted for work of its own ([`MobAccountedWork`]), or
+    /// the mob is still being created.
     Busy,
+    /// A running mob with admission open in which nothing is in flight:
+    /// every piece of evidence was read, was empty, and held still over the
+    /// scan.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    Idle,
     /// Nothing was counted in flight and the mob's lifecycle has ended: it
     /// takes no more work.
     Finished(MobFinished),
@@ -280,6 +528,7 @@ impl MobStanding {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Busy => "busy",
+            Self::Idle => "idle",
             Self::Finished(_) => "finished",
             Self::Closed(_) => "closed",
             Self::Stopped => "stopped",
@@ -308,6 +557,11 @@ pub struct MobIdleObservation {
     /// Work the mob machine records as held or owed, which `busy` does not
     /// read.
     pub machine_held: MobMachineHeld,
+    /// Work the observation accounted for beyond `busy` and `machine_held`.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub accounted: MobAccountedWork,
     /// What the observation did not read.
     pub unread: MobUnread,
 }
@@ -324,24 +578,28 @@ impl MobIdleObservation {
     }
 
     /// What the observation says about the mob as a whole, as one typed
-    /// answer: busy, finished, closed, stopped, or unknown with the
+    /// answer: busy, idle, finished, closed, stopped, or unknown with the
     /// evidence it did not read.
     ///
     /// It covers the mob's own admission and nothing outside it: a schedule
     /// that is due, a delivery another owner holds for one of its members,
     /// and the mobs its members created are outside the answer's scope, not
-    /// unread evidence of it.
+    /// unread evidence of it. The events of a turn that has ended and that
+    /// are not yet projected to the event store are not work of this
+    /// answer either: the turn is over and nothing more acts on the mob; a
+    /// caller that needs those events waits for the projection itself.
     ///
-    /// The answer is never "idle" in this release. Two pieces of evidence
-    /// are not read by any observation yet (work the actor handed to a task
-    /// of its own and has not taken back, and a peer message between its
-    /// delivery and the member's accepted input), so a quiet running mob
-    /// answers [`MobStanding::Unknown`] with those causes, beside the ones
-    /// that hold for it alone (no runtime adapter, a placed member, a
-    /// session the runtime here does not hold).
+    /// Busy wherever a fact shows work, unknown otherwise: a running mob
+    /// with admission open and nothing in flight answers
+    /// [`MobStanding::Idle`] when the observation read everything
+    /// ([`MobUnread::is_none`]) and [`MobStanding::Unknown`] with the
+    /// causes that stand when it did not.
     pub fn standing(&self) -> MobStanding {
         use crate::MobState;
-        if !self.busy.is_idle() || !self.machine_held.is_none() || self.phase == MobState::Creating
+        if !self.busy.is_idle()
+            || !self.machine_held.is_none()
+            || self.phase == MobState::Creating
+            || !self.accounted.is_none()
         {
             return MobStanding::Busy;
         }
@@ -350,7 +608,13 @@ impl MobIdleObservation {
             (MobState::Destroyed, _) => MobStanding::Finished(MobFinished::Destroyed),
             (_, Some(reason)) => MobStanding::Closed(reason),
             (MobState::Stopped, None) => MobStanding::Stopped,
-            (MobState::Running | MobState::Creating, None) => MobStanding::Unknown(self.unread),
+            (MobState::Running | MobState::Creating, None) => {
+                if self.unread.is_none() {
+                    MobStanding::Idle
+                } else {
+                    MobStanding::Unknown(self.unread)
+                }
+            }
         }
     }
 }
@@ -488,13 +752,14 @@ impl MobOwnership {
     /// foreground leases, and why admission is closed when it is, both under
     /// the ownership lock. The root owner is not a busy term, as it is none
     /// for an idle close. Nothing is written. The phase, the machine's held
-    /// work and what was not read are the actor's own reads of the same
-    /// step, carried as given.
+    /// work, the work the observation accounted for and what was not read
+    /// are the actor's own reads of the same step, carried as given.
     pub(super) fn observe(
         &self,
         mut busy: MobBusy,
         phase: crate::MobState,
         machine_held: MobMachineHeld,
+        accounted: MobAccountedWork,
         unread: MobUnread,
     ) -> MobIdleObservation {
         let state = self.lock();
@@ -504,8 +769,16 @@ impl MobOwnership {
             admission_closed: state.closed,
             phase,
             machine_held,
+            accounted,
             unread,
         }
+    }
+
+    /// Why admission is closed, when it is, and how many foreground leases
+    /// are held: the two facts of this lock the idle scan's gate reads.
+    pub(super) fn closed_and_leases(&self) -> (Option<MobAdmissionCloseReason>, usize) {
+        let state = self.lock();
+        (state.closed, state.leases)
     }
 
     fn release(&self, kind: OwnerKind) {

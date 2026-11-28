@@ -148275,7 +148275,7 @@
           },
           {
             "const": "live_channel_unread",
-            "description": "A member's live channel work cannot be read.",
+            "description": "A member's session has had a live channel opened since it was\nregistered. The mob cannot read live channel work, and the fact\nis not withdrawn when the channel closes: the cause stands until\nthat session is registered anew.",
             "type": "string"
           },
           {
@@ -208790,7 +208790,7 @@
       },
       {
         "const": "live_channel_unread",
-        "description": "A member's live channel work cannot be read.",
+        "description": "A member's session has had a live channel opened since it was\nregistered. The mob cannot read live channel work, and the fact\nis not withdrawn when the channel closes: the cause stands until\nthat session is registered anew.",
         "type": "string"
       },
       {

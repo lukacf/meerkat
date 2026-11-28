@@ -85,6 +85,24 @@ pub(in crate::runtime) const IDLE_SCAN_ATTEMPTS: usize = 3;
 /// of it, and a repeat of the scan gets no fresh bound.
 pub(in crate::runtime) const UNREGISTERED_MEMBER_WORK_READ_BOUND: Duration = Duration::from_secs(2);
 
+/// What a scan that ran found: the work it accounted for and what it could
+/// not read. The fields are private and only this module builds one, so the
+/// one place that builds an observation (`MobOwnership::observe`) can tell
+/// an observation whose scan ran from one whose scan did not: the second
+/// has no such value to give.
+pub(in crate::runtime) struct IdleScanResult {
+    accounted: MobAccountedWork,
+    unread: MobUnread,
+}
+
+impl IdleScanResult {
+    /// The scan's accounted work and unread evidence, for the observation
+    /// that carries them.
+    pub(in crate::runtime) fn into_parts(self) -> (MobAccountedWork, MobUnread) {
+        (self.accounted, self.unread)
+    }
+}
+
 /// What the scan keeps on the actor between observations.
 #[derive(Default)]
 pub(in crate::runtime) struct IdleScanState {
@@ -295,7 +313,7 @@ impl MobActor {
     pub(super) async fn idle_scan(
         &mut self,
         command_rx: &mpsc::Receiver<RoutedMobCommand>,
-    ) -> (MobAccountedWork, MobUnread) {
+    ) -> IdleScanResult {
         let runtime = self.runtime_adapter.clone();
         let members = self.idle_scan_members(runtime.is_some()).await;
         // Every session on the roster is one this actor bound, and so is
@@ -355,7 +373,10 @@ impl MobActor {
                  refused the terminality of an input it holds"
             );
         }
-        (answer.accounted, unread)
+        IdleScanResult {
+            accounted: answer.accounted,
+            unread,
+        }
     }
 
     /// The roster's members as the scan asks them, each local member with
@@ -879,6 +900,61 @@ pub(in crate::runtime) mod test_seam {
         fn drop(&mut self) {
             hooks().retain(|(mob_id, _)| mob_id != &self.mob_id);
         }
+    }
+
+    type BeforeAnswer = Arc<dyn Fn() + Send + Sync>;
+
+    static BEFORE_ANSWER: Mutex<Vec<(MobId, BeforeAnswer)>> = Mutex::new(Vec::new());
+
+    fn before_answer_hooks() -> std::sync::MutexGuard<'static, Vec<(MobId, BeforeAnswer)>> {
+        BEFORE_ANSWER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A row's hook between the gate of `mob_id`'s observations and the
+    /// read that builds their answer, until dropped.
+    pub(in crate::runtime) struct BeforeAnswerHook {
+        mob_id: MobId,
+    }
+
+    /// Run `hook` in every observation of `mob_id`, after the gate has
+    /// decided whether the scan runs (and after the scan, when it ran) and
+    /// before the ownership is read for the answer, while the returned
+    /// value lives.
+    pub(in crate::runtime) fn before_answer<F>(mob_id: &MobId, hook: F) -> BeforeAnswerHook
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        before_answer_hooks().push((mob_id.clone(), Arc::new(hook)));
+        BeforeAnswerHook {
+            mob_id: mob_id.clone(),
+        }
+    }
+
+    impl Drop for BeforeAnswerHook {
+        fn drop(&mut self) {
+            before_answer_hooks().retain(|(mob_id, _)| mob_id != &self.mob_id);
+        }
+    }
+
+    pub(in crate::runtime) fn run_before_answer(mob_id: &MobId) {
+        let hook = before_answer_hooks()
+            .iter()
+            .find(|(hooked, _)| hooked == mob_id)
+            .map(|(_, hook)| Arc::clone(hook));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Test-only: a scan's result with the given parts, for a row over the
+    /// one place that builds an observation.
+    pub(in crate::runtime) fn scan_result(
+        accounted: crate::MobAccountedWork,
+        unread: crate::MobUnread,
+    ) -> super::IdleScanResult {
+        super::IdleScanResult { accounted, unread }
     }
 
     pub(super) async fn run_between_passes(mob_id: &MobId, attempt: usize) {

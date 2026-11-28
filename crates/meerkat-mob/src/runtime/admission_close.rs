@@ -25,6 +25,34 @@ use std::sync::{Arc, Mutex};
 
 use crate::tokio::sync::Notify;
 
+/// What a scan that ran found: its accounted work and what it could not
+/// read. Only the scan's own module builds one (`actor::idle_scan`), so an
+/// observation that holds one is an observation whose scan ran.
+#[cfg(feature = "runtime-adapter")]
+pub(super) use super::actor::idle_scan::IdleScanResult;
+
+/// A build without the runtime adapter has no scan: the scan's result has
+/// no value there, and every observation is built from its absence.
+#[cfg(not(feature = "runtime-adapter"))]
+pub(super) enum IdleScanResult {}
+
+#[cfg(not(feature = "runtime-adapter"))]
+impl IdleScanResult {
+    fn into_parts(self) -> (MobAccountedWork, MobUnread) {
+        match self {}
+    }
+}
+
+/// What an observation knows without asking a member: how many members the
+/// machine records a placement for, and whether the mob has no runtime
+/// adapter. Carried into the answer of an observation whose scan did not
+/// run.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct MobObservationCheapFacts {
+    pub(super) members_placed: usize,
+    pub(super) no_runtime_adapter: bool,
+}
+
 /// Why a mob's admission closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -255,6 +283,16 @@ pub enum MobUnknownCause {
     /// A member's resume failed after its inputs were requeued, and its run
     /// state has not been read again since.
     InputsOwedToNoRegistration,
+    /// The observation did not run its scan: no member was asked and
+    /// nothing was validated. The scan runs only on a running mob with
+    /// admission open, no foreground lease, the released counts idle and
+    /// the machine holding nothing; an observation that found one of those
+    /// otherwise carries this fact, whatever it reads later in the same
+    /// step.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    ScanNotRun,
     /// A session of this mob holds a seated member that is not a member of
     /// this mob (a member of a mob that a member of this one created or
     /// owns): that member's work is not read by this observation.
@@ -283,6 +321,7 @@ impl MobUnknownCause {
             Self::RemoteTurnIntentsUnread => "remote_turn_intents_unread",
             Self::PreviousAttachmentCleanup => "previous_attachment_cleanup",
             Self::InputsOwedToNoRegistration => "inputs_owed_to_no_registration",
+            Self::ScanNotRun => "scan_not_run",
             Self::OwnedMobMembersUnread => "owned_mob_members_unread",
             Self::MemberOperationMissing => "member_operation_missing",
         }
@@ -347,6 +386,13 @@ pub struct MobUnread {
     /// does not hold as running or in flight
     /// ([`MobUnknownCause::MemberOperationMissing`]).
     pub member_operation_missing: usize,
+    /// The observation's scan did not run
+    /// ([`MobUnknownCause::ScanNotRun`]). Written by the one place that
+    /// builds an observation, from the absence of a scan's result.
+    ///
+    /// Provisional: observation-only; not a stable contract; may change or
+    /// be removed in any release.
+    pub scan_not_run: bool,
 }
 
 impl MobUnread {
@@ -405,6 +451,7 @@ impl MobUnread {
                 self.member_operation_missing > 0,
                 MobUnknownCause::MemberOperationMissing,
             ),
+            (self.scan_not_run, MobUnknownCause::ScanNotRun),
         ]
         .into_iter()
         .filter_map(|(stands, cause)| stands.then_some(cause))
@@ -751,17 +798,39 @@ impl MobOwnership {
     /// Read what a close is decided on, and decide nothing: `busy` with the
     /// foreground leases, and why admission is closed when it is, both under
     /// the ownership lock. The root owner is not a busy term, as it is none
-    /// for an idle close. Nothing is written. The phase, the machine's held
-    /// work, the work the observation accounted for and what was not read
-    /// are the actor's own reads of the same step, carried as given.
+    /// for an idle close. Nothing is written. The phase and the machine's
+    /// held work are the actor's own reads of the same step, carried as
+    /// given.
+    ///
+    /// THE ONE PLACE THAT BUILDS AN OBSERVATION. `scan` is the scan's
+    /// result, a value only the scan can build: with it the observation
+    /// carries what the scan accounted for and could not read. Without it
+    /// the scan did not run, and the observation says so itself
+    /// (`scan_not_run`), beside the default accounted work and the cheap
+    /// facts: no caller hands in what was not read. So no observation whose
+    /// scan did not run can stand idle, whatever the leases read here are
+    /// (a lease that kept the scan from running may be released before
+    /// this read).
     pub(super) fn observe(
         &self,
         mut busy: MobBusy,
         phase: crate::MobState,
         machine_held: MobMachineHeld,
-        accounted: MobAccountedWork,
-        unread: MobUnread,
+        scan: Option<IdleScanResult>,
+        cheap: MobObservationCheapFacts,
     ) -> MobIdleObservation {
+        let (accounted, unread) = match scan {
+            Some(scan) => scan.into_parts(),
+            None => (
+                MobAccountedWork::default(),
+                MobUnread {
+                    no_runtime_adapter: cheap.no_runtime_adapter,
+                    members_placed: cheap.members_placed,
+                    scan_not_run: true,
+                    ..MobUnread::default()
+                },
+            ),
+        };
         let state = self.lock();
         busy.foreground_owners = state.leases;
         MobIdleObservation {

@@ -22572,35 +22572,35 @@ impl MobActor {
             && leases == 0
             && busy.is_idle()
             && machine_held.is_none();
+        // The scan's result is a value only the scan builds: where the scan
+        // does not run there is none, and the answer says so itself.
         #[cfg(feature = "runtime-adapter")]
-        let (accounted, unread) = if scan {
-            self.idle_scan(command_rx).await
+        let scanned = if scan {
+            Some(self.idle_scan(command_rx).await)
         } else {
-            (
-                super::admission_close::MobAccountedWork::default(),
-                self.observation_cheap_unread().await,
-            )
+            None
         };
         #[cfg(not(feature = "runtime-adapter"))]
-        let (accounted, unread) = {
+        let scanned = {
             let _ = (scan, command_rx);
-            (
-                super::admission_close::MobAccountedWork::default(),
-                self.observation_cheap_unread().await,
-            )
+            None
         };
+        let cheap = self.observation_cheap_facts().await;
+        #[cfg(all(test, feature = "runtime-adapter"))]
+        idle_scan::test_seam::run_before_answer(&self.definition.id);
         // The leases and the close are read again here, under the ownership
         // lock, as the answer's own: a lease taken during the scan reads
-        // busy.
+        // busy, and a lease that kept the scan from running and was
+        // released since does not make the answer idle (the answer carries
+        // that its scan did not run).
         self.ownership
-            .observe(busy, phase, machine_held, accounted, unread)
+            .observe(busy, phase, machine_held, scanned, cheap)
     }
 
-    /// What an observation knows it did not read without asking a member:
-    /// the members the machine records a placement for, and whether there
-    /// is a runtime adapter at all. Reads only; the idle close is not
-    /// decided on it.
-    async fn observation_cheap_unread(&self) -> super::admission_close::MobUnread {
+    /// What an observation knows without asking a member: the members the
+    /// machine records a placement for, and whether there is a runtime
+    /// adapter at all. Reads only; the idle close is not decided on it.
+    async fn observation_cheap_facts(&self) -> super::admission_close::MobObservationCheapFacts {
         let members_placed = {
             let roster = self.roster.read().await;
             let state = self.dsl_authority.state();
@@ -22617,10 +22617,9 @@ impl MobActor {
         let no_runtime_adapter = self.runtime_adapter.is_none();
         #[cfg(not(feature = "runtime-adapter"))]
         let no_runtime_adapter = true;
-        super::admission_close::MobUnread {
-            no_runtime_adapter,
+        super::admission_close::MobObservationCheapFacts {
             members_placed,
-            ..super::admission_close::MobUnread::default()
+            no_runtime_adapter,
         }
     }
 

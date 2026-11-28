@@ -17151,6 +17151,15 @@ impl MobSessionService for LocalSessionService {
         meerkat_core::SessionCommsIdentityRoot::NotKept
     }
 
+    // This service creates no task for a session: a session is an entry of
+    // its tables, and removing it removes the entry in place. So no removed
+    // session actor can still be running, and the empty read is its true
+    // answer. (The trait default would say "cannot say", and a mob over
+    // this service could then never be observed idle.)
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        Some(meerkat_mob::RemovedActorExitsRead::default())
+    }
+
     async fn predecessor_tool_restrictions(
         &self,
         session_id: &SessionId,

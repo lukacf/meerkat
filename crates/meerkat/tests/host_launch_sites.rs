@@ -1657,6 +1657,19 @@ const NO_COMMITTED_SECTIONS_READ: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The read of the removed session actors a service still retains, a
+/// provided method of meerkat-mob's `MobSessionService`. Its default answers
+/// "cannot say", and a mob over a service that cannot say is never observed
+/// idle.
+const REMOVED_EXITS_READ: &str = "removed_actor_exits_read";
+
+/// The production `MobSessionService` impls of Core and Connect that do not
+/// define `removed_actor_exits_read`, each with the reason "cannot say" is
+/// its answer: file, type, reason. Never add an entry to silence the guard:
+/// a wrapper forwards the read to the service it wraps, and a service that
+/// keeps no session actor task answers the empty read.
+const NO_REMOVED_EXITS_READ: &[(&str, &str, &str)] = &[];
+
 /// Source files in a `src` tree that hold test fixtures, not shipped code:
 /// the file, the file that declares its module, and that declaration, which
 /// compiles the module only for tests.
@@ -1675,6 +1688,8 @@ struct SessionServiceImpl {
     /// Whether the impl defines `recorded_build_instructions` with a body
     /// that calls one of `RECORDED_SECTIONS_SOURCES`.
     answers_recorded_sections: bool,
+    /// Whether the impl defines `removed_actor_exits_read` at all.
+    defines_removed_exits_read: bool,
 }
 
 /// Every `impl .. MobSessionService for <type>` in `code` (comments and
@@ -1747,6 +1762,7 @@ fn mob_session_service_impls(code: &str) -> Result<Vec<SessionServiceImpl>, Stri
         impls.push(SessionServiceImpl {
             target: target.to_string(),
             answers_recorded_sections: answers_recorded_sections(body),
+            defines_removed_exits_read: defines_method(body, REMOVED_EXITS_READ),
         });
     }
     Ok(impls)
@@ -1772,6 +1788,17 @@ fn answers_recorded_sections(impl_body: &str) -> bool {
                     .any(|source| method.contains(source))
             })
         })
+}
+
+/// Whether the body of an impl defines a method named `name` (`fn name`,
+/// not a call of it and not a longer name).
+fn defines_method(impl_body: &str, name: &str) -> bool {
+    impl_body.match_indices(name).any(|(at, _)| {
+        let before = impl_body[..at].trim_end();
+        let keyword = &before[before.trim_end_matches(is_identifier_char).len()..];
+        let after = &impl_body[at + name.len()..];
+        keyword == "fn" && before.len() != at && !after.starts_with(is_identifier_char)
+    })
 }
 
 /// Every `.rs` file under `dir`, skipping build output and VCS metadata.
@@ -1822,6 +1849,7 @@ fn every_mob_session_service_impl_answers_the_recorded_sections_read() {
     let mut paths = walk_rust_sources(&root);
     paths.extend(rust_sources_under(&root.join(CONNECT_ROOT)));
     let mut found: BTreeMap<(String, String), bool> = BTreeMap::new();
+    let mut exits_read: BTreeMap<(String, String), bool> = BTreeMap::new();
     let (mut core, mut connect) = (0usize, 0usize);
     for path in paths {
         let relative = path
@@ -1854,6 +1882,9 @@ fn every_mob_session_service_impl_answers_the_recorded_sections_read() {
             )
         });
         for implementation in impls {
+            *exits_read
+                .entry((relative.clone(), implementation.target.clone()))
+                .or_insert(true) &= implementation.defines_removed_exits_read;
             *found
                 .entry((relative.clone(), implementation.target))
                 .or_insert(true) &= implementation.answers_recorded_sections;
@@ -1917,6 +1948,68 @@ fn every_mob_session_service_impl_answers_the_recorded_sections_read() {
             Some(&true),
             "the scan finds `impl MobSessionService for {target}` in {file} answering \
              `{RECORDED_SECTIONS_READ}`: {found:?}"
+        );
+    }
+
+    // The same impls, held to the read of the removed session actors a
+    // service still retains.
+    let no_exits_read: BTreeMap<(String, String), &str> = NO_REMOVED_EXITS_READ
+        .iter()
+        .map(|(file, target, reason)| (((*file).to_string(), (*target).to_string()), *reason))
+        .collect();
+    assert!(
+        no_exits_read.len() == NO_REMOVED_EXITS_READ.len()
+            && no_exits_read
+                .values()
+                .all(|reason| !reason.trim().is_empty()),
+        "every NO_REMOVED_EXITS_READ entry is listed once, with its reason"
+    );
+    let silent: Vec<String> = exits_read
+        .iter()
+        .filter(|(site, defines)| !**defines && !no_exits_read.contains_key(*site))
+        .map(|((file, target), _)| format!("{target} ({file})"))
+        .collect();
+    assert!(
+        silent.is_empty(),
+        "these MobSessionService impls do not define `{REMOVED_EXITS_READ}`: {silent:?}. The \
+         method is provided, so the impl compiles and answers the trait default, \"cannot \
+         say\", and a mob over that service is never observed idle. Forward it to the service \
+         the impl wraps; a service that keeps no session actor task answers the empty read"
+    );
+    let stale_exits: Vec<String> = no_exits_read
+        .keys()
+        .filter(|site| exits_read.get(*site) != Some(&false))
+        .map(|(file, target)| format!("{target} ({file})"))
+        .collect();
+    assert!(
+        stale_exits.is_empty(),
+        "NO_REMOVED_EXITS_READ lists impls that are gone or that define the read now: \
+         {stale_exits:?}"
+    );
+    // Not passing on nothing: the two base services, the three wrappers of
+    // them and the in-memory service are found defining the read.
+    for (file, target) in [
+        (
+            "crates/meerkat-mob/src/runtime/session_service.rs",
+            "EphemeralSessionService",
+        ),
+        (
+            "crates/meerkat-mob/src/runtime/session_service.rs",
+            "PersistentSessionService",
+        ),
+        (
+            "crates/meerkat-rpc/src/session_runtime.rs",
+            "RpcMobSessionService",
+        ),
+        ("crates/meerkat-cli/src/main.rs", "RunMobSessionService"),
+        ("crates/meerkat-cli/src/main.rs", "MobCliSessionService"),
+        ("crates/meerkat-mob-mcp/src/lib.rs", "LocalSessionService"),
+    ] {
+        assert_eq!(
+            exits_read.get(&(file.to_string(), target.to_string())),
+            Some(&true),
+            "the scan finds `impl MobSessionService for {target}` in {file} defining \
+             `{REMOVED_EXITS_READ}`: {exits_read:?}"
         );
     }
 }
@@ -1989,6 +2082,20 @@ mod tests {
         Err("fn build() -> Box<dyn MobSessionService for Odd> {}".to_string()),
         "a `MobSessionService for` that is no impl header is reported, not skipped"
     );
+    // A definition of the exits read is found; a call of it, a longer name
+    // and a mention are not.
+    assert!(defines_method(
+        "fn removed_actor_exits_read(&self) -> Option<Read> { self.inner.removed_actor_exits_read() }",
+        REMOVED_EXITS_READ
+    ));
+    assert!(!defines_method(
+        "fn other(&self) { let _ = self.inner.removed_actor_exits_read(); }",
+        REMOVED_EXITS_READ
+    ));
+    assert!(!defines_method(
+        "fn removed_actor_exits_read_twice(&self) {}",
+        REMOVED_EXITS_READ
+    ));
 }
 
 /// Expressions that compose the agent-facing schedule tools over a schedule

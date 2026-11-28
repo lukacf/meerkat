@@ -2032,6 +2032,15 @@ impl meerkat_mob::MobSessionService for RpcMobSessionService {
         .await;
     }
 
+    /// Forwarded for the same reason: the wrapped service retains the
+    /// removed actors, so only it can say which have not finished. The
+    /// trait default answers "cannot say".
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        <PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::removed_actor_exits_read(
+            self.service.as_ref(),
+        )
+    }
+
     fn supports_persistent_sessions(&self) -> bool {
         true
     }

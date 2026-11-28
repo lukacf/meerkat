@@ -24,7 +24,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyAttentionEligibility`(now_utc_ms: u64)
 - `ClassifyAttentionAuthority`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority)
 - `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
-- `MarkAttentionUnweighed`(expected_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
+- `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
 - `BindAttentionClaim`(claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
 - `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64)
 - `RecordAttentionTurnCompleted`(expected_revision: u64, item_revision: u64, offered_starts: u64)
@@ -278,19 +278,23 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `MarkUnweighedClaimed`
 - From: `Active`
-- On: `MarkAttentionUnweighed`(expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
 - Guards:
   - `revision_current`
   - `claim_live`
+  - `no_start_outstanding`
+  - `reopens_nothing_at_an_unchanged_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 
 ### `MarkUnweighedUnclaimed`
 - From: `Active`
-- On: `MarkAttentionUnweighed`(expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
 - Guards:
   - `revision_current`
   - `claim_absent`
+  - `no_start_outstanding`
+  - `reopens_nothing_at_an_unchanged_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 

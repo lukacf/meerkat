@@ -373,6 +373,7 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct MarkAttentionUnweighed {
         pub expected_revision: u64,
+        pub item_revision: u64,
         pub claimed_at_utc_ms: u64,
         pub lease_expires_at_utc_ms: u64,
         pub now_utc_ms: u64,

@@ -200,8 +200,12 @@ machine! {
                 lease_expires_at_utc_ms: u64,
                 now_utc_ms: u64,
             },
+            // The unweighed mark. `item_revision` is the item's revision as
+            // the store reads it with the claim: a mark reopens nothing at a
+            // revision the record already stands at.
             MarkAttentionUnweighed {
                 expected_revision: u64,
+                item_revision: u64,
                 claimed_at_utc_ms: u64,
                 lease_expires_at_utc_ms: u64,
                 now_utc_ms: u64,
@@ -682,7 +686,9 @@ machine! {
             guard "item_moved_since_the_start" { self.weighed_item_revision < item_revision }
             update {}
             to Active
-            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::Owed }
+            // A start is outstanding, whether or not the item has moved
+            // since: a write during a turn starts no second one.
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::Started }
         }
 
         // Never UpToDate: the machine cannot know whether the started turn
@@ -766,15 +772,30 @@ machine! {
         // The unweighed mark brings a record into being (or back to never
         // weighed). Under a live claim it binds the record to that claim; with
         // no live claim it writes no claim, so a record already bound keeps
-        // the claim it was bound to.
+        // the claim it was bound to. It carries no actor and no reason, so it
+        // reopens nothing: a record at "started" leaves only by the
+        // completion of that start, and a record baselined or weighed is
+        // marked only once the item has moved past the revision it stands at.
         transition MarkUnweighedClaimed {
             on input MarkAttentionUnweighed {
-                expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+                expected_revision,
+                item_revision,
+                claimed_at_utc_ms,
+                lease_expires_at_utc_ms,
+                now_utc_ms
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "revision_current" { self.revision == expected_revision }
             guard "claim_live" {
                 attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+            }
+            guard "no_start_outstanding" {
+                self.weighing_record != AttentionWeighingRecord::Started
+            }
+            guard "reopens_nothing_at_an_unchanged_revision" {
+                (self.weighing_record != AttentionWeighingRecord::Baselined
+                    && self.weighing_record != AttentionWeighingRecord::Weighed)
+                    || item_revision > self.weighed_item_revision
             }
             update {
                 self.weighing_record = AttentionWeighingRecord::NeverWeighed;
@@ -790,13 +811,25 @@ machine! {
 
         transition MarkUnweighedUnclaimed {
             on input MarkAttentionUnweighed {
-                expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms
+                expected_revision,
+                item_revision,
+                claimed_at_utc_ms,
+                lease_expires_at_utc_ms,
+                now_utc_ms
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "revision_current" { self.revision == expected_revision }
             guard "claim_absent" {
                 attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
                     == false
+            }
+            guard "no_start_outstanding" {
+                self.weighing_record != AttentionWeighingRecord::Started
+            }
+            guard "reopens_nothing_at_an_unchanged_revision" {
+                (self.weighing_record != AttentionWeighingRecord::Baselined
+                    && self.weighing_record != AttentionWeighingRecord::Weighed)
+                    || item_revision > self.weighed_item_revision
             }
             update {
                 self.weighing_record = AttentionWeighingRecord::NeverWeighed;
@@ -835,7 +868,10 @@ machine! {
         // claim stands, only for the item's current revision, only when a
         // turn is owed, and only under the count the hand-over was offered
         // under. A count the record has passed has no arm: such an offer is
-        // refused and starts nothing.
+        // refused and starts nothing. A record at "started" is never owed,
+        // at any revision and under any count: the machine itself refuses a
+        // second start, whatever a caller asked first, and an attempt whose
+        // completion never comes is not started again.
         transition TurnStartFirst {
             on input RecordAttentionTurnStart {
                 expected_revision,
@@ -864,7 +900,6 @@ machine! {
                     || ((self.weighing_record == AttentionWeighingRecord::Baselined
                         || self.weighing_record == AttentionWeighingRecord::Weighed)
                         && item_revision > self.weighed_item_revision)
-                    || self.weighing_record == AttentionWeighingRecord::Started
             }
             update {
                 self.weighing_record = AttentionWeighingRecord::Started;

@@ -7625,7 +7625,7 @@ attention_ClassifyWeighingStartedBehind(arg_item_revision, arg_claimed_at_utc_ms
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingClassified", payload |-> [verdict |-> "Owed"], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyWeighingStartedBehind"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingClassified", payload |-> [verdict |-> "Started"], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyWeighingStartedBehind"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ClassifyWeighingStartedBehind", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -7765,11 +7765,12 @@ attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc
        /\ model_step_count' = model_step_count + 1
 
 
-attention_MarkUnweighedClaimed(arg_expected_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms) ==
+attention_MarkUnweighedClaimed(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "MarkAttentionUnweighed"
        /\ packet.payload.expected_revision = arg_expected_revision
+       /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
        /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
@@ -7777,6 +7778,8 @@ attention_MarkUnweighedClaimed(arg_expected_revision, arg_claimed_at_utc_ms, arg
        /\ attention_phase = "Active"
        /\ (attention_revision = packet.payload.expected_revision)
        /\ attention__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)
+       /\ (attention_weighing_record # "Started")
+       /\ (IF ((attention_weighing_record # "Baselined") /\ (attention_weighing_record # "Weighed")) THEN TRUE ELSE (packet.payload.item_revision > attention_weighed_item_revision))
        /\ attention_phase' = "Active"
        /\ attention_weighing_record' = "NeverWeighed"
        /\ attention_weighed_item_revision' = 0
@@ -7791,11 +7794,12 @@ attention_MarkUnweighedClaimed(arg_expected_revision, arg_claimed_at_utc_ms, arg
        /\ model_step_count' = model_step_count + 1
 
 
-attention_MarkUnweighedUnclaimed(arg_expected_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms) ==
+attention_MarkUnweighedUnclaimed(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "MarkAttentionUnweighed"
        /\ packet.payload.expected_revision = arg_expected_revision
+       /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
        /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
@@ -7803,6 +7807,8 @@ attention_MarkUnweighedUnclaimed(arg_expected_revision, arg_claimed_at_utc_ms, a
        /\ attention_phase = "Active"
        /\ (attention_revision = packet.payload.expected_revision)
        /\ (attention__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms) = FALSE)
+       /\ (attention_weighing_record # "Started")
+       /\ (IF ((attention_weighing_record # "Baselined") /\ (attention_weighing_record # "Weighed")) THEN TRUE ELSE (packet.payload.item_revision > attention_weighed_item_revision))
        /\ attention_phase' = "Active"
        /\ attention_weighing_record' = "NeverWeighed"
        /\ attention_weighed_item_revision' = 0
@@ -7858,7 +7864,7 @@ attention_TurnStartFirst(arg_expected_revision, arg_projected_item_revision, arg
        /\ (packet.payload.item_revision > 0)
        /\ attention__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)
        /\ (attention_weighing_starts = packet.payload.offered_starts)
-       /\ (IF (attention_weighing_record = "NeverWeighed") THEN TRUE ELSE (IF ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed")) /\ (packet.payload.item_revision > attention_weighed_item_revision)) THEN TRUE ELSE (attention_weighing_record = "Started")))
+       /\ (IF (attention_weighing_record = "NeverWeighed") THEN TRUE ELSE ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed")) /\ (packet.payload.item_revision > attention_weighed_item_revision)))
        /\ attention_phase' = "Active"
        /\ attention_weighing_record' = "Started"
        /\ attention_weighed_item_revision' = packet.payload.item_revision
@@ -8505,10 +8511,10 @@ EntryPacketAdmissible_attention(packet) ==
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Paused")
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Superseded")
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Stopped")
-    \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Active") /\ ((attention_revision = packet.payload.expected_revision)) /\ (attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms))
-    \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Active") /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms) = FALSE))
+    \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Active") /\ ((attention_revision = packet.payload.expected_revision)) /\ (attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)) /\ ((attention_weighing_record # "Started")) /\ ((IF ((attention_weighing_record # "Baselined") /\ (attention_weighing_record # "Weighed")) THEN TRUE ELSE (packet.payload.item_revision > attention_weighed_item_revision)))
+    \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Active") /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms) = FALSE)) /\ ((attention_weighing_record # "Started")) /\ ((IF ((attention_weighing_record # "Baselined") /\ (attention_weighing_record # "Weighed")) THEN TRUE ELSE (packet.payload.item_revision > attention_weighed_item_revision)))
     \/ /\ (packet.variant = "BindAttentionClaim") /\ (attention_phase = "Active") /\ ((attention_weighing_record # "NoRecord")) /\ (attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)) /\ ((attention_bound_claimed_at_utc_ms # packet.payload.claimed_at_utc_ms))
-    \/ /\ (packet.variant = "RecordAttentionTurnStart") /\ (attention_phase = "Active") /\ ((attention_revision = packet.payload.expected_revision)) /\ ((packet.payload.projected_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)) /\ ((attention_weighing_starts = packet.payload.offered_starts)) /\ ((IF (attention_weighing_record = "NeverWeighed") THEN TRUE ELSE (IF ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed")) /\ (packet.payload.item_revision > attention_weighed_item_revision)) THEN TRUE ELSE (attention_weighing_record = "Started"))))
+    \/ /\ (packet.variant = "RecordAttentionTurnStart") /\ (attention_phase = "Active") /\ ((attention_revision = packet.payload.expected_revision)) /\ ((packet.payload.projected_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)) /\ ((attention_weighing_starts = packet.payload.offered_starts)) /\ ((IF (attention_weighing_record = "NeverWeighed") THEN TRUE ELSE ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed")) /\ (packet.payload.item_revision > attention_weighed_item_revision))))
     \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Active") /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts > packet.payload.offered_starts))
 
 EntryPacketAdmissible_admission(packet) ==
@@ -9131,8 +9137,8 @@ CoreNext ==
     \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : attention_ClassifyWeighingNotActivePaused(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms)
     \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : attention_ClassifyWeighingNotActiveSuperseded(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms)
     \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms)
-    \/ \E arg_expected_revision \in {attention_revision} : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : attention_MarkUnweighedClaimed(arg_expected_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms)
-    \/ \E arg_expected_revision \in {attention_revision} : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : attention_MarkUnweighedUnclaimed(arg_expected_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : attention_MarkUnweighedClaimed(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : attention_MarkUnweighedUnclaimed(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms)
     \/ \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : attention_BindClaimActive(arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms)
     \/ \E arg_expected_revision \in {attention_revision} : \E arg_projected_item_revision \in 0..2 : \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : attention_TurnStartFirst(arg_expected_revision, arg_projected_item_revision, arg_item_revision, arg_offered_starts, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms)
     \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : attention_TurnCompletedActive(arg_expected_revision, arg_item_revision, arg_offered_starts)

@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Bounded TLC audit of the decision whether an owed attention turn may start,
 # over the generated WorkAttentionLifecycleMachine model: a start commits
-# only while the record's claim stands, only once per offered count and only
-# from Active; exactly one classification verdict holds for every
-# observation; a completion counts only for the revision its turn was
-# started at and never moves the count.
+# only while the record's claim stands, only once per offered count, only
+# from Active, only when a turn is owed and only for the item's current
+# revision; a record at Started is started again by nothing and leaves
+# Started only by its completion; a mark reopens nothing at an unchanged
+# revision; exactly one classification verdict holds for every observation;
+# a completion counts only for the revision its turn was started at and
+# never moves the count.
 #
 # usage: attention_turn_start_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's step
-# bound, its invariant and its five action properties, and checks them over
+# bound, its invariant and its ten action properties, and checks them over
 # the whole bounded space: one item (its claim, its lease, its revision) and
 # a clock that only moves forward, stated by the audit module, with every
 # observation handed to the generated arms read from them. It then reruns
@@ -25,16 +28,22 @@
 #     ClaimLost (ReleasedClaimReadAsClaimLost);
 #   - the item is held under another owner key and the verdict is ClaimLost
 #     (ClaimUnderAnotherKeyReadAsClaimLost);
-#   - after one start the item moved: an offer under the passed count starts
-#     nothing, the offer under the current count would
-#     (PassedCountStartsNothing);
+#   - a record owed again after its completion, the count at 1: an offer
+#     under the passed count starts nothing, the offer under the current
+#     count would (PassedCountStartsNothing);
 #   - an item never claimed under the target's key: the start commits and the
 #     record stays unbound (UnclaimedStartStandsUnbound);
-#   - a second start commits under the next count, at a newer revision
-#     (SecondStartUnderTheNextCount).
-# With --mutants it seeds seven defects, each into a copy of the generated
-# model, and requires TLC to refuse each with the one property it names (the
-# run checks the generated invariants and that property only):
+#   - a second start commits under the next count, at a newer revision, after
+#     the first one's completion (SecondStartUnderTheNextCount);
+#   - a start is outstanding and the item moved: no start is enabled under
+#     any offered count (StartOutstandingStartsNothing);
+#   - a record weighed at the item's revision: no mark is enabled
+#     (MarkAtAnUnchangedRevisionRefused);
+#   - a record marked after the item moved, its count kept
+#     (MarkAfterTheItemMovedAccepted).
+# With --mutants it seeds fourteen defects, each into a copy of the
+# generated model, and requires TLC to refuse each with the one property it
+# names (the run checks the generated invariants and that property only):
 #   - start_without_claim_guard: the start arm without its claim guard
 #     (AuditStartOnlyWhileTheClaimStands);
 #   - liveness_ignores_lease: the helper calls a claim live whatever its
@@ -48,13 +57,32 @@
 #   - completion_raises_count: the completion arm raises the count
 #     (AuditCompletionNeverMovesTheCount);
 #   - completion_without_revision_guard: the completion arm without its
-#     revision guard (AuditCompletionOnlyOfTheStartedRevision).
+#     revision guard (AuditCompletionOnlyOfTheStartedRevision);
+#   - start_accepts_a_started_record: the start arm's owed guard also takes
+#     a record at Started (AuditNoSecondStartAtARevision);
+#   - start_accepts_a_started_record_behind: that guard also takes a record
+#     started and behind the item (AuditStartOnlyWhenOwed);
+#   - start_without_owed_guard: the start arm without its owed guard
+#     (AuditStartOnlyWhenOwed);
+#   - start_accepts_an_up_to_date_record: that guard's "behind" made "at or
+#     behind" (AuditStartOnlyWhenOwed);
+#   - start_without_projection_guard: the start arm without
+#     "weighs_the_current_item" (AuditStartOnlyForTheCurrentProjection);
+#   - mark_on_a_started_record: the unclaimed mark arm without
+#     "no_start_outstanding" (AuditStartedLeavesOnlyByItsCompletion);
+#   - mark_at_an_unchanged_revision: the unclaimed mark arm's "behind" made
+#     "at or behind" (AuditNoMarkAtAnUnchangedRevision).
 # A witness or mutant run uses one worker, so the violation TLC reports is
-# the shallowest one and its trace is whole. An anchor this script expects
-# but cannot find fails the run. Each TLC run is held to the canonical lane's
-# per-run cap (`TLC_RUN_CAP_SECS`, default 900 s, see
-# ../meerkat_machine/tlc_run_cap.sh); a run that hits it fails closed as TLC
-# INCOMPLETE (exit 3).
+# the shallowest one and its trace is whole. Such a run ends as expected
+# only when exactly one line of its log is, whole, `Error: Invariant <name>
+# is violated.` or `Error: Action property <name> is violated.` for the
+# run's own name AND TLC's exit status is neither 0 nor the cap's 3; the
+# line count and the status of every such run are printed, and appended to
+# the file named by ATTENTION_TURN_START_AUDIT_STATUS when that is set. An
+# anchor this script expects but cannot find fails the run. Each TLC run is
+# held to the canonical lane's per-run cap (`TLC_RUN_CAP_SECS`, default
+# 900 s, see ../meerkat_machine/tlc_run_cap.sh); a run that hits it fails
+# closed as TLC INCOMPLETE (exit 3).
 set -euo pipefail
 
 usage="usage: attention_turn_start_audit.sh <max-steps> [--mutants] [extra tlc args...]"
@@ -65,13 +93,14 @@ if [[ "${1:-}" == "--mutants" ]]; then
   run_mutants=true
   shift
 fi
-if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 4 )); then
-  echo "error: max-steps must be an integer >= 4 (the deepest witness takes 3 machine steps)" >&2
+if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 5 )); then
+  echo "error: max-steps must be an integer >= 5 (the deepest witness takes 4 machine steps)" >&2
   exit 2
 fi
 
 spec_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ci_cfg="${spec_dir}/ci.cfg"
+status_file="${ATTENTION_TURN_START_AUDIT_STATUS:-}"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/attention-turn-start-audit.XXXXXX")"
 # An interrupted or killed run ends its TLC child too (tlc_run_cap.sh).
 trap 'if declare -F tlc_run_cap_reap >/dev/null; then tlc_run_cap_reap; fi; rm -rf "${work_dir}"' EXIT
@@ -124,6 +153,11 @@ audit_action_properties=(
   AuditNoStartWhenNotActive
   AuditCompletionNeverMovesTheCount
   AuditCompletionOnlyOfTheStartedRevision
+  AuditStartOnlyWhenOwed
+  AuditStartOnlyForTheCurrentProjection
+  AuditStartedLeavesOnlyByItsCompletion
+  AuditNoSecondStartAtARevision
+  AuditNoMarkAtAnUnchangedRevision
 )
 
 # usage: write_cfg <file> <only>
@@ -201,11 +235,38 @@ run_tlc() {
 
 extra_tlc_args=("$@")
 
+# usage: record <name> <what was found> <exit status>; prints the run's
+# result and appends it to the status file when one is named
+record() {
+  local text="run $1 | $2 | exit $3"
+  echo "${text}"
+  if [[ -n "${status_file}" ]]; then
+    echo "${text}" >> "${status_file}"
+  fi
+}
+
+# usage: expect_violation <name> <"Invariant X" or "Action property X">;
+# judges the run just made: exactly one whole line names the violation, and
+# TLC's exit status is neither 0 nor the cap's 3
+expect_violation() {
+  local name="$1" expected="$2"
+  local log="${work_dir}/${name}.log" line count
+  line="Error: ${expected} is violated."
+  count="$(grep -cxF -- "${line}" "${log}" || true)"
+  record "${name}" "${count} line(s) '${line}'" "${tlc_status}"
+  if [[ "${count}" != "1" || "${tlc_status}" == "0" || "${tlc_status}" == "3" ]]; then
+    cat "${log}"
+    echo "error: run ${name} did not end as expected: wanted exactly one line '${line}' (found ${count}) and an exit status that is neither 0 nor 3 (tlc exit ${tlc_status}, bound ${max_steps})" >&2
+    exit 1
+  fi
+}
+
 safety_cfg="${work_dir}/safety.cfg"
 write_cfg "${safety_cfg}" ""
 run_tlc safety "${safety_cfg}" "${model_dir}" "${safety_workers}" \
   "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
 cat "${work_dir}/safety.log"
+record safety "$(grep -cF -- "Model checking completed. No error has been found." "${work_dir}/safety.log" || true) line(s) 'Model checking completed. No error has been found.'" "${tlc_status}"
 if [[ "${tlc_status}" != "0" ]] \
   || ! grep -q "Model checking completed. No error has been found." "${work_dir}/safety.log"; then
   echo "error: attention turn start audit failed (tlc exit ${tlc_status}, bound ${max_steps})" >&2
@@ -214,7 +275,8 @@ fi
 
 for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimReadAsClaimLost \
   ClaimUnderAnotherKeyReadAsClaimLost PassedCountStartsNothing UnclaimedStartStandsUnbound \
-  SecondStartUnderTheNextCount; do
+  SecondStartUnderTheNextCount StartOutstandingStartsNothing MarkAtAnUnchangedRevisionRefused \
+  MarkAfterTheItemMovedAccepted; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -222,11 +284,7 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   run_tlc "witness-${witness}" "${cfg}" "${model_dir}" 1 \
     "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
   log="${work_dir}/witness-${witness}.log"
-  if ! grep -q "Error: Invariant NotAuditWitness${witness} is violated" "${log}"; then
-    cat "${log}"
-    echo "error: witness ${witness} is not reachable at bound ${max_steps} (tlc exit ${tlc_status})" >&2
-    exit 1
-  fi
+  expect_violation "witness-${witness}" "Invariant NotAuditWitness${witness}"
   depth="$(grep -cE '^State [0-9]+:' "${log}" || true)"
   echo "witness ${witness} reached in ${depth} states"
 done
@@ -279,6 +337,14 @@ def frame_variables(arm):
     assert len(definitions) == 1, f"expected one definition of {name}, found {len(definitions)}"
     inner = definitions[0].split("<<", 1)[1].rsplit(">>", 1)[0]
     return frames[0], [variable.strip() for variable in inner.split(",")]
+
+# The generated lines, whole, of the owed guard of the start arm and of the
+# guard of the mark arms on a baselined or weighed record, and the clause
+# both end in.
+OWED_GUARD = "    /\\ (IF (weighing_record = \"NeverWeighed\") THEN TRUE ELSE ((IF (weighing_record = \"Baselined\") THEN TRUE ELSE (weighing_record = \"Weighed\")) /\\ (item_revision > weighed_item_revision)))"
+MARK_FOLLOWS_THE_ITEM = "    /\\ (IF ((weighing_record # \"Baselined\") /\\ (weighing_record # \"Weighed\")) THEN TRUE ELSE (item_revision > weighed_item_revision))"
+BEHIND = "(item_revision > weighed_item_revision)"
+AT_OR_BEHIND = "(item_revision >= weighed_item_revision)"
 '
 
   # usage: mutate <name> <property> <expected violation>; reads a python
@@ -304,12 +370,7 @@ def frame_variables(arm):
     # One worker: the violation reported is the shallowest one.
     run_tlc "mutant-${name}" "${cfg}" "${dir}" 1 \
       "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
-    local log="${work_dir}/mutant-${name}.log"
-    if ! grep -q "Error: ${expected} is violated" "${log}"; then
-      cat "${log}"
-      echo "error: mutant ${name} was not refused by ${expected} (tlc exit ${tlc_status})" >&2
-      exit 1
-    fi
+    expect_violation "mutant-${name}" "${expected}"
     echo "mutant ${name} refused: ${expected}"
   }
 
@@ -354,6 +415,71 @@ PY
   mutate completion_without_revision_guard AuditCompletionOnlyOfTheStartedRevision \
     "Action property AuditCompletionOnlyOfTheStartedRevision" <<'PY'
 replace_arm_line("TurnCompletedActive", "weighed_item_revision = item_revision", "    /\\ TRUE")
+PY
+
+  # The owed guard as the catalog had it before a started record was never
+  # owed: a second start at the same revision under the current count.
+  mutate start_accepts_a_started_record AuditNoSecondStartAtARevision \
+    "Action property AuditNoSecondStartAtARevision" <<'PY'
+replace_arm_line(
+    "TurnStartFirst",
+    OWED_GUARD,
+    "    /\\ (IF (weighing_record = \"Started\") THEN TRUE ELSE " + OWED_GUARD[len("    /\\ "):] + ")",
+    whole_line=True,
+)
+PY
+
+  # A record started and behind the item taken as owed: a start for a newer
+  # revision while one is outstanding.
+  mutate start_accepts_a_started_record_behind AuditStartOnlyWhenOwed \
+    "Action property AuditStartOnlyWhenOwed" <<'PY'
+replace_arm_line(
+    "TurnStartFirst",
+    OWED_GUARD,
+    "    /\\ (IF ((weighing_record = \"Started\") /\\ (item_revision > weighed_item_revision)) THEN TRUE ELSE "
+    + OWED_GUARD[len("    /\\ "):] + ")",
+    whole_line=True,
+)
+PY
+
+  # No owed guard at all: the shallowest violation is a start with no record.
+  mutate start_without_owed_guard AuditStartOnlyWhenOwed \
+    "Action property AuditStartOnlyWhenOwed" <<'PY'
+replace_arm_line("TurnStartFirst", OWED_GUARD, "    /\\ TRUE", whole_line=True)
+PY
+
+  # A record weighed at the item's revision taken as owed.
+  mutate start_accepts_an_up_to_date_record AuditStartOnlyWhenOwed \
+    "Action property AuditStartOnlyWhenOwed" <<'PY'
+assert OWED_GUARD.count(BEHIND) == 1
+replace_arm_line("TurnStartFirst", OWED_GUARD, OWED_GUARD.replace(BEHIND, AT_OR_BEHIND), whole_line=True)
+PY
+
+  mutate start_without_projection_guard AuditStartOnlyForTheCurrentProjection \
+    "Action property AuditStartOnlyForTheCurrentProjection" <<'PY'
+replace_arm_line(
+    "TurnStartFirst", "    /\\ (projected_item_revision = item_revision)", "    /\\ TRUE", whole_line=True
+)
+PY
+
+  # The two mark defects edit the unclaimed arm, the one enabled in the
+  # audit's first states (no claim is live there).
+  mutate mark_on_a_started_record AuditStartedLeavesOnlyByItsCompletion \
+    "Action property AuditStartedLeavesOnlyByItsCompletion" <<'PY'
+replace_arm_line(
+    "MarkUnweighedUnclaimed", "    /\\ (weighing_record # \"Started\")", "    /\\ TRUE", whole_line=True
+)
+PY
+
+  mutate mark_at_an_unchanged_revision AuditNoMarkAtAnUnchangedRevision \
+    "Action property AuditNoMarkAtAnUnchangedRevision" <<'PY'
+assert MARK_FOLLOWS_THE_ITEM.count(BEHIND) == 1
+replace_arm_line(
+    "MarkUnweighedUnclaimed",
+    MARK_FOLLOWS_THE_ITEM,
+    MARK_FOLLOWS_THE_ITEM.replace(BEHIND, AT_OR_BEHIND),
+    whole_line=True,
+)
 PY
 fi
 echo "attention turn start audit passed at model_step_count <= ${max_steps}"

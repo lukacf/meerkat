@@ -311,10 +311,12 @@ ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires
     /\ UnchangedFrame_b893ba209cc9f139
 
 
-MarkUnweighedClaimed(expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms) ==
+MarkUnweighedClaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms) ==
     /\ phase = "Active"
     /\ (revision = expected_revision)
     /\ attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+    /\ (weighing_record # "Started")
+    /\ (IF ((weighing_record # "Baselined") /\ (weighing_record # "Weighed")) THEN TRUE ELSE (item_revision > weighed_item_revision))
     /\ phase' = "Active"
     /\ model_step_count' = model_step_count + 1
     /\ weighing_record' = "NeverWeighed"
@@ -323,10 +325,12 @@ MarkUnweighedClaimed(expected_revision, claimed_at_utc_ms, lease_expires_at_utc_
     /\ UnchangedFrame_c49e6360aa54c3a4
 
 
-MarkUnweighedUnclaimed(expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms) ==
+MarkUnweighedUnclaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms) ==
     /\ phase = "Active"
     /\ (revision = expected_revision)
     /\ (attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms) = FALSE)
+    /\ (weighing_record # "Started")
+    /\ (IF ((weighing_record # "Baselined") /\ (weighing_record # "Weighed")) THEN TRUE ELSE (item_revision > weighed_item_revision))
     /\ phase' = "Active"
     /\ model_step_count' = model_step_count + 1
     /\ weighing_record' = "NeverWeighed"
@@ -352,7 +356,7 @@ TurnStartFirst(expected_revision, projected_item_revision, item_revision, offere
     /\ (item_revision > 0)
     /\ attention_claim_stands(bound_claimed_at_utc_ms, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
     /\ (weighing_starts = offered_starts)
-    /\ (IF (weighing_record = "NeverWeighed") THEN TRUE ELSE (IF ((IF (weighing_record = "Baselined") THEN TRUE ELSE (weighing_record = "Weighed")) /\ (item_revision > weighed_item_revision)) THEN TRUE ELSE (weighing_record = "Started")))
+    /\ (IF (weighing_record = "NeverWeighed") THEN TRUE ELSE ((IF (weighing_record = "Baselined") THEN TRUE ELSE (weighing_record = "Weighed")) /\ (item_revision > weighed_item_revision)))
     /\ phase' = "Active"
     /\ model_step_count' = model_step_count + 1
     /\ weighing_record' = "Started"
@@ -401,8 +405,8 @@ Next ==
     \/ (phase = "Paused") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : ClassifyWeighingNotActivePaused(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
     \/ (phase = "Superseded") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : ClassifyWeighingNotActiveSuperseded(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
     \/ (phase = "Stopped") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
-    \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : MarkUnweighedClaimed(expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
-    \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : MarkUnweighedUnclaimed(expected_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+    \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : MarkUnweighedClaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
+    \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : MarkUnweighedUnclaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
     \/ (phase = "Active") /\ \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : BindClaimActive(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E projected_item_revision \in 0..2 : \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : TurnStartFirst(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E offered_starts \in 0..2 : TurnCompletedActive(expected_revision, item_revision, offered_starts)

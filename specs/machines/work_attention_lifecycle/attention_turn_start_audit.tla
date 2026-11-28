@@ -18,6 +18,13 @@
 \*   - a start commits only while the claim stands, only for the item's
 \*     current revision, only when a turn is owed and only under the count
 \*     the hand-over was offered under;
+\*   - a record at Started is never owed, at any revision and under any
+\*     count, and it leaves Started only by the completion of that start: an
+\*     attempt whose completion never comes is started again by nothing;
+\*   - a mark reopens nothing: it is refused on a started record and on a
+\*     record baselined or weighed at the item's revision (it carries no actor
+\*     and no reason); with no record, on a never weighed record and once the
+\*     item has moved it marks as before;
 \*   - a completion counts only for the revision its turn was started at, and
 \*     never moves the count.
 \*
@@ -40,9 +47,13 @@
 \* would have asked first: the properties are the machine's own. A claim's
 \* own bump of the item's revision is the separate write step.
 \*
-\* The nine classification arms never change state, so the audit takes no
+\* The eleven generated classification arms (nine in the catalog, one of them
+\* for each of three phases) never change state, so the audit takes no
 \* classification step: it asks in every state which of them are enabled for
-\* the current observation (ENABLED).
+\* the current observation (ENABLED). What an arm ANSWERS is an effect, and
+\* the generated model has no effects: that a record started and behind the
+\* item answers Started, not owed, is held by the meerkat-workgraph rows'
+\* AlreadyStarted answers, not by a property here.
 \*
 \* Properties:
 \*
@@ -59,11 +70,30 @@
 \*     from Started to Weighed leaves the count.
 \*   AuditCompletionOnlyOfTheStartedRevision (action): such a step carries
 \*     the revision the record was started at.
+\*   AuditStartOnlyWhenOwed (action): a step that raises weighing_starts is
+\*     taken from a record that is never weighed, or baselined or weighed
+\*     behind the item's revision, in this module's own words. No arm writes
+\*     Baselined at this commit, so that half is unreachable here and is kept
+\*     for the record value.
+\*   AuditStartOnlyForTheCurrentProjection (action): such a step carried a
+\*     projection equal to the item's revision.
+\*   AuditStartedLeavesOnlyByItsCompletion (action): a step that takes the
+\*     record out of Started takes it to Weighed and leaves its revision.
+\*   AuditNoSecondStartAtARevision (action): the revision such a step weighs
+\*     was never started before. It is per binding: a superseding binding's
+\*     first start is not in the model.
+\*   AuditNoMarkAtAnUnchangedRevision (action): a step that takes the record
+\*     to never weighed is taken from no record, or from a record baselined
+\*     or weighed behind the item's revision. As worded it also refuses a
+\*     mark from a started record. The audit hands the mark the item's true
+\*     revision; a wrong one is the shell's part (the row
+\*     attention_mark_is_refused_by_the_machine_on_a_started_or_up_to_date_record
+\*     sends the store's reading).
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. The runner's
-\* --mutants mode seeds seven defects into a copy of the generated model and
-\* requires TLC to refuse each with the one property it names.
+\* --mutants mode seeds fourteen defects, each into a copy of the generated
+\* model, and requires TLC to refuse each with the one property it names.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* attention_turn_start_audit.sh. Run a deeper bound by hand with:
@@ -75,10 +105,13 @@
 \* attention_turn_start_is_refused_when_the_claims_lease_has_lapsed,
 \* attention_turn_start_is_refused_when_the_claim_is_held_under_another_key,
 \* attention_turn_start_offered_twice_under_one_count_starts_once,
-\* attention_turn_start_of_an_unclaimed_item_stands_unbound and
-\* attention_turn_start_weighs_only_the_current_revision cover the memory
-\* store's. Whether a started turn runs, and what a write does to the record,
-\* are not modelled: no arm of this machine dispatches a turn.
+\* attention_turn_start_of_an_unclaimed_item_stands_unbound,
+\* attention_turn_start_weighs_only_the_current_revision,
+\* attention_turn_start_is_refused_by_the_machine_whatever_the_caller_asked_first
+\* and attention_mark_is_refused_by_the_machine_on_a_started_or_up_to_date_record
+\* cover the memory store's. Whether a started turn runs, and what a write
+\* does to the record, are not modelled: no arm of this machine dispatches a
+\* turn, and nothing here resolves an attempt whose completion never comes.
 EXTENDS model
 
 CONSTANT AuditMaxSteps
@@ -92,11 +125,14 @@ VARIABLES
     audit_claims_made,     \* claims made under the target's key so far
     audit_offered,         \* the count the last start was offered under
     audit_completed,       \* the revision the last completion carried
-    audit_started_under    \* "none", or what the last start was taken under
+    audit_started_under,   \* "none", or what the last start was taken under
+    audit_projected,       \* the projection the last start carried
+    audit_started_revisions \* the item revisions a start was committed for
 
 itemVars == <<audit_item_revision, audit_item_claim, audit_claimed_at, audit_lease,
               audit_clock, audit_claims_made>>
-historyVars == <<audit_offered, audit_completed, audit_started_under>>
+historyVars == <<audit_offered, audit_completed, audit_started_under, audit_projected,
+                 audit_started_revisions>>
 auditVars == <<itemVars, historyVars>>
 
 AuditBindingKey == "workattentionbindingkey_1"
@@ -176,10 +212,11 @@ AuditItemStep ==
 
 \* The machine's steps, each handed the observation read from the item.
 
-\* The unweighed mark.
+\* The unweighed mark, handed the item's revision as a store reads it.
 AuditMark ==
-    /\ \/ MarkUnweighedClaimed(revision, ObsClaimedAt, ObsLease, audit_clock)
-       \/ MarkUnweighedUnclaimed(revision, ObsClaimedAt, ObsLease, audit_clock)
+    /\ \/ MarkUnweighedClaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock)
+       \/ MarkUnweighedUnclaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease,
+                                 audit_clock)
     /\ UNCHANGED historyVars
 
 \* The claim binding.
@@ -195,7 +232,9 @@ AuditStart ==
            /\ TurnStartFirst(revision, projected, audit_item_revision, offered,
                              ObsClaimedAt, ObsLease, audit_clock)
            /\ audit_offered' = offered
+           /\ audit_projected' = projected
     /\ audit_started_under' = IF AuditClaimLive THEN "live" ELSE "unclaimed"
+    /\ audit_started_revisions' = audit_started_revisions \cup {audit_item_revision}
     /\ UNCHANGED audit_completed
 
 \* The completion, for any revision and offered count.
@@ -204,7 +243,8 @@ AuditComplete ==
          \E offered \in AuditOfferedCounts :
            /\ TurnCompletedActive(revision, completed, offered)
            /\ audit_completed' = completed
-    /\ UNCHANGED <<audit_offered, audit_started_under>>
+    /\ UNCHANGED <<audit_offered, audit_started_under, audit_projected,
+                   audit_started_revisions>>
 
 \* The binding's own lifecycle.
 AuditLifecycle ==
@@ -236,6 +276,8 @@ AuditInit ==
     /\ audit_offered = 0
     /\ audit_completed = 0
     /\ audit_started_under = "none"
+    /\ audit_projected = 0
+    /\ audit_started_revisions = {}
 
 AuditSpec == AuditInit /\ [][AuditNext]_<<vars, auditVars>>
 
@@ -244,6 +286,13 @@ AuditStateConstraint == model_step_count <= AuditMaxSteps
 \* A step that commits a start, and a step that completes a started turn.
 AuditStartStep == weighing_starts' # weighing_starts
 AuditCompletionStep == weighing_record = "Started" /\ weighing_record' = "Weighed"
+
+\* A record stands behind the item, and a turn is owed, in this module's own
+\* words.
+AuditStandsBehindTheItem ==
+    /\ weighing_record \in {"Baselined", "Weighed"}
+    /\ weighed_item_revision < audit_item_revision
+AuditOwed == weighing_record = "NeverWeighed" \/ AuditStandsBehindTheItem
 
 AuditStartOnlyWhileTheClaimStands ==
     [][AuditStartStep => AuditClaimStands]_<<vars, auditVars>>
@@ -261,6 +310,24 @@ AuditCompletionNeverMovesTheCount ==
 
 AuditCompletionOnlyOfTheStartedRevision ==
     [][AuditCompletionStep => audit_completed' = weighed_item_revision]_<<vars, auditVars>>
+
+AuditStartOnlyWhenOwed ==
+    [][AuditStartStep => AuditOwed]_<<vars, auditVars>>
+
+AuditStartOnlyForTheCurrentProjection ==
+    [][AuditStartStep => audit_projected' = audit_item_revision]_<<vars, auditVars>>
+
+AuditStartedLeavesOnlyByItsCompletion ==
+    [][(weighing_record = "Started" /\ weighing_record' # "Started") =>
+         /\ weighing_record' = "Weighed"
+         /\ weighed_item_revision' = weighed_item_revision]_<<vars, auditVars>>
+
+AuditNoSecondStartAtARevision ==
+    [][AuditStartStep => audit_item_revision \notin audit_started_revisions]_<<vars, auditVars>>
+
+AuditNoMarkAtAnUnchangedRevision ==
+    [][(weighing_record # "NeverWeighed" /\ weighing_record' = "NeverWeighed") =>
+         (weighing_record = "NoRecord" \/ AuditStandsBehindTheItem)]_<<vars, auditVars>>
 
 \* How many classification arms are enabled for the current observation.
 AuditEnabledClassifications ==
@@ -298,6 +365,13 @@ AuditStartEnabledUnder(offered) ==
     ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
                            ObsClaimedAt, ObsLease, audit_clock)
 
+\* A mark is enabled now, by either arm.
+AuditMarkEnabled ==
+    \/ ENABLED MarkUnweighedClaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease,
+                                    audit_clock)
+    \/ ENABLED MarkUnweighedUnclaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease,
+                                      audit_clock)
+
 \* Reachability goals, each checked as an expected violation of its negation.
 \* A start commits under a live claim in the target's key.
 AuditWitnessStartUnderALiveClaim == audit_started_under = "live"
@@ -316,14 +390,35 @@ AuditWitnessReleasedClaimReadAsClaimLost ==
 AuditWitnessClaimUnderAnotherKeyReadAsClaimLost ==
     /\ audit_item_claim = "other"
     /\ AuditReadsClaimLost
-\* After one start the item moved and a turn is owed again: an offer under
+\* A record owed again after its completion, the count at 1: an offer under
 \* the passed count starts nothing, the offer under the current count would.
 AuditWitnessPassedCountStartsNothing ==
     /\ weighing_starts = 1
-    /\ ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease,
-                                             audit_clock)
+    /\ weighing_record = "Weighed"
+    /\ weighed_item_revision < audit_item_revision
     /\ ~AuditStartEnabledUnder(0)
     /\ AuditStartEnabledUnder(1)
+\* A start is outstanding and the item moved, on an Active binding whose
+\* claim stands: no start is enabled under any offered count.
+AuditWitnessStartOutstandingStartsNothing ==
+    /\ weighing_starts = 1
+    /\ weighing_record = "Started"
+    /\ weighed_item_revision < audit_item_revision
+    /\ phase = "Active"
+    /\ AuditClaimStands
+    /\ \A offered \in AuditOfferedCounts : ~AuditStartEnabledUnder(offered)
+\* A record weighed at the item's revision, on an Active binding: no mark is
+\* enabled.
+AuditWitnessMarkAtAnUnchangedRevisionRefused ==
+    /\ weighing_record = "Weighed"
+    /\ weighed_item_revision = audit_item_revision
+    /\ phase = "Active"
+    /\ ~AuditMarkEnabled
+\* A record marked after the item moved: never weighed with the count kept
+\* (a record with a count of 1 or more is never weighed only by such a mark).
+AuditWitnessMarkAfterTheItemMovedAccepted ==
+    /\ weighing_record = "NeverWeighed"
+    /\ weighing_starts >= 1
 \* An item never claimed under the target's key: the start commits and the
 \* record stays unbound.
 AuditWitnessUnclaimedStartStandsUnbound ==
@@ -344,4 +439,8 @@ NotAuditWitnessClaimUnderAnotherKeyReadAsClaimLost ==
 NotAuditWitnessPassedCountStartsNothing == ~AuditWitnessPassedCountStartsNothing
 NotAuditWitnessUnclaimedStartStandsUnbound == ~AuditWitnessUnclaimedStartStandsUnbound
 NotAuditWitnessSecondStartUnderTheNextCount == ~AuditWitnessSecondStartUnderTheNextCount
+NotAuditWitnessStartOutstandingStartsNothing == ~AuditWitnessStartOutstandingStartsNothing
+NotAuditWitnessMarkAtAnUnchangedRevisionRefused ==
+    ~AuditWitnessMarkAtAnUnchangedRevisionRefused
+NotAuditWitnessMarkAfterTheItemMovedAccepted == ~AuditWitnessMarkAfterTheItemMovedAccepted
 ====

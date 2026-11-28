@@ -46,7 +46,8 @@ pub(crate) enum AttentionTurnStartDecision {
     Started { starts: u64 },
     /// The record is weighed at the item's revision: no turn is owed.
     UpToDate,
-    /// A turn was already started at the item's revision.
+    /// A start is outstanding, at the item's revision or behind it: no second
+    /// turn is started until that start's completion.
     AlreadyStarted,
     /// The record is bound to a claim the target no longer holds.
     ClaimLost,
@@ -231,7 +232,9 @@ impl MemoryWorkGraphState {
 
     /// The unweighed mark: brings a record into being, bound to the target's
     /// live claim when there is one. It reaches only the two mark arms, so it
-    /// cannot record a start.
+    /// cannot record a start. The machine refuses it on a record at
+    /// "started", and on a record weighed at the item's revision: a mark
+    /// carries no actor and no reason, so it reopens nothing.
     fn mark_attention_unweighed(
         &mut self,
         realm_id: &str,
@@ -241,12 +244,15 @@ impl MemoryWorkGraphState {
         now: DateTime<Utc>,
     ) -> Result<AttentionWeighing, WorkGraphError> {
         let (key, binding, weighing) = self.weighing_binding(realm_id, namespace, binding_id)?;
-        let observation = observe_claim(self.weighing_item(&binding)?, &binding, now)?;
+        let item = self.weighing_item(&binding)?;
+        let item_revision = item.revision;
+        let observation = observe_claim(item, &binding, now)?;
         let (marked, _) = apply_weighing(
             &binding,
             weighing,
             attention_dsl::WorkAttentionLifecycleInput::MarkAttentionUnweighed {
                 expected_revision: expected_binding_revision,
+                item_revision,
                 claimed_at_utc_ms: observation.claimed_at_utc_ms,
                 lease_expires_at_utc_ms: observation.lease_expires_at_utc_ms,
                 now_utc_ms: observation.now_utc_ms,
@@ -259,7 +265,12 @@ impl MemoryWorkGraphState {
 
     /// The decision, and the only writer of a start. The observation, the
     /// verdict and the committed start are taken from one reading of the
-    /// binding, the item, the record and the clock.
+    /// binding, the item, the record and the clock. A start the machine
+    /// refuses writes nothing; before it, the decision may have bound the
+    /// record to a changed claim (the record's claim time changes then, its
+    /// value and its count do not). A record at "started" answers
+    /// `AlreadyStarted` whether or not the item has moved since: only the
+    /// completion of that start ends it.
     fn decide_attention_turn_start(
         &mut self,
         realm_id: &str,
@@ -589,18 +600,52 @@ mod tests {
         }
 
         async fn mark_at(&self, now: DateTime<Utc>) -> AttentionWeighing {
-            self.store
-                .inner
-                .write()
-                .await
-                .mark_attention_unweighed(
+            self.try_mark_at(now).await.expect("mark")
+        }
+
+        /// The store's mark, with its refusal kept.
+        async fn try_mark_at(
+            &self,
+            now: DateTime<Utc>,
+        ) -> Result<AttentionWeighing, WorkGraphError> {
+            self.store.inner.write().await.mark_attention_unweighed(
+                &self.item.realm_id,
+                &self.item.namespace,
+                &self.binding.binding_id,
+                self.binding_revision(),
+                now,
+            )
+        }
+
+        /// The mark input sent straight to the machine through the module's
+        /// seam, nothing stored: what the machine itself answers for the
+        /// stored record and the stored item at `now`.
+        async fn mark_directly(
+            &self,
+            now: DateTime<Utc>,
+        ) -> Result<AttentionWeighing, WeighingRefusal> {
+            let state = self.store.inner.read().await;
+            let (_, binding, weighing) = state
+                .weighing_binding(
                     &self.item.realm_id,
                     &self.item.namespace,
                     &self.binding.binding_id,
-                    self.binding_revision(),
-                    now,
                 )
-                .expect("mark")
+                .expect("binding");
+            let item = state.weighing_item(&binding).expect("item");
+            let observation = super::observe_claim(item, &binding, now).expect("observation");
+            super::apply_weighing(
+                &binding,
+                weighing,
+                attention_dsl::WorkAttentionLifecycleInput::MarkAttentionUnweighed {
+                    expected_revision: binding.machine_state.revision,
+                    item_revision: item.revision,
+                    claimed_at_utc_ms: observation.claimed_at_utc_ms,
+                    lease_expires_at_utc_ms: observation.lease_expires_at_utc_ms,
+                    now_utc_ms: observation.now_utc_ms,
+                },
+            )
+            .map(|(marked, _)| marked)
         }
 
         async fn decide_at(
@@ -651,6 +696,42 @@ mod tests {
                 .expect("a record")
         }
 
+        /// The start input sent straight to the machine through the module's
+        /// seam, with no verdict asked first and nothing stored: what the
+        /// machine itself answers for the stored record, the stored item and
+        /// the claim observation a decision would read at `now`.
+        async fn start_directly(
+            &self,
+            projected_item_revision: u64,
+            offered_starts: u64,
+            now: DateTime<Utc>,
+        ) -> Result<AttentionWeighing, WeighingRefusal> {
+            let state = self.store.inner.read().await;
+            let (_, binding, weighing) = state
+                .weighing_binding(
+                    &self.item.realm_id,
+                    &self.item.namespace,
+                    &self.binding.binding_id,
+                )
+                .expect("binding");
+            let item = state.weighing_item(&binding).expect("item");
+            let observation = super::observe_claim(item, &binding, now).expect("observation");
+            super::apply_weighing(
+                &binding,
+                weighing,
+                attention_dsl::WorkAttentionLifecycleInput::RecordAttentionTurnStart {
+                    expected_revision: binding.machine_state.revision,
+                    projected_item_revision,
+                    item_revision: item.revision,
+                    offered_starts,
+                    claimed_at_utc_ms: observation.claimed_at_utc_ms,
+                    lease_expires_at_utc_ms: observation.lease_expires_at_utc_ms,
+                    now_utc_ms: observation.now_utc_ms,
+                },
+            )
+            .map(|(started, _)| started)
+        }
+
         /// The decision wrote nothing but the record: the stored binding and
         /// the stored item are what the row last saw.
         async fn assert_binding_and_item_untouched(&self) {
@@ -688,6 +769,36 @@ mod tests {
             ),
             "expected the machine's guard refusal, got {decision:?}"
         );
+    }
+
+    /// The machine refused an input sent straight to it, on a guard.
+    fn assert_machine_refused(case: &str, answer: &Result<AttentionWeighing, WeighingRefusal>) {
+        assert!(
+            matches!(answer, Err(WeighingRefusal::GuardRejected { .. })),
+            "{case}: expected the machine's guard refusal, got {answer:?}"
+        );
+    }
+
+    /// The machine accepted a start sent straight to it: started at
+    /// `revision` with the count at `starts`.
+    fn assert_start_accepted(
+        case: &str,
+        answer: &Result<AttentionWeighing, WeighingRefusal>,
+        revision: u64,
+        starts: u64,
+    ) {
+        assert!(
+            answer.is_ok(),
+            "{case}: expected the start to be accepted, got {answer:?}"
+        );
+        let started = answer.as_ref().expect("accepted");
+        assert_eq!(
+            started.record,
+            attention_dsl::AttentionWeighingRecord::Started,
+            "{case}"
+        );
+        assert_eq!(started.weighed_item_revision, revision, "{case}");
+        assert_eq!(started.starts, starts, "{case}");
     }
 
     /// POSITIVE. A record marked unweighed and a live claim in the binding's
@@ -794,8 +905,8 @@ mod tests {
     }
 
     /// TWICE-OFFERED. Two decisions under one count start one turn. After the
-    /// item moves a turn is owed again: an offer under the passed count
-    /// starts nothing, and the offer under the current count starts.
+    /// item moves a start is still outstanding: neither the passed count nor
+    /// the current one starts a second turn, and a mark does not reopen it.
     #[tokio::test]
     async fn attention_turn_start_offered_twice_under_one_count_starts_once() {
         let mut scene = Scene::new("twice offered").await;
@@ -811,20 +922,18 @@ mod tests {
         assert_eq!(scene.weighing().await, started);
 
         scene.move_item().await;
-        let passed = scene.decide_at(scene.item.revision, 0, now).await;
-        assert_refused(&passed);
-        assert_eq!(scene.weighing().await, started);
+        for offered in [0, 1] {
+            let decision = scene.decide_at(scene.item.revision, offered, now).await;
+            assert_eq!(decision, AttentionTurnStartDecision::AlreadyStarted);
+            assert_eq!(scene.weighing().await, started);
+        }
 
-        let current = scene.decide_at(scene.item.revision, 1, now).await;
-        assert_eq!(current, AttentionTurnStartDecision::Started { starts: 2 });
-        assert_eq!(
-            scene.weighing().await,
-            AttentionWeighing {
-                weighed_item_revision: scene.item.revision,
-                starts: 2,
-                ..started
-            }
+        let marked = scene.try_mark_at(now).await;
+        assert!(
+            matches!(marked, Err(WorkGraphError::InvalidTransition(_))),
+            "expected the mark on a started record to be refused, got {marked:?}"
         );
+        assert_eq!(scene.weighing().await, started);
     }
 
     /// An unclaimed pursued item stands as it is: the start commits and the
@@ -896,46 +1005,295 @@ mod tests {
         let settled = scene.decide_at(first_revision, 1, Utc::now()).await;
         assert_eq!(settled, AttentionTurnStartDecision::UpToDate);
         scene.move_item().await;
+        // Owed again with the count at 1: an offer under the passed count
+        // starts nothing, the offer under the current count starts.
+        let passed = scene.decide_at(scene.item.revision, 0, Utc::now()).await;
+        assert_refused(&passed);
+        assert_eq!(scene.weighing().await, weighed);
         let second = scene.decide_at(scene.item.revision, 1, Utc::now()).await;
         assert_eq!(second, AttentionTurnStartDecision::Started { starts: 2 });
 
-        // A write during the turn: the newer revision starts under the next
-        // count before the first turn completes.
+        // A write during the turn: a start is outstanding, so the newer
+        // revision starts nothing until the turn's own completion.
         let mut scene = Scene::new("write during the turn").await;
         scene.mark_at(Utc::now()).await;
         let first_revision = scene.item.revision;
         let first = scene.decide_at(first_revision, 0, Utc::now()).await;
         assert_eq!(first, AttentionTurnStartDecision::Started { starts: 1 });
+        let started = scene.weighing().await;
         scene.move_item().await;
         let second_revision = scene.item.revision;
-        let second = scene.decide_at(second_revision, 1, Utc::now()).await;
-        assert_eq!(second, AttentionTurnStartDecision::Started { starts: 2 });
-        let restarted = scene.weighing().await;
-        assert_eq!(restarted.weighed_item_revision, second_revision);
+        let during = scene.decide_at(second_revision, 1, Utc::now()).await;
+        assert_eq!(during, AttentionTurnStartDecision::AlreadyStarted);
+        assert_eq!(scene.weighing().await, started);
 
-        // The first turn's completion carries its own, older revision: the
-        // record was started at the newer one, so it is refused and writes
-        // nothing.
-        let stale = scene.complete(first_revision, 0).await;
+        // A completion that names the newer revision is refused: the record
+        // was started at the older one. It writes nothing.
+        let stale = scene.complete(second_revision, 0).await;
         assert!(
             matches!(stale, Err(WorkGraphError::InvalidTransition(_))),
             "expected a refusal, got {stale:?}"
         );
-        assert_eq!(scene.weighing().await, restarted);
+        assert_eq!(scene.weighing().await, started);
 
-        // It is the revision that held it, not the count: the arm asks only
-        // that the count is above the completion's offer, so the same offer
-        // naming the revision the record was started at is accepted.
-        let weighed = scene
-            .complete(second_revision, 0)
-            .await
-            .expect("completion");
+        // The turn's own completion, then the one start that weighs whatever
+        // was written meanwhile.
+        let weighed = scene.complete(first_revision, 0).await.expect("completion");
         assert_eq!(
             weighed,
             AttentionWeighing {
                 record: attention_dsl::AttentionWeighingRecord::Weighed,
-                ..restarted
+                ..started
             }
         );
+        let after = scene.decide_at(second_revision, 1, Utc::now()).await;
+        assert_eq!(after, AttentionTurnStartDecision::Started { starts: 2 });
+        assert_eq!(
+            scene.weighing().await,
+            AttentionWeighing {
+                record: attention_dsl::AttentionWeighingRecord::Started,
+                weighed_item_revision: second_revision,
+                starts: 2,
+                ..started
+            }
+        );
+    }
+
+    /// DIRECT. The start input sent straight to the machine, with no verdict
+    /// asked first: every refusal of a start is the machine's own, whatever a
+    /// caller asked before it. A refusal does not name its guard, so each
+    /// refused input but the first two has a twin that differs in the one
+    /// value named and is accepted. These inputs store nothing.
+    #[tokio::test]
+    async fn attention_turn_start_is_refused_by_the_machine_whatever_the_caller_asked_first() {
+        // a. A record started at the item's revision, the current count: the
+        // same-revision second start.
+        let scene = Scene::new("started at the item's revision").await;
+        scene.mark_at(Utc::now()).await;
+        let revision = scene.item.revision;
+        scene.decide_at(revision, 0, Utc::now()).await;
+        let again = scene.start_directly(revision, 1, Utc::now()).await;
+        assert_machine_refused("a. started, the same revision, the current count", &again);
+        let started = scene.weighing().await;
+        assert_eq!(
+            started,
+            AttentionWeighing {
+                record: attention_dsl::AttentionWeighingRecord::Started,
+                weighed_item_revision: revision,
+                bound_claimed_at_utc_ms: 0,
+                starts: 1,
+            }
+        );
+
+        // b. A record started, the item moved since, the current count: a
+        // start for a newer revision while one is outstanding.
+        let mut scene = Scene::new("started and behind").await;
+        scene.mark_at(Utc::now()).await;
+        scene.decide_at(scene.item.revision, 0, Utc::now()).await;
+        scene.move_item().await;
+        let behind = scene
+            .start_directly(scene.item.revision, 1, Utc::now())
+            .await;
+        assert_machine_refused("b. started, the item moved, the current count", &behind);
+
+        // c. An owed record and a projection one revision behind the item.
+        // Twin: the item's own revision as the projection.
+        let mut scene = Scene::new("stale projection").await;
+        scene.mark_at(Utc::now()).await;
+        scene.move_item().await;
+        let revision = scene.item.revision;
+        let stale = scene.start_directly(revision - 1, 0, Utc::now()).await;
+        assert_machine_refused("c. owed, a projection one revision behind", &stale);
+        let current = scene.start_directly(revision, 0, Utc::now()).await;
+        assert_start_accepted("c. its twin, the item's revision", &current, revision, 1);
+
+        // d. A record owed again after its completion, the count at 1, offered
+        // the passed count 0. Twin: offered 1.
+        let mut scene = Scene::new("passed count").await;
+        scene.mark_at(Utc::now()).await;
+        let first_revision = scene.item.revision;
+        scene.decide_at(first_revision, 0, Utc::now()).await;
+        scene.complete(first_revision, 0).await.expect("completion");
+        scene.move_item().await;
+        let revision = scene.item.revision;
+        let passed = scene.start_directly(revision, 0, Utc::now()).await;
+        assert_machine_refused("d. owed, the count at 1, offered 0", &passed);
+        let offered = scene.start_directly(revision, 1, Utc::now()).await;
+        assert_start_accepted("d. its twin, offered 1", &offered, revision, 2);
+
+        // e. A record bound to a leased claim, read at the lease's end. Twin:
+        // the same input read while the lease runs.
+        let mut scene = Scene::new("lapsed lease, directly").await;
+        scene.claim(scene.target.clone(), Some(3600)).await;
+        scene.mark_at(scene.claimed_at()).await;
+        let revision = scene.item.revision;
+        let lease_end = scene
+            .item
+            .claim
+            .as_ref()
+            .expect("claim")
+            .lease_expires_at
+            .expect("lease end");
+        let lapsed = scene.start_directly(revision, 0, lease_end).await;
+        assert_machine_refused("e. bound, the lease lapsed", &lapsed);
+        let live = scene
+            .start_directly(revision, 0, scene.claimed_at() + Duration::seconds(1))
+            .await;
+        assert_start_accepted("e. its twin, the lease running", &live, revision, 1);
+
+        // f. A binding that is not Active (superseded). Twin: the same record
+        // on the binding while it is Active. A phase with no start arm at all
+        // may answer that no transition matches; either way the machine
+        // refuses.
+        let mut scene = Scene::new("not active, directly").await;
+        scene.mark_at(Utc::now()).await;
+        let active = scene
+            .start_directly(scene.item.revision, 0, Utc::now())
+            .await;
+        assert_start_accepted(
+            "f. its twin, the Active binding",
+            &active,
+            scene.item.revision,
+            1,
+        );
+        let reassigned = scene
+            .service
+            .break_glass_reassign_attention(BreakGlassAttentionReassignRequest {
+                binding_id: scene.binding.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: scene.binding_revision(),
+                target: GoalAttentionTarget::Session {
+                    session_id: meerkat_core::SessionId::new(),
+                },
+                principal: "operator".to_string(),
+                reason: "the row supersedes the binding".to_string(),
+            })
+            .await
+            .expect("reassign");
+        scene.binding = reassigned.previous;
+        scene.item = scene
+            .service
+            .get(None, None, scene.item.id.clone())
+            .await
+            .expect("item");
+        let superseded = scene
+            .start_directly(scene.item.revision, 0, Utc::now())
+            .await;
+        assert!(
+            matches!(
+                superseded,
+                Err(WeighingRefusal::GuardRejected { .. }
+                    | WeighingRefusal::NoMatchingTransition { .. })
+            ),
+            "f. a binding that is not Active: expected the machine's refusal, got {superseded:?}"
+        );
+
+        // g. A binding with no record. Twin: the same input after a mark.
+        let scene = Scene::new("no record, directly").await;
+        let revision = scene.item.revision;
+        let unrecorded = scene.start_directly(revision, 0, Utc::now()).await;
+        assert_machine_refused("g. no record", &unrecorded);
+        scene.mark_at(Utc::now()).await;
+        let marked = scene.start_directly(revision, 0, Utc::now()).await;
+        assert_start_accepted("g. its twin, after a mark", &marked, revision, 1);
+
+        // h. A record weighed at the item's current revision: up to date,
+        // nothing is owed. Twin: the item moves, and the item's revision and
+        // the projection move together with it.
+        let mut scene = Scene::new("up to date, directly").await;
+        scene.mark_at(Utc::now()).await;
+        let first_revision = scene.item.revision;
+        scene.decide_at(first_revision, 0, Utc::now()).await;
+        scene.complete(first_revision, 0).await.expect("completion");
+        let settled = scene.start_directly(first_revision, 1, Utc::now()).await;
+        assert_machine_refused("h. weighed at the item's revision", &settled);
+        scene.move_item().await;
+        let moved = scene
+            .start_directly(scene.item.revision, 1, Utc::now())
+            .await;
+        assert_start_accepted(
+            "h. its twin, after the item moved",
+            &moved,
+            scene.item.revision,
+            2,
+        );
+    }
+
+    /// DIRECT, THE MARK. The mark input sent straight to the machine: it
+    /// reopens nothing. A started record and a record weighed at the item's
+    /// unchanged revision are refused; once the item has moved the same mark
+    /// is accepted, and a binding with no record is marked as before.
+    #[tokio::test]
+    async fn attention_mark_is_refused_by_the_machine_on_a_started_or_up_to_date_record() {
+        // m4. No record: the mark brings it into being.
+        let mut scene = Scene::new("the mark, directly").await;
+        let fresh = scene.mark_directly(Utc::now()).await;
+        assert!(
+            matches!(
+                fresh,
+                Ok(AttentionWeighing {
+                    record: attention_dsl::AttentionWeighingRecord::NeverWeighed,
+                    weighed_item_revision: 0,
+                    starts: 0,
+                    ..
+                })
+            ),
+            "m4. no record: expected the mark to be accepted, got {fresh:?}"
+        );
+        scene.mark_at(Utc::now()).await;
+
+        // m1. A started record: the mark is refused and the record stays.
+        let revision = scene.item.revision;
+        scene.decide_at(revision, 0, Utc::now()).await;
+        let started = scene.weighing().await;
+        assert_eq!(
+            started.record,
+            attention_dsl::AttentionWeighingRecord::Started
+        );
+        let on_started = scene.mark_directly(Utc::now()).await;
+        assert_machine_refused("m1. a mark on a started record", &on_started);
+        assert_eq!(scene.weighing().await, started);
+
+        // m2. A record weighed at the item's unchanged revision: refused,
+        // straight to the machine and through the store.
+        let weighed = scene.complete(revision, 0).await.expect("completion");
+        let unchanged = scene.mark_directly(Utc::now()).await;
+        assert_machine_refused("m2. a mark at an unchanged revision", &unchanged);
+        let through_the_store = scene.try_mark_at(Utc::now()).await;
+        assert!(
+            matches!(through_the_store, Err(WorkGraphError::InvalidTransition(_))),
+            "m2. expected the store's mark to be refused, got {through_the_store:?}"
+        );
+        assert_eq!(scene.weighing().await, weighed);
+
+        // m3. Its twin: the item moves, and the same mark is accepted. The
+        // count is kept, and one start at the new revision then starts.
+        scene.move_item().await;
+        let moved = scene.mark_directly(Utc::now()).await;
+        assert!(
+            matches!(
+                moved,
+                Ok(AttentionWeighing {
+                    record: attention_dsl::AttentionWeighingRecord::NeverWeighed,
+                    weighed_item_revision: 0,
+                    starts: 1,
+                    ..
+                })
+            ),
+            "m3. after the item moved: expected the mark to be accepted, got {moved:?}"
+        );
+        let marked = scene.mark_at(Utc::now()).await;
+        assert_eq!(
+            marked,
+            AttentionWeighing {
+                record: attention_dsl::AttentionWeighingRecord::NeverWeighed,
+                weighed_item_revision: 0,
+                bound_claimed_at_utc_ms: 0,
+                starts: 1,
+            }
+        );
+        let next = scene.decide_at(scene.item.revision, 1, Utc::now()).await;
+        assert_eq!(next, AttentionTurnStartDecision::Started { starts: 2 });
     }
 }

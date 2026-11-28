@@ -41,20 +41,45 @@ struct Counts {
     open: AtomicU64,
     total: AtomicU64,
     lost: AtomicU64,
+    /// The site labels of the open guards. Kept for tests only: nothing is
+    /// decided on them.
+    #[cfg(any(test, feature = "test-support"))]
+    open_labels: std::sync::Mutex<Vec<&'static str>>,
 }
 
 impl Counts {
-    fn opened(&self) {
+    /// Keep (`open`) or drop the label of one guard, for tests only.
+    fn label(&self, label: &'static str, open: bool) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let mut labels = self
+                .open_labels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if open {
+                labels.push(label);
+            } else if let Some(at) = labels.iter().position(|held| *held == label) {
+                labels.swap_remove(at);
+            }
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = (label, open);
+    }
+
+    fn opened(&self, label: &'static str) {
+        self.label(label, true);
         // `open` before `total`: see the module documentation.
         self.open.fetch_add(1, Ordering::SeqCst);
         self.total.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn ended(&self) {
+    fn ended(&self, label: &'static str) {
+        self.label(label, false);
         self.open.fetch_sub(1, Ordering::SeqCst);
     }
 
-    fn lost(&self) {
+    fn lost(&self, label: &'static str) {
+        self.label(label, false);
         // `lost` before `open` falls: see the module documentation.
         self.lost.fetch_add(1, Ordering::SeqCst);
         self.open.fetch_sub(1, Ordering::SeqCst);
@@ -91,7 +116,7 @@ impl WorkGuardCounter {
     /// spawner's side, before the hand-over, and move the guard into the
     /// task. `label` is the static name of the site.
     pub(crate) fn take(&self, label: &'static str) -> WorkGuard {
-        self.counts.opened();
+        self.counts.opened(label);
         WorkGuard {
             counts: Arc::clone(&self.counts),
             label,
@@ -102,12 +127,25 @@ impl WorkGuardCounter {
     /// Take a guard for work answered to a caller as a future the caller
     /// holds. Dropping it is a proper end: cancelled by the caller.
     pub(crate) fn take_caller_held(&self, label: &'static str) -> CallerHeldWorkGuard {
-        self.counts.opened();
+        self.counts.opened(label);
         CallerHeldWorkGuard {
             counts: Arc::clone(&self.counts),
             label,
             ended: false,
         }
+    }
+
+    /// The site labels of the guards that are open now. For tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn open_labels(&self) -> Vec<&'static str> {
+        let mut labels = self
+            .counts
+            .open_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        labels.sort_unstable();
+        labels
     }
 
     /// Guards taken and not yet ended.
@@ -150,7 +188,7 @@ impl WorkGuard {
     /// The work reached its proper end, whatever its result was.
     pub(crate) fn settle(mut self) {
         self.ended = true;
-        self.counts.ended();
+        self.counts.ended(self.label);
     }
 
     /// Carry the guard through `work` and settle it when `work` has
@@ -172,7 +210,7 @@ impl Drop for WorkGuard {
             return;
         }
         self.ended = true;
-        self.counts.lost();
+        self.counts.lost(self.label);
         tracing::debug!(
             label = self.label,
             "a mob-owned work guard was dropped unsettled: its work is lost"
@@ -193,7 +231,7 @@ impl CallerHeldWorkGuard {
     /// The work reached its end while the caller still held it.
     pub(crate) fn settle(mut self) {
         self.ended = true;
-        self.counts.ended();
+        self.counts.ended(self.label);
     }
 
     /// Carry the guard through `work` and settle it when `work` has
@@ -215,7 +253,7 @@ impl Drop for CallerHeldWorkGuard {
             return;
         }
         self.ended = true;
-        self.counts.ended();
+        self.counts.ended(self.label);
         tracing::trace!(
             label = self.label,
             "a caller-held work guard ended: cancelled by its caller"

@@ -10331,6 +10331,14 @@ impl MobHandle {
             .await?)
     }
 
+    /// The site labels of this mob's open work guards, sorted. Test support
+    /// only: it lets a row say which guarded work an observation counted.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn open_work_guard_labels_for_test(&self) -> Vec<&'static str> {
+        self.work_guards.open_labels()
+    }
+
     /// Mob ID.
     pub fn mob_id(&self) -> &MobId {
         &self.definition.id

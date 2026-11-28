@@ -11835,8 +11835,15 @@ mod tests {
         // What the create left behind drains on the actor's own loop, so the
         // word is asked for until it settles, within a bound: it is never
         // idle on the wire.
+        let handle = state.handle_for(&mob_id).await.expect("the mob's handle");
+        let guards_before = handle.open_work_guard_labels_for_test();
         let first = state.mob_idle_observation(&mob_id).await;
+        let guards_after = handle.open_work_guard_labels_for_test();
         eprintln!("ROW the quiet mob's first observation after its create: {first:?}");
+        eprintln!(
+            "ROW the quiet mob's open work guards around that observation: before \
+             {guards_before:?}, after {guards_after:?}"
+        );
         let listed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let asked_result = surface

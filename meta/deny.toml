@@ -158,6 +158,11 @@ ignore = [
     "RUSTSEC-2026-0387",
     "RUSTSEC-2026-0441", # pin-utils 0.1.1 unmaintained, no patched release; only under openai-live (webrtc)
     "RUSTSEC-2026-0462", # rmcp's built-in HTTP client: not compiled; meerkat-mcp's own client bounds bodies at 64 MiB
+    # The three below are "unmaintained" notices (informational, no defect reported, no patched release), ignored on
+    # 2026-11-28; who uses each crate, why it is acceptable now and what would replace it are in the root deny.toml.
+    "RUSTSEC-2026-0543", # chrono: meerkat-meta and the Core crates under it use it for timestamps; the replacement (jiff or time) is a port of those types
+    "RUSTSEC-2026-0555", # chrono-tz: meerkat-schedule's named time zones; goes with the chrono port
+    "RUSTSEC-2026-0542", # humantime: durations in meerkat-tools and, through humantime-serde, meerkat-core; object_store brings it too
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.

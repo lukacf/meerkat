@@ -1998,6 +1998,7 @@ mod tests {
                     due_at: None,
                     not_before: None,
                     snoozed_until: None,
+                    finish_by: None,
                     external_refs: Vec::new(),
                     evidence_refs: Vec::new(),
                     status: None,
@@ -2095,6 +2096,7 @@ mod tests {
                     due_at: None,
                     not_before: None,
                     snoozed_until: None,
+                    finish_by: None,
                     external_refs: Vec::new(),
                 })
                 .await
@@ -2904,6 +2906,7 @@ mod tests {
             due_at: None,
             not_before: None,
             snoozed_until: None,
+            finish_by: None,
             external_refs: Vec::new(),
             evidence_refs: Vec::new(),
             status: None,
@@ -3038,6 +3041,7 @@ mod tests {
                     due_at: None,
                     not_before: None,
                     snoozed_until: None,
+                    finish_by: None,
                     external_refs: Vec::new(),
                 })
                 .await

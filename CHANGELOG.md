@@ -35,6 +35,13 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- Rust `WorkItem`, `CreateWorkItemRequest`, `GoalCreateRequest`,
+  `PublicGoalCreateRequest` and `UpdateWorkItemRequest` gain a `finish_by` field;
+  direct struct constructors must supply it. `WorkFinishByUpdate` provides tagged
+  Set/Clear updates; omission and null retain the current value.
+
 ### Added
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
@@ -56,6 +63,27 @@ them.
   - `meerkat-mob-mcp`: `MobMcpState::mob_standing` gives the wire answer, bounded by `MOB_STANDING_ANSWER_BOUND`; `MobStandingView` renders the same words with a sentence (`MobStandingView::ask` asks a handle within the same bound), and `wire_mob_standing` projects one observation; all come from one projection of `HostedMobIdle`.
 
 - **`mob_check_member` says where a member stands.** Its result gains `standing`, one word chosen from the typed status alone: `finished` (the member's retirement is recorded), `running`, `retiring`, `broken`, `no_run_open` (seated, no turn open), `run_state_unread` (seated, the run state could not be read) or `unknown` (the mob has no record of the member). No word says idle: the status reads whether a turn is open, not the member's queued inputs or pending operations.
+
+- Optional, nonoperative `finish_by` item data is preserved by create, read,
+  event replay, realm copying and the generated SDK types. It gates no
+  readiness, claim, order, wake or close; a keyed create's identity covers it
+  (see the keyed create entry below). It changes no attention authority.
+  Setting or clearing it advances the item revision, so an older attention
+  projection becomes stale. An item in a terminal status takes no update, so
+  its target cannot be set or cleared there. The existing `due_at` remains
+  activation eligibility; its
+  omitted/null update semantics are unchanged and existing dates cannot be
+  cleared today.
+- `rkat workgraph goal-create --finish-by <RFC3339>` sets the target; item output
+  displays it. Update APIs/tools accept `{ "op": "set", "value": "<RFC3339>" }`
+  or `{ "op": "clear" }`. Old writers/rebuilders can drop this new data and old
+  servers may ignore it. No ledger version fence is added for this nonoperative
+  field.
+- Keyed create includes the encoded `finish_by` in its request identity: an
+  equal value replays, while a changed, added or removed value conflicts without
+  a write. When an older server ignored this field and admitted the key without
+  it, replaying the same field-bearing request to a newer server conflicts;
+  the reverse also conflicts after rollback.
 
 ### Changed
 

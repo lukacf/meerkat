@@ -66,8 +66,28 @@ for crate in alpha beta gamma; do
     echo "missing staged verified archive: $archive" >&2
     exit 1
   }
+  tar -tzf "$archive" | grep -qx "$crate-0.0.0/Cargo.toml" || {
+    echo "staged archive does not hold its manifest: $archive" >&2
+    exit 1
+  }
+done
+# What the smoke starts beside: for each package job, whether the target
+# directory cargo was given for it is still there.
+: > "$STATE_DIR/package-dirs-at-smoke"
+for call in "$STATE_DIR"/calls/*; do
+  [[ -f "$call" ]] || continue
+  package_dir="$(cut -d '|' -f 1 "$call")"
+  package_dir_state=absent
+  if [[ -e "$package_dir" || -L "$package_dir" ]]; then
+    package_dir_state=present
+  fi
+  printf '%s %s\n' "$(basename "$call")" "$package_dir_state" >> "$STATE_DIR/package-dirs-at-smoke"
 done
 printf '%s\n' "$MEERKAT_PUBLISHED_FACADE_PACKAGE_TARGET" > "$STATE_DIR/facade-target"
+if [[ "${FAIL_SMOKE:-}" == 1 ]]; then
+  echo "error: intentional link smoke failure" >&2
+  exit 1
+fi
 EOF
 
 cat > "$FIXTURE/scripts/fake-cargo" <<'EOF'
@@ -847,5 +867,265 @@ expect_facade_exit fail-dead-pipe "$status" 1
 status="$(run_facade early-dead-pipe "$FACADE" pass "$facade_no_packages" "$fixed_tools:$PATH" dead-pipe)"
 expect_facade_exit early-dead-pipe "$status" 1
 exec 8>&-
+
+# The package build directories before the link smoke. Nightly run
+# 46215863656 measured them: 47 per-crate directories of 82655 MiB beside
+# 25 MiB of staged archives, 2308 MiB free when the smoke started, and the
+# smoke ended for lack of space. A run that was given no CARGO_TARGET_DIR
+# keeps them under its own temporary directory and removes that one directory
+# once every archive is staged and checked. A run that was given one removes
+# nothing from it. The rows below run the real script with the fixture's
+# cargo; the fixture's link smoke records, when it starts, whether each
+# directory cargo was given is still there.
+mkdir -p "$FIXTURE/crates/meerkat-core"
+printf 'source\n' > "$FIXTURE/crates/meerkat-core/kept-source"
+
+# Runs packaging script $1 without a CARGO_TARGET_DIR, its temporary
+# directory created under $4; further arguments are environment assignments.
+# Prints its status.
+run_checker_own_target() {
+  local checker="$1" state_dir="$2" output="$3" tmp_parent="$4" status
+  shift 4
+  mkdir -p "$state_dir" "$tmp_parent"
+  set +e
+  env \
+    -u CARGO_TARGET_DIR \
+    ROOT="$FIXTURE" \
+    CARGO="$FIXTURE/scripts/fake-cargo" \
+    STATE_DIR="$state_dir" \
+    EXPECTED_PACKAGES="$PACKAGE_COUNT" \
+    MEERKAT_RELEASE_PACKAGING_JOBS="$PACKAGE_COUNT" \
+    TMPDIR="$tmp_parent" \
+    "$@" \
+    "$checker" > "$output" 2>&1
+  status=$?
+  set -e
+  printf '%s' "$status"
+}
+
+# The files below directory $1, each with its checksum.
+files_with_checksums() {
+  (cd "$1" && find . -type f -exec cksum {} + | sort)
+}
+
+# The link smoke of the run with state $1 started beside package directories
+# that were all $2 (present or absent); $3 names the row, $4 is its log.
+expect_package_dirs_at_smoke() {
+  local state_dir="$1" expected="$2" crate recorded wanted=""
+  for crate in alpha beta gamma; do
+    wanted+="$crate $expected"$'\n'
+  done
+  [[ -f "$state_dir/package-dirs-at-smoke" ]] ||
+    fail "the link smoke did not run ($3)" "$(cat "$4")"
+  recorded="$(cat "$state_dir/package-dirs-at-smoke")"$'\n'
+  if [[ "$recorded" != "$wanted" ]]; then
+    fail "the link smoke did not start beside $expected package build directories ($3)" \
+      "$recorded" "$(cat "$4")"
+  fi
+}
+
+removed_line="package build directories: removed before the link smoke (this run's own, under its temporary directory)"
+kept_line="package build directories: kept (they are in the caller's CARGO_TARGET_DIR, which this check never removes from)"
+not_own_line="package build directories: kept (not this run's own temporary directory)"
+not_removed_line="package build directories: could not all be removed; the link smoke runs beside what is left"
+
+# No CARGO_TARGET_DIR: the directories cargo was given are under the run's
+# own temporary directory, and they are gone when the smoke starts. The smoke
+# still gets every archive, the reading before it comes after the removal,
+# and the checkout the per-crate link names is untouched. Beside the run's
+# temporary directory stands another job's, laid out like it: nothing of it
+# changes, and the run leaves nothing else behind.
+own_state="$TEST_ROOT/own-target"
+own_log="$TEST_ROOT/own-target.log"
+own_tmp="$TEST_ROOT/own-target-tmp"
+mkdir -p "$own_tmp/tmp.another-job/targets/alpha/package" "$own_tmp/tmp.another-job/package-target/package"
+printf 'another job\n' > "$own_tmp/tmp.another-job/targets/alpha/package/alpha-0.0.0.crate"
+printf 'another job\n' > "$own_tmp/tmp.another-job/package-target/package/alpha-0.0.0.crate"
+own_neighbours="$(files_with_checksums "$own_tmp")"
+status="$(run_checker_own_target "$CHECKER" "$own_state" "$own_log" "$own_tmp" PATH="$fixed_tools:$PATH")"
+if [[ "$status" -ne 0 ]]; then
+  fail "a packaging run without a CARGO_TARGET_DIR failed" "$(cat "$own_log")"
+fi
+for crate in alpha beta gamma; do
+  own_package_dir="$(cut -d '|' -f 1 "$own_state/calls/$crate")"
+  case "$own_package_dir" in
+    "$own_tmp"/tmp.*/targets/"$crate") ;;
+    *)
+      fail "a package job without a CARGO_TARGET_DIR did not build under the run's temporary directory" \
+        "$own_package_dir"
+      ;;
+  esac
+done
+expect_package_dirs_at_smoke "$own_state" absent "no CARGO_TARGET_DIR" "$own_log"
+[[ -f "$own_state/facade-target" ]] ||
+  fail "the link smoke did not get every staged archive after the removal" "$(cat "$own_log")"
+grep -Fqx "$removed_line" "$own_log" ||
+  fail "the run did not say it removed its package build directories" "$(cat "$own_log")"
+own_removed_at="$(grep -Fnx "$removed_line" "$own_log" | cut -d : -f 1)"
+own_reading_at="$(grep -n '^space reading \[before the link smoke\]: ' "$own_log" | head -n 1 | cut -d : -f 1)"
+if [[ ! "$own_reading_at" =~ ^[0-9]+$ || "$own_removed_at" -ge "$own_reading_at" ]]; then
+  fail "the reading before the link smoke did not come after the removal" "$(cat "$own_log")"
+fi
+expect_readings "$own_log" "before the link smoke" \
+  "packaging target filesystem: 1024 MiB free of 2048 MiB" \
+  "staged archive copies: 3 MiB as reported by du (unverified)"
+[[ "$(cat "$FIXTURE/crates/meerkat-core/kept-source")" == source ]] ||
+  fail "the removal reached the checkout the per-crate link names"
+if [[ "$(files_with_checksums "$own_tmp")" != "$own_neighbours" ]]; then
+  fail "the run changed another job's files beside its temporary directory" \
+    "$(files_with_checksums "$own_tmp")"
+fi
+if [[ "$(find "$own_tmp" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" -ne 1 ]]; then
+  fail "the run left something beside the other job's directory" "$(find "$own_tmp" -mindepth 1 -maxdepth 1)"
+fi
+echo "release packaging rows: no CARGO_TARGET_DIR: own package build directories gone before the link smoke, every archive staged, neighbours untouched"
+
+# A caller's CARGO_TARGET_DIR: nothing in it is removed. It holds another
+# job's output, an earlier run's objects in a crate directory this run also
+# uses, and afterwards this run's own crate directories with their archives.
+caller_state="$TEST_ROOT/caller-target"
+caller_log="$TEST_ROOT/caller-target.log"
+caller_target="$TEST_ROOT/caller-target-dir"
+mkdir -p "$caller_target/another-job/debug" "$caller_target/alpha/debug/deps"
+printf 'another job\n' > "$caller_target/another-job/debug/artifact"
+printf 'earlier run\n' > "$caller_target/alpha/debug/deps/earlier-run-object"
+caller_planted="$(cd "$caller_target" && cksum another-job/debug/artifact alpha/debug/deps/earlier-run-object)"
+status="$(run_checker "$CHECKER" "$caller_state" "$caller_log" CARGO_TARGET_DIR="$caller_target")"
+if [[ "$status" -ne 0 ]]; then
+  fail "a packaging run with a caller's CARGO_TARGET_DIR failed" "$(cat "$caller_log")"
+fi
+expect_package_dirs_at_smoke "$caller_state" present "a caller's CARGO_TARGET_DIR" "$caller_log"
+grep -Fqx "$kept_line" "$caller_log" ||
+  fail "the run did not say it kept the caller's package build directories" "$(cat "$caller_log")"
+if grep -Fq "package build directories: removed" "$caller_log"; then
+  fail "the run said it removed from a caller's CARGO_TARGET_DIR" "$(cat "$caller_log")"
+fi
+if [[ "$(cd "$caller_target" && cksum another-job/debug/artifact alpha/debug/deps/earlier-run-object)" != "$caller_planted" ]]; then
+  fail "the run changed what a caller's CARGO_TARGET_DIR already held" "$(find "$caller_target" -type f)"
+fi
+for crate in alpha beta gamma; do
+  [[ -f "$caller_target/$crate/package/$crate-0.0.0.crate" && -L "$caller_target/$crate/package/meerkat-core" ]] ||
+    fail "the run removed its own crate directory from a caller's CARGO_TARGET_DIR" "$crate" \
+      "$(find "$caller_target" -type f)"
+done
+echo "release packaging rows: a caller's CARGO_TARGET_DIR: nothing removed, another job's and an earlier run's files and this run's crate directories still there"
+
+# The same script changed to call the caller's directory its own: the
+# removal checks the path itself, refuses it and says so, and nothing in the
+# caller's directory is removed.
+not_own_scripts="$TEST_ROOT/scripts-caller-called-own"
+mkdir -p "$not_own_scripts"
+ln -s "$REPO_ROOT"/scripts/* "$not_own_scripts/"
+rm -- "$not_own_scripts/check-rust-release-packaging.sh"
+# The literal shell variables identify the mutation site.
+# shellcheck disable=SC2016
+awk -v old='[[ -n "${CARGO_TARGET_DIR:-}" ]] || own_target_root="$tmp_dir/targets"' \
+  -v new='own_target_root="$TARGET_ROOT"' \
+  '$0 == old { print new; next } { print }' \
+  "$CHECKER" > "$not_own_scripts/check-rust-release-packaging.sh"
+chmod +x "$not_own_scripts/check-rust-release-packaging.sh"
+if cmp -s "$CHECKER" "$not_own_scripts/check-rust-release-packaging.sh"; then
+  fail "the line that says which package build directories are the run's own is not in the packaging script"
+fi
+not_own_state="$TEST_ROOT/caller-called-own"
+not_own_log="$TEST_ROOT/caller-called-own.log"
+status="$(run_checker "$not_own_scripts/check-rust-release-packaging.sh" "$not_own_state" "$not_own_log" \
+  CARGO_TARGET_DIR="$caller_target")"
+if [[ "$status" -ne 0 ]]; then
+  fail "a refused removal changed the exit status" "$(cat "$not_own_log")"
+fi
+expect_package_dirs_at_smoke "$not_own_state" present "a caller's directory called the run's own" "$not_own_log"
+grep -Fqx "$not_own_line" "$not_own_log" ||
+  fail "the removal did not refuse a directory that is not the run's own" "$(cat "$not_own_log")"
+if [[ "$(cd "$caller_target" && cksum another-job/debug/artifact alpha/debug/deps/earlier-run-object)" != "$caller_planted" ]]; then
+  fail "a script that called the caller's directory its own removed from it" "$(find "$caller_target" -type f)"
+fi
+echo "release packaging rows: a caller's directory called the run's own: removal refused, nothing removed"
+
+# A removal that fails: this `rm` refuses the run's package build directory
+# and is the real one for everything else. The run says the directories are
+# still there, goes on to the smoke with every archive and keeps the status
+# its checks give it: 0 when the smoke passes, not 0 when it fails.
+real_rm="$(command -v rm)"
+failing_rm="$TEST_ROOT/failing-rm"
+mkdir -p "$failing_rm"
+cat > "$failing_rm/rm" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    */targets)
+      echo "rm: intentional failure on the package build directory" >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$real_rm" "\$@"
+EOF
+chmod +x "$failing_rm/rm"
+
+failed_removal_state="$TEST_ROOT/failed-removal"
+failed_removal_log="$TEST_ROOT/failed-removal.log"
+failed_removal_tmp="$TEST_ROOT/failed-removal-tmp"
+status="$(run_checker_own_target "$CHECKER" "$failed_removal_state" "$failed_removal_log" "$failed_removal_tmp" \
+  PATH="$failing_rm:$PATH")"
+if [[ "$status" -ne 0 ]]; then
+  fail "a removal that failed turned a passing packaging run red" "$(cat "$failed_removal_log")"
+fi
+grep -Fqx "$not_removed_line" "$failed_removal_log" ||
+  fail "a removal that failed was not reported" "$(cat "$failed_removal_log")"
+grep -Fq "rm: intentional failure on the package build directory" "$failed_removal_log" ||
+  fail "the error of the removal that failed was not surfaced" "$(cat "$failed_removal_log")"
+expect_package_dirs_at_smoke "$failed_removal_state" present "a removal that failed" "$failed_removal_log"
+[[ -f "$failed_removal_state/facade-target" ]] ||
+  fail "the link smoke did not get every staged archive after a removal that failed" "$(cat "$failed_removal_log")"
+if [[ "$(find "$failed_removal_tmp" -mindepth 1 | wc -l | tr -d ' ')" -ne 0 ]]; then
+  fail "the run whose removal failed left its temporary directory behind" "$(find "$failed_removal_tmp" -mindepth 1)"
+fi
+
+failed_both_state="$TEST_ROOT/failed-removal-failed-smoke"
+failed_both_log="$TEST_ROOT/failed-removal-failed-smoke.log"
+status="$(run_checker_own_target "$CHECKER" "$failed_both_state" "$failed_both_log" \
+  "$TEST_ROOT/failed-removal-failed-smoke-tmp" PATH="$failing_rm:$PATH" FAIL_SMOKE=1)"
+if [[ "$status" -eq 0 ]]; then
+  fail "a removal that failed hid a failing link smoke" "$(cat "$failed_both_log")"
+fi
+grep -Fqx "$not_removed_line" "$failed_both_log" ||
+  fail "a removal that failed before a failing smoke was not reported" "$(cat "$failed_both_log")"
+grep -Fq "error: intentional link smoke failure" "$failed_both_log" ||
+  fail "the failing link smoke's error was not surfaced" "$(cat "$failed_both_log")"
+echo "release packaging rows: a removal that fails: reported, a passing run stays 0 with every archive staged, a failing smoke still fails"
+
+# A removal that succeeds changes no verdict either: a smoke that fails
+# after it still fails the run, and a check that fails before it ends the
+# run before anything is removed and before the smoke.
+failed_smoke_state="$TEST_ROOT/own-target-failed-smoke"
+failed_smoke_log="$TEST_ROOT/own-target-failed-smoke.log"
+status="$(run_checker_own_target "$CHECKER" "$failed_smoke_state" "$failed_smoke_log" \
+  "$TEST_ROOT/own-target-failed-smoke-tmp" FAIL_SMOKE=1)"
+if [[ "$status" -eq 0 ]]; then
+  fail "a failing link smoke after the removal was hidden" "$(cat "$failed_smoke_log")"
+fi
+expect_package_dirs_at_smoke "$failed_smoke_state" absent "a failing smoke after the removal" "$failed_smoke_log"
+grep -Fq "error: intentional link smoke failure" "$failed_smoke_log" ||
+  fail "the failing link smoke's error was not surfaced after the removal" "$(cat "$failed_smoke_log")"
+
+failed_check_state="$TEST_ROOT/own-target-failed-check"
+failed_check_log="$TEST_ROOT/own-target-failed-check.log"
+status="$(run_checker_own_target "$CHECKER" "$failed_check_state" "$failed_check_log" \
+  "$TEST_ROOT/own-target-failed-check-tmp" CARET_INTERNAL_CRATE=gamma)"
+if [[ "$status" -eq 0 ]]; then
+  fail "an inexact packaged requirement was accepted without a CARGO_TARGET_DIR" "$(cat "$failed_check_log")"
+fi
+# The backquotes are the check's own text.
+# shellcheck disable=SC2016
+grep -Fq 'gamma-0.0.0.crate: [target.cfg(unix).dev-dependencies] `renamed-beta` requires `0.0.0`, not `=0.0.0`' \
+  "$failed_check_log" ||
+  fail "the archive check did not read the staged archives without a CARGO_TARGET_DIR" "$(cat "$failed_check_log")"
+if grep -Fq "package build directories:" "$failed_check_log"; then
+  fail "package build directories were handled before every archive check had passed" "$(cat "$failed_check_log")"
+fi
+[[ ! -f "$failed_check_state/facade-target" ]] ||
+  fail "the link smoke ran after a failed archive check without a CARGO_TARGET_DIR"
+echo "release packaging rows: a failing smoke after the removal still fails, a failing archive check ends the run before the removal"
 
 echo "release packaging isolation contract holds"

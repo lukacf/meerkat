@@ -424,6 +424,20 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
         )
     }
 
+    fn inbound_message_sender(
+        &self,
+        corr_id: PeerCorrelationId,
+    ) -> Option<meerkat_core::comms::PeerId> {
+        let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
+        let sender = self
+            .dsl
+            .snapshot_state()
+            .inbound_peer_message_senders
+            .get(&dsl_key)
+            .cloned()?;
+        meerkat_core::comms::PeerId::parse(&sender.0).ok()
+    }
+
     fn unrun_answer_owed(&self, corr_id: PeerCorrelationId) -> Option<meerkat_core::comms::PeerId> {
         let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
         let owed = self

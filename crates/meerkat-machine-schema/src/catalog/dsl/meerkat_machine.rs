@@ -7669,13 +7669,18 @@ macro_rules! meerkat_catalog_machine_dsl {
             // Receiver side: a plain peer message from `sender`, its
             // envelope's verified signer, is handed to the runtime
             // (PeerMessageReceived); the runtime abandons the queued input
-            // of a peer request or message with no attempt counted
+            // of a peer request or message with no attempt counted, naming
+            // the peer the input came from and whether it was a request
             // (PeerInputEndedUnrun); the shell claims the owed answer for
             // `addressee` before it sends it (PeerUnrunAnswerClaimed); a
             // message's input ended in any other way
             // (PeerMessageInputSettled).
             PeerMessageReceived { corr_id: PeerCorrelationId, sender: PeerId },
-            PeerInputEndedUnrun { corr_id: PeerCorrelationId },
+            PeerInputEndedUnrun {
+                corr_id: PeerCorrelationId,
+                sender: PeerId,
+                is_request: bool,
+            },
             PeerUnrunAnswerClaimed { corr_id: PeerCorrelationId, addressee: PeerId },
             PeerMessageInputSettled { corr_id: PeerCorrelationId },
         }
@@ -38634,6 +38639,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input PeerRequestReceived { corr_id, handling_mode, requester }
             guard "session_registered" { self.session_id != None }
             guard "not_already_inbound" { !self.inbound_peer_requests.contains_key(corr_id) }
+            // An id under which a queued plain message's sender is on
+            // record, or an answer is owed for an input that ended
+            // without a run, is that peer's: a request recorded beside
+            // it would take the answer the other peer is owed.
+            guard "id_holds_no_message_or_owed_answer" {
+                !self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.peer_unrun_answers_owed.contains_key(corr_id)
+            }
             update {
                 self.inbound_peer_requests.insert(corr_id, InboundPeerRequestState::Received);
                 self.inbound_peer_request_lanes.insert(corr_id, handling_mode);
@@ -42690,14 +42703,23 @@ macro_rules! meerkat_catalog_machine_dsl {
         // to the requester the request's admission recorded, or to the
         // sender the message's admission recorded. An input the machine
         // holds no peer record for enables no transition: nothing is owed.
+        //
+        // The input names the peer the abandoned input came from and its
+        // kind, and each arm requires the record under the id to be that
+        // peer's and of that kind. An interaction id identifies nothing
+        // alone: an input another peer sent under the same id, or the same
+        // peer's input of the other kind, can never make the recorded peer
+        // owed an answer for an input of its own that did not end.
         // The phases are `AbandonInput`'s; no arm reads the session, because
         // the facts it joins are the machine's own records.
         transition PeerInputEndedUnrunRequest {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerInputEndedUnrun { corr_id }
-            guard "request_on_record" {
+            on input PeerInputEndedUnrun { corr_id, sender, is_request }
+            guard "request_input" { is_request == true }
+            guard "request_on_record_for_sender" {
                 self.inbound_peer_requests.contains_key(corr_id)
                 && self.inbound_peer_request_requesters.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
             }
             guard "answer_not_owed_yet" { !self.peer_unrun_answers_owed.contains_key(corr_id) }
             update {
@@ -42711,8 +42733,12 @@ macro_rules! meerkat_catalog_machine_dsl {
 
         transition PeerInputEndedUnrunMessage {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerInputEndedUnrun { corr_id }
-            guard "message_on_record" { self.inbound_peer_message_senders.contains_key(corr_id) }
+            on input PeerInputEndedUnrun { corr_id, sender, is_request }
+            guard "message_input" { is_request == false }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
             guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
             guard "answer_not_owed_yet" { !self.peer_unrun_answers_owed.contains_key(corr_id) }
             update {
@@ -42748,9 +42774,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
-        // A plain message's input ended in any other way (a run took it, or
-        // it ended after one had): nothing is owed and its sender record
-        // ends. Same phases as the claim.
+        // A plain message's input ended in any other way: nothing is owed
+        // and its sender record ends. The other ways are a run that took
+        // the input (whatever became of that run), an abandon after an
+        // attempt was counted, and the two ends of a queued input that are
+        // no abandon: superseded by a later input, or coalesced into an
+        // aggregate. Neither of those two is reported to the sender: the
+        // input that replaced or absorbed it has an end of its own. Same
+        // phases as the claim.
         transition PeerMessageInputSettled {
             per_phase [Idle, Attached, Running, Retired, Stopped, Destroyed]
             on input PeerMessageInputSettled { corr_id }

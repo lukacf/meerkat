@@ -423,8 +423,9 @@ pub struct PromptInput {
 
 /// What a sender's model is told when the peer `addressee` accepted a plain
 /// message from it and then ended the message without a run
-/// ([`PromptInput::peer_message_ended_unrun`]). It names the addressee as the
-/// sender knows it and no id: the sender's machine holds which send was
+/// ([`PromptInput::peer_message_ended_unrun`]). It names the addressee, by
+/// the label ingress holds for it or, where it has none, by its peer id,
+/// and no interaction id: the sender's machine holds which send was
 /// answered, and the model is told the outcome, not a handle.
 pub(crate) fn peer_message_ended_unrun_notice(addressee: &str) -> String {
     format!(
@@ -530,10 +531,9 @@ impl PromptInput {
     /// machine admits the answer only from the peer the message was sent to
     /// (`PeerMessageUnrunAnswerArrived`). This is the sender's own runtime
     /// telling its model: a durable system notice that names the addressee
-    /// and no id, delivered like a detached job's completion record (an
-    /// idle sender runs one turn that sees it; a running one takes it as a
-    /// steer). `idempotency_key` names the answered send, so the notice is
-    /// admitted once however often the answer is delivered.
+    /// and no interaction id, delivered like a detached job's completion
+    /// record (an idle sender runs one turn that sees it; a running one
+    /// takes it as a steer). `idempotency_key` names the answered send.
     pub(crate) fn peer_message_ended_unrun(
         idempotency_key: impl Into<String>,
         addressee: &str,

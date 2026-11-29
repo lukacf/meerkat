@@ -19484,6 +19484,8 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct PeerInputEndedUnrun {
         pub corr_id: PeerCorrelationId,
+        pub sender: PeerId,
+        pub is_request: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct PeerUnrunAnswerClaimed {

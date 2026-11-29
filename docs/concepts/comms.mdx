@@ -45,6 +45,9 @@ message is shown one notice by its own runtime, which names the peer. An input
 a run had taken is not reported this way, nothing is sent once the two are
 unwired, and a receiver that restarts or dies answers nothing. A refusal before
 admission is a different outcome: the send itself fails with its typed error.
+An interaction id is one peer's while a queued message or an owed answer of
+that peer holds it: another peer's input under the same id is refused, not
+queued.
 
 Live trust is installed through generated machine or composition authority,
 such as mob wiring or a pairing/binding ceremony. A non-empty

@@ -944,7 +944,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `PeerMessageSent`(corr_id: PeerCorrelationId, addressee: PeerId)
 - `PeerMessageUnrunAnswerArrived`(corr_id: PeerCorrelationId, responder: PeerId)
 - `PeerMessageReceived`(corr_id: PeerCorrelationId, sender: PeerId)
-- `PeerInputEndedUnrun`(corr_id: PeerCorrelationId)
+- `PeerInputEndedUnrun`(corr_id: PeerCorrelationId, sender: PeerId, is_request: Bool)
 - `PeerUnrunAnswerClaimed`(corr_id: PeerCorrelationId, addressee: PeerId)
 - `PeerMessageInputSettled`(corr_id: PeerCorrelationId)
 
@@ -24707,6 +24707,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Idle`
 
@@ -24716,6 +24717,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Attached`
 
@@ -24725,6 +24727,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Running`
 
@@ -24734,6 +24737,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Retired`
 
@@ -24743,6 +24747,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Stopped`
 
@@ -24752,6 +24757,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `not_already_inbound`
+  - `id_holds_no_message_or_owed_answer`
 - Emits: `InboundPeerInteractionStateChanged`
 - To: `Destroyed`
 
@@ -30914,85 +30920,95 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnrunRequestIdle`
 - From: `Idle`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `request_on_record`
+  - `request_input`
+  - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Idle`
 
 ### `PeerInputEndedUnrunRequestAttached`
 - From: `Attached`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `request_on_record`
+  - `request_input`
+  - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Attached`
 
 ### `PeerInputEndedUnrunRequestRunning`
 - From: `Running`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `request_on_record`
+  - `request_input`
+  - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Running`
 
 ### `PeerInputEndedUnrunRequestRetired`
 - From: `Retired`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `request_on_record`
+  - `request_input`
+  - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Retired`
 
 ### `PeerInputEndedUnrunRequestStopped`
 - From: `Stopped`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `request_on_record`
+  - `request_input`
+  - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Stopped`
 
 ### `PeerInputEndedUnrunMessageIdle`
 - From: `Idle`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `message_on_record`
+  - `message_input`
+  - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
 - To: `Idle`
 
 ### `PeerInputEndedUnrunMessageAttached`
 - From: `Attached`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `message_on_record`
+  - `message_input`
+  - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
 - To: `Attached`
 
 ### `PeerInputEndedUnrunMessageRunning`
 - From: `Running`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `message_on_record`
+  - `message_input`
+  - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
 - To: `Running`
 
 ### `PeerInputEndedUnrunMessageRetired`
 - From: `Retired`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `message_on_record`
+  - `message_input`
+  - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
 - To: `Retired`
 
 ### `PeerInputEndedUnrunMessageStopped`
 - From: `Stopped`
-- On: `PeerInputEndedUnrun`(corr_id)
+- On: `PeerInputEndedUnrun`(corr_id, sender, is_request)
 - Guards:
-  - `message_on_record`
+  - `message_input`
+  - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
 - To: `Stopped`

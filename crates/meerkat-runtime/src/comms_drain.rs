@@ -19663,7 +19663,12 @@ async fn settle_peer_input_end(
 /// Notify the session that the addressee of one of its plain peer messages
 /// ended the message without a run. The machine has already admitted the
 /// answer from `responder`, the peer the message was sent to, and removed
-/// its record. The notice names that peer as ingress labelled it and no id.
+/// its record. The notice names that peer as ingress labelled it (by its
+/// peer id where ingress holds no label) and no interaction id.
+///
+/// The record is removed before the notice is admitted. A notice whose
+/// admission fails is therefore only logged: the model is not told, and a
+/// redelivered answer finds no record and is refused.
 async fn admit_peer_message_ended_unrun_notice(
     adapter: &MeerkatMachine,
     session_id: &SessionId,

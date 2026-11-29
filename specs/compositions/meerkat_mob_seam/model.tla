@@ -68845,6 +68845,7 @@ meerkat_PeerRequestReceivedIdle(arg_corr_id, arg_handling_mode, arg_requester) =
        /\ meerkat_phase = "Idle"
        /\ (meerkat_session_id # None)
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
        /\ meerkat_phase' = "Idle"
        /\ meerkat_inbound_peer_requests' = MapSet(meerkat_inbound_peer_requests, packet.payload.corr_id, "Received")
        /\ meerkat_inbound_peer_request_lanes' = MapSet(meerkat_inbound_peer_request_lanes, packet.payload.corr_id, packet.payload.handling_mode)
@@ -68871,6 +68872,7 @@ meerkat_PeerRequestReceivedAttached(arg_corr_id, arg_handling_mode, arg_requeste
        /\ meerkat_phase = "Attached"
        /\ (meerkat_session_id # None)
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
        /\ meerkat_phase' = "Attached"
        /\ meerkat_inbound_peer_requests' = MapSet(meerkat_inbound_peer_requests, packet.payload.corr_id, "Received")
        /\ meerkat_inbound_peer_request_lanes' = MapSet(meerkat_inbound_peer_request_lanes, packet.payload.corr_id, packet.payload.handling_mode)
@@ -68897,6 +68899,7 @@ meerkat_PeerRequestReceivedRunning(arg_corr_id, arg_handling_mode, arg_requester
        /\ meerkat_phase = "Running"
        /\ (meerkat_session_id # None)
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
        /\ meerkat_phase' = "Running"
        /\ meerkat_inbound_peer_requests' = MapSet(meerkat_inbound_peer_requests, packet.payload.corr_id, "Received")
        /\ meerkat_inbound_peer_request_lanes' = MapSet(meerkat_inbound_peer_request_lanes, packet.payload.corr_id, packet.payload.handling_mode)
@@ -68923,6 +68926,7 @@ meerkat_PeerRequestReceivedRetired(arg_corr_id, arg_handling_mode, arg_requester
        /\ meerkat_phase = "Retired"
        /\ (meerkat_session_id # None)
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
        /\ meerkat_phase' = "Retired"
        /\ meerkat_inbound_peer_requests' = MapSet(meerkat_inbound_peer_requests, packet.payload.corr_id, "Received")
        /\ meerkat_inbound_peer_request_lanes' = MapSet(meerkat_inbound_peer_request_lanes, packet.payload.corr_id, packet.payload.handling_mode)
@@ -68949,6 +68953,7 @@ meerkat_PeerRequestReceivedStopped(arg_corr_id, arg_handling_mode, arg_requester
        /\ meerkat_phase = "Stopped"
        /\ (meerkat_session_id # None)
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
        /\ meerkat_phase' = "Stopped"
        /\ meerkat_inbound_peer_requests' = MapSet(meerkat_inbound_peer_requests, packet.payload.corr_id, "Received")
        /\ meerkat_inbound_peer_request_lanes' = MapSet(meerkat_inbound_peer_request_lanes, packet.payload.corr_id, packet.payload.handling_mode)
@@ -68975,6 +68980,7 @@ meerkat_PeerRequestReceivedDestroyed(arg_corr_id, arg_handling_mode, arg_request
        /\ meerkat_phase = "Destroyed"
        /\ (meerkat_session_id # None)
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
        /\ meerkat_phase' = "Destroyed"
        /\ meerkat_inbound_peer_requests' = MapSet(meerkat_inbound_peer_requests, packet.payload.corr_id, "Received")
        /\ meerkat_inbound_peer_request_lanes' = MapSet(meerkat_inbound_peer_request_lanes, packet.payload.corr_id, packet.payload.handling_mode)
@@ -86154,14 +86160,17 @@ meerkat_PeerMessageReceivedStopped(arg_corr_id, arg_sender) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunRequestIdle(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunRequestIdle(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
-       /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))
+       /\ (packet.payload.is_request = TRUE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Idle"
        /\ meerkat_peer_unrun_answers_owed' = MapSet(meerkat_peer_unrun_answers_owed, packet.payload.corr_id, (IF packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters THEN meerkat_inbound_peer_request_requesters[packet.payload.corr_id] ELSE "None"))
@@ -86176,14 +86185,17 @@ meerkat_PeerInputEndedUnrunRequestIdle(arg_corr_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunRequestAttached(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunRequestAttached(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Attached"
-       /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))
+       /\ (packet.payload.is_request = TRUE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Attached"
        /\ meerkat_peer_unrun_answers_owed' = MapSet(meerkat_peer_unrun_answers_owed, packet.payload.corr_id, (IF packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters THEN meerkat_inbound_peer_request_requesters[packet.payload.corr_id] ELSE "None"))
@@ -86198,14 +86210,17 @@ meerkat_PeerInputEndedUnrunRequestAttached(arg_corr_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunRequestRunning(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunRequestRunning(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
-       /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))
+       /\ (packet.payload.is_request = TRUE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Running"
        /\ meerkat_peer_unrun_answers_owed' = MapSet(meerkat_peer_unrun_answers_owed, packet.payload.corr_id, (IF packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters THEN meerkat_inbound_peer_request_requesters[packet.payload.corr_id] ELSE "None"))
@@ -86220,14 +86235,17 @@ meerkat_PeerInputEndedUnrunRequestRunning(arg_corr_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunRequestRetired(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunRequestRetired(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Retired"
-       /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))
+       /\ (packet.payload.is_request = TRUE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Retired"
        /\ meerkat_peer_unrun_answers_owed' = MapSet(meerkat_peer_unrun_answers_owed, packet.payload.corr_id, (IF packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters THEN meerkat_inbound_peer_request_requesters[packet.payload.corr_id] ELSE "None"))
@@ -86242,14 +86260,17 @@ meerkat_PeerInputEndedUnrunRequestRetired(arg_corr_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunRequestStopped(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunRequestStopped(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Stopped"
-       /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))
+       /\ (packet.payload.is_request = TRUE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Stopped"
        /\ meerkat_peer_unrun_answers_owed' = MapSet(meerkat_peer_unrun_answers_owed, packet.payload.corr_id, (IF packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters THEN meerkat_inbound_peer_request_requesters[packet.payload.corr_id] ELSE "None"))
@@ -86264,14 +86285,17 @@ meerkat_PeerInputEndedUnrunRequestStopped(arg_corr_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunMessageIdle(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunMessageIdle(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
-       /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)
+       /\ (packet.payload.is_request = FALSE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Idle"
@@ -86288,14 +86312,17 @@ meerkat_PeerInputEndedUnrunMessageIdle(arg_corr_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunMessageAttached(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunMessageAttached(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Attached"
-       /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)
+       /\ (packet.payload.is_request = FALSE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Attached"
@@ -86312,14 +86339,17 @@ meerkat_PeerInputEndedUnrunMessageAttached(arg_corr_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunMessageRunning(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunMessageRunning(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
-       /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)
+       /\ (packet.payload.is_request = FALSE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Running"
@@ -86336,14 +86366,17 @@ meerkat_PeerInputEndedUnrunMessageRunning(arg_corr_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunMessageRetired(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunMessageRetired(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Retired"
-       /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)
+       /\ (packet.payload.is_request = FALSE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Retired"
@@ -86360,14 +86393,17 @@ meerkat_PeerInputEndedUnrunMessageRetired(arg_corr_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
-meerkat_PeerInputEndedUnrunMessageStopped(arg_corr_id) ==
+meerkat_PeerInputEndedUnrunMessageStopped(arg_corr_id, arg_sender, arg_is_request) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
        /\ packet.variant = "PeerInputEndedUnrun"
        /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Stopped"
-       /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)
+       /\ (packet.payload.is_request = FALSE)
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
        /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))
        /\ meerkat_phase' = "Stopped"
@@ -146819,12 +146855,12 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ResolvePeerResponseSender") /\ (meerkat_phase = "Retired") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_pending_peer_request_addressees)))
     \/ /\ (packet.variant = "ResolvePeerResponseSender") /\ (meerkat_phase = "Stopped") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_pending_peer_request_addressees)))
     \/ /\ (packet.variant = "ResolvePeerResponseSender") /\ (meerkat_phase = "Destroyed") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_pending_peer_request_addressees)))
-    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Idle") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)))
-    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Attached") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)))
-    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Running") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)))
-    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Retired") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)))
-    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Stopped") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)))
-    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Destroyed") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)))
+    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Idle") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))))
+    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Attached") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))))
+    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Running") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))))
+    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Retired") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))))
+    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Stopped") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))))
+    \/ /\ (packet.variant = "PeerRequestReceived") /\ (meerkat_phase = "Destroyed") /\ ((meerkat_session_id # None)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))))
     \/ /\ (packet.variant = "PeerResponseReplied") /\ (meerkat_phase = "Idle") /\ ((meerkat_session_id # None)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
     \/ /\ (packet.variant = "PeerResponseReplied") /\ (meerkat_phase = "Attached") /\ ((meerkat_session_id # None)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
     \/ /\ (packet.variant = "PeerResponseReplied") /\ (meerkat_phase = "Running") /\ ((meerkat_session_id # None)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
@@ -147478,16 +147514,16 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "PeerMessageReceived") /\ (meerkat_phase = "Running") /\ ((meerkat_session_id # None)) /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))))
     \/ /\ (packet.variant = "PeerMessageReceived") /\ (meerkat_phase = "Retired") /\ ((meerkat_session_id # None)) /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))))
     \/ /\ (packet.variant = "PeerMessageReceived") /\ (meerkat_phase = "Stopped") /\ ((meerkat_session_id # None)) /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed))))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Idle") /\ (((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Attached") /\ (((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Running") /\ (((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Retired") /\ (((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Stopped") /\ (((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Idle") /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Attached") /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Running") /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Retired") /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
-    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Idle") /\ ((packet.payload.is_request = TRUE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Attached") /\ ((packet.payload.is_request = TRUE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Running") /\ ((packet.payload.is_request = TRUE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Retired") /\ ((packet.payload.is_request = TRUE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.is_request = TRUE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests)) THEN TRUE ELSE (IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters))) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests) /\ (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters) /\ ((meerkat_inbound_peer_request_requesters)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Idle") /\ ((packet.payload.is_request = FALSE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Attached") /\ ((packet.payload.is_request = FALSE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Running") /\ ((packet.payload.is_request = FALSE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Retired") /\ ((packet.payload.is_request = FALSE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
+    \/ /\ (packet.variant = "PeerInputEndedUnrun") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.is_request = FALSE)) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)))
     \/ /\ (packet.variant = "PeerUnrunAnswerClaimed") /\ (meerkat_phase = "Idle") /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed) /\ ((meerkat_peer_unrun_answers_owed)[packet.payload.corr_id] = packet.payload.addressee))))
     \/ /\ (packet.variant = "PeerUnrunAnswerClaimed") /\ (meerkat_phase = "Attached") /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed) /\ ((meerkat_peer_unrun_answers_owed)[packet.payload.corr_id] = packet.payload.addressee))))
     \/ /\ (packet.variant = "PeerUnrunAnswerClaimed") /\ (meerkat_phase = "Running") /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_peer_unrun_answers_owed) /\ ((meerkat_peer_unrun_answers_owed)[packet.payload.corr_id] = packet.payload.addressee))))
@@ -153802,16 +153838,16 @@ CoreNext ==
     \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerMessageReceivedRunning(arg_corr_id, arg_sender)
     \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerMessageReceivedRetired(arg_corr_id, arg_sender)
     \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerMessageReceivedStopped(arg_corr_id, arg_sender)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunRequestIdle(arg_corr_id)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunRequestAttached(arg_corr_id)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunRequestRunning(arg_corr_id)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunRequestRetired(arg_corr_id)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunRequestStopped(arg_corr_id)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunMessageIdle(arg_corr_id)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunMessageAttached(arg_corr_id)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunMessageRunning(arg_corr_id)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunMessageRetired(arg_corr_id)
-    \/ \E arg_corr_id \in PeerCorrelationIdValues : meerkat_PeerInputEndedUnrunMessageStopped(arg_corr_id)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunRequestIdle(arg_corr_id, arg_sender, TRUE)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunRequestAttached(arg_corr_id, arg_sender, TRUE)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunRequestRunning(arg_corr_id, arg_sender, TRUE)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunRequestRetired(arg_corr_id, arg_sender, TRUE)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunRequestStopped(arg_corr_id, arg_sender, TRUE)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunMessageIdle(arg_corr_id, arg_sender, FALSE)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunMessageAttached(arg_corr_id, arg_sender, FALSE)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunMessageRunning(arg_corr_id, arg_sender, FALSE)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunMessageRetired(arg_corr_id, arg_sender, FALSE)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : meerkat_PeerInputEndedUnrunMessageStopped(arg_corr_id, arg_sender, FALSE)
     \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_addressee \in PeerIdValues : meerkat_PeerUnrunAnswerClaimedIdle(arg_corr_id, arg_addressee)
     \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_addressee \in PeerIdValues : meerkat_PeerUnrunAnswerClaimedAttached(arg_corr_id, arg_addressee)
     \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_addressee \in PeerIdValues : meerkat_PeerUnrunAnswerClaimedRunning(arg_corr_id, arg_addressee)

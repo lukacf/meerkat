@@ -530,8 +530,9 @@ async fn an_unrun_end_without_a_peer_record_owes_nothing() {
 }
 
 /// An id an inbound request, an owed answer or an earlier message holds is
-/// not recorded as a message again, so a redelivery cannot replace the peer
-/// an answer is owed to.
+/// not recorded as a message again, and an id a queued message or an owed
+/// answer holds is not recorded as a request: no later candidate can
+/// replace the peer an answer is owed to, or take that answer.
 #[tokio::test]
 async fn a_message_id_already_on_record_is_not_recorded_again() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
@@ -553,6 +554,20 @@ async fn a_message_id_already_on_record_is_not_recorded_again() {
         handle.message_received(message, other).is_err(),
         "a recorded message's id is not recorded for another peer"
     );
+    assert!(
+        handle
+            .request_received(message, meerkat_core::types::HandlingMode::Queue, other)
+            .is_err(),
+        "a request is not recorded under an id a queued message holds"
+    );
+    assert_eq!(
+        (
+            handle.inbound_message_sender(message),
+            handle.inbound_state(message)
+        ),
+        (Some(sender), None),
+        "(the message's sender on record, a request on record under its id)"
+    );
     let request = PeerCorrelationId::new();
     handle
         .request_received(request, meerkat_core::types::HandlingMode::Queue, sender)
@@ -571,10 +586,73 @@ async fn a_message_id_already_on_record_is_not_recorded_again() {
         handle.message_received(message, other).is_err(),
         "an id with an owed answer is not recorded as a message"
     );
+    assert!(
+        handle
+            .request_received(message, meerkat_core::types::HandlingMode::Queue, other)
+            .is_err(),
+        "a request is not recorded under an id with an owed answer"
+    );
     assert_eq!(
         handle.unrun_answer_owed(message),
         Some(sender),
         "the answer stays owed to the peer that sent the message"
+    );
+}
+
+/// RECIPIENT ISOLATION at the machine. The unrun end of an input names the
+/// peer the input came from, and it makes an answer owed only where the
+/// record under the id is that peer's. A message of another peer admitted
+/// under an id that the first peer's queued message holds (with no record of
+/// its own, as an input the drain had refused could never be) ends without a
+/// run: the first peer is owed nothing, because its own message has not
+/// ended, and its record stands. When its own message then ends without a
+/// run, it is owed its answer.
+#[tokio::test]
+async fn an_unrun_end_under_another_peers_id_owes_that_peer_nothing() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let first = PeerId::new();
+    let second = PeerId::new();
+    let interaction = PeerCorrelationId::new();
+    let (first_input, _first_waiter) = admit(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        interaction,
+        first,
+    )
+    .await;
+    let (second_input, second_waiter) = accept(
+        &machine,
+        &session_id,
+        peer_input(Kind::Message, interaction, second),
+    )
+    .await;
+
+    machine
+        .recall_queued_input(&session_id, &second_input)
+        .await
+        .expect("recall the second peer's queued message");
+    assert!(answered(second_waiter).await);
+    assert_eq!(
+        (
+            handle.unrun_answer_owed(interaction),
+            handle.inbound_message_sender(interaction),
+        ),
+        (None, Some(first)),
+        "after the second peer's message ended: (an answer owed under the id, the sender on \
+         record under it)"
+    );
+
+    machine
+        .recall_queued_input(&session_id, &first_input)
+        .await
+        .expect("recall the first peer's queued message");
+    assert_eq!(
+        handle.unrun_answer_owed(interaction),
+        Some(first),
+        "after the first peer's own message ended"
     );
 }
 

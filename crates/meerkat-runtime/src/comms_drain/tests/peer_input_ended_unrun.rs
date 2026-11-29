@@ -10,7 +10,8 @@
 //!
 //! Sender: the answer for a plain message is admitted only as a failed
 //! terminal reply from the peer the message was sent to, once, and becomes
-//! one notice of the sender's own runtime that names that peer and no id.
+//! one notice of the sender's own runtime that names that peer and no
+//! interaction id.
 
 use super::*;
 use meerkat_core::lifecycle::core_executor::{CoreApplyOutput, CoreExecutor, CoreExecutorError};
@@ -426,7 +427,8 @@ const NOTICE: &str = "A message you sent to reviewer was accepted by its runtime
 /// addressee's failed terminal (the answer); the same answer again; and a
 /// failed terminal for an id that names no send. Only the third is admitted.
 /// The session is shown exactly one notice, with the text of [`NOTICE`]: it
-/// names the addressee as ingress labelled it and carries no id.
+/// names the addressee as ingress labelled it and carries no interaction id
+/// (and, the addressee having a label here, no peer id either).
 #[tokio::test]
 async fn the_answer_for_a_sent_message_becomes_one_notice_naming_the_addressee_and_no_id() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
@@ -483,7 +485,7 @@ async fn the_answer_for_a_sent_message_becomes_one_notice_naming_the_addressee_a
     ] {
         assert!(
             !NOTICE.contains(&id) && !shown[0].contains(&id),
-            "the notice carries no id ({id})"
+            "the notice carries neither interaction id nor peer id ({id})"
         );
     }
     assert_eq!(
@@ -501,6 +503,218 @@ async fn the_answer_for_a_sent_message_becomes_one_notice_naming_the_addressee_a
         admitted_inputs(&adapter, &session_id).await,
         1,
         "one input was admitted: the notice; no frame became session input"
+    );
+    drain.abort();
+}
+
+/// A plain message from `sender`, labelled `label`, under the interaction id
+/// `id`.
+fn message_under(id: InteractionId, sender: PeerId, label: &str) -> PeerInputCandidate {
+    PeerInputCandidate {
+        interaction: InboxInteraction {
+            objective_id: None,
+            sender_taint: None,
+            id,
+            from_route: Some(sender),
+            from: label.to_string(),
+            content: InteractionContent::Message {
+                body: format!("from {label}"),
+                blocks: None,
+                in_reply_to: None,
+            },
+            rendered_text: format!("from {label}"),
+            handling_mode: HandlingMode::Queue,
+            render_metadata: None,
+        },
+        ingress: PeerIngressFact::peer(
+            id,
+            PeerInputClass::ActionableMessage,
+            meerkat_core::PeerIngressKind::Message,
+            Some(meerkat_core::PeerIngressAuthDecision::Required),
+            PeerIngressIdentity::new(sender, label, PeerIngressConvention::Message),
+        ),
+        lifecycle_peer: None,
+        response_terminality: None,
+    }
+}
+
+/// A request from `requester`, labelled `label`, under the interaction id
+/// `id`.
+fn request_under(id: InteractionId, requester: PeerId, label: &str) -> PeerInputCandidate {
+    PeerInputCandidate {
+        interaction: InboxInteraction {
+            objective_id: None,
+            sender_taint: None,
+            id,
+            from_route: Some(requester),
+            from: label.to_string(),
+            content: InteractionContent::Request {
+                intent: "review".to_string(),
+                params: json!({ "from": label }),
+                blocks: None,
+            },
+            rendered_text: String::new(),
+            handling_mode: HandlingMode::Queue,
+            render_metadata: None,
+        },
+        ingress: PeerIngressFact::peer(
+            id,
+            PeerInputClass::ActionableRequest,
+            meerkat_core::PeerIngressKind::Request,
+            Some(meerkat_core::PeerIngressAuthDecision::Required),
+            PeerIngressIdentity::new(
+                requester,
+                label,
+                PeerIngressConvention::Request {
+                    request_id: id.to_string(),
+                    intent: "review".to_string(),
+                },
+            ),
+        ),
+        lifecycle_peer: None,
+        response_terminality: None,
+    }
+}
+
+/// RECIPIENT ISOLATION. An interaction id that a queued peer input holds is
+/// the id of that input's sender alone, whichever of the two kinds the input
+/// is. Two peers reuse one id: the first's input (a message, then in a
+/// second pass a request) is admitted and recorded; the second peer's
+/// request and message under the same id are refused before admission, so
+/// nothing of them is admitted and no record of them is made; the first
+/// peer's own redelivery is admitted as the duplicate it is. When the
+/// runtime then ends the one admitted input without a run, exactly one
+/// answer is sent, to the first peer. The second peer, whose candidates were
+/// refused before admission, is answered nothing, and nobody is answered
+/// twice.
+#[tokio::test]
+async fn an_id_reused_across_two_peers_answers_only_the_peer_whose_input_held_it() {
+    for first_is_request in [false, true] {
+        let adapter = Arc::new(MeerkatMachine::ephemeral());
+        let session_id = SessionId::new();
+        adapter
+            .register_session(session_id.clone())
+            .await
+            .expect("register session");
+        let handle = peer_handle(&adapter, &session_id).await;
+        let first = PeerId::new();
+        let second = PeerId::new();
+        let id = InteractionId(Uuid::new_v4());
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(id.0);
+        let of_first = |label: &str| {
+            if first_is_request {
+                request_under(id, first, label)
+            } else {
+                message_under(id, first, label)
+            }
+        };
+        let runtime = AnsweringRuntime::new(
+            [
+                of_first("first"),
+                request_under(id, second, "second"),
+                message_under(id, second, "second"),
+                of_first("first"),
+            ],
+            handle.clone(),
+        );
+        let drain = spawn_authorized_test_comms_drain(
+            adapter.clone(),
+            session_id.clone(),
+            runtime.clone(),
+            Duration::from_mins(1),
+        )
+        .await;
+        until("the drain handled the four candidates", async || {
+            runtime.queue.remaining() == 0
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let on_record = if first_is_request {
+            (handle.resolve_response_addressee(corr_id, first).ok()
+                == Some(meerkat_core::PeerResponseAddresseeVerdict::Requester))
+            .then_some(first)
+        } else {
+            handle.inbound_message_sender(corr_id)
+        };
+        assert_eq!(
+            (admitted_inputs(&adapter, &session_id).await, on_record),
+            (1, Some(first)),
+            "first is a request {first_is_request}: (inputs admitted, the peer on record under \
+             the id)"
+        );
+
+        let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+        let report = crate::traits::RuntimeControlPlane::reset(adapter.as_ref(), &runtime_id)
+            .await
+            .expect("reset");
+        assert_eq!(report.inputs_abandoned, 1);
+        until("the answer was sent", async || {
+            !runtime.answers().is_empty()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            runtime.answers(),
+            vec![(id, first)],
+            "first is a request {first_is_request}: the one answer goes to the peer whose input \
+             held the id"
+        );
+        drain.abort();
+    }
+}
+
+/// The hold on an id ends with its reason. A peer's message holds its id
+/// only while it is queued (or an answer is owed for it): once a run took
+/// the message and the bridge settled its sender record, another peer's
+/// message under the same id is admitted as any message is, and nobody is
+/// answered anything.
+#[tokio::test]
+async fn an_id_is_free_for_another_peer_once_the_message_that_held_it_was_taken_by_a_run() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, shown) = recording_session(&adapter).await;
+    let handle = peer_handle(&adapter, &session_id).await;
+    let first = PeerId::new();
+    let second = PeerId::new();
+    let id = InteractionId(Uuid::new_v4());
+    let corr_id = meerkat_core::PeerCorrelationId::from_uuid(id.0);
+    let runtime = AnsweringRuntime::new([message_under(id, first, "first")], handle.clone());
+    let drain = spawn_authorized_test_comms_drain(
+        adapter.clone(),
+        session_id.clone(),
+        runtime.clone(),
+        Duration::from_mins(1),
+    )
+    .await;
+    let was_shown = async |body: &str| {
+        shown
+            .lock()
+            .expect("shown mutex")
+            .iter()
+            .any(|text| text.contains(body))
+    };
+    until("a run took the first peer's message", async || {
+        was_shown("from first").await
+    })
+    .await;
+    until(
+        "the first peer's record under the id was settled",
+        async || handle.inbound_message_sender(corr_id).is_none(),
+    )
+    .await;
+
+    runtime.queue.push(message_under(id, second, "second"));
+    runtime.notify.notify_one();
+    until("a run took the second peer's message", async || {
+        was_shown("from second").await
+    })
+    .await;
+    assert_eq!(
+        (
+            admitted_inputs(&adapter, &session_id).await,
+            runtime.answers(),
+        ),
+        (2, Vec::new()),
+        "(inputs admitted under the one id, answers sent)"
     );
     drain.abort();
 }

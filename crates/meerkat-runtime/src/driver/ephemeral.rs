@@ -467,6 +467,15 @@ pub(crate) enum QueuedInputAbandon {
     Untracked,
 }
 
+/// What a queued peer request or plain peer message is to the machine's
+/// peer records: the interaction id it was sent under, the canonical id of
+/// the peer it came from, and whether it is a request.
+struct PeerInputInteraction {
+    corr_id: mm_dsl::PeerCorrelationId,
+    sender: mm_dsl::PeerId,
+    is_request: bool,
+}
+
 struct DslAuthority(SharedIngressDslAuthority);
 
 impl Clone for DslAuthority {
@@ -7183,8 +7192,8 @@ impl EphemeralRuntimeDriver {
                 InputLifecycleState::Abandoned,
                 "Abandon",
             )?;
-            if let Some(corr_id) = unrun_peer_end {
-                self.record_peer_input_ended_unrun(id, corr_id);
+            if let Some(interaction) = unrun_peer_end {
+                self.record_peer_input_ended_unrun(id, interaction);
             }
             count += 1;
             self.events
@@ -7201,49 +7210,72 @@ impl EphemeralRuntimeDriver {
     /// The peer interaction a queued peer request or plain peer message
     /// answers for: the id its sender's envelope carries, which the comms
     /// bridge stamps on the input's header and under which the machine
-    /// records the request's requester or the message's sender. `None` for
-    /// every other input, a peer response or lifecycle notice included.
-    fn peer_input_interaction(&self, input_id: &InputId) -> Option<mm_dsl::PeerCorrelationId> {
+    /// records the request's requester or the message's sender; the
+    /// canonical id of the peer the input came from, as the bridge stamped
+    /// it on the input's origin; and whether the input is a request.
+    /// `None` for every other input, a peer response or lifecycle notice
+    /// included, and for a peer input whose origin names no peer.
+    fn peer_input_interaction(&self, input_id: &InputId) -> Option<PeerInputInteraction> {
         let Input::Peer(peer) = self.ledger.get(input_id)?.persisted_input.as_ref()? else {
             return None;
         };
-        match peer.convention.as_ref() {
-            None
-            | Some(
-                crate::input::PeerConvention::Message
-                | crate::input::PeerConvention::Request { .. },
-            ) => {}
+        let is_request = match peer.convention.as_ref() {
+            None | Some(crate::input::PeerConvention::Message) => false,
+            Some(crate::input::PeerConvention::Request { .. }) => true,
             Some(_) => return None,
-        }
+        };
+        let crate::input::InputOrigin::Peer { peer_id, .. } = &peer.header.source else {
+            return None;
+        };
         let correlation = peer.header.correlation_id.as_ref()?;
-        Some(mm_dsl::PeerCorrelationId::from(correlation.0))
+        Some(PeerInputInteraction {
+            corr_id: mm_dsl::PeerCorrelationId::from(correlation.0),
+            sender: mm_dsl::PeerId(peer_id.clone()),
+            is_request,
+        })
     }
 
-    /// Tell the machine that the queued input of the peer interaction
-    /// `corr_id` was abandoned with no attempt counted, in the same critical
-    /// section as its abandon. The machine then holds the answer its sender
-    /// is owed (`peer_unrun_answers_owed`) until the comms drain claims and
-    /// sends it. The driver lists whether the machine holds a peer record
-    /// under the id and applies the input only then; the transition's guards
-    /// are still the judge. The abandon itself never fails for this: an
-    /// input the machine refuses here ends exactly as it did before, and no
-    /// answer is owed for it.
+    /// Tell the machine that the queued input of a peer interaction was
+    /// abandoned with no attempt counted, in the same critical section as
+    /// its abandon, naming the peer the input came from and its kind. The
+    /// machine then holds the answer that peer is owed
+    /// (`peer_unrun_answers_owed`) until the comms drain claims and sends
+    /// it. The driver lists whether the machine holds that peer's record of
+    /// that kind under the id and applies the input only then; the
+    /// transition's guards are still the judge. The abandon itself never
+    /// fails for this: an input the machine refuses here ends exactly as it
+    /// did before, and no answer is owed for it.
     fn record_peer_input_ended_unrun(
         &mut self,
         input_id: &InputId,
-        corr_id: mm_dsl::PeerCorrelationId,
+        interaction: PeerInputInteraction,
     ) {
+        let PeerInputInteraction {
+            corr_id,
+            sender,
+            is_request,
+        } = interaction;
         let on_record = self.with_dsl_state(|state| {
-            !state.peer_unrun_answers_owed.contains_key(&corr_id)
-                && (state.inbound_peer_message_senders.contains_key(&corr_id)
-                    || (state.inbound_peer_requests.contains_key(&corr_id)
-                        && state.inbound_peer_request_requesters.contains_key(&corr_id)))
+            let recorded = if is_request {
+                state
+                    .inbound_peer_requests
+                    .contains_key(&corr_id)
+                    .then(|| state.inbound_peer_request_requesters.get(&corr_id))
+                    .flatten()
+            } else {
+                state.inbound_peer_message_senders.get(&corr_id)
+            };
+            !state.peer_unrun_answers_owed.contains_key(&corr_id) && recorded == Some(&sender)
         });
         if !on_record {
             return;
         }
         if let Err(error) = self.dsl_apply(
-            mm_dsl::MeerkatMachineInput::PeerInputEndedUnrun { corr_id },
+            mm_dsl::MeerkatMachineInput::PeerInputEndedUnrun {
+                corr_id,
+                sender,
+                is_request,
+            },
             "PeerInputEndedUnrun",
         ) {
             tracing::warn!(
@@ -7350,9 +7382,9 @@ impl EphemeralRuntimeDriver {
                 "TrackedCancel",
             )?;
             if attempt_count == 0
-                && let Some(corr_id) = peer_interaction
+                && let Some(interaction) = peer_interaction
             {
-                self.record_peer_input_ended_unrun(input_id, corr_id);
+                self.record_peer_input_ended_unrun(input_id, interaction);
             }
             self.events
                 .push(self.make_envelope(RuntimeEvent::InputLifecycle(

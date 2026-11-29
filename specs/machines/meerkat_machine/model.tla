@@ -32814,6 +32814,7 @@ PeerRequestReceivedIdle(corr_id, handling_mode, requester) ==
     /\ phase = "Idle"
     /\ (session_id # None)
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ (~((corr_id \in DOMAIN inbound_peer_message_senders)) /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed)))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ inbound_peer_requests' = MapSet(inbound_peer_requests, corr_id, "Received")
@@ -32826,6 +32827,7 @@ PeerRequestReceivedAttached(corr_id, handling_mode, requester) ==
     /\ phase = "Attached"
     /\ (session_id # None)
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ (~((corr_id \in DOMAIN inbound_peer_message_senders)) /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed)))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ inbound_peer_requests' = MapSet(inbound_peer_requests, corr_id, "Received")
@@ -32838,6 +32840,7 @@ PeerRequestReceivedRunning(corr_id, handling_mode, requester) ==
     /\ phase = "Running"
     /\ (session_id # None)
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ (~((corr_id \in DOMAIN inbound_peer_message_senders)) /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ inbound_peer_requests' = MapSet(inbound_peer_requests, corr_id, "Received")
@@ -32850,6 +32853,7 @@ PeerRequestReceivedRetired(corr_id, handling_mode, requester) ==
     /\ phase = "Retired"
     /\ (session_id # None)
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ (~((corr_id \in DOMAIN inbound_peer_message_senders)) /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed)))
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
     /\ inbound_peer_requests' = MapSet(inbound_peer_requests, corr_id, "Received")
@@ -32862,6 +32866,7 @@ PeerRequestReceivedStopped(corr_id, handling_mode, requester) ==
     /\ phase = "Stopped"
     /\ (session_id # None)
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ (~((corr_id \in DOMAIN inbound_peer_message_senders)) /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed)))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
     /\ inbound_peer_requests' = MapSet(inbound_peer_requests, corr_id, "Received")
@@ -32874,6 +32879,7 @@ PeerRequestReceivedDestroyed(corr_id, handling_mode, requester) ==
     /\ phase = "Destroyed"
     /\ (session_id # None)
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ (~((corr_id \in DOMAIN inbound_peer_message_senders)) /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed)))
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1
     /\ inbound_peer_requests' = MapSet(inbound_peer_requests, corr_id, "Received")
@@ -40540,9 +40546,10 @@ PeerMessageReceivedStopped(corr_id, sender) ==
     /\ UnchangedFrame_a2ec60e24f86b5ab
 
 
-PeerInputEndedUnrunRequestIdle(corr_id) ==
+PeerInputEndedUnrunRequestIdle(corr_id, sender, is_request) ==
     /\ phase = "Idle"
-    /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters))
+    /\ (is_request = TRUE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_requests)) THEN TRUE ELSE (IF ~((corr_id \in DOMAIN inbound_peer_request_requesters)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_request_requesters))) /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters) /\ ((inbound_peer_request_requesters)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
@@ -40550,9 +40557,10 @@ PeerInputEndedUnrunRequestIdle(corr_id) ==
     /\ UnchangedFrame_3da258f55ed21e85
 
 
-PeerInputEndedUnrunRequestAttached(corr_id) ==
+PeerInputEndedUnrunRequestAttached(corr_id, sender, is_request) ==
     /\ phase = "Attached"
-    /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters))
+    /\ (is_request = TRUE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_requests)) THEN TRUE ELSE (IF ~((corr_id \in DOMAIN inbound_peer_request_requesters)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_request_requesters))) /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters) /\ ((inbound_peer_request_requesters)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
@@ -40560,9 +40568,10 @@ PeerInputEndedUnrunRequestAttached(corr_id) ==
     /\ UnchangedFrame_3da258f55ed21e85
 
 
-PeerInputEndedUnrunRequestRunning(corr_id) ==
+PeerInputEndedUnrunRequestRunning(corr_id, sender, is_request) ==
     /\ phase = "Running"
-    /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters))
+    /\ (is_request = TRUE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_requests)) THEN TRUE ELSE (IF ~((corr_id \in DOMAIN inbound_peer_request_requesters)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_request_requesters))) /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters) /\ ((inbound_peer_request_requesters)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -40570,9 +40579,10 @@ PeerInputEndedUnrunRequestRunning(corr_id) ==
     /\ UnchangedFrame_3da258f55ed21e85
 
 
-PeerInputEndedUnrunRequestRetired(corr_id) ==
+PeerInputEndedUnrunRequestRetired(corr_id, sender, is_request) ==
     /\ phase = "Retired"
-    /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters))
+    /\ (is_request = TRUE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_requests)) THEN TRUE ELSE (IF ~((corr_id \in DOMAIN inbound_peer_request_requesters)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_request_requesters))) /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters) /\ ((inbound_peer_request_requesters)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
@@ -40580,9 +40590,10 @@ PeerInputEndedUnrunRequestRetired(corr_id) ==
     /\ UnchangedFrame_3da258f55ed21e85
 
 
-PeerInputEndedUnrunRequestStopped(corr_id) ==
+PeerInputEndedUnrunRequestStopped(corr_id, sender, is_request) ==
     /\ phase = "Stopped"
-    /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters))
+    /\ (is_request = TRUE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_requests)) THEN TRUE ELSE (IF ~((corr_id \in DOMAIN inbound_peer_request_requesters)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_request_requesters))) /\ ((corr_id \in DOMAIN inbound_peer_requests) /\ (corr_id \in DOMAIN inbound_peer_request_requesters) /\ ((inbound_peer_request_requesters)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
@@ -40590,9 +40601,10 @@ PeerInputEndedUnrunRequestStopped(corr_id) ==
     /\ UnchangedFrame_3da258f55ed21e85
 
 
-PeerInputEndedUnrunMessageIdle(corr_id) ==
+PeerInputEndedUnrunMessageIdle(corr_id, sender, is_request) ==
     /\ phase = "Idle"
-    /\ (corr_id \in DOMAIN inbound_peer_message_senders)
+    /\ (is_request = FALSE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Idle"
@@ -40602,9 +40614,10 @@ PeerInputEndedUnrunMessageIdle(corr_id) ==
     /\ UnchangedFrame_476267f2f5b3155c
 
 
-PeerInputEndedUnrunMessageAttached(corr_id) ==
+PeerInputEndedUnrunMessageAttached(corr_id, sender, is_request) ==
     /\ phase = "Attached"
-    /\ (corr_id \in DOMAIN inbound_peer_message_senders)
+    /\ (is_request = FALSE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Attached"
@@ -40614,9 +40627,10 @@ PeerInputEndedUnrunMessageAttached(corr_id) ==
     /\ UnchangedFrame_476267f2f5b3155c
 
 
-PeerInputEndedUnrunMessageRunning(corr_id) ==
+PeerInputEndedUnrunMessageRunning(corr_id, sender, is_request) ==
     /\ phase = "Running"
-    /\ (corr_id \in DOMAIN inbound_peer_message_senders)
+    /\ (is_request = FALSE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Running"
@@ -40626,9 +40640,10 @@ PeerInputEndedUnrunMessageRunning(corr_id) ==
     /\ UnchangedFrame_476267f2f5b3155c
 
 
-PeerInputEndedUnrunMessageRetired(corr_id) ==
+PeerInputEndedUnrunMessageRetired(corr_id, sender, is_request) ==
     /\ phase = "Retired"
-    /\ (corr_id \in DOMAIN inbound_peer_message_senders)
+    /\ (is_request = FALSE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Retired"
@@ -40638,9 +40653,10 @@ PeerInputEndedUnrunMessageRetired(corr_id) ==
     /\ UnchangedFrame_476267f2f5b3155c
 
 
-PeerInputEndedUnrunMessageStopped(corr_id) ==
+PeerInputEndedUnrunMessageStopped(corr_id, sender, is_request) ==
     /\ phase = "Stopped"
-    /\ (corr_id \in DOMAIN inbound_peer_message_senders)
+    /\ (is_request = FALSE)
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
     /\ ~((corr_id \in DOMAIN inbound_peer_requests))
     /\ ~((corr_id \in DOMAIN peer_unrun_answers_owed))
     /\ phase' = "Stopped"
@@ -43695,16 +43711,16 @@ Next ==
     \/ (phase = "Running") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerMessageReceivedRunning(corr_id, sender)
     \/ (phase = "Retired") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerMessageReceivedRetired(corr_id, sender)
     \/ (phase = "Stopped") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerMessageReceivedStopped(corr_id, sender)
-    \/ (phase = "Idle") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunRequestIdle(corr_id)
-    \/ (phase = "Attached") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunRequestAttached(corr_id)
-    \/ (phase = "Running") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunRequestRunning(corr_id)
-    \/ (phase = "Retired") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunRequestRetired(corr_id)
-    \/ (phase = "Stopped") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunRequestStopped(corr_id)
-    \/ (phase = "Idle") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunMessageIdle(corr_id)
-    \/ (phase = "Attached") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunMessageAttached(corr_id)
-    \/ (phase = "Running") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunMessageRunning(corr_id)
-    \/ (phase = "Retired") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunMessageRetired(corr_id)
-    \/ (phase = "Stopped") /\ \E corr_id \in PeerCorrelationIdValues : PeerInputEndedUnrunMessageStopped(corr_id)
+    \/ (phase = "Idle") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunRequestIdle(corr_id, sender, TRUE)
+    \/ (phase = "Attached") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunRequestAttached(corr_id, sender, TRUE)
+    \/ (phase = "Running") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunRequestRunning(corr_id, sender, TRUE)
+    \/ (phase = "Retired") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunRequestRetired(corr_id, sender, TRUE)
+    \/ (phase = "Stopped") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunRequestStopped(corr_id, sender, TRUE)
+    \/ (phase = "Idle") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunMessageIdle(corr_id, sender, FALSE)
+    \/ (phase = "Attached") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunMessageAttached(corr_id, sender, FALSE)
+    \/ (phase = "Running") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunMessageRunning(corr_id, sender, FALSE)
+    \/ (phase = "Retired") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunMessageRetired(corr_id, sender, FALSE)
+    \/ (phase = "Stopped") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : PeerInputEndedUnrunMessageStopped(corr_id, sender, FALSE)
     \/ (phase = "Idle") /\ \E corr_id \in PeerCorrelationIdValues : \E addressee \in PeerIdValues : PeerUnrunAnswerClaimedIdle(corr_id, addressee)
     \/ (phase = "Attached") /\ \E corr_id \in PeerCorrelationIdValues : \E addressee \in PeerIdValues : PeerUnrunAnswerClaimedAttached(corr_id, addressee)
     \/ (phase = "Running") /\ \E corr_id \in PeerCorrelationIdValues : \E addressee \in PeerIdValues : PeerUnrunAnswerClaimedRunning(corr_id, addressee)

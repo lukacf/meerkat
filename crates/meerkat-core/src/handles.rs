@@ -3093,14 +3093,37 @@ pub trait PeerInteractionHandle: Send + Sync {
     /// [`Self::resolve_response_addressee`]. Ingress admits any candidate,
     /// request or not, only while the id is [`InboundIdClaim::Unclaimed`] or
     /// [`InboundIdClaim::ClaimedBySender`]. A request answered between the
-    /// two reads leaves the id unclaimed.
+    /// two reads leaves the id unclaimed. An id no request holds is still
+    /// claimed while a queued plain message's sender is on record under it
+    /// ([`Self::inbound_message_sender`]) or an answer is owed under it
+    /// ([`Self::unrun_answer_owed`]): by that peer, for its own plain
+    /// message, and by another for every other candidate.
     fn inbound_id_claim(
         &self,
         candidate: &crate::interaction::PeerInputCandidate,
     ) -> InboundIdClaim {
         let corr_id = PeerCorrelationId::from_uuid(candidate.interaction.id.0);
         if self.inbound_state(corr_id).is_none() {
-            return InboundIdClaim::Unclaimed;
+            // No request holds the id. A queued plain message's sender
+            // record, or an answer owed for an input that ended without
+            // a run, holds it for the peer that sent that input: only
+            // that peer's own plain message (its redelivery) is still
+            // admitted under it, so no other candidate can take the
+            // record or the answer.
+            return match self
+                .inbound_message_sender(corr_id)
+                .or_else(|| self.unrun_answer_owed(corr_id))
+            {
+                None => InboundIdClaim::Unclaimed,
+                Some(holder)
+                    if candidate.from_peer_id() == Some(holder)
+                        && candidate.class()
+                            == crate::interaction::PeerInputClass::ActionableMessage =>
+                {
+                    InboundIdClaim::ClaimedBySender
+                }
+                Some(_) => InboundIdClaim::ClaimedByAnother,
+            };
         }
         let Some(sender) = candidate.from_peer_id() else {
             return InboundIdClaim::ClaimedByAnother;
@@ -3217,6 +3240,15 @@ pub trait PeerInteractionHandle: Send + Sync {
             "PeerInteractionHandle::message_received",
             "this handle keeps no record of received peer messages",
         ))
+    }
+
+    /// The verified sender the machine holds on record for the inbound
+    /// plain message `corr_id` whose input has not ended
+    /// ([`Self::message_received`]). `None` when no message is on record
+    /// under the id, which is also the default.
+    fn inbound_message_sender(&self, corr_id: PeerCorrelationId) -> Option<crate::comms::PeerId> {
+        let _ = corr_id;
+        None
     }
 
     /// The peer the machine owes an answer for the accepted peer input

@@ -811,11 +811,16 @@ replace_arm_line(
 )
 PY
 
-  # A mark that brings a record into being.
+  # A mark that brings a record into being. The defect is seeded into the
+  # claimed arm: its mark binds the claim, which no first record does. The
+  # unclaimed mark on "no record" is, in this model, the same step as the
+  # first record of a creation that owes its turn (the audit draws who made
+  # the binding freely), so no property here tells them apart; that a mark
+  # is refused on a missing record is held by the meerkat-workgraph rows.
   mutate mark_on_no_record AuditFirstRecordIsBaselinedOrUnresolved \
     "Action property AuditFirstRecordIsBaselinedOrUnresolved" <<'PY'
 replace_arm_line(
-    "MarkUnweighedUnclaimed", "    /\\ (weighing_record # \"NoRecord\")", "    /\\ TRUE", whole_line=True
+    "MarkUnweighedClaimed", "    /\\ (weighing_record # \"NoRecord\")", "    /\\ TRUE", whole_line=True
 )
 PY
 

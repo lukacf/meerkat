@@ -702,10 +702,22 @@ fn observe_evidence(
         Some(row) => LedgerEvidence {
             record_epoch: row.epoch,
             ledger_epoch,
-            record_names_binding: row.item_id == binding.work_ref.item_id.as_str()
-                && row.target_key == binding.target.target_key(),
+            record_names_binding: row_names_binding(&row.item_id, &row.target_key, binding),
         },
     }
+}
+
+/// Whether a ledger row names its binding: the item and the target the row
+/// was first written for are the binding's. The one comparison behind the
+/// evidence every act hands the machine and behind the count of rows no
+/// reconciliation can take.
+fn row_names_binding(
+    row_item_id: &str,
+    row_target_key: &str,
+    binding: &WorkAttentionBinding,
+) -> bool {
+    row_item_id == binding.work_ref.item_id.as_str()
+        && row_target_key == binding.target.target_key()
 }
 
 fn weighing_scene(
@@ -1115,10 +1127,16 @@ fn decide_in(
 /// word: the revision the turn's own writes left the item at, that is the
 /// highest revision such that every revision above the started one up to
 /// it was written by the turn itself, and the started revision when the
-/// turn wrote nothing. The record is weighed there, so a write the turn
-/// made itself owes no turn at the next decision or after a restart, and a
-/// write by anybody else still does. The machine refuses a value before
-/// the started revision or past the item's.
+/// turn wrote nothing. A caller that cannot name the turn's writes passes
+/// the started revision: at worst one more turn is owed, never one lost.
+/// A turn that wrote, was overtaken by somebody else's write and wrote
+/// again passes the revision of its last write BEFORE the other's: the
+/// chain ends at the first write that is not the turn's, and what the turn
+/// wrote after it is weighed by the turn the other's write owes. The
+/// record is weighed there, so a write the turn made itself owes no turn
+/// at the next decision or after a restart, and a write by anybody else
+/// still does. The machine refuses a value before the started revision or
+/// past the item's; it cannot know whose a write was.
 fn complete_in(
     scene: &WeighingScene,
     item_revision: u64,
@@ -1861,8 +1879,7 @@ impl MemoryWorkGraphState {
                         &work_ref.realm_id,
                         &work_ref.namespace,
                         &work_ref.item_id,
-                    )) && row.item_id == work_ref.item_id.as_str()
-                        && row.target_key == binding.target.target_key()
+                    )) && row_names_binding(&row.item_id, &row.target_key, binding)
                 }
                 _ => false,
             };
@@ -3266,8 +3283,7 @@ fn ledger_namespaces_in(
                     &work_ref.item_id,
                 )?
                 .is_some()
-                    && item_id == work_ref.item_id.as_str()
-                    && target_key == binding.target.target_key()
+                    && row_names_binding(&item_id, &target_key, &binding)
             }
             None => false,
         };

@@ -323,9 +323,9 @@ mod tests {
     /// while no turn is active, and the machine counts such turns: eight in a
     /// row, then the next is admitted with the policy and semantics of the
     /// ordinary detached wake (no turn of its own) until the chain is reset.
-    /// No admitted input resets it by itself: the driver applies
-    /// `ResetStarterContinuationChain` for a content input that is not the
-    /// system's own.
+    /// No admitted input resets it by itself: the driver hands every admitted
+    /// input's kind and origin to `ResetStarterContinuationChain`, whose
+    /// guards hold the rule (a content kind that is not the system's own).
     #[test]
     fn a_chain_of_starter_job_ended_turns_is_bounded_and_only_the_reset_input_restarts_it() {
         use meerkat_core::lifecycle::RuntimeExecutionKind;
@@ -432,13 +432,61 @@ mod tests {
             );
             assert_eq!(withheld.policy, ordinary_wake(true).policy);
         }
-        mm_dsl::MeerkatMachineMutator::apply(
+        let reset = |authority: &mut mm_dsl::MeerkatMachineAuthority,
+                     name: &str,
+                     input_kind: mm_dsl::AdmissionInputKind,
+                     input_origin: mm_dsl::AdmissionInputOriginKind| {
+            mm_dsl::MeerkatMachineMutator::apply(
+                authority,
+                mm_dsl::MeerkatMachineInput::ResetStarterContinuationChain {
+                    input_id: name.to_string(),
+                    input_kind,
+                    input_origin,
+                },
+            )
+            .unwrap_or_else(|error| panic!("{name} was refused: {error:?}"));
+        };
+        // The reset is taken only for an input this machine admitted: an id
+        // that holds no admitted plan is refused, whatever its kind and
+        // origin, and the chain stays where it is.
+        assert!(
+            mm_dsl::MeerkatMachineMutator::apply(
+                &mut authority,
+                mm_dsl::MeerkatMachineInput::ResetStarterContinuationChain {
+                    input_id: "never-admitted".to_string(),
+                    input_kind: mm_dsl::AdmissionInputKind::Prompt,
+                    input_origin: mm_dsl::AdmissionInputOriginKind::Operator,
+                },
+            )
+            .is_err(),
+            "a reset for an input that was never admitted was taken"
+        );
+        // The system's own prompt (a job's completion record) and an
+        // operator-origin continuation keep the chain where it is. Each id
+        // is one this authority admitted above.
+        reset(
             &mut authority,
-            mm_dsl::MeerkatMachineInput::ResetStarterContinuationChain {
-                input_id: "an-operators-prompt".to_string(),
-            },
-        )
-        .expect("the reset is accepted");
+            "prompt-7",
+            mm_dsl::AdmissionInputKind::Prompt,
+            mm_dsl::AdmissionInputOriginKind::System,
+        );
+        reset(
+            &mut authority,
+            "ordinary-7",
+            mm_dsl::AdmissionInputKind::Continuation,
+            mm_dsl::AdmissionInputOriginKind::Operator,
+        );
+        assert_eq!(
+            starter(&mut authority, "starter-after-kept-chain").runtime_semantics,
+            ordinary_wake(true).runtime_semantics,
+            "neither the system's prompt nor a continuation restarts the chain"
+        );
+        reset(
+            &mut authority,
+            "prompt-6",
+            mm_dsl::AdmissionInputKind::Prompt,
+            mm_dsl::AdmissionInputOriginKind::Operator,
+        );
         assert_eq!(
             starter(&mut authority, "starter-after-reset")
                 .runtime_semantics
@@ -446,6 +494,94 @@ mod tests {
             RuntimeExecutionKind::ContentTurn,
             "the reset input did not restart the chain"
         );
+    }
+
+    /// The rule that restarts the chain of job-end turns, read on the machine
+    /// for every input kind and origin: a prompt, a peer message, a peer
+    /// request, an external event or a flow step restarts it unless its
+    /// origin is the system; every other pair is accepted and keeps it.
+    #[test]
+    fn the_job_end_chain_is_reset_by_a_content_kind_whose_origin_is_not_the_system() {
+        use mm_dsl::{
+            AdmissionContinuationKind, AdmissionInputKind as Kind,
+            AdmissionInputOriginKind as Origin, AdmissionTurnAppendShape, InputLane,
+        };
+        let kinds = [
+            Kind::Prompt,
+            Kind::PeerMessage,
+            Kind::PeerRequest,
+            Kind::PeerResponseProgress,
+            Kind::PeerResponseTerminal,
+            Kind::FlowStep,
+            Kind::ExternalEvent,
+            Kind::Continuation,
+            Kind::Operation,
+        ];
+        let origins = [
+            Origin::Operator,
+            Origin::Peer,
+            Origin::Flow,
+            Origin::System,
+            Origin::External,
+        ];
+        let mut restarted = Vec::new();
+        for kind in kinds {
+            for origin in origins {
+                let mut authority = projection_authority(true).expect("authority");
+                for n in 0..2 {
+                    generated_admission_projection_on(
+                        &mut authority,
+                        format!("starter-{n}"),
+                        InputKind::Continuation,
+                        Some(InputLane::Queue),
+                        AdmissionContinuationKind::StarterJobEnded,
+                        AdmissionTurnAppendShape::Untyped,
+                        true,
+                    )
+                    .expect("a job-end turn below the bound is admitted");
+                }
+                assert_eq!(authority.state().starter_continuation_chain, 2);
+                mm_dsl::MeerkatMachineMutator::apply(
+                    &mut authority,
+                    mm_dsl::MeerkatMachineInput::ResetStarterContinuationChain {
+                        // An id this authority admitted (the second job-end
+                        // turn above): the reset is refused for any other.
+                        input_id: "starter-1".to_string(),
+                        input_kind: kind,
+                        input_origin: origin,
+                    },
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{kind:?} of origin {origin:?} was refused: {error:?}")
+                });
+                match authority.state().starter_continuation_chain {
+                    0 => restarted.push((kind, origin)),
+                    2 => {}
+                    other => panic!("{kind:?} of origin {origin:?} left the chain at {other}"),
+                }
+            }
+        }
+        let content = [
+            Kind::Prompt,
+            Kind::PeerMessage,
+            Kind::PeerRequest,
+            Kind::FlowStep,
+            Kind::ExternalEvent,
+        ];
+        let expected: Vec<(Kind, Origin)> = content
+            .into_iter()
+            .flat_map(|kind| {
+                [
+                    Origin::Operator,
+                    Origin::Peer,
+                    Origin::Flow,
+                    Origin::External,
+                ]
+                .into_iter()
+                .map(move |origin| (kind, origin))
+            })
+            .collect();
+        assert_eq!(restarted, expected);
     }
 
     /// The job-end turn is a turn of its own only while no turn is active.

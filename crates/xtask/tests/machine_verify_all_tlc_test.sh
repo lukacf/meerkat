@@ -653,17 +653,20 @@ fi
 
 # The empty-resume retirement verdict (a recovered registration whose resume
 # found nothing to run retires only when it is Session-owned with nothing
-# queued; a Composition-owned one, a mob member, keeps serving) reads the
+# queued and no job of its own agent still owed its end's turn; a
+# Composition-owned one, a mob member, keeps serving) reads the
 # registration's residency owner, which no ci-sweep step sets. A hand-written
 # audit over the same generated model drives one session and one runtime
 # binding through the registration, the placement with either owner, the
-# composition's claim and the verdict with and without queued input in Idle
-# and Attached, under every generated invariant plus: exactly one verdict
-# answers each observation, Retire fires only for a Session-owned
-# registration with nothing queued, and a Composition placement claims the
-# registration while a Session placement never downgrades it. It requires
-# four witnesses reached (a Session-owned retire, a Composition-owned keep,
-# a queued keep and the claim) and refuses two seeded defects (--mutants).
+# composition's claim and the verdict with and without queued input and
+# with and without an outstanding starter job in Idle and Attached, under
+# every generated invariant plus: exactly one verdict answers each pair of
+# observations, Retire fires only for a Session-owned registration with
+# nothing queued and no starter job outstanding, and a Composition placement
+# claims the registration while a Session placement never downgrades it. It
+# requires five witnesses reached (a Session-owned retire, a
+# Composition-owned keep, a queued keep, a keep for an outstanding starter
+# job and the claim) and refuses three seeded defects (--mutants).
 # 4 steps reach every witness.
 empty_resume_residency_audit="${workspace_root}/specs/machines/meerkat_machine/empty_resume_residency_audit.sh"
 if [[ ! -x "${empty_resume_residency_audit}" ]]; then

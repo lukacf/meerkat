@@ -16,7 +16,7 @@ use meerkat_core::completion_feed::{
 };
 use meerkat_core::ops_lifecycle::{
     OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSpec,
-    OpsLifecycleError, OpsLifecycleRegistry,
+    OpsLifecycleError, OpsLifecycleRegistry, StarterJobEndApplier, StarterJobEndKind,
 };
 use meerkat_core::types::SessionId;
 use meerkat_core::{BlobId, BlobPayload, BlobStore, ExecutionPlacement};
@@ -104,23 +104,6 @@ enum BackgroundJobStarter {
     SessionTool,
     /// The host, or any caller that is not the session's own tool call.
     Host,
-}
-
-/// Who applies a job's end to its operation.
-///
-/// Only an end the job's own live attempt observed (it completed, failed or
-/// was cancelled under that attempt) may give the starting agent a turn. An
-/// end applied by anyone else, and a lost worker or a job that needs
-/// attention whoever applies it, is an end nobody watched happen: the shell
-/// withdraws the operation's starter fact before it applies it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndAppliedBy {
-    /// The attempt that ran the job, at its own settlement.
-    LiveAttempt,
-    /// A recovery pass that found the job ended in the job store.
-    RecoveryPass,
-    /// A cancel entry that ended a job no attempt was running.
-    CancelEntry,
 }
 
 /// Who starts a monitor, as its job records it.
@@ -710,7 +693,7 @@ impl JobManager {
                 &*self.ops_registry,
                 &operation_id,
                 &status,
-                EndAppliedBy::RecoveryPass,
+                StarterJobEndApplier::RecoveryPass,
             )
             .map_err(shell_ops_error)?;
             durable
@@ -1249,6 +1232,21 @@ impl JobManager {
             Ok(spawned) => spawned,
             Err(error) => {
                 let confinement_code = confinement_spawn_failure_code(&error);
+                // The start call itself reports this failure to the agent, in
+                // the turn that made the call. The shell states that fact
+                // (a failed end, applied by the start call); the registry's
+                // machine withdraws the starter fact for it.
+                if let Err(withdraw_error) = self.ops_registry.settle_operation_starter_job(
+                    &operation_id,
+                    StarterJobEndKind::Failed,
+                    StarterJobEndApplier::StartCall,
+                ) {
+                    warn!(
+                        job_id = %public_job_id,
+                        %withdraw_error,
+                        "the starter fact of a job that failed to spawn could not be withdrawn"
+                    );
+                }
                 terminal_fail(
                     &service,
                     &receipt.job_id,
@@ -1604,7 +1602,7 @@ impl JobManager {
                 &*self.ops_registry,
                 &operation_id,
                 &JobStatus::Cancelled { duration_secs: 0.0 },
-                EndAppliedBy::CancelEntry,
+                StarterJobEndApplier::CancelEntry,
             )
             .map_err(shell_ops_error)?;
             durable
@@ -2609,7 +2607,7 @@ async fn finalize_attempt_projection(
                         ops_registry,
                         operation_id,
                         &view_status,
-                        EndAppliedBy::LiveAttempt,
+                        StarterJobEndApplier::LiveAttempt,
                     ) {
                         warn!(
                             job_id = %public_job_id,
@@ -2961,17 +2959,20 @@ fn project_legacy_operation(
     registry: &dyn OpsLifecycleRegistry,
     operation_id: &OperationId,
     status: &JobStatus,
-    applied_by: EndAppliedBy,
+    applied_by: StarterJobEndApplier,
 ) -> Result<(), OpsLifecycleError> {
-    // Only an end the live attempt itself observed keeps the starter fact.
-    let observed_by_live_attempt = applied_by == EndAppliedBy::LiveAttempt
-        && matches!(
-            status,
-            JobStatus::Completed { .. } | JobStatus::Failed { .. } | JobStatus::Cancelled { .. }
-        );
-    let ends = !matches!(status, JobStatus::Queued | JobStatus::Running { .. });
-    if ends && !observed_by_live_attempt {
-        registry.withdraw_operation_starter_job(operation_id)?;
+    // The shell states the end it read and who applies it; which end keeps
+    // the starter fact is decided by the registry's machine.
+    let end_kind = match status {
+        JobStatus::Completed { .. } => Some(StarterJobEndKind::Completed),
+        JobStatus::Failed { .. } => Some(StarterJobEndKind::Failed),
+        JobStatus::Cancelled { .. } => Some(StarterJobEndKind::Cancelled),
+        JobStatus::WorkerLost { .. } => Some(StarterJobEndKind::WorkerLost),
+        JobStatus::NeedsAttention { .. } => Some(StarterJobEndKind::NeedsAttention),
+        JobStatus::Queued | JobStatus::Running { .. } => None,
+    };
+    if let Some(end_kind) = end_kind {
+        registry.settle_operation_starter_job(operation_id, end_kind, applied_by)?;
     }
     match status {
         JobStatus::Completed {
@@ -5429,12 +5430,14 @@ mod durable_tests {
     /// Only the session tool's own fresh start of a background shell job
     /// declares the job as its operation's starter job, the fact from which
     /// the registry lets the job's end give its agent a turn; and only an end
-    /// the job's live attempt observed keeps it. The host's start and the
+    /// the job's own attempt observed keeps it. The host's start and the
     /// session tool's own monitor declare none. A recovery pass that finds
     /// the worker of the agent's own job lost, in the registration that
     /// started it, withdraws the fact before it applies the failure; so does
-    /// a cancel entry that ends a job no attempt was running. The
-    /// registration a second manager's recovery pass makes for the same
+    /// a pass that cancels a lost worker's job, and a cancel entry that ends
+    /// a job no attempt was running. A pass that applies a job's own
+    /// successful settlement before the attempt's projection keeps the fact.
+    /// The registration a second manager's recovery pass makes for the same
     /// ended job on another registry declares none.
     #[tokio::test]
     async fn only_the_session_tools_own_background_start_declares_the_starter_job() {
@@ -5598,6 +5601,94 @@ mod durable_tests {
             starter(&registry, &queued_id),
             None,
             "an end applied by the cancel entry continues nothing"
+        );
+
+        // The agent's own job whose worker is lost after a cancel was
+        // requested: the pass cancels it in the store and applies that
+        // cancellation. No attempt observed it: withdrawn, then cancelled.
+        let lost_cancelled = service
+            .submit(shell_job(&session_id, "lost-worker-cancel-requested"))
+            .await
+            .expect("submit");
+        service
+            .claim_attempt(
+                &lost_cancelled.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-before-loss-2").expect("worker"),
+                    10,
+                    10_000,
+                    RunnerHandleRef::new("pid-before-loss-2").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let lost_cancelled_id = JobId::from_string(lost_cancelled.job_id.as_str());
+        let lost_cancelled_operation = manager
+            .register_operation(&lost_cancelled_id)
+            .expect("register");
+        registry
+            .declare_operation_starter_job(&lost_cancelled_operation, lost_cancelled_id.as_ref())
+            .expect("declare");
+        service
+            .request_cancel(&lost_cancelled.job_id)
+            .await
+            .expect("request the cancel");
+        manager.ensure_recovered().await.expect("recovery pass");
+        let lost_cancelled_end = ended(&registry, &lost_cancelled_id).await;
+        assert_eq!(lost_cancelled_end.status, OperationStatus::Cancelled);
+        assert_eq!(
+            starter(&registry, &lost_cancelled_id),
+            None,
+            "a cancellation no attempt observed continues nothing"
+        );
+
+        // The window between a live attempt's durable settlement and its own
+        // projection: the agent's own job is durably succeeded, as its
+        // attempt settled it, while its operation, held with the starter
+        // fact, has not been ended yet. A recovery pass that runs in that
+        // window applies the attempt's own end: only the attempt that holds
+        // the job's fence can settle it as succeeded, so the fact stays and
+        // the agent keeps its turn, whichever of the two applies the end.
+        let raced = service
+            .submit(shell_job(&session_id, "settled-not-yet-projected"))
+            .await
+            .expect("submit");
+        let claimed_at_ms = unix_time_ms();
+        let claim = service
+            .claim_attempt(
+                &raced.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("live-attempt").expect("worker"),
+                    claimed_at_ms,
+                    claimed_at_ms + 60_000,
+                    RunnerHandleRef::new("pid-live-attempt").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let raced_id = JobId::from_string(raced.job_id.as_str());
+        let raced_operation = manager.register_operation(&raced_id).expect("register");
+        registry
+            .declare_operation_starter_job(&raced_operation, raced_id.as_ref())
+            .expect("declare");
+        service
+            .complete_attempt(
+                &raced.job_id,
+                AttemptWriteAuthority::from(&claim),
+                unix_time_ms(),
+                None,
+            )
+            .await
+            .expect("the live attempt settles the job durably");
+        manager.ensure_recovered().await.expect("recovery pass");
+        let raced_end = ended(&registry, &raced_id).await;
+        assert_eq!(raced_end.status, OperationStatus::Completed);
+        assert_eq!(
+            starter(&registry, &raced_id),
+            Some(OperationStarterJob {
+                job_id: raced_id.to_string(),
+            }),
+            "a pass that applied the attempt's own settlement first keeps the agent's turn"
         );
 
         // A replaced registration: another registry, another manager on the

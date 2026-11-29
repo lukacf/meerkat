@@ -2802,44 +2802,59 @@ impl RuntimeOpsLifecycleRegistry {
     }
 
     /// Whether a job the session's own agent started is still owed its end's
-    /// turn: an operation that holds the starter fact and has not ended, or
-    /// has ended (completed, failed or cancelled) with a completion that
-    /// neither the runtime's wake nor the agent's own boundary has taken yet.
+    /// turn, for the empty-resume verdict (`ResolveEmptyResumeRetirement`): a
+    /// registration that holds such a job is not retired by a notice-only
+    /// wake for something else.
     ///
-    /// A read over this registry's generated state for the empty-resume
-    /// verdict (`ResolveEmptyResumeRetirement`): a registration that holds
-    /// such a job is not retired by a notice-only wake for something else.
-    pub fn starter_job_outstanding(&self) -> bool {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dsl = state.dsl.0.state();
-        let taken = dsl
-            .completion_runtime_injected_cursor
-            .max(dsl.completion_agent_applied_cursor);
-        dsl.op_starter_jobs
+    /// The rule is the machine's: for each operation that holds the starter
+    /// fact this asks `ClassifyOperationStarterOutstanding` on the registry's
+    /// own instance (not ended, or ended as completed, failed or cancelled
+    /// with a completion neither the wake nor the agent's boundary has
+    /// taken). The shell only walks the operations that hold the fact.
+    pub fn starter_job_outstanding(&self) -> Result<bool, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        let held: Vec<String> = state
+            .dsl
+            .0
+            .state()
+            .op_starter_jobs
             .keys()
-            .any(|operation_id| match dsl.op_statuses.get(operation_id) {
-                Some(
-                    mm_dsl::OperationStatus::Provisioning
-                    | mm_dsl::OperationStatus::Running
-                    | mm_dsl::OperationStatus::Retiring,
-                ) => true,
-                _ => {
-                    matches!(
-                        dsl.completion_feed_terminal_outcomes.get(operation_id),
-                        Some(
-                            mm_dsl::OperationTerminalOutcomeKind::Completed
-                                | mm_dsl::OperationTerminalOutcomeKind::Failed
-                                | mm_dsl::OperationTerminalOutcomeKind::Cancelled
-                        )
-                    ) && dsl
-                        .completion_feed_sequences
-                        .get(operation_id)
-                        .is_some_and(|seq| *seq > taken)
+            .cloned()
+            .collect();
+        for operation_id_key in held {
+            let effects = state.dsl_apply_with_effects(
+                mm_dsl::MeerkatMachineInput::ClassifyOperationStarterOutstanding {
+                    operation_id: operation_id_key.clone(),
+                },
+                "ClassifyOperationStarterOutstanding",
+            )?;
+            let mut outstanding = None;
+            for effect in effects {
+                match effect {
+                    mm_dsl::MeerkatMachineEffect::OperationStarterOutstandingClassified {
+                        operation_id,
+                        outstanding: answer,
+                    } if operation_id == operation_id_key => {
+                        outstanding = Some(answer);
+                    }
+                    other => {
+                        return Err(OpsLifecycleError::Internal(format!(
+                            "unexpected generated starter-outstanding effect: {other:?}"
+                        )));
+                    }
                 }
-            })
+            }
+            match outstanding {
+                Some(true) => return Ok(true),
+                Some(false) => {}
+                None => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "generated starter-outstanding authority emitted no effect for {operation_id_key}"
+                    )));
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Snapshot generated completion-consumer cursor state.
@@ -3664,13 +3679,20 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         )
     }
 
-    fn withdraw_operation_starter_job(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
+    fn settle_operation_starter_job(
+        &self,
+        id: &OperationId,
+        end_kind: meerkat_core::ops_lifecycle::StarterJobEndKind,
+        applied_by: meerkat_core::ops_lifecycle::StarterJobEndApplier,
+    ) -> Result<(), OpsLifecycleError> {
         let mut state = self.write_state()?;
         state.dsl_apply(
-            mm_dsl::MeerkatMachineInput::WithdrawOperationStarterJob {
+            mm_dsl::MeerkatMachineInput::SettleOperationStarterJob {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
+                end_kind: mm_dsl::StarterJobEndKind::from(end_kind),
+                applied_by: mm_dsl::StarterJobEndApplier::from(applied_by),
             },
-            "WithdrawOperationStarterJob",
+            "SettleOperationStarterJob",
         )
     }
 
@@ -3943,6 +3965,17 @@ mod tests {
         id
     }
 
+    use meerkat_core::ops_lifecycle::{
+        StarterJobEndApplier as Applier, StarterJobEndKind as EndKind,
+    };
+
+    /// The registry's answer whether a starter job is still owed its turn.
+    fn outstanding(registry: &RuntimeOpsLifecycleRegistry) -> bool {
+        registry
+            .starter_job_outstanding()
+            .expect("the registry answers whether a starter job is outstanding")
+    }
+
     fn done(id: &OperationId) -> OperationResult {
         OperationResult {
             id: id.clone(),
@@ -4072,7 +4105,9 @@ mod tests {
         // A recovery pass finds the worker lost: it withdraws, then fails
         // the operation the registry still holds from the agent's start.
         let lost = started_by_the_agent(&registry, "job-lost");
-        registry.withdraw_operation_starter_job(&lost).unwrap();
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
         registry
             .fail_operation(&lost, "non-resumable shell worker was lost".into())
             .unwrap();
@@ -4088,14 +4123,66 @@ mod tests {
         registry
             .cancel_operation(&observed, Some("cancelled by caller".into()))
             .unwrap();
-        registry.withdraw_operation_starter_job(&observed).unwrap();
+        registry
+            .settle_operation_starter_job(&observed, EndKind::Cancelled, Applier::CancelEntry)
+            .unwrap();
         assert_eq!(classify(&observed), starter_job("job-observed"));
 
-        // Withdrawing what was never declared, or never registered, is not an
+        // Settling what was never declared, or never registered, is not an
         // error.
         registry
-            .withdraw_operation_starter_job(&OperationId::new())
+            .settle_operation_starter_job(
+                &OperationId::new(),
+                EndKind::WorkerLost,
+                Applier::RecoveryPass,
+            )
             .unwrap();
+    }
+
+    /// Which end keeps the starter fact, read on the registry's machine for
+    /// every kind of end and every applier: a completed or failed end applied
+    /// by the attempt or by a recovery pass, and a cancellation applied by
+    /// the attempt. Every other pair withdraws the fact of a running job.
+    #[test]
+    fn only_an_end_the_jobs_own_attempt_observed_keeps_the_starter_fact() {
+        let kinds = [
+            EndKind::Completed,
+            EndKind::Failed,
+            EndKind::Cancelled,
+            EndKind::WorkerLost,
+            EndKind::NeedsAttention,
+        ];
+        let appliers = [
+            Applier::LiveAttempt,
+            Applier::RecoveryPass,
+            Applier::CancelEntry,
+            Applier::StartCall,
+        ];
+        let mut kept = Vec::new();
+        for kind in kinds {
+            for applier in appliers {
+                let registry = RuntimeOpsLifecycleRegistry::new();
+                let id = started_by_the_agent(&registry, "job-settled");
+                registry
+                    .settle_operation_starter_job(&id, kind, applier)
+                    .unwrap_or_else(|error| {
+                        panic!("{kind:?} applied by {applier:?} was refused: {error}")
+                    });
+                if outstanding(&registry) {
+                    kept.push((kind, applier));
+                }
+            }
+        }
+        assert_eq!(
+            kept,
+            vec![
+                (EndKind::Completed, Applier::LiveAttempt),
+                (EndKind::Completed, Applier::RecoveryPass),
+                (EndKind::Failed, Applier::LiveAttempt),
+                (EndKind::Failed, Applier::RecoveryPass),
+                (EndKind::Cancelled, Applier::LiveAttempt),
+            ]
+        );
     }
 
     /// A starter job is owed its turn from its declaration until its end is
@@ -4104,22 +4191,22 @@ mod tests {
     #[test]
     fn a_starter_job_is_outstanding_until_its_end_is_taken() {
         let registry = RuntimeOpsLifecycleRegistry::new();
-        assert!(!registry.starter_job_outstanding());
+        assert!(!outstanding(&registry));
 
         // The host's job owes nothing.
         let hosts_spec = background_spec("job-of-the-host");
         let hosts = hosts_spec.id.clone();
         registry.register_operation(hosts_spec).unwrap();
         registry.provisioning_succeeded(&hosts).unwrap();
-        assert!(!registry.starter_job_outstanding());
+        assert!(!outstanding(&registry));
 
         // The agent's own running job does.
         let own = started_by_the_agent(&registry, "job-own");
-        assert!(registry.starter_job_outstanding());
+        assert!(outstanding(&registry));
 
         // Still owed after it ended, until the wake takes the completion.
         registry.complete_operation(&own, done(&own)).unwrap();
-        assert!(registry.starter_job_outstanding());
+        assert!(outstanding(&registry));
         let cursor_state = meerkat_core::EpochCursorState::new();
         let watermark = registry.completion_feed_handle().watermark();
         registry
@@ -4130,24 +4217,60 @@ mod tests {
             )
             .unwrap();
         assert!(
-            !registry.starter_job_outstanding(),
+            !outstanding(&registry),
             "the wake took the end: nothing is owed"
         );
 
         // A job whose fact was withdrawn owes nothing, running or ended.
         let lost = started_by_the_agent(&registry, "job-lost");
-        registry.withdraw_operation_starter_job(&lost).unwrap();
-        assert!(!registry.starter_job_outstanding());
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
+        assert!(!outstanding(&registry));
 
         // A declared job the registry ends itself owes nothing either.
         let running = started_by_the_agent(&registry, "job-terminated");
-        assert!(registry.starter_job_outstanding());
+        assert!(outstanding(&registry));
         registry.terminate_owner("owner stopped".into()).unwrap();
         assert_eq!(
             registry.snapshot(&running).unwrap().map(|op| op.status),
             Some(OperationStatus::Terminated)
         );
-        assert!(!registry.starter_job_outstanding());
+        assert!(!outstanding(&registry));
+    }
+
+    /// A start that is rolled back takes its fact with it: nothing is owed,
+    /// and an operation registered again under the same id begins without a
+    /// fact, so its end continues nothing unless it is declared again.
+    #[test]
+    fn a_rolled_back_start_leaves_no_starter_fact_for_a_later_registration() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let spec = background_spec("job-rolled-back");
+        let id = spec.id.clone();
+        registry.register_operation(spec.clone()).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry
+            .declare_operation_starter_job(&id, "job-rolled-back")
+            .unwrap();
+        assert!(outstanding(&registry));
+
+        registry.rollback_unreturned_operation(&id).unwrap();
+        assert!(!outstanding(&registry), "a rolled-back start owes no turn");
+        assert!(registry.snapshot(&id).unwrap().is_none());
+
+        // The same id, registered again by a start that declares nothing.
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        assert!(!outstanding(&registry));
+        registry.complete_operation(&id, done(&id)).unwrap();
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&id)
+                .unwrap(),
+            None,
+            "the later registration begins without the earlier fact"
+        );
+        assert!(!outstanding(&registry));
     }
 
     /// The fact lives as long as the completion-feed entry: collecting the
@@ -4190,11 +4313,11 @@ mod tests {
         );
 
         assert!(
-            registry.starter_job_outstanding(),
+            outstanding(&registry),
             "the end is not taken yet: the job is still owed its turn"
         );
         assert!(
-            !recovered.starter_job_outstanding(),
+            !outstanding(&recovered),
             "a recovered registry holds no starter job"
         );
 

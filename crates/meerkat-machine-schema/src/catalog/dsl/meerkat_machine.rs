@@ -2693,6 +2693,31 @@ pub enum AdmissionInputOriginKind {
     External,
 }
 
+/// The kind of end a background job's producer is about to apply to the
+/// job's operation, as the job's own record states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndKind {
+    #[default]
+    Completed,
+    Failed,
+    Cancelled,
+    WorkerLost,
+    NeedsAttention,
+}
+
+/// Who applies a background job's end to the job's operation: the attempt
+/// that ran the job, a recovery pass that found the end in the job store, a
+/// cancel entry that ended a job no attempt was running, or the start call
+/// whose process could not be started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndApplier {
+    #[default]
+    LiveAttempt,
+    RecoveryPass,
+    CancelEntry,
+    StartCall,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum AdmissionPolicyApplyMode {
     #[default]
@@ -7630,14 +7655,29 @@ macro_rules! meerkat_catalog_machine_dsl {
             // applied by the shell right after it registered the operation
             // for the agent's own fresh start of a background job.
             DeclareOperationStarterJob { operation_id: String, job_id: String },
-            // The shell is about to apply an end to this operation that its
-            // producer's live attempt did not observe (a recovery pass, a
-            // cancel entry): the operation names no starter any more. An
-            // operation that has already ended keeps what it holds.
-            WithdrawOperationStarterJob { operation_id: String },
-            // A content input that is not the system's own was admitted
-            // (`input_id`): the chain of job-end turns starts again at zero.
-            ResetStarterContinuationChain { input_id: String },
+            // The shell is about to apply an end to this operation: the kind
+            // of end the job's record states and who applies it, as the shell
+            // read them. The machine decides whether that end is one the
+            // job's own attempt observed (the operation keeps its starter
+            // fact) or not (the fact is withdrawn while the operation has
+            // not ended).
+            SettleOperationStarterJob {
+                operation_id: String,
+                end_kind: Enum<StarterJobEndKind>,
+                applied_by: Enum<StarterJobEndApplier>,
+            },
+            // An input was admitted (`input_id`), with its kind and its
+            // origin as the driver read them from the input: the machine
+            // decides whether the chain of job-end turns starts again at zero.
+            ResetStarterContinuationChain {
+                input_id: String,
+                input_kind: Enum<AdmissionInputKind>,
+                input_origin: Enum<AdmissionInputOriginKind>,
+            },
+            // Whether a job the session's own agent started is still owed its
+            // end's turn, asked by the registry of its own instance for one
+            // operation that holds the starter fact.
+            ClassifyOperationStarterOutstanding { operation_id: String },
         }
 
         surface_only [
@@ -9042,6 +9082,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             },
             // The answer to `ClassifyOperationStarterContinuation`.
             OperationStarterContinuationClassified { operation_id: String, continues: bool },
+            // The answer to `ClassifyOperationStarterOutstanding`.
+            OperationStarterOutstandingClassified { operation_id: String, outstanding: bool },
         }
 
         // =====================================================================
@@ -9340,6 +9382,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition QueuedInputAbandonResolved => local seam SurfaceResultAlignment,
         // The registry that asks reads the answer from its own transition.
         disposition OperationStarterContinuationClassified => local seam SurfaceResultAlignment,
+        disposition OperationStarterOutstandingClassified => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
@@ -21510,11 +21553,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 policy_wake_mode: if without_wake {
                     AdmissionPolicyWakeMode::None
                 } else {
-                    if runtime_running || active_turn_boundary_available {
-                        AdmissionPolicyWakeMode::None
-                    } else {
-                        AdmissionPolicyWakeMode::WakeIfIdle
-                    }
+                    AdmissionPolicyWakeMode::WakeIfIdle
                 },
                 policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
                 policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
@@ -21525,18 +21564,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
                 existing_action: AdmissionExistingQueuedActionKind::None,
                 existing_input_id: None,
-                requires_active_pre_admission: without_wake == false
-                    && runtime_running == false
-                    && active_turn_boundary_available == false,
+                requires_active_pre_admission: without_wake == false,
                 runtime_boundary: AdmissionRunApplyBoundary::RunStart,
                 runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
                 runtime_peer_response_terminal_apply_intent: None,
                 record_transcript: false,
                 request_immediate_processing: false,
                 interrupt_yielding: false,
-                wake_if_idle: without_wake == false
-                    && runtime_running == false
-                    && active_turn_boundary_available == false,
+                wake_if_idle: without_wake == false,
                 execution_handling_mode: None,
                 live_interrupt_required: false,
                 live_boundary_delivery: None
@@ -28616,6 +28651,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.op_peer_ready.insert(operation_id, false);
                 self.op_progress_counts.insert(operation_id, 0);
+                // A registration begins with no starter fact: one a collected
+                // operation of the same id left behind is not this one's.
+                self.op_starter_jobs.remove(operation_id);
                 self.active_op_count += 1;
             }
             to Idle
@@ -28745,6 +28783,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.op_sources.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
                 self.active_op_count -= 1;
             }
             to Idle
@@ -29118,6 +29157,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                     && terminal_payload.get("value").is_data_variant(OpTerminalPayload::Terminated))
             }
             update {
+                // A record read back names no starter. The registry recovers
+                // only into a new instance, which holds no fact; clearing it
+                // here makes that true of the machine by itself, whatever an
+                // earlier operation of the same id left behind.
+                self.op_starter_jobs.remove(operation_id);
                 self.op_statuses.insert(operation_id, status);
                 self.op_kinds.insert(operation_id, kind);
                 if source != None {
@@ -29360,24 +29404,110 @@ macro_rules! meerkat_catalog_machine_dsl {
         // still holds the starter fact for it (declared for the agent's own
         // fresh start, never withdrawn, never restored by recovery) and its
         // stored end is completed, failed or cancelled. An end the registry
-        // made itself (aborted, retired, terminated), an end applied by a
-        // recovery pass or a cancel entry (the fact was withdrawn first), a
-        // record read back after a restart and every other operation
-        // continue nothing.
-        transition ClassifyOperationStarterContinuation {
+        // made itself (aborted, retired, terminated), an end applied after a
+        // withdrawal, a record read back after a restart and every other
+        // operation continue nothing. Two arms, so the answer is a fact of
+        // which arm is enabled, not only a value of the emitted effect.
+        transition ClassifyOperationStarterContinuationContinues {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input ClassifyOperationStarterContinuation { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "end_its_attempt_observed" {
+                self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                    == Some(OperationTerminalOutcomeKind::Completed)
+                || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                    == Some(OperationTerminalOutcomeKind::Failed)
+                || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                    == Some(OperationTerminalOutcomeKind::Cancelled)
+            }
             update {}
             to Idle
             emit OperationStarterContinuationClassified {
                 operation_id: operation_id,
-                continues: self.op_starter_jobs.contains_key(operation_id)
-                    && (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                continues: true
+            }
+        }
+
+        transition ClassifyOperationStarterContinuationDeclines {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterContinuation { operation_id }
+            guard "no_starter_fact_or_no_such_end" {
+                !self.op_starter_jobs.contains_key(operation_id)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+            }
+            update {}
+            to Idle
+            emit OperationStarterContinuationClassified {
+                operation_id: operation_id,
+                continues: false
+            }
+        }
+
+        // A job the session's own agent started is still owed its end's turn
+        // while the operation holds the starter fact and either has not ended
+        // or has ended (completed, failed or cancelled) with a completion that
+        // neither the runtime's wake nor the agent's own boundary has taken:
+        // its feed sequence is past both cursors. The empty-resume verdict of
+        // the session takes this answer, so a notice-only wake for something
+        // else does not retire the registration the agent is waiting in.
+        transition ClassifyOperationStarterOutstandingOwed {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterOutstanding { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "not_ended_or_end_not_taken" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+                || ((self.completion_feed_terminal_outcomes.get_copied(operation_id)
                             == Some(OperationTerminalOutcomeKind::Completed)
                         || self.completion_feed_terminal_outcomes.get_copied(operation_id)
                             == Some(OperationTerminalOutcomeKind::Failed)
                         || self.completion_feed_terminal_outcomes.get_copied(operation_id)
                             == Some(OperationTerminalOutcomeKind::Cancelled))
+                    && self.completion_feed_sequences.contains_key(operation_id)
+                    && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                        > self.completion_runtime_injected_cursor
+                    && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                        > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit OperationStarterOutstandingClassified {
+                operation_id: operation_id,
+                outstanding: true
+            }
+        }
+
+        transition ClassifyOperationStarterOutstandingSettled {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterOutstanding { operation_id }
+            guard "no_starter_fact_or_end_taken" {
+                !self.op_starter_jobs.contains_key(operation_id)
+                || !(self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+                    || ((self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                                == Some(OperationTerminalOutcomeKind::Completed)
+                            || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                                == Some(OperationTerminalOutcomeKind::Failed)
+                            || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                                == Some(OperationTerminalOutcomeKind::Cancelled))
+                        && self.completion_feed_sequences.contains_key(operation_id)
+                        && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                            > self.completion_runtime_injected_cursor
+                        && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                            > self.completion_agent_applied_cursor))
+            }
+            update {}
+            to Idle
+            emit OperationStarterOutstandingClassified {
+                operation_id: operation_id,
+                outstanding: false
             }
         }
 
@@ -29394,42 +29524,125 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
             }
             guard "job_named" { job_id != "" }
+            // An id that already has a completion-feed entry (one recovered
+            // for an earlier operation of the same id) takes no fact: that
+            // entry's outcome is not this operation's end.
+            guard "no_feed_entry_yet" {
+                !self.completion_feed_sequences.contains_key(operation_id)
+            }
             update {
                 self.op_starter_jobs.insert(operation_id, job_id);
             }
             to Idle
         }
 
-        // Withdrawal removes the fact only while the operation has not ended:
-        // once an end is stored the fact is what the classifier answers from,
-        // so a late withdrawal cannot change the answer for that end.
-        transition WithdrawOperationStarterJob {
+        // Which end keeps the starter fact. Only an end the job's own
+        // attempt observed does: a completed or failed end is the fenced
+        // attempt's settlement whether the attempt or a recovery pass applies
+        // it; a cancellation only when the attempt applies it. A lost
+        // worker, a job that needs attention, an end applied by a cancel
+        // entry and a process the start call could not start are ends nobody
+        // watched happen (or that the start call itself reports): the fact is
+        // withdrawn. Withdrawal removes the fact only while the operation has
+        // not ended: once an end is stored the fact is what the classifier
+        // answers from, so a late settlement cannot change the answer for
+        // that end. The three arms answer every input.
+        transition SettleOperationStarterJobKeeps {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input WithdrawOperationStarterJob { operation_id }
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_its_attempt_observed" {
+                ((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                    && (applied_by == StarterJobEndApplier::LiveAttempt
+                        || applied_by == StarterJobEndApplier::RecoveryPass))
+                || (end_kind == StarterJobEndKind::Cancelled
+                    && applied_by == StarterJobEndApplier::LiveAttempt)
+            }
+            update {}
+            to Idle
+        }
+
+        transition SettleOperationStarterJobWithdraws {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_not_its_attempts" {
+                !(((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                        && (applied_by == StarterJobEndApplier::LiveAttempt
+                            || applied_by == StarterJobEndApplier::RecoveryPass))
+                    || (end_kind == StarterJobEndKind::Cancelled
+                        && applied_by == StarterJobEndApplier::LiveAttempt))
+            }
+            guard "operation_not_ended" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+            }
             update {
-                if self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
-                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
-                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
-                {
-                    self.op_starter_jobs.remove(operation_id);
-                }
+                self.op_starter_jobs.remove(operation_id);
             }
             to Idle
         }
 
-        // The driver applies this when it admits a prompt, peer message or
-        // request, external event or flow step whose typed origin is not the
-        // system: only such an input lets the chain of job-end turns start
-        // again. A system-origin input (another mechanism of the runtime's
-        // own) resets nothing, so two system mechanisms cannot keep each
-        // other going.
+        transition SettleOperationStarterJobAfterEnd {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_not_its_attempts" {
+                !(((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                        && (applied_by == StarterJobEndApplier::LiveAttempt
+                            || applied_by == StarterJobEndApplier::RecoveryPass))
+                    || (end_kind == StarterJobEndKind::Cancelled
+                        && applied_by == StarterJobEndApplier::LiveAttempt))
+            }
+            guard "operation_ended_or_not_held" {
+                !(self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring))
+            }
+            update {}
+            to Idle
+        }
+
+        // The driver hands every admitted input's kind and origin here, as it
+        // read them from the input, and the machine decides: a prompt, peer
+        // message or request, external event or flow step whose origin is not
+        // the system lets the chain of job-end turns start again at zero. A
+        // system-origin input (another mechanism of the runtime's own, such
+        // as a detached job's durable completion prompt) and every other
+        // kind keep the chain, so two system mechanisms cannot keep each
+        // other going. Both arms require that the id holds an admitted plan:
+        // the driver applies the input right after the admission that wrote
+        // the plan, and an id that was never admitted is refused. The two
+        // arms answer every admitted input.
         transition ResetStarterContinuationChain {
             per_phase [Idle, Attached, Running]
-            on input ResetStarterContinuationChain { input_id }
-            guard "input_named" { input_id != "" }
+            on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
+            guard "content_kind" {
+                input_kind == AdmissionInputKind::Prompt
+                || input_kind == AdmissionInputKind::PeerMessage
+                || input_kind == AdmissionInputKind::PeerRequest
+                || input_kind == AdmissionInputKind::ExternalEvent
+                || input_kind == AdmissionInputKind::FlowStep
+            }
+            guard "not_the_systems_own" { input_origin != AdmissionInputOriginKind::System }
             update {
                 self.starter_continuation_chain = 0;
             }
+            to Idle
+        }
+
+        transition ResetStarterContinuationChainKept {
+            per_phase [Idle, Attached, Running]
+            on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
+            guard "other_kind_or_the_systems_own" {
+                input_origin == AdmissionInputOriginKind::System
+                || !(input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+            }
+            update {}
             to Idle
         }
 
@@ -29590,6 +29803,13 @@ macro_rules! meerkat_catalog_machine_dsl {
                     && terminal_payload.is_data_variant(OpTerminalPayload::Terminated))
             }
             update {
+                // A recovered entry is not an end this registration's own
+                // attempt observed: an operation of the same id that holds a
+                // starter fact loses it, so the entry's outcome continues
+                // nothing. The registry recovers entries only into a new
+                // instance, which holds no fact; the remove makes that true
+                // of the machine by itself.
+                self.op_starter_jobs.remove(operation_id);
                 self.completion_sequence_claims.insert(completion_sequence);
                 self.completion_feed_sequences.insert(operation_id, completion_sequence);
                 self.completion_feed_kinds.insert(operation_id, kind);

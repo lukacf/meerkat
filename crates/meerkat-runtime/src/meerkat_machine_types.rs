@@ -1574,17 +1574,23 @@ meerkat_machine_runtime_internal_inputs!(
     ],
     // The starter fact of a background operation and its classifier, applied
     // by the operations registry on its own instance: declared for the
-    // agent's own fresh start, withdrawn before an end the live attempt did
-    // not observe, asked when a completion is about to wake the session.
+    // agent's own fresh start, settled before every end (the machine keeps
+    // the fact only for an end the job's own attempt observed), asked when a
+    // completion is about to wake the session.
     OperationLifecycle => [
         ClassifyOperationStarterContinuation,
         DeclareOperationStarterJob,
-        WithdrawOperationStarterJob,
+        SettleOperationStarterJob,
     ],
-    // The reset of the job-end turn chain, applied by the session's driver
-    // when it admits a content input whose origin is not the system.
+    // The reset of the job-end turn chain: the session's driver hands every
+    // admitted input's kind and origin, and the machine decides.
     InputQueueLifecycle => [
         ResetStarterContinuationChain,
+    ],
+    // Whether a job of the session's own agent is still owed its end's turn,
+    // asked by the operations registry of its own instance.
+    OperationLifecycle => [
+        ClassifyOperationStarterOutstanding,
     ],
 );
 

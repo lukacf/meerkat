@@ -11283,13 +11283,33 @@ impl MeerkatMachine {
         if yield_to == BeginUnregisterYield::EmptyResumeVerdict {
             let queued_input_present = driver.lock().await.has_queued_input_in_any_lane();
             // Whether a job the session's own agent started is still owed
-            // its end's turn, read from the session's operation registry. A
-            // session without one holds no such job.
+            // its end's turn: the answer of the session's operation registry,
+            // whose machine holds the rule. A session without a registry
+            // holds no such job; a registry that cannot answer keeps the
+            // registration (the turn is not given up on a failed read). The
+            // answer stays true until this verdict is acted on: a starter job
+            // is declared only by a tool call of a run, and no run can start
+            // under the mutation gate this caller holds; an end that lands
+            // meanwhile only keeps the job owed until the wake takes it.
             let starter_job_outstanding = {
-                let sessions = self.sessions.read().await;
-                sessions
-                    .get(session_id)
-                    .is_some_and(|entry| entry.ops_lifecycle.starter_job_outstanding())
+                let registry = {
+                    let sessions = self.sessions.read().await;
+                    sessions
+                        .get(session_id)
+                        .map(|entry| Arc::clone(&entry.ops_lifecycle))
+                };
+                match registry.map(|registry| registry.starter_job_outstanding()) {
+                    None => false,
+                    Some(Ok(outstanding)) => outstanding,
+                    Some(Err(error)) => {
+                        tracing::warn!(
+                            %session_id,
+                            %error,
+                            "the operation registry could not answer whether a starter job is outstanding; keeping the registration"
+                        );
+                        true
+                    }
+                }
             };
             match self
                 .resolve_empty_resume_retirement(

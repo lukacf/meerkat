@@ -447,7 +447,10 @@ buildbuddy-generate:
 # the file as it was before. The second pass records the written file. When
 # the first pass did not rewrite that lockfile it was already complete, one
 # pass has to be final, and the command fails unless the second pass left
-# both files byte-equal.
+# both files byte-equal. It ends with the offline gate
+# (scripts/check_bazel_module_lock_inputs.py), so a refresh that left the
+# module lock and a file it records out of step fails here and not at the
+# next push.
 buildbuddy-lock-update:
 	@echo "$(GREEN)Refreshing Bazel module lockfile...$(NC)"
 	@scripts/buildbuddy-module-lock-update

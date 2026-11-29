@@ -152,55 +152,154 @@ if ! grep -q "crate repository \`meerkat_live_crates\` (crate.from_specs) names 
     "$(cat "${TEST_ROOT}/unlocked.log")"
 fi
 
+# 7. The attribute commented out is not an attribute: refused like 6.
+commented_module="${TEST_ROOT}/commented-MODULE.bazel"
+sed 's|^    cargo_lockfile = "//tools/bazel:meerkat_live_crates.Cargo.lock",$|    # cargo_lockfile = "//tools/bazel:meerkat_live_crates.Cargo.lock",|' \
+  "${REPO_ROOT}/MODULE.bazel" > "$commented_module"
+if cmp -s "${REPO_ROOT}/MODULE.bazel" "$commented_module"; then
+  fail "the commented-out case did not change its copy of MODULE.bazel"
+fi
+status="$(run_checker "${REPO_ROOT}/MODULE.bazel.lock" "${TEST_ROOT}/commented.log" "$commented_module")"
+if [[ "$status" -eq 0 ]]; then
+  fail "a crate repository whose cargo_lockfile is commented out was accepted"
+fi
+if ! grep -q "crate repository \`meerkat_live_crates\` (crate.from_specs) names no cargo_lockfile" \
+  "${TEST_ROOT}/commented.log"; then
+  fail "the commented-out failure does not name the repository" \
+    "$(cat "${TEST_ROOT}/commented.log")"
+fi
+
+# 8. A crate repository call the gate cannot read must not pass. The gate
+#    reads a call only in the form this repository writes; a second set
+#    declared on one line is a call it does not read, and it has no lockfile.
+one_line_module="${TEST_ROOT}/one-line-MODULE.bazel"
+cp "${REPO_ROOT}/MODULE.bazel" "$one_line_module"
+printf 'crate.from_specs(name = "second_set")\n' >> "$one_line_module"
+status="$(run_checker "${REPO_ROOT}/MODULE.bazel.lock" "${TEST_ROOT}/one-line.log" "$one_line_module")"
+if [[ "$status" -eq 0 ]]; then
+  fail "a crate repository declared on one line, which the gate cannot read, was accepted"
+fi
+if ! grep -q "3 crate repository call(s) (\`from_cargo(\` / \`from_specs(\` outside comment lines), of which this check can read 2" \
+  "${TEST_ROOT}/one-line.log"; then
+  fail "the unreadable-call failure does not count the calls and the ones read" \
+    "$(cat "${TEST_ROOT}/one-line.log")"
+fi
+
+# 9. The same through a spelling with no such token: the module lock records
+#    a crate repository, and the gate must have read every one it records.
+unread_module="${TEST_ROOT}/unread-MODULE.bazel"
+sed 's|^crate\.from_specs($|getattr(crate, "from_specs")(|' "${REPO_ROOT}/MODULE.bazel" > "$unread_module"
+if cmp -s "${REPO_ROOT}/MODULE.bazel" "$unread_module"; then
+  fail "the unread-call case did not change its copy of MODULE.bazel"
+fi
+status="$(run_checker "${REPO_ROOT}/MODULE.bazel.lock" "${TEST_ROOT}/unread.log" "$unread_module")"
+if [[ "$status" -eq 0 ]]; then
+  fail "a recorded crate repository whose call the gate did not read was accepted"
+fi
+if ! grep -q "records crate repository \`meerkat_live_crates\`, which this check did not read" \
+  "${TEST_ROOT}/unread.log"; then
+  fail "the unread-repository failure does not name the repository" \
+    "$(cat "${TEST_ROOT}/unread.log")"
+fi
+
 # The refresh command (scripts/buildbuddy-module-lock-update, what
 # `make buildbuddy-lock-update` runs) makes two passes, because the first
 # evaluation that completes the dedicated lockfile rewrites it after its
 # digest was recorded. The second pass may not hide an unstable result: on a
-# lockfile that was already complete, one pass has to be final. A stubbed
-# `bb` plays each case in a synthetic checkout; no network, no Bazel.
+# lockfile that was already complete, one pass has to be final. And the
+# command ends with the offline gate, so two files left out of step fail in
+# the same command. A stubbed `bb` plays each case in a synthetic checkout
+# that the gate can read; no network, no Bazel.
 REFRESH="${REPO_ROOT}/scripts/buildbuddy-module-lock-update"
+
+# The make target runs that command and nothing that would bypass it.
+recipe="$(awk '/^buildbuddy-lock-update:/ { inside = 1; next } inside && /^\t/ { print; next } inside { exit }' "${REPO_ROOT}/Makefile")"
+if ! grep -q 'scripts/buildbuddy-module-lock-update' <<<"$recipe" || grep -q 'lockfile_mode' <<<"$recipe"; then
+  fail "make buildbuddy-lock-update does not run scripts/buildbuddy-module-lock-update alone" \
+    "$recipe"
+fi
+
+STUB_SCRIPT="${TEST_ROOT}/stub_bb.py"
+cat > "$STUB_SCRIPT" <<'PYEOF'
+"""Stub of `bb mod deps --lockfile_mode=update` for the refresh contract.
+
+STUB_MODE names the case; the pass number is counted in STUB_STATE/passes.
+`record` writes a module lock that records the three files as they are at
+that moment, which is what the crate extension does when it starts.
+"""
+
+import hashlib
+import json
+import os
+import pathlib
+import sys
+
+if sys.argv[1:] != ["mod", "deps", "--lockfile_mode=update"]:
+    print("stub bb: unexpected arguments: " + " ".join(sys.argv[1:]), file=sys.stderr)
+    raise SystemExit(64)
+
+state = pathlib.Path(os.environ["STUB_STATE"])
+mode = os.environ["STUB_MODE"]
+counter = state / "passes"
+number = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(number))
+
+LIVE = pathlib.Path("tools/bazel/meerkat_live_crates.Cargo.lock")
+MODULE = pathlib.Path("MODULE.bazel.lock")
+HUB_RULE = "@@rules_rust+//crate_universe:extensions.bzl%_generate_repo"
+
+
+def record(answer=None):
+    general = {
+        "recordedInputs": [
+            "FILE:@@//{} {}".format(path, hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest())
+            for path in ("Cargo.toml", "Cargo.lock", LIVE.as_posix())
+        ],
+        "generatedRepoSpecs": {
+            name: {"repoRuleId": HUB_RULE} for name in ("crates", "meerkat_live_crates")
+        },
+    }
+    if answer is not None:
+        general["answer"] = answer
+    lock = {"moduleExtensions": {"@@rules_rust+//crate_universe:extensions.bzl%crate": {"general": general}}}
+    MODULE.write_text(json.dumps(lock, indent=2) + "\n")
+
+
+case = "{}:{}".format(mode, number)
+if case in ("settled:1", "settled:2", "completing:2"):
+    # A recorded input changed and the dedicated lockfile is complete (or was
+    # completed by the pass before): record the files as they are.
+    record()
+elif case in ("completing:1", "out-of-step:1"):
+    # The evaluation records the lockfile's digest, then completes the file.
+    record()
+    LIVE.write_text("complete\n")
+elif case == "out-of-step:2":
+    # A second pass that does not record the written file.
+    pass
+elif case == "unstable-module:1":
+    record("first answer")
+elif case == "unstable-module:2":
+    record("second answer")
+elif case == "unstable-live:1":
+    LIVE.write_text("first resolution\n")
+    record()
+elif case == "unstable-live:2":
+    LIVE.write_text("second resolution\n")
+    record()
+elif case == "failing:1":
+    print("stub bb: evaluation failed", file=sys.stderr)
+    raise SystemExit(1)
+else:
+    print("stub bb: no case " + case, file=sys.stderr)
+    raise SystemExit(64)
+print("<root> (meerkat@0.0.0)")
+PYEOF
+
 STUB_BB="${TEST_ROOT}/bb"
 cat > "$STUB_BB" <<'STUBEOF'
 #!/usr/bin/env bash
-# Stub of `bb mod deps --lockfile_mode=update`: STUB_MODE names the case,
-# the pass number is counted in STUB_STATE/passes.
-set -euo pipefail
-if [[ "$*" != "mod deps --lockfile_mode=update" ]]; then
-  echo "stub bb: unexpected arguments: $*" >&2
-  exit 64
-fi
-pass=$(( $(cat "${STUB_STATE}/passes" 2>/dev/null || echo 0) + 1 ))
-echo "$pass" > "${STUB_STATE}/passes"
-live="tools/bazel/meerkat_live_crates.Cargo.lock"
-module="MODULE.bazel.lock"
-case "${STUB_MODE}:${pass}" in
-  settled:1)
-    # A recorded input changed; the dedicated lockfile is complete.
-    echo "manifest digest refreshed" >> "$module"
-    ;;
-  settled:2) ;;
-  completing:1)
-    # The evaluation completes the lockfile after recording the old digest.
-    echo "records live lock: $(cat "$live")" > "$module"
-    echo "complete" > "$live"
-    ;;
-  completing:2)
-    echo "records live lock: $(cat "$live")" > "$module"
-    ;;
-  unstable-module:1) echo "first answer" > "$module" ;;
-  unstable-module:2) echo "second answer" > "$module" ;;
-  unstable-live:1) echo "first resolution" > "$live" ;;
-  unstable-live:2) echo "second resolution" > "$live" ;;
-  failing:1)
-    echo "stub bb: evaluation failed" >&2
-    exit 1
-    ;;
-  *)
-    echo "stub bb: no case ${STUB_MODE}:${pass}" >&2
-    exit 64
-    ;;
-esac
-echo "<root> (meerkat@0.0.0)"
+exec "${STUB_PYTHON}" "${STUB_SCRIPT}" "$@"
 STUBEOF
 chmod +x "$STUB_BB"
 
@@ -208,10 +307,15 @@ run_refresh() {
   local mode="$1"
   local refresh_root="${TEST_ROOT}/refresh-${mode}"
   mkdir -p "${refresh_root}/tools/bazel" "${refresh_root}/state"
-  echo "module lock before" > "${refresh_root}/MODULE.bazel.lock"
-  echo "partial" > "${refresh_root}/tools/bazel/meerkat_live_crates.Cargo.lock"
+  printf '[workspace]\nmembers = []\n' > "${refresh_root}/Cargo.toml"
+  printf 'version = 4\n' > "${refresh_root}/Cargo.lock"
+  printf 'crate.from_cargo(\n    name = "crates",\n    cargo_lockfile = "//:Cargo.lock",\n)\ncrate.from_specs(\n    name = "meerkat_live_crates",\n    cargo_lockfile = "//tools/bazel:meerkat_live_crates.Cargo.lock",\n)\n' \
+    > "${refresh_root}/MODULE.bazel"
+  printf '{"moduleExtensions": {}}\n' > "${refresh_root}/MODULE.bazel.lock"
+  printf 'partial\n' > "${refresh_root}/tools/bazel/meerkat_live_crates.Cargo.lock"
   set +e
-  BUILDBUDDY_BB="$STUB_BB" STUB_MODE="$mode" STUB_STATE="${refresh_root}/state" \
+  BUILDBUDDY_BB="$STUB_BB" STUB_PYTHON="$PYTHON" STUB_SCRIPT="$STUB_SCRIPT" \
+    STUB_MODE="$mode" STUB_STATE="${refresh_root}/state" \
     "$REFRESH" --root "$refresh_root" >"${refresh_root}/refresh.log" 2>&1
   local status=$?
   set -e
@@ -222,8 +326,8 @@ refresh_passes() {
   cat "${TEST_ROOT}/refresh-$1/state/passes"
 }
 
-# 7. A complete lockfile and a stable extension: one pass is final, the
-#    second changes nothing, the command accepts.
+# 10. A complete lockfile and a stable extension: one pass is final, the
+#     second changes nothing, the gate accepts the result, the command accepts.
 status="$(run_refresh settled)"
 if [[ "$status" -ne 0 || "$(refresh_passes settled)" != "2" ]]; then
   fail "a settled refresh was refused or did not make two passes" \
@@ -235,16 +339,12 @@ if ! grep -q "settled in one pass; the second pass changed nothing" \
     "$(cat "${TEST_ROOT}/refresh-settled/refresh.log")"
 fi
 
-# 8. The first pass completes the lockfile and records its old digest; the
-#    second records the written file. This is why there are two passes.
+# 11. The first pass completes the lockfile and records its old digest; the
+#     second records the written file. This is why there are two passes.
 status="$(run_refresh completing)"
 if [[ "$status" -ne 0 ]]; then
   fail "a refresh that completed the dedicated lockfile was refused" \
     "$(cat "${TEST_ROOT}/refresh-completing/refresh.log")"
-fi
-if [[ "$(cat "${TEST_ROOT}/refresh-completing/MODULE.bazel.lock")" != "records live lock: complete" ]]; then
-  fail "after a completing refresh the module lock does not record the written lockfile" \
-    "$(cat "${TEST_ROOT}/refresh-completing/MODULE.bazel.lock")"
 fi
 if ! grep -q "The first pass completed tools/bazel/meerkat_live_crates.Cargo.lock" \
   "${TEST_ROOT}/refresh-completing/refresh.log"; then
@@ -252,8 +352,8 @@ if ! grep -q "The first pass completed tools/bazel/meerkat_live_crates.Cargo.loc
     "$(cat "${TEST_ROOT}/refresh-completing/refresh.log")"
 fi
 
-# 9. The lockfile was complete, yet the second pass changed the module lock:
-#    the two passes would hide an unstable extension. Refused.
+# 12. The lockfile was complete, yet the second pass changed the module lock:
+#     the two passes would hide an unstable extension. Refused.
 status="$(run_refresh unstable-module)"
 if [[ "$status" -eq 0 ]]; then
   fail "a second pass that changed MODULE.bazel.lock on a complete lockfile was accepted"
@@ -263,7 +363,7 @@ if ! grep -q "was complete, yet the second pass" "${TEST_ROOT}/refresh-unstable-
     "$(cat "${TEST_ROOT}/refresh-unstable-module/refresh.log")"
 fi
 
-# 10. The second pass rewrote the dedicated lockfile again: its resolution
+# 13. The second pass rewrote the dedicated lockfile again: its resolution
 #     does not settle. Refused.
 status="$(run_refresh unstable-live)"
 if [[ "$status" -eq 0 ]]; then
@@ -275,7 +375,22 @@ if ! grep -q "the second pass rewrote tools/bazel/meerkat_live_crates.Cargo.lock
     "$(cat "${TEST_ROOT}/refresh-unstable-live/refresh.log")"
 fi
 
-# 11. A failed first pass stops the command; no second pass runs.
+# 14. Two passes that leave the module lock recording the lockfile as it was
+#     before the first: the files are out of step. The offline gate at the
+#     end of the command refuses it there, and says that another run of the
+#     command will not help.
+status="$(run_refresh out-of-step)"
+if [[ "$status" -eq 0 ]]; then
+  fail "a refresh that left MODULE.bazel.lock and the dedicated lockfile out of step was accepted"
+fi
+if ! grep -q "tools/bazel/meerkat_live_crates.Cargo.lock: recorded " \
+  "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
+  ! grep -q "at a fixed point after two passes" "${TEST_ROOT}/refresh-out-of-step/refresh.log"; then
+  fail "the out-of-step failure does not name the file and the missing fixed point" \
+    "$(cat "${TEST_ROOT}/refresh-out-of-step/refresh.log")"
+fi
+
+# 15. A failed first pass stops the command; no second pass runs.
 status="$(run_refresh failing)"
 if [[ "$status" -eq 0 || "$(refresh_passes failing)" != "1" ]]; then
   fail "a failed first pass was accepted or followed by a second pass" \

@@ -22,16 +22,21 @@
 # pass may change MODULE.bazel.lock (that is its job) but must not rewrite
 # the dedicated lockfile again.
 #
+# Last, the offline gate (scripts/check_bazel_module_lock_inputs.py) runs on
+# the result, so a refresh that left MODULE.bazel.lock and a file it records
+# out of step fails here, in the same command, and not at the next push.
+#
 # Usage: buildbuddy-module-lock-update [--root DIR]
 #   BUILDBUDDY_BB names the bb binary (default: the pinned CLI that
 #   scripts/install-buildbuddy-cli installs). --root DIR refreshes another
 #   checkout: the contract test's seam (scripts/test-bazel-module-lock-gate.sh).
-# Exit 0 = both locks are settled, 1 = a pass failed or the result is not
-# stable, 2 = usage.
+# Exit 0 = both locks are settled and the offline gate accepts them, 1 = a
+# pass failed, the result is not stable or the gate refuses it, 2 = usage.
 
 set -euo pipefail
 
-root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd -- "${script_dir}/.." && pwd)"
 if [[ "${1-}" == "--root" ]]; then
   [[ $# -ge 2 && -d "$2" ]] || { echo "buildbuddy-module-lock-update: --root needs a directory" >&2; exit 2; }
   root="$(cd -- "$2" && pwd)"
@@ -50,7 +55,7 @@ cd "${root}"
 if [[ -n "${BUILDBUDDY_BB:-}" ]]; then
   bb_bin="${BUILDBUDDY_BB}"
 else
-  bb_bin="$("$(dirname -- "${BASH_SOURCE[0]}")/install-buildbuddy-cli")"
+  bb_bin="$("${script_dir}/install-buildbuddy-cli")"
 fi
 
 if [[ ! -f "${live_lock}" ]]; then
@@ -79,7 +84,9 @@ if ! cmp -s "${live_lock}" "${snapshots}/live.pass1"; then
   exit 1
 fi
 
+completed_in_first_pass=1
 if cmp -s "${snapshots}/live.before" "${snapshots}/live.pass1"; then
+  completed_in_first_pass=0
   # The dedicated lockfile was complete: one pass has to be final.
   if ! cmp -s "${module_lock}" "${snapshots}/module.pass1"; then
     echo "buildbuddy-module-lock-update: ${live_lock} was complete, yet the second pass" >&2
@@ -88,6 +95,22 @@ if cmp -s "${snapshots}/live.before" "${snapshots}/live.pass1"; then
     echo "  do not commit them." >&2
     exit 1
   fi
+fi
+
+# The offline gate, in the same command: the module lock must record the
+# files as they now are. Without this a pass that left the two out of step
+# would report success here and be refused later by a gate whose advice is to
+# run this command again.
+python_bin="$("${script_dir}/require-python" 3.11 "$(basename -- "${BASH_SOURCE[0]}")")" || exit 1
+if ! "${python_bin}" "${script_dir}/check_bazel_module_lock_inputs.py" "${root}"; then
+  echo "buildbuddy-module-lock-update: the refresh made its two passes and the offline gate" >&2
+  echo "  still refuses the result (above). ${module_lock} and the files it records are not" >&2
+  echo "  at a fixed point after two passes; running the refresh again will not change" >&2
+  echo "  that. Do not commit them." >&2
+  exit 1
+fi
+
+if [[ "${completed_in_first_pass}" -eq 0 ]]; then
   echo "Module lock settled in one pass; the second pass changed nothing (${live_lock} was complete)."
 else
   echo "The first pass completed ${live_lock}; the second pass recorded it in ${module_lock}."

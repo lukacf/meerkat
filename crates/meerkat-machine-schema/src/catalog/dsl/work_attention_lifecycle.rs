@@ -366,6 +366,39 @@ pub enum AttentionRunTerminal {
     EndedWithoutCompleting,
 }
 
+/// Whether the write a mark is sent for has a named writer, as the
+/// pursuit read it from the origin of the commit it was told of. The
+/// origin is set by the host on the service a write is made through and is
+/// never read from a request or from stored text. Only the positive value
+/// says anything: a commit whose origin names nobody, and a write by the
+/// binding's own target or another pursuer of the item, are "not stated".
+/// The positive value is never given without the writer's name: the store
+/// takes the two together, keeps the name beside the marked revision, and
+/// tells the machine whether that writer is the binding's own target.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionWriteAttribution {
+    /// Nothing is said of who wrote.
+    #[default]
+    NotStated,
+    /// The commit's origin names a writer (a member's owner key or the
+    /// host operator's principal), and the pursuit read it as another than
+    /// a pursuer of the item.
+    AnotherThanAPursuer,
+}
+
 machine! {
     machine WorkAttentionLifecycleMachine {
         version: 2,
@@ -496,7 +529,17 @@ machine! {
             },
             // The unweighed mark. `item_revision` is the item's revision as
             // the store reads it with the claim: a mark reopens nothing at a
-            // revision the record already stands at.
+            // revision the record already stands at. `written_by` is who
+            // made the write the mark is sent for, as the pursuit read it
+            // from the commit's origin. The unweighed mark does not ask it.
+            // On a record at "started" and on a record whose start ended
+            // incomplete a mark is taken only when it says the write was
+            // another's than a pursuer's: that mark is what owes a turn
+            // after an incomplete end, so it is never taken on a caller's
+            // choice of verb alone. `writer_is_the_bindings_target` is the
+            // store's comparison of the named writer with the binding's
+            // own target, made where the ledger holds that key: a writer
+            // that is the target is a pursuer, whatever the mark says.
             MarkAttentionUnweighed {
                 expected_revision: u64,
                 item_revision: u64,
@@ -506,6 +549,8 @@ machine! {
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
+                written_by: Enum<AttentionWriteAttribution>,
+                writer_is_the_bindings_target: bool,
             },
             // A write to the item by one of its pursuers (the binding's own
             // target or another pursuer of the same item), as the pursuit
@@ -2133,7 +2178,9 @@ machine! {
                 now_utc_ms,
                 record_epoch,
                 ledger_epoch,
-                record_names_binding
+                record_names_binding,
+                written_by,
+                writer_is_the_bindings_target
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
@@ -2181,7 +2228,9 @@ machine! {
                 now_utc_ms,
                 record_epoch,
                 ledger_epoch,
-                record_names_binding
+                record_names_binding,
+                written_by,
+                writer_is_the_bindings_target
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
@@ -2663,9 +2712,13 @@ machine! {
         }
 
         // The mark of a write by another than a pursuer, taken while a
-        // start is outstanding. The mark is the pursuit's authenticated
-        // observation: it is made from a commit notice whose origin the
-        // service set from the authenticated operation. It keeps the
+        // start is outstanding. Who wrote is a raw fact of the mark, as
+        // the pursuit read it from the origin of the commit it was told
+        // of: the arm takes only a mark that names its writer as another
+        // than a pursuer, and only when the store's own comparison says
+        // that writer is not the binding's target. A mark that names
+        // nobody, and a mark that names the target, leave the record as it
+        // is. It keeps the
         // record's state and stores the item's revision as the mark
         // reads it, only past the started revision and never lowered. It
         // reopens nothing and starts nothing: the completion of the start
@@ -2683,7 +2736,9 @@ machine! {
                 now_utc_ms,
                 record_epoch,
                 ledger_epoch,
-                record_names_binding
+                record_names_binding,
+                written_by,
+                writer_is_the_bindings_target
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
@@ -2693,6 +2748,12 @@ machine! {
             }
             guard "revision_current" { self.revision == expected_revision }
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "the_write_is_positively_anothers" {
+                written_by == AttentionWriteAttribution::AnotherThanAPursuer
+            }
+            guard "the_writer_is_not_the_bindings_target" {
+                writer_is_the_bindings_target == false
+            }
             guard "the_write_is_past_the_started_revision" {
                 item_revision > self.weighed_item_revision
             }
@@ -2718,7 +2779,9 @@ machine! {
                 now_utc_ms,
                 record_epoch,
                 ledger_epoch,
-                record_names_binding
+                record_names_binding,
+                written_by,
+                writer_is_the_bindings_target
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
@@ -2729,6 +2792,12 @@ machine! {
             guard "revision_current" { self.revision == expected_revision }
             guard "ended_incomplete" {
                 self.weighing_record == AttentionWeighingRecord::EndedIncomplete
+            }
+            guard "the_write_is_positively_anothers" {
+                written_by == AttentionWriteAttribution::AnotherThanAPursuer
+            }
+            guard "the_writer_is_not_the_bindings_target" {
+                writer_is_the_bindings_target == false
             }
             guard "the_write_is_past_the_started_revision" {
                 item_revision > self.weighed_item_revision

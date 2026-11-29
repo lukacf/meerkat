@@ -27,7 +27,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyAttentionEligibility`(now_utc_ms: u64)
 - `ClassifyAttentionAuthority`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority)
 - `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
-- `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool, written_by: AttentionWriteAttribution, writer_is_the_bindings_target: Bool)
 - `WeighAttentionPursuerWrite`(expected_revision: u64, item_revision: u64, written_item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
@@ -648,7 +648,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `MarkUnweighedClaimed`
 - From: `Active`
-- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)
 - Guards:
   - `record_epoch_current`
   - `record_names_this_binding`
@@ -665,7 +665,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `MarkUnweighedUnclaimed`
 - From: `Active`
-- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)
 - Guards:
   - `record_epoch_current`
   - `record_names_this_binding`
@@ -994,13 +994,15 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `MarkAnothersWriteWhileStarted`
 - From: `Active`
-- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)
 - Guards:
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
   - `revision_current`
   - `started`
+  - `the_write_is_positively_anothers`
+  - `the_writer_is_not_the_bindings_target`
   - `the_write_is_past_the_started_revision`
   - `the_mark_is_never_lowered`
 - Emits: `AttentionAnothersWriteMarked`
@@ -1008,13 +1010,15 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `MarkAnothersWriteAfterIncompleteEnd`
 - From: `Active`
-- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)
 - Guards:
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
   - `revision_current`
   - `ended_incomplete`
+  - `the_write_is_positively_anothers`
+  - `the_writer_is_not_the_bindings_target`
   - `the_write_is_past_the_started_revision`
   - `the_mark_is_never_lowered`
 - Emits: `AttentionAnothersWriteMarked`

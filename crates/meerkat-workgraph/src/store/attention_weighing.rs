@@ -103,7 +103,7 @@ use crate::machine::{datetime_to_millis, work_owner_key};
 use crate::machines::work_attention_lifecycle as attention_dsl;
 use crate::types::{
     WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionMode, WorkAttentionStatus, WorkItem,
-    WorkItemId, WorkNamespace, WorkOwner,
+    WorkItemId, WorkNamespace, WorkOwner, WorkOwnerKey, WorkOwnerKind,
 };
 
 type WeighingKey = (String, WorkNamespace, WorkAttentionBindingId);
@@ -139,10 +139,54 @@ pub(crate) struct AttentionWeighing {
     pub(crate) marked_item_revision: u64,
 }
 
+/// Who made a write, by name: a member's owner key, or the host operator's
+/// principal. It is the name the origin of a commit carries; the host sets
+/// that origin on the service a write is made through, and no request
+/// carries it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AttentionWriter {
+    /// A member, by the owner key its tools write under.
+    Member(WorkOwnerKey),
+    /// The host's operator, by principal.
+    HostOperator { principal: String },
+}
+
+/// Who made the write a mark is sent for. Nobody can say "another" without
+/// saying who: the positive value carries the writer's name. It is built
+/// from the origin of the commit the mark is sent for and from nothing
+/// else; no method outside this crate takes one. The store keeps no origin
+/// of a commit per revision (its events and its item rows name no
+/// writer), so it cannot fill the writer in itself: the value carried
+/// here is the only source of one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum AttentionWriteAttribution {
+    /// Nothing is said of who wrote: the commit's origin names nobody, or
+    /// the writer is a pursuer of the item.
+    #[default]
+    NotStated,
+    /// The commit's origin names this writer, and it is another than a
+    /// pursuer of the item as the caller knows the item's pursuers. The
+    /// store makes its own comparison with the binding's target as well.
+    AnotherThanAPursuer { writer: AttentionWriter },
+}
+
+impl AttentionWriteAttribution {
+    /// The named writer, when the mark names one.
+    fn writer(&self) -> Option<&AttentionWriter> {
+        match self {
+            Self::NotStated => None,
+            Self::AnotherThanAPursuer { writer } => Some(writer),
+        }
+    }
+}
+
 /// One row of the ledger: a binding's record with what the ledger knows of
 /// it. `item_id` and `target_key` are the binding's as the row was first
 /// written; `epoch` is the ledger's epoch at the row's last write;
-/// `row_revision` counts the row's writes.
+/// `row_revision` counts the row's writes. `marked_by` names the writer of
+/// the write the record's marked revision stands for: it is written with
+/// that mark and is `None` whenever the record carries no mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AttentionLedgerRow {
     pub(crate) weighing: AttentionWeighing,
@@ -150,6 +194,7 @@ pub(crate) struct AttentionLedgerRow {
     pub(crate) target_key: String,
     pub(crate) epoch: u64,
     pub(crate) row_revision: u64,
+    pub(crate) marked_by: Option<AttentionWriter>,
 }
 
 /// The ledger's head: the identity minted when the ledger was created and
@@ -263,6 +308,14 @@ pub(crate) enum AttentionLedgerError {
     /// know. This binary neither reads nor writes it: nothing is recorded
     /// and nothing starts.
     UnknownLedgerVersion {
+        version: i64,
+    },
+    /// The file has a weighing ledger of an earlier version, which this
+    /// binary migrates when a host creates or starts its ledger
+    /// (`ensure_attention_weighing_ledger` and the opted-in creation). Until
+    /// then this binary neither reads nor writes it: nothing is recorded
+    /// and nothing starts.
+    EarlierLedgerVersion {
         version: i64,
     },
     /// The binding's row cannot be read as a record this binary knows. It is
@@ -962,10 +1015,35 @@ fn classify_input(
     }
 }
 
+/// Whether a named writer is the binding's own target: the comparison the
+/// ledger can make, since it reads the binding with the mark. A target
+/// whose key cannot be read is taken as the writer, which leaves the
+/// record closed. Whether the writer is another pursuer of the same item
+/// is the caller's comparison.
+fn writer_is_the_bindings_target(binding: &WorkAttentionBinding, writer: &AttentionWriter) -> bool {
+    let Ok(target) = binding.target.owner_key() else {
+        return true;
+    };
+    match writer {
+        AttentionWriter::Member(key) => *key == target,
+        AttentionWriter::HostOperator { principal } => {
+            target.kind == WorkOwnerKind::Principal && target.id == *principal
+        }
+    }
+}
+
 fn mark_input(
     scene: &WeighingScene,
     expected_binding_revision: u64,
+    written_by: &AttentionWriteAttribution,
 ) -> attention_dsl::WorkAttentionLifecycleInput {
+    let (written_by, writer_is_the_bindings_target) = match written_by.writer() {
+        None => (attention_dsl::AttentionWriteAttribution::NotStated, false),
+        Some(writer) => (
+            attention_dsl::AttentionWriteAttribution::AnotherThanAPursuer,
+            writer_is_the_bindings_target(&scene.binding, writer),
+        ),
+    };
     attention_dsl::WorkAttentionLifecycleInput::MarkAttentionUnweighed {
         expected_revision: expected_binding_revision,
         item_revision: scene.item_revision,
@@ -975,6 +1053,8 @@ fn mark_input(
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
+        written_by,
+        writer_is_the_bindings_target,
     }
 }
 
@@ -1176,17 +1256,25 @@ fn weigh_pursuer_write_in(
 /// stores the item's revision as the revision of a write by another than a
 /// pursuer, only past the started revision and never lowered: after an
 /// incomplete end that mark is what owes one turn. Everywhere else it is
-/// the unweighed mark described above. The caller is the pursuit, and its
-/// word that the write was another's comes from the origin of the commit
-/// it was told of.
+/// the unweighed mark described above. `written_by` is who made the write,
+/// as the caller read it from the origin of the commit it was told of. The
+/// machine is handed two raw facts of it: whether a writer is named, and
+/// whether that writer is the binding's own target, which is compared
+/// here. The machine takes a mark on a started or an ended-incomplete
+/// record only when a writer is named and is not the target: a commit
+/// that names nobody, and a write by the binding's own target or another
+/// pursuer, leave such a record as it is. The unweighed mark does not ask
+/// it. The caller writes the row with `next_row_written_by`, which keeps
+/// the writer's name beside the marked revision.
 fn mark_in(
     scene: &WeighingScene,
     expected_binding_revision: u64,
+    written_by: &AttentionWriteAttribution,
 ) -> Result<AttentionWeighing, AttentionLedgerError> {
     apply_weighing(
         &scene.binding,
         scene.weighing,
-        mark_input(scene, expected_binding_revision),
+        mark_input(scene, expected_binding_revision, written_by),
     )
     .map(|(marked, _)| marked)
     .map_err(|refusal| machine_refused("the unweighed mark", refusal))
@@ -1687,6 +1775,33 @@ fn next_row(
     weighing: AttentionWeighing,
     ledger_epoch: u64,
 ) -> AttentionLedgerRow {
+    next_row_written_by(binding, previous, weighing, ledger_epoch, None)
+}
+
+/// The row a mark leaves: `next_row`, with the name of the mark's writer
+/// when it names one. The name follows the machine's marked revision and
+/// nothing else: a record with no mark names nobody; a mark the machine
+/// moved names the writer of the mark that moved it; a mark the machine
+/// left where it was keeps the name it had.
+fn next_row_written_by(
+    binding: &WorkAttentionBinding,
+    previous: Option<&AttentionLedgerRow>,
+    weighing: AttentionWeighing,
+    ledger_epoch: u64,
+    writer: Option<&AttentionWriter>,
+) -> AttentionLedgerRow {
+    let marked_by = if weighing.marked_item_revision == 0 {
+        None
+    } else {
+        match previous {
+            Some(previous)
+                if previous.weighing.marked_item_revision == weighing.marked_item_revision =>
+            {
+                previous.marked_by.clone()
+            }
+            _ => writer.cloned(),
+        }
+    };
     match previous {
         Some(previous) => AttentionLedgerRow {
             weighing,
@@ -1694,6 +1809,7 @@ fn next_row(
             target_key: previous.target_key.clone(),
             epoch: ledger_epoch,
             row_revision: previous.row_revision + 1,
+            marked_by,
         },
         None => AttentionLedgerRow {
             weighing,
@@ -1701,6 +1817,7 @@ fn next_row(
             target_key: binding.target.target_key(),
             epoch: ledger_epoch,
             row_revision: 1,
+            marked_by,
         },
     }
 }
@@ -2279,6 +2396,7 @@ impl MemoryWorkGraphState {
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
         expected_binding_revision: u64,
+        written_by: AttentionWriteAttribution,
         now: DateTime<Utc>,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         let WeighingReading {
@@ -2287,10 +2405,16 @@ impl MemoryWorkGraphState {
             row,
             ledger_epoch,
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
-        let marked = mark_in(&scene, expected_binding_revision)?;
+        let marked = mark_in(&scene, expected_binding_revision, &written_by)?;
         self.attention_weighing.insert(
             key,
-            next_row(&scene.binding, row.as_ref(), marked, ledger_epoch),
+            next_row_written_by(
+                &scene.binding,
+                row.as_ref(),
+                marked,
+                ledger_epoch,
+                written_by.writer(),
+            ),
         );
         Ok(marked)
     }
@@ -2620,12 +2744,15 @@ impl MemoryWorkGraphStore {
         )
     }
 
+    /// The mark: see `mark_in`. `written_by` is who made the write, as the
+    /// caller read it from the commit's origin.
     pub(crate) async fn mark_attention_unweighed(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
         expected_binding_revision: u64,
+        written_by: AttentionWriteAttribution,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         let mut guard = self.inner.write().await;
         let now = Utc::now();
@@ -2634,6 +2761,7 @@ impl MemoryWorkGraphStore {
             namespace,
             binding_id,
             expected_binding_revision,
+            written_by,
             now,
         )
     }
@@ -2783,15 +2911,25 @@ impl MemoryWorkGraphStore {
 pub(crate) const ATTENTION_WEIGHING_DOMAIN: meerkat_sqlite::SchemaDomain =
     meerkat_sqlite::SchemaDomain {
         name: "workgraph-attention-weighing",
-        migrations: &[meerkat_sqlite::Migration {
-            version: 1,
-            name: "weighing-ledger",
-            apply: migration_0001_attention_weighing_ledger,
-        }],
-        initialize_current: migration_0001_attention_weighing_ledger,
-        allowed_existing_versions: &[1],
+        migrations: &[
+            meerkat_sqlite::Migration {
+                version: 1,
+                name: "weighing-ledger",
+                apply: migration_0001_attention_weighing_ledger,
+            },
+            meerkat_sqlite::Migration {
+                version: 2,
+                name: "incomplete-end-acknowledgment-and-mark-writer",
+                apply: migration_0002_acknowledgment_and_mark_writer,
+            },
+        ],
+        initialize_current: initialize_current_attention_weighing_ledger,
+        allowed_existing_versions: &[1, 2],
         bridge_recoverable_versions: &[],
-        released_predecessors: &[],
+        released_predecessors: &[meerkat_sqlite::SchemaPredecessor {
+            version: 1,
+            verify: verify_first_attention_weighing_ledger,
+        }],
         owned_objects: &[
             meerkat_sqlite::SchemaObject {
                 kind: meerkat_sqlite::SchemaObjectKind::Table,
@@ -2874,7 +3012,6 @@ fn migration_0001_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), 
             item_revision INTEGER NOT NULL,
             starts INTEGER NOT NULL,
             reconciled_from TEXT NOT NULL,
-            acknowledged_incomplete_end_starts INTEGER NOT NULL,
             principal TEXT NOT NULL,
             reason TEXT NOT NULL,
             at_utc TEXT NOT NULL,
@@ -2890,6 +3027,48 @@ fn migration_0001_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), 
             PRIMARY KEY (realm_id, namespace, binding_id, starts)
         );
         ",
+    )
+}
+
+/// Version 2 of the ledger: a reconciliation's receipt says which
+/// incomplete end it acknowledged (0 on every receipt written before), and
+/// a row names the writer of the write its marked revision stands for. A
+/// binary that knows only version 1 answers a version 2 ledger as a
+/// version it does not know and neither reads nor writes it.
+#[cfg(not(target_arch = "wasm32"))]
+fn migration_0002_acknowledgment_and_mark_writer(
+    tx: &Transaction<'_>,
+) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(
+        r"
+        ALTER TABLE workgraph_attention_weighing_reconciliation
+            ADD COLUMN acknowledged_incomplete_end_starts INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE workgraph_attention_weighing
+            ADD COLUMN marked_by_json TEXT;
+        ",
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn initialize_current_attention_weighing_ledger(
+    tx: &Transaction<'_>,
+) -> Result<(), rusqlite::Error> {
+    migration_0001_attention_weighing_ledger(tx)?;
+    migration_0002_acknowledgment_and_mark_writer(tx)
+}
+
+/// The objects of the ledger's version 1: the same six as now.
+#[cfg(not(target_arch = "wasm32"))]
+const FIRST_ATTENTION_WEIGHING_LEDGER_OBJECTS: &[meerkat_sqlite::SchemaObject] =
+    ATTENTION_WEIGHING_DOMAIN.owned_objects;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_first_attention_weighing_ledger(conn: &Connection) -> Result<(), String> {
+    meerkat_sqlite::verify_released_schema_fingerprint(
+        conn,
+        &ATTENTION_WEIGHING_DOMAIN,
+        FIRST_ATTENTION_WEIGHING_LEDGER_OBJECTS,
+        migration_0001_attention_weighing_ledger,
     )
 }
 
@@ -2976,9 +3155,12 @@ enum LedgerHead {
     Absent,
     /// The ledger of the version this binary knows, and its epoch.
     Current { epoch: u64 },
-    /// A ledger of a version this binary does not know. This binary neither
-    /// reads nor writes it.
+    /// A ledger of a later version, which this binary does not know. This
+    /// binary neither reads nor writes it.
     UnknownVersion { version: i64 },
+    /// A ledger of an earlier version: the creation calls migrate it, and
+    /// until one has, this binary neither reads nor writes it.
+    Earlier { version: i64 },
     /// The ledger is there and its head cannot be read.
     Unreadable { detail: String },
 }
@@ -2997,8 +3179,11 @@ fn ledger_head(conn: &Connection) -> LedgerHead {
     };
     match version {
         None => LedgerHead::Absent,
-        Some(version) if version != ATTENTION_WEIGHING_DOMAIN.supported_version() => {
+        Some(version) if version > ATTENTION_WEIGHING_DOMAIN.supported_version() => {
             LedgerHead::UnknownVersion { version }
+        }
+        Some(version) if version < ATTENTION_WEIGHING_DOMAIN.supported_version() => {
+            LedgerHead::Earlier { version }
         }
         Some(_) => {
             let epoch = conn
@@ -3028,7 +3213,9 @@ fn ledger_head(conn: &Connection) -> LedgerHead {
 #[cfg(not(target_arch = "wasm32"))]
 fn ledger_epoch(conn: &Connection) -> Result<Option<u64>, WorkGraphError> {
     match ledger_head(conn) {
-        LedgerHead::Absent | LedgerHead::UnknownVersion { .. } => Ok(None),
+        LedgerHead::Absent | LedgerHead::UnknownVersion { .. } | LedgerHead::Earlier { .. } => {
+            Ok(None)
+        }
         LedgerHead::Current { epoch } => Ok(Some(epoch)),
         LedgerHead::Unreadable { detail } => Err(ledger_store_error(format!(
             "the weighing ledger's head cannot be read: {detail}"
@@ -3046,6 +3233,9 @@ fn require_ledger_epoch(conn: &Connection) -> Result<u64, AttentionLedgerError> 
         LedgerHead::UnknownVersion { version } => {
             Err(AttentionLedgerError::UnknownLedgerVersion { version })
         }
+        LedgerHead::Earlier { version } => {
+            Err(AttentionLedgerError::EarlierLedgerVersion { version })
+        }
         LedgerHead::Current { epoch } => Ok(epoch),
         LedgerHead::Unreadable { detail } => Err(ledger_store_error(format!(
             "the weighing ledger's head cannot be read: {detail}"
@@ -3055,15 +3245,20 @@ fn require_ledger_epoch(conn: &Connection) -> Result<u64, AttentionLedgerError> 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type RawLedgerRow = (String, String, i64, i64, String);
+type RawLedgerRow = (String, String, i64, i64, String, Option<String>);
 
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_ledger_row(binding_id: &str, raw: RawLedgerRow) -> Result<AttentionLedgerRow, String> {
-    let (item_id, target_key, epoch, row_revision, weighing_json) = raw;
+    let (item_id, target_key, epoch, row_revision, weighing_json, marked_by_json) = raw;
     let weighing: AttentionWeighing = serde_json::from_str(&weighing_json)
         .map_err(|err| format!("row of binding {binding_id}: {err}"))?;
+    let marked_by: Option<AttentionWriter> = marked_by_json
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|err| format!("row of binding {binding_id}: the mark's writer: {err}"))?;
     Ok(AttentionLedgerRow {
         weighing,
+        marked_by,
         item_id,
         target_key,
         epoch: u64::try_from(epoch).map_err(|err| format!("row of binding {binding_id}: {err}"))?,
@@ -3081,7 +3276,7 @@ fn select_ledger_row(
 ) -> Result<Option<AttentionLedgerRow>, AttentionLedgerError> {
     let raw: Option<RawLedgerRow> = conn
         .query_row(
-            "SELECT item_id, target_key, epoch, row_revision, weighing_json
+            "SELECT item_id, target_key, epoch, row_revision, weighing_json, marked_by_json
              FROM workgraph_attention_weighing
              WHERE realm_id = ?1 AND namespace = ?2 AND binding_id = ?3",
             params![realm_id, namespace.as_str(), binding_id],
@@ -3092,6 +3287,7 @@ fn select_ledger_row(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -3120,12 +3316,14 @@ pub(super) fn prune_must_leave(
 ) -> bool {
     let ledger_epoch = match ledger_head(conn) {
         LedgerHead::Absent => return false,
-        LedgerHead::UnknownVersion { .. } | LedgerHead::Unreadable { .. } => return true,
+        LedgerHead::UnknownVersion { .. }
+        | LedgerHead::Earlier { .. }
+        | LedgerHead::Unreadable { .. } => return true,
         LedgerHead::Current { epoch } => epoch,
     };
     let raw = conn
         .query_row(
-            "SELECT item_id, target_key, epoch, row_revision, weighing_json
+            "SELECT item_id, target_key, epoch, row_revision, weighing_json, marked_by_json
              FROM workgraph_attention_weighing
              WHERE realm_id = ?1 AND namespace = ?2 AND binding_id = ?3",
             params![realm_id, namespace, binding_id],
@@ -3136,6 +3334,7 @@ pub(super) fn prune_must_leave(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -3161,7 +3360,8 @@ fn list_ledger_rows_of_item(
 ) -> Result<Vec<(String, Option<AttentionLedgerRow>)>, WorkGraphError> {
     let mut statement = conn
         .prepare(
-            "SELECT binding_id, item_id, target_key, epoch, row_revision, weighing_json
+            "SELECT binding_id, item_id, target_key, epoch, row_revision, weighing_json,
+                    marked_by_json
              FROM workgraph_attention_weighing
              WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3
              ORDER BY binding_id ASC",
@@ -3176,6 +3376,7 @@ fn list_ledger_rows_of_item(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             );
             Ok((binding_id, raw))
         })
@@ -3317,14 +3518,20 @@ fn write_ledger_row(
     now: DateTime<Utc>,
 ) -> Result<(), AttentionLedgerError> {
     let weighing_json = serde_json::to_string(&row.weighing).map_err(ledger_store_error)?;
+    let marked_by_json = row
+        .marked_by
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(ledger_store_error)?;
     let epoch = ledger_number(row.epoch)?;
     let row_revision = ledger_number(row.row_revision)?;
     let changed = match previous_revision {
         None => conn.execute(
             "INSERT INTO workgraph_attention_weighing
                 (realm_id, namespace, binding_id, item_id, target_key, epoch, row_revision,
-                 weighing_json, updated_at_utc)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 weighing_json, updated_at_utc, marked_by_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 realm_id,
                 namespace.as_str(),
@@ -3335,11 +3542,13 @@ fn write_ledger_row(
                 row_revision,
                 weighing_json,
                 now.to_rfc3339(),
+                marked_by_json,
             ],
         ),
         Some(previous_revision) => conn.execute(
             "UPDATE workgraph_attention_weighing
-                SET epoch = ?4, row_revision = ?5, weighing_json = ?6, updated_at_utc = ?7
+                SET epoch = ?4, row_revision = ?5, weighing_json = ?6, updated_at_utc = ?7,
+                    marked_by_json = ?9
               WHERE realm_id = ?1 AND namespace = ?2 AND binding_id = ?3 AND row_revision = ?8",
             params![
                 realm_id,
@@ -3350,6 +3559,7 @@ fn write_ledger_row(
                 weighing_json,
                 now.to_rfc3339(),
                 ledger_number(previous_revision)?,
+                marked_by_json,
             ],
         ),
     }
@@ -3383,7 +3593,9 @@ pub(super) fn initialize_in_creating_transaction(
     replaces: Option<&WorkAttentionBindingId>,
 ) {
     let ledger_epoch = match ledger_head(conn) {
-        LedgerHead::Absent | LedgerHead::UnknownVersion { .. } => return,
+        LedgerHead::Absent | LedgerHead::UnknownVersion { .. } | LedgerHead::Earlier { .. } => {
+            return;
+        }
         LedgerHead::Current { epoch } => epoch,
         LedgerHead::Unreadable { detail } => {
             tracing::warn!(
@@ -3780,7 +3992,8 @@ fn records_awaiting_in(
     let (ledger_epoch, continuity) = carried_continuity_for_a_read_in(conn, witness)?;
     let mut statement = conn
         .prepare(
-            "SELECT binding_id, item_id, target_key, epoch, row_revision, weighing_json
+            "SELECT binding_id, item_id, target_key, epoch, row_revision, weighing_json,
+                    marked_by_json
              FROM workgraph_attention_weighing
              WHERE realm_id = ?1 AND namespace = ?2
              ORDER BY binding_id ASC",
@@ -3795,6 +4008,7 @@ fn records_awaiting_in(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             );
             Ok((binding_id, raw))
         })
@@ -3894,6 +4108,9 @@ fn existing_ledger_for_an_opted_in_host(
 enum WeighingAct<'a> {
     /// A mark: it asks no witness and moves no count.
     Mark,
+    /// A mark that names its writer: a mark, and the row it writes keeps
+    /// the name beside the marked revision.
+    NamedMark { writer: &'a AttentionWriter },
     /// A decision: it reads the witness, tells it of a start before the
     /// commit and keeps the start's hand-over target.
     Decision { handover_target: &'a str },
@@ -4067,7 +4284,7 @@ fn weigh_in_transaction<T>(
     };
     let mut scene = weighing_scene(&binding, &item, row.as_ref(), ledger_epoch, now)?
         .with_handover_target(handover_target);
-    if act != WeighingAct::Mark {
+    if !matches!(act, WeighingAct::Mark | WeighingAct::NamedMark { .. }) {
         // The witness is read at the head of the act's own transaction,
         // with the ledger as it stands for this act: a decision, the ask
         // about an attempt, and every resolution. A resolution that did not
@@ -4114,7 +4331,11 @@ fn weigh_in_transaction<T>(
                 .map_err(witness_refused)?;
             movement.intended_resolution = Some(resolutions_after);
         }
-        let next = next_row(&binding, row.as_ref(), weighing, ledger_epoch);
+        let writer = match act {
+            WeighingAct::NamedMark { writer } => Some(writer),
+            _ => None,
+        };
+        let next = next_row_written_by(&binding, row.as_ref(), weighing, ledger_epoch, writer);
         write_ledger_row(
             conn,
             realm_id,
@@ -4224,6 +4445,11 @@ impl SqliteWorkGraphStore {
     /// no write transaction: a later start of a host waits for nobody's
     /// write lock here. The write transaction is taken only when the file
     /// has no ledger yet, and what the file holds is read again inside it.
+    ///
+    /// A ledger of an earlier version is migrated here, once, before the
+    /// head is read: the next start finds this binary's version and only
+    /// reads. A handle that never makes this call reads such a ledger as
+    /// `AttentionLedgerError::EarlierLedgerVersion` and writes nothing.
     pub(crate) fn ensure_attention_weighing_ledger_enrolled(
         &self,
     ) -> Result<AttentionEnrolledLedger, AttentionLedgerNotEnrolled> {
@@ -4244,7 +4470,11 @@ impl SqliteWorkGraphStore {
                     let read = conn.transaction().map_err(ledger_store_error)?;
                     return existing_ledger_for_an_opted_in_host(ledger_head_facts(&read));
                 }
-                LedgerHead::Absent | LedgerHead::Unreadable { .. } => {}
+                // No ledger yet, or a ledger of an earlier version: the
+                // shared migration brings the schema to this binary's
+                // version, once, and the head is read again below.
+                LedgerHead::Absent | LedgerHead::Earlier { .. } | LedgerHead::Unreadable { .. } => {
+                }
             }
             meerkat_sqlite::apply_domain_migrations(conn, &ATTENTION_WEIGHING_DOMAIN)
                 .map_err(ledger_store_error)?;
@@ -4488,17 +4718,23 @@ impl SqliteWorkGraphStore {
         })
     }
 
+    /// The mark: see `mark_in`. `written_by` is who made the write, as the
+    /// caller read it from the commit's origin.
     pub(crate) fn mark_attention_unweighed_at(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
         expected_binding_revision: u64,
+        written_by: AttentionWriteAttribution,
         now: DateTime<Utc>,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
-        let act = WeighingAct::Mark;
+        let act = match written_by.writer() {
+            Some(writer) => WeighingAct::NamedMark { writer },
+            None => WeighingAct::Mark,
+        };
         self.weigh(realm_id, namespace, binding_id, now, act, |scene| {
-            let marked = mark_in(scene, expected_binding_revision)?;
+            let marked = mark_in(scene, expected_binding_revision, &written_by)?;
             Ok((marked, Some(marked)))
         })
     }
@@ -4852,8 +5088,8 @@ pub(super) mod tests {
         AttentionLedgerError, AttentionLedgerHeadFacts, AttentionLedgerNotEnrolled,
         AttentionLedgerRow, AttentionLedgerView, AttentionReconciliation,
         AttentionReconciliationReceipt, AttentionTurnEnd, AttentionTurnStartDecision,
-        AttentionTurnStartOffer, AttentionWeighing, ContinuityObservation, WeighingRefusal,
-        attention_dsl,
+        AttentionTurnStartOffer, AttentionWeighing, AttentionWriteAttribution, AttentionWriter,
+        ContinuityObservation, WeighingRefusal, attention_dsl,
     };
     use crate::{
         AttentionBindingRequest, AttentionDelegatedAuthority, AttentionPauseRequest,
@@ -4867,6 +5103,19 @@ pub(super) mod tests {
 
     /// The hand-over target the rows' starts are recorded for.
     const TARGET: &str = "the member's session";
+
+    /// The member the rows' marks name: no pursuer of any item in them.
+    fn another_member() -> AttentionWriter {
+        AttentionWriter::Member(WorkOwnerKey::agent("another-writer").expect("owner key"))
+    }
+
+    /// What a pursuit's mark stands for in the rows: a write the commit's
+    /// origin attributes to a named member that is no pursuer of the item.
+    fn anothers_write() -> AttentionWriteAttribution {
+        AttentionWriteAttribution::AnotherThanAPursuer {
+            writer: another_member(),
+        }
+    }
 
     /// A continuity witness kept in the row's memory: outside whatever the
     /// row copies, puts back or reopens. It follows the contract of
@@ -5353,6 +5602,7 @@ pub(super) mod tests {
                 &self.item.namespace,
                 &self.binding.binding_id,
                 self.binding_revision(),
+                anothers_write(),
                 now,
             )
         }
@@ -5377,7 +5627,11 @@ pub(super) mod tests {
             super::apply_weighing(
                 &scene.binding,
                 scene.weighing,
-                super::mark_input(scene, scene.binding.machine_state.revision),
+                super::mark_input(
+                    scene,
+                    scene.binding.machine_state.revision,
+                    &anothers_write(),
+                ),
             )
             .map(|(marked, _)| marked)
         }
@@ -5759,6 +6013,11 @@ pub(super) mod tests {
                 ..started
             }
         );
+        assert_eq!(
+            memory_row(&scene, &scene.binding).await.marked_by,
+            Some(another_member()),
+            "the memory store's row names the member that wrote"
+        );
         for offered in [0, 1] {
             let decision = scene.decide_at(scene.item.revision, offered, now).await;
             assert_eq!(decision, AttentionTurnStartDecision::AlreadyStarted);
@@ -5785,6 +6044,7 @@ pub(super) mod tests {
                 &scene.item.namespace,
                 &scene.binding.binding_id,
                 scene.binding_revision(),
+                anothers_write(),
             )
             .await
             .expect("mark");
@@ -6411,15 +6671,33 @@ pub(super) mod tests {
                 .expect("the ledger's read")
         }
 
+        /// The pursuit's mark of a write that was another's.
         fn mark(
             &self,
             binding: &WorkAttentionBinding,
+        ) -> Result<AttentionWeighing, AttentionLedgerError> {
+            self.mark_written_by(binding, anothers_write())
+        }
+
+        /// A mark that does not say who wrote.
+        fn mark_unattributed(
+            &self,
+            binding: &WorkAttentionBinding,
+        ) -> Result<AttentionWeighing, AttentionLedgerError> {
+            self.mark_written_by(binding, AttentionWriteAttribution::NotStated)
+        }
+
+        fn mark_written_by(
+            &self,
+            binding: &WorkAttentionBinding,
+            written_by: AttentionWriteAttribution,
         ) -> Result<AttentionWeighing, AttentionLedgerError> {
             self.store.mark_attention_unweighed_at(
                 &binding.work_ref.realm_id,
                 &binding.work_ref.namespace,
                 &binding.binding_id,
                 binding.machine_state.revision,
+                written_by,
                 Utc::now(),
             )
         }
@@ -7035,7 +7313,7 @@ pub(super) mod tests {
         let moved = scene
             .raw()
             .execute(
-                "UPDATE meerkat_schema SET version = 2
+                "UPDATE meerkat_schema SET version = 3
                   WHERE domain = 'workgraph-attention-weighing'",
                 [],
             )
@@ -7054,7 +7332,7 @@ pub(super) mod tests {
             assert!(
                 matches!(
                     scene.mark(binding),
-                    Err(AttentionLedgerError::UnknownLedgerVersion { version: 2 })
+                    Err(AttentionLedgerError::UnknownLedgerVersion { version: 3 })
                 ),
                 "a ledger of an unknown version is reported as that"
             );
@@ -8525,6 +8803,451 @@ pub(super) mod tests {
         );
     }
 
+    /// A MARK THAT DOES NOT SAY WHO WROTE OWES NOTHING. On a record at
+    /// "started" and on a record whose start ended incomplete a mark is
+    /// taken only when it says the write was another's than a pursuer's.
+    /// A mark with no attribution is refused there and leaves the record
+    /// as it is, so nothing starts after an incomplete end on a caller's
+    /// choice of verb. The same mark with the attribution is taken.
+    #[tokio::test]
+    async fn attention_mark_with_no_attribution_owes_nothing_after_an_incomplete_end() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("a write nobody is named for").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let started = scene.row(&binding).expect("row");
+
+        // While the start is outstanding.
+        let item = scene.move_item(&item).await;
+        assert!(
+            scene
+                .mark_unattributed(&binding)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "a mark with no attribution is refused on a started record"
+        );
+        assert_eq!(scene.row(&binding), Some(started.clone()));
+
+        // After the incomplete end.
+        let ended = end_turn(
+            &scene,
+            &binding,
+            &incomplete_end(started.weighing.weighed_item_revision, 0),
+        )
+        .expect("the incomplete end");
+        assert!(
+            scene
+                .mark_unattributed(&binding)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "a mark with no attribution is refused on an ended record"
+        );
+        assert_eq!(scene.row(&binding).map(|row| row.weighing), Some(ended));
+        for offered in 0..=2 {
+            assert_eq!(
+                scene.decide(&binding, &item, offered),
+                AttentionTurnStartDecision::EndedIncomplete,
+                "offered under {offered}"
+            );
+        }
+
+        // The same mark, saying the write was another's.
+        let marked = scene.mark(&binding).expect("the mark of another's write");
+        assert_eq!(
+            marked,
+            AttentionWeighing {
+                marked_item_revision: item.revision,
+                ..ended
+            }
+        );
+        assert_eq!(
+            scene.row(&binding).expect("row").marked_by,
+            Some(another_member()),
+            "the row names the member that wrote"
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+        assert_eq!(
+            scene.row(&binding).expect("row").marked_by,
+            None,
+            "the start clears the mark and its name"
+        );
+        for offered in 1..=2 {
+            assert_eq!(
+                scene.decide(&binding, &item, offered),
+                AttentionTurnStartDecision::AlreadyStarted,
+                "a second offer under {offered} starts nothing"
+            );
+        }
+    }
+
+    /// A MARK TAKEN WHILE THE START WAS OUTSTANDING IS CARRIED THROUGH THE
+    /// INCOMPLETE END TO EXACTLY ONE START. Another's write is marked while
+    /// the turn runs; the run then ends incomplete. The mark stands, so one
+    /// turn starts under the next count with no further write. A second
+    /// offer, under the same count or the next, starts nothing; after that
+    /// turn's completion nothing is owed and the mark is gone.
+    #[tokio::test]
+    async fn attention_mark_taken_while_started_is_carried_through_the_end_to_one_start() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("another's write during the turn").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let started_at = item.revision;
+        let item = scene.move_item(&item).await;
+        let marked = scene.mark(&binding).expect("the mark of another's write");
+        assert_eq!(marked.record, Record::Started);
+        assert_eq!(marked.marked_item_revision, item.revision);
+
+        let ended =
+            end_turn(&scene, &binding, &incomplete_end(started_at, 0)).expect("the incomplete end");
+        assert_eq!(
+            ended,
+            AttentionWeighing {
+                record: Record::EndedIncomplete,
+                incomplete_end_starts: 1,
+                ..marked
+            },
+            "the end keeps the mark"
+        );
+
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+        for offered in 1..=2 {
+            assert_eq!(
+                scene.decide(&binding, &item, offered),
+                AttentionTurnStartDecision::AlreadyStarted,
+                "a second offer under {offered} starts nothing"
+            );
+        }
+        let weighed = scene
+            .complete(&binding, item.revision, 1)
+            .expect("the later turn's completion");
+        assert_eq!(weighed.record, Record::Weighed);
+        assert_eq!(weighed.marked_item_revision, 0);
+        assert_eq!(weighed.incomplete_end_starts, 1);
+        assert_eq!(
+            scene.decide(&binding, &item, 2),
+            AttentionTurnStartDecision::UpToDate
+        );
+        assert_eq!(head_counts(&scene), (2, 2));
+    }
+
+    /// A MARK THAT NAMES THE BINDING'S OWN TARGET OWES NOTHING. The mark
+    /// says "another than a pursuer" and names the member the binding
+    /// pursues for. The ledger holds that key and compares: the machine is
+    /// told the writer is the target and takes no mark, while the start is
+    /// outstanding and after it ended incomplete. The record stays closed
+    /// and names nobody.
+    #[tokio::test]
+    async fn attention_mark_naming_the_bindings_own_target_owes_nothing() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("the pursuer's own write").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let started = scene.row(&binding).expect("row");
+        let own = AttentionWriteAttribution::AnotherThanAPursuer {
+            writer: AttentionWriter::Member(binding.target.owner_key().expect("target key")),
+        };
+
+        let item = scene.move_item(&item).await;
+        assert!(
+            scene
+                .mark_written_by(&binding, own.clone())
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "a mark naming the target is refused on a started record"
+        );
+        assert_eq!(scene.row(&binding), Some(started.clone()));
+
+        let ended = end_turn(
+            &scene,
+            &binding,
+            &incomplete_end(started.weighing.weighed_item_revision, 0),
+        )
+        .expect("the incomplete end");
+        assert!(
+            scene
+                .mark_written_by(&binding, own)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "a mark naming the target is refused on an ended record"
+        );
+        let row = scene.row(&binding).expect("row");
+        assert_eq!(row.weighing, ended);
+        assert_eq!(row.marked_by, None);
+        for offered in 0..=2 {
+            assert_eq!(
+                scene.decide(&binding, &item, offered),
+                AttentionTurnStartDecision::EndedIncomplete,
+                "offered under {offered}"
+            );
+        }
+    }
+
+    /// THE HOST OPERATOR'S WRITE OWES ONE TURN, ONCE, AND THE ROW NAMES THE
+    /// OPERATOR. After an incomplete end a mark that names the host's
+    /// operator is taken: the row keeps the principal beside the marked
+    /// revision, one turn starts under the next count, the start clears the
+    /// mark and its name, and a second offer under either count starts
+    /// nothing.
+    #[tokio::test]
+    async fn attention_mark_naming_the_host_operator_owes_one_turn_once() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("the operator's write").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let ended = end_turn(&scene, &binding, &incomplete_end(item.revision, 0)).expect("the end");
+        let item = scene.move_item(&item).await;
+
+        let operator = AttentionWriter::HostOperator {
+            principal: "operator".to_string(),
+        };
+        let marked = scene
+            .mark_written_by(
+                &binding,
+                AttentionWriteAttribution::AnotherThanAPursuer {
+                    writer: operator.clone(),
+                },
+            )
+            .expect("the mark of the operator's write");
+        assert_eq!(
+            marked,
+            AttentionWeighing {
+                marked_item_revision: item.revision,
+                ..ended
+            }
+        );
+        assert_eq!(
+            scene.row(&binding).expect("row").marked_by,
+            Some(operator),
+            "the row names the operator"
+        );
+
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+        let row = scene.row(&binding).expect("row");
+        assert_eq!(row.weighing.marked_item_revision, 0);
+        assert_eq!(
+            row.marked_by, None,
+            "the start clears the mark and its name"
+        );
+        for offered in 1..=2 {
+            assert_eq!(
+                scene.decide(&binding, &item, offered),
+                AttentionTurnStartDecision::AlreadyStarted,
+                "a second offer under {offered} starts nothing"
+            );
+        }
+        assert_eq!(head_counts(&scene), (2, 1));
+    }
+
+    /// THE NAME IS KEPT WITH THE MARK IT WAS WRITTEN WITH. A named member's
+    /// mark is stored with its name; a later mark at a higher revision by
+    /// the operator replaces the name with the revision; the store's file,
+    /// opened again, reads the same name; and an incomplete end keeps both.
+    #[tokio::test]
+    async fn attention_mark_writer_name_follows_the_marked_revision() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("two named writers").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let started_at = item.revision;
+
+        let item = scene.move_item(&item).await;
+        scene.mark(&binding).expect("the member's mark");
+        assert_eq!(
+            scene.row(&binding).expect("row").marked_by,
+            Some(another_member())
+        );
+
+        let item = scene.move_item(&item).await;
+        let operator = AttentionWriter::HostOperator {
+            principal: "operator".to_string(),
+        };
+        let marked = scene
+            .mark_written_by(
+                &binding,
+                AttentionWriteAttribution::AnotherThanAPursuer {
+                    writer: operator.clone(),
+                },
+            )
+            .expect("the operator's mark");
+        assert_eq!(marked.marked_item_revision, item.revision);
+        assert_eq!(
+            scene.row(&binding).expect("row").marked_by,
+            Some(operator.clone())
+        );
+
+        let scene = scene.reopen();
+        assert_eq!(
+            scene.row(&binding).expect("row").marked_by,
+            Some(operator.clone()),
+            "the name is read back from the file"
+        );
+        end_turn(&scene, &binding, &incomplete_end(started_at, 0)).expect("the incomplete end");
+        let row = scene.row(&binding).expect("row");
+        assert_eq!(row.weighing.marked_item_revision, item.revision);
+        assert_eq!(
+            row.marked_by,
+            Some(operator),
+            "the end keeps the mark and its name"
+        );
+    }
+
+    /// A store file as a host that ran this crate before the ledger's
+    /// version 2 left it, byte for byte: written by that build's own store,
+    /// never by hand. Its ledger is of version 1 and holds four bindings: a
+    /// start left outstanding, a turn that completed, a start that was
+    /// reconciled (with its receipt) and a goal nobody touched.
+    const LEDGER_FILE_OF_VERSION_1: &[u8] =
+        include_bytes!("../../tests/data/attention_weighing_ledger_v1/workgraph.sqlite");
+
+    /// A STORE FILE OF THE LEDGER'S VERSION 1 IS MIGRATED ONCE, AT THE HOST'S
+    /// START, AND RECONCILES. Over a copy of a real version 1 file: before
+    /// any start this binary neither reads nor writes the ledger and says
+    /// that it is of an earlier version; the start of a host that opted in
+    /// migrates it to version 2 and is taken; the rows read as they were
+    /// written, with no marker, no mark and no writer; the receipt written
+    /// by the earlier build reads with nothing acknowledged; the start that
+    /// build left outstanding reconciles, and its receipt is written into
+    /// the migrated table; the next start only reads.
+    #[tokio::test]
+    async fn attention_ledger_file_of_version_1_is_migrated_at_the_host_start_and_reconciles() {
+        use crate::store::AttentionLedgerHostStartOutcome as Outcome;
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        const OUTSTANDING: &str = "attention_01a22897-f52c-77c8-a028-985f30ec87a7";
+        const RECONCILED: &str = "attention_01a22897-f592-70a1-a4b6-6740d033bf29";
+
+        fn ledger_version(scene: &Durable) -> i64 {
+            scene
+                .raw()
+                .query_row(
+                    "SELECT version FROM meerkat_schema
+                      WHERE domain = 'workgraph-attention-weighing'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("the ledger's version")
+        }
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(Durable::path(&dir), LEDGER_FILE_OF_VERSION_1).expect("the copy");
+        let witness = Arc::new(KeptWitness::default());
+        let scene = Durable::over(dir, witness.clone());
+        assert_eq!(ledger_version(&scene), 1);
+
+        // The witness lives outside the file: it is seated as the host that
+        // wrote the file left it, on the head the file holds.
+        let (store_identity, epoch, committed_starts, committed_resolutions, enrolled): (
+            String,
+            i64,
+            i64,
+            i64,
+            bool,
+        ) = scene
+            .raw()
+            .query_row(
+                "SELECT store_identity, epoch, committed_starts, committed_resolutions, enrolled
+                   FROM workgraph_attention_weighing_head WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("the head");
+        let head = AttentionLedgerHeadFacts {
+            store_identity,
+            epoch: u64::try_from(epoch).expect("epoch"),
+            committed_starts: u64::try_from(committed_starts).expect("starts"),
+            committed_resolutions: u64::try_from(committed_resolutions).expect("resolutions"),
+            enrolled,
+        };
+        assert_eq!((head.committed_starts, head.committed_resolutions), (3, 2));
+        assert!(head.enrolled);
+        witness.seat_on(&head);
+
+        let binding = scene
+            .service
+            .attention_binding(AttentionBindingRequest {
+                binding_id: OUTSTANDING.parse().expect("a binding id"),
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .expect("the binding the earlier build left started")
+            .attention;
+
+        // Before a host's start: neither read nor written.
+        let mark = scene.mark(&binding);
+        assert!(
+            matches!(
+                mark,
+                Err(AttentionLedgerError::EarlierLedgerVersion { version: 1 })
+            ),
+            "{mark:?}"
+        );
+        assert_eq!(ledger_version(&scene), 1);
+
+        // The start of a host that opted in migrates the ledger, once.
+        let start = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(matches!(start, Ok(Outcome::Taken)), "{start:?}");
+        assert_eq!(ledger_version(&scene), 2);
+
+        let row = scene
+            .row(&binding)
+            .expect("the row the earlier build wrote");
+        assert_eq!(
+            row.weighing,
+            AttentionWeighing {
+                record: Record::Started,
+                weighed_item_revision: 2,
+                starts: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(row.marked_by, None);
+        let earlier = receipts(&scene);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].binding_id, RECONCILED);
+        assert_eq!(earlier[0].reconciled_from, Record::Started);
+        assert_eq!(earlier[0].acknowledged_incomplete_end_starts, 0);
+
+        // The start the earlier build left outstanding reconciles.
+        let item = scene
+            .service
+            .get(None, None, binding.work_ref.item_id.clone())
+            .await
+            .expect("the item");
+        let reconciled = reconcile(&scene, &binding, &reconciliation(&binding, &item, 1))
+            .expect("the reconciliation on the migrated ledger");
+        assert_eq!(reconciled.record, Record::Baselined);
+        assert_eq!(reconciled.weighed_item_revision, item.revision);
+        let after = receipts(&scene);
+        assert_eq!(after.len(), 2);
+        assert_eq!(
+            after[1],
+            receipt(&binding, item.revision, 1, Record::Started)
+        );
+        assert_eq!(head_counts(&scene), (3, 3));
+
+        // The next start only reads: the version stays, and it is taken.
+        let scene = scene.reopen();
+        let again = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(matches!(again, Ok(Outcome::Taken)), "{again:?}");
+        assert_eq!(ledger_version(&scene), 2);
+    }
+
     /// The granted, attributed reconciliation of `binding`'s attempt
     /// `offered_starts`, fenced by `item`'s revision.
     fn reconciliation(
@@ -9569,7 +10292,7 @@ pub(super) mod tests {
                     |row| row.get(0),
                 )
                 .expect("the ledger's version");
-            assert_eq!(ledger, 1);
+            assert_eq!(ledger, super::ATTENTION_WEIGHING_DOMAIN.supported_version());
             for table in [
                 "workgraph_attention_weighing",
                 "workgraph_attention_weighing_head",
@@ -13461,7 +14184,7 @@ pub(super) mod tests {
         scene
             .raw()
             .execute(
-                "UPDATE meerkat_schema SET version = 2
+                "UPDATE meerkat_schema SET version = 3
                   WHERE domain = 'workgraph-attention-weighing'",
                 [],
             )
@@ -13471,14 +14194,14 @@ pub(super) mod tests {
         assert!(
             matches!(
                 later,
-                Err(AttentionLedgerNotEnrolled::UnknownVersion { version: 2 })
+                Err(AttentionLedgerNotEnrolled::UnknownVersion { version: 3 })
             ),
             "{later:?}"
         );
         assert_eq!(scene.ledger_rows(), rows, "nothing is written");
         assert!(matches!(
             scene.mark(&binding),
-            Err(AttentionLedgerError::UnknownLedgerVersion { version: 2 })
+            Err(AttentionLedgerError::UnknownLedgerVersion { version: 3 })
         ));
     }
 
@@ -13830,7 +14553,7 @@ pub(super) mod tests {
         scene
             .raw()
             .execute(
-                "UPDATE meerkat_schema SET version = 2
+                "UPDATE meerkat_schema SET version = 3
                   WHERE domain = 'workgraph-attention-weighing'",
                 [],
             )
@@ -13841,11 +14564,11 @@ pub(super) mod tests {
         assert!(
             matches!(
                 &refusal,
-                AttentionLedgerNotEnrolled::UnknownVersion { version: 2 }
+                AttentionLedgerNotEnrolled::UnknownVersion { version: 3 }
             ),
             "{refusal:?}"
         );
-        assert!(refusal.to_string().contains("version 2"), "{refusal}");
+        assert!(refusal.to_string().contains("version 3"), "{refusal}");
     }
 
     /// The trigger a row uses to cut the head's write after a start's

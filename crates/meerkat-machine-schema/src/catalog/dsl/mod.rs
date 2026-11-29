@@ -6421,6 +6421,10 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                 "AttentionRunTerminal",
                 &["NoneOnRecord", "Completed", "EndedWithoutCompleting"],
             ),
+            NamedTypeBinding::string_enum(
+                "AttentionWriteAttribution",
+                &["NotStated", "AnotherThanAPursuer"],
+            ),
         ],
         vec![],
     )

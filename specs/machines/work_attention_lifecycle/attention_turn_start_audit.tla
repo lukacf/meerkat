@@ -502,10 +502,10 @@ AuditInitialize ==
 \* The unweighed mark, handed the item's revision as a store reads it.
 AuditMark ==
     /\ \/ MarkUnweighedClaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                               audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                               audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, "NotStated", FALSE)
        \/ MarkUnweighedUnclaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease,
                                  audit_clock, audit_row_epoch, audit_ledger_epoch,
-                                 audit_row_names_binding)
+                                 audit_row_names_binding, "NotStated", FALSE)
     /\ UNCHANGED historyVars
 
 \* When a creation owes a turn, stated on the arms themselves: no history
@@ -1045,10 +1045,10 @@ AuditCompletionEnabledWhilePausedUnder(offered) ==
 AuditMarkEnabled ==
     \/ ENABLED MarkUnweighedClaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease,
                                     audit_clock, audit_row_epoch, audit_ledger_epoch,
-                                    audit_row_names_binding)
+                                    audit_row_names_binding, "NotStated", FALSE)
     \/ ENABLED MarkUnweighedUnclaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease,
                                       audit_clock, audit_row_epoch, audit_ledger_epoch,
-                                      audit_row_names_binding)
+                                      audit_row_names_binding, "NotStated", FALSE)
 
 \* The claim bind is enabled now.
 AuditBindEnabledWith(continuity) ==

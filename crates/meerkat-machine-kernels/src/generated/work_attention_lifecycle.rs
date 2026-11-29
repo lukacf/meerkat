@@ -613,6 +613,56 @@ impl std::fmt::Display for AttentionWeighingVerdict {
         f.write_str(self.as_str())
     }
 }
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionWriteAttribution {
+    #[default]
+    #[serde(rename = "NotStated")]
+    NotStated,
+    #[serde(rename = "AnotherThanAPursuer")]
+    AnotherThanAPursuer,
+}
+impl AttentionWriteAttribution {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStated => "NotStated",
+            Self::AnotherThanAPursuer => "AnotherThanAPursuer",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionWriteAttribution {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotStated" => Ok(Self::NotStated),
+            "AnotherThanAPursuer" => Ok(Self::AnotherThanAPursuer),
+            other => Err(format!("invalid AttentionWriteAttribution value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionWriteAttribution {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionWriteAttribution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 #[derive(
     Debug,
     Clone,
@@ -797,6 +847,8 @@ pub mod inputs {
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
+        pub written_by: AttentionWriteAttribution,
+        pub writer_is_the_bindings_target: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct WeighAttentionPursuerWrite {

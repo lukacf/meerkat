@@ -16,7 +16,7 @@ use meerkat_core::completion_feed::{
 };
 use meerkat_core::ops_lifecycle::{
     OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSpec,
-    OpsLifecycleError, OpsLifecycleRegistry,
+    OpsLifecycleError, OpsLifecycleRegistry, StarterJobEndApplier, StarterJobEndKind,
 };
 use meerkat_core::types::SessionId;
 use meerkat_core::{BlobId, BlobPayload, BlobStore, ExecutionPlacement};
@@ -104,31 +104,6 @@ enum BackgroundJobStarter {
     SessionTool,
     /// The host, or any caller that is not the session's own tool call.
     Host,
-}
-
-/// Who applies a job's end to its operation.
-///
-/// Only an end the job's own attempt observed may give the starting agent a
-/// turn; for every other end the shell withdraws the operation's starter
-/// fact before it applies it.
-///
-/// - A completed or failed end is always the attempt's own: only the attempt
-///   that holds the job's fence can settle the job so, whoever then applies
-///   that end to the operation (the attempt itself, or a recovery pass that
-///   runs before the attempt's own projection, or after it failed).
-/// - A cancellation is the attempt's own only when the attempt applies it. A
-///   cancellation applied by a recovery pass (a lost worker whose cancel was
-///   requested) or by a cancel entry (a job no attempt was running) is not.
-/// - A lost worker and a job that needs attention are ends nobody watched
-///   happen, whoever applies them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndAppliedBy {
-    /// The attempt that ran the job, at its own settlement.
-    LiveAttempt,
-    /// A recovery pass that found the job ended in the job store.
-    RecoveryPass,
-    /// A cancel entry that ended a job no attempt was running.
-    CancelEntry,
 }
 
 /// Who starts a monitor, as its job records it.
@@ -718,7 +693,7 @@ impl JobManager {
                 &*self.ops_registry,
                 &operation_id,
                 &status,
-                EndAppliedBy::RecoveryPass,
+                StarterJobEndApplier::RecoveryPass,
             )
             .map_err(shell_ops_error)?;
             durable
@@ -1258,12 +1233,14 @@ impl JobManager {
             Err(error) => {
                 let confinement_code = confinement_spawn_failure_code(&error);
                 // The start call itself reports this failure to the agent, in
-                // the turn that made the call: the end owes no turn of its
-                // own, whoever applies it to the operation.
-                if let Err(withdraw_error) = self
-                    .ops_registry
-                    .withdraw_operation_starter_job(&operation_id)
-                {
+                // the turn that made the call. The shell states that fact
+                // (a failed end, applied by the start call); the registry's
+                // machine withdraws the starter fact for it.
+                if let Err(withdraw_error) = self.ops_registry.settle_operation_starter_job(
+                    &operation_id,
+                    StarterJobEndKind::Failed,
+                    StarterJobEndApplier::StartCall,
+                ) {
                     warn!(
                         job_id = %public_job_id,
                         %withdraw_error,
@@ -1625,7 +1602,7 @@ impl JobManager {
                 &*self.ops_registry,
                 &operation_id,
                 &JobStatus::Cancelled { duration_secs: 0.0 },
-                EndAppliedBy::CancelEntry,
+                StarterJobEndApplier::CancelEntry,
             )
             .map_err(shell_ops_error)?;
             durable
@@ -2630,7 +2607,7 @@ async fn finalize_attempt_projection(
                         ops_registry,
                         operation_id,
                         &view_status,
-                        EndAppliedBy::LiveAttempt,
+                        StarterJobEndApplier::LiveAttempt,
                     ) {
                         warn!(
                             job_id = %public_job_id,
@@ -2982,24 +2959,20 @@ fn project_legacy_operation(
     registry: &dyn OpsLifecycleRegistry,
     operation_id: &OperationId,
     status: &JobStatus,
-    applied_by: EndAppliedBy,
+    applied_by: StarterJobEndApplier,
 ) -> Result<(), OpsLifecycleError> {
-    // Only an end the job's own attempt observed keeps the starter fact: a
-    // completed or failed end is the fenced attempt's settlement whoever
-    // applies it here; a cancellation only when the attempt applies it.
-    let observed_by_the_attempt = match status {
-        JobStatus::Completed { .. } | JobStatus::Failed { .. } => {
-            applied_by != EndAppliedBy::CancelEntry
-        }
-        JobStatus::Cancelled { .. } => applied_by == EndAppliedBy::LiveAttempt,
-        JobStatus::WorkerLost { .. }
-        | JobStatus::NeedsAttention { .. }
-        | JobStatus::Queued
-        | JobStatus::Running { .. } => false,
+    // The shell states the end it read and who applies it; which end keeps
+    // the starter fact is decided by the registry's machine.
+    let end_kind = match status {
+        JobStatus::Completed { .. } => Some(StarterJobEndKind::Completed),
+        JobStatus::Failed { .. } => Some(StarterJobEndKind::Failed),
+        JobStatus::Cancelled { .. } => Some(StarterJobEndKind::Cancelled),
+        JobStatus::WorkerLost { .. } => Some(StarterJobEndKind::WorkerLost),
+        JobStatus::NeedsAttention { .. } => Some(StarterJobEndKind::NeedsAttention),
+        JobStatus::Queued | JobStatus::Running { .. } => None,
     };
-    let ends = !matches!(status, JobStatus::Queued | JobStatus::Running { .. });
-    if ends && !observed_by_the_attempt {
-        registry.withdraw_operation_starter_job(operation_id)?;
+    if let Some(end_kind) = end_kind {
+        registry.settle_operation_starter_job(operation_id, end_kind, applied_by)?;
     }
     match status {
         JobStatus::Completed {

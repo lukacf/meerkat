@@ -275,6 +275,35 @@ impl OperationPublicResultClass {
     }
 }
 
+/// The kind of end a background job's producer is about to apply to the
+/// job's operation, as the job's own record states it
+/// ([`OpsLifecycleRegistry::settle_operation_starter_job`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StarterJobEndKind {
+    Completed,
+    Failed,
+    Cancelled,
+    /// The job's worker was lost; nobody watched the job end.
+    WorkerLost,
+    /// The job needs attention; nobody watched it end.
+    NeedsAttention,
+}
+
+/// Who applies a background job's end to the job's operation
+/// ([`OpsLifecycleRegistry::settle_operation_starter_job`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StarterJobEndApplier {
+    /// The attempt that ran the job, at its own settlement.
+    LiveAttempt,
+    /// A recovery pass that found the job ended in the job store.
+    RecoveryPass,
+    /// A cancel entry that ended a job no attempt was running.
+    CancelEntry,
+    /// The start call whose process could not be started; that call itself
+    /// returns the failure.
+    StartCall,
+}
+
 /// The job an ended operation was started for by the session's own agent, as
 /// the registry's generated classifier answers it
 /// ([`OpsLifecycleRegistry::classify_operation_starter_continuation`]).
@@ -634,13 +663,23 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         ))
     }
 
-    /// Withdraw the starter fact of an operation that has not ended: the
-    /// producer calls it before it applies an end that its live attempt did
-    /// not observe (a recovery pass that found the worker lost, a cancel
-    /// entry that ended a job no attempt was running). An operation that has
-    /// already ended keeps what it holds, so a late withdrawal cannot change
-    /// the answer for that end.
-    fn withdraw_operation_starter_job(&self, _id: &OperationId) -> Result<(), OpsLifecycleError> {
+    /// Tell the registry which end is about to be applied to an operation
+    /// and who applies it. The producer calls it before every end it applies
+    /// and states only what it read: the kind of end and the applier. The
+    /// registry's generated machine decides: an end the job's own attempt
+    /// observed keeps the starter fact; any other end withdraws it while the
+    /// operation has not ended. An operation that has already ended keeps
+    /// what it holds, so a late settlement cannot change the answer for that
+    /// end.
+    ///
+    /// The provided answer is `Ok`: a registry that holds no starter fact has
+    /// nothing to settle.
+    fn settle_operation_starter_job(
+        &self,
+        _id: &OperationId,
+        _end_kind: StarterJobEndKind,
+        _applied_by: StarterJobEndApplier,
+    ) -> Result<(), OpsLifecycleError> {
         Ok(())
     }
 

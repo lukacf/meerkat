@@ -12208,6 +12208,126 @@ impl std::fmt::Display for StagedSessionPhase {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum StarterJobEndApplier {
+    #[default]
+    #[serde(rename = "LiveAttempt")]
+    LiveAttempt,
+    #[serde(rename = "RecoveryPass")]
+    RecoveryPass,
+    #[serde(rename = "CancelEntry")]
+    CancelEntry,
+    #[serde(rename = "StartCall")]
+    StartCall,
+}
+impl StarterJobEndApplier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LiveAttempt => "LiveAttempt",
+            Self::RecoveryPass => "RecoveryPass",
+            Self::CancelEntry => "CancelEntry",
+            Self::StartCall => "StartCall",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StarterJobEndApplier {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "LiveAttempt" => Ok(Self::LiveAttempt),
+            "RecoveryPass" => Ok(Self::RecoveryPass),
+            "CancelEntry" => Ok(Self::CancelEntry),
+            "StartCall" => Ok(Self::StartCall),
+            other => Err(format!("invalid StarterJobEndApplier value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StarterJobEndApplier {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StarterJobEndApplier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum StarterJobEndKind {
+    #[default]
+    #[serde(rename = "Completed")]
+    Completed,
+    #[serde(rename = "Failed")]
+    Failed,
+    #[serde(rename = "Cancelled")]
+    Cancelled,
+    #[serde(rename = "WorkerLost")]
+    WorkerLost,
+    #[serde(rename = "NeedsAttention")]
+    NeedsAttention,
+}
+impl StarterJobEndKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::WorkerLost => "WorkerLost",
+            Self::NeedsAttention => "NeedsAttention",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StarterJobEndKind {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Completed" => Ok(Self::Completed),
+            "Failed" => Ok(Self::Failed),
+            "Cancelled" => Ok(Self::Cancelled),
+            "WorkerLost" => Ok(Self::WorkerLost),
+            "NeedsAttention" => Ok(Self::NeedsAttention),
+            other => Err(format!("invalid StarterJobEndKind value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StarterJobEndKind {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StarterJobEndKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum StopInputDisposition {
     #[default]
     #[serde(rename = "Abandon")]
@@ -19459,8 +19579,10 @@ pub mod inputs {
         pub job_id: String,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct WithdrawOperationStarterJob {
+    pub struct SettleOperationStarterJob {
         pub operation_id: String,
+        pub end_kind: StarterJobEndKind,
+        pub applied_by: StarterJobEndApplier,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResetStarterContinuationChain {
@@ -19918,7 +20040,7 @@ pub enum Input {
     AbandonQueuedInput(inputs::AbandonQueuedInput),
     ClassifyOperationStarterContinuation(inputs::ClassifyOperationStarterContinuation),
     DeclareOperationStarterJob(inputs::DeclareOperationStarterJob),
-    WithdrawOperationStarterJob(inputs::WithdrawOperationStarterJob),
+    SettleOperationStarterJob(inputs::SettleOperationStarterJob),
     ResetStarterContinuationChain(inputs::ResetStarterContinuationChain),
     ClassifyOperationStarterOutstanding(inputs::ClassifyOperationStarterOutstanding),
 }
@@ -20535,7 +20657,7 @@ impl Input {
                 InputKind::ClassifyOperationStarterContinuation
             }
             Self::DeclareOperationStarterJob(_) => InputKind::DeclareOperationStarterJob,
-            Self::WithdrawOperationStarterJob(_) => InputKind::WithdrawOperationStarterJob,
+            Self::SettleOperationStarterJob(_) => InputKind::SettleOperationStarterJob,
             Self::ResetStarterContinuationChain(_) => InputKind::ResetStarterContinuationChain,
             Self::ClassifyOperationStarterOutstanding(_) => {
                 InputKind::ClassifyOperationStarterOutstanding
@@ -20975,7 +21097,7 @@ pub enum InputKind {
     AbandonQueuedInput,
     ClassifyOperationStarterContinuation,
     DeclareOperationStarterJob,
-    WithdrawOperationStarterJob,
+    SettleOperationStarterJob,
     ResetStarterContinuationChain,
     ClassifyOperationStarterOutstanding,
 }
@@ -26733,11 +26855,6 @@ pub enum TransitionId {
     DeclareOperationStarterJobRunning,
     DeclareOperationStarterJobRetired,
     DeclareOperationStarterJobStopped,
-    WithdrawOperationStarterJobIdle,
-    WithdrawOperationStarterJobAttached,
-    WithdrawOperationStarterJobRunning,
-    WithdrawOperationStarterJobRetired,
-    WithdrawOperationStarterJobStopped,
     ResetStarterContinuationChainIdle,
     ResetStarterContinuationChainAttached,
     ResetStarterContinuationChainRunning,
@@ -26754,6 +26871,21 @@ pub enum TransitionId {
     ClassifyOperationStarterOutstandingSettledRunning,
     ClassifyOperationStarterOutstandingSettledRetired,
     ClassifyOperationStarterOutstandingSettledStopped,
+    SettleOperationStarterJobKeepsIdle,
+    SettleOperationStarterJobKeepsAttached,
+    SettleOperationStarterJobKeepsRunning,
+    SettleOperationStarterJobKeepsRetired,
+    SettleOperationStarterJobKeepsStopped,
+    SettleOperationStarterJobWithdrawsIdle,
+    SettleOperationStarterJobWithdrawsAttached,
+    SettleOperationStarterJobWithdrawsRunning,
+    SettleOperationStarterJobWithdrawsRetired,
+    SettleOperationStarterJobWithdrawsStopped,
+    SettleOperationStarterJobAfterEndIdle,
+    SettleOperationStarterJobAfterEndAttached,
+    SettleOperationStarterJobAfterEndRunning,
+    SettleOperationStarterJobAfterEndRetired,
+    SettleOperationStarterJobAfterEndStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -2693,6 +2693,31 @@ pub enum AdmissionInputOriginKind {
     External,
 }
 
+/// The kind of end a background job's producer is about to apply to the
+/// job's operation, as the job's own record states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndKind {
+    #[default]
+    Completed,
+    Failed,
+    Cancelled,
+    WorkerLost,
+    NeedsAttention,
+}
+
+/// Who applies a background job's end to the job's operation: the attempt
+/// that ran the job, a recovery pass that found the end in the job store, a
+/// cancel entry that ended a job no attempt was running, or the start call
+/// whose process could not be started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndApplier {
+    #[default]
+    LiveAttempt,
+    RecoveryPass,
+    CancelEntry,
+    StartCall,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum AdmissionPolicyApplyMode {
     #[default]
@@ -7630,11 +7655,17 @@ macro_rules! meerkat_catalog_machine_dsl {
             // applied by the shell right after it registered the operation
             // for the agent's own fresh start of a background job.
             DeclareOperationStarterJob { operation_id: String, job_id: String },
-            // The shell is about to apply an end to this operation that its
-            // producer's live attempt did not observe (a recovery pass, a
-            // cancel entry): the operation names no starter any more. An
-            // operation that has already ended keeps what it holds.
-            WithdrawOperationStarterJob { operation_id: String },
+            // The shell is about to apply an end to this operation: the kind
+            // of end the job's record states and who applies it, as the shell
+            // read them. The machine decides whether that end is one the
+            // job's own attempt observed (the operation keeps its starter
+            // fact) or not (the fact is withdrawn while the operation has
+            // not ended).
+            SettleOperationStarterJob {
+                operation_id: String,
+                end_kind: Enum<StarterJobEndKind>,
+                applied_by: Enum<StarterJobEndApplier>,
+            },
             // An input was admitted (`input_id`), with its kind and its
             // origin as the driver read them from the input: the machine
             // decides whether the chain of job-end turns starts again at zero.
@@ -29505,20 +29536,68 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
-        // Withdrawal removes the fact only while the operation has not ended:
-        // once an end is stored the fact is what the classifier answers from,
-        // so a late withdrawal cannot change the answer for that end.
-        transition WithdrawOperationStarterJob {
+        // Which end keeps the starter fact. Only an end the job's own
+        // attempt observed does: a completed or failed end is the fenced
+        // attempt's settlement whether the attempt or a recovery pass applies
+        // it; a cancellation only when the attempt applies it. A lost
+        // worker, a job that needs attention, an end applied by a cancel
+        // entry and a process the start call could not start are ends nobody
+        // watched happen (or that the start call itself reports): the fact is
+        // withdrawn. Withdrawal removes the fact only while the operation has
+        // not ended: once an end is stored the fact is what the classifier
+        // answers from, so a late settlement cannot change the answer for
+        // that end. The three arms answer every input.
+        transition SettleOperationStarterJobKeeps {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input WithdrawOperationStarterJob { operation_id }
-            update {
-                if self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
-                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
-                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
-                {
-                    self.op_starter_jobs.remove(operation_id);
-                }
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_its_attempt_observed" {
+                ((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                    && (applied_by == StarterJobEndApplier::LiveAttempt
+                        || applied_by == StarterJobEndApplier::RecoveryPass))
+                || (end_kind == StarterJobEndKind::Cancelled
+                    && applied_by == StarterJobEndApplier::LiveAttempt)
             }
+            update {}
+            to Idle
+        }
+
+        transition SettleOperationStarterJobWithdraws {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_not_its_attempts" {
+                !(((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                        && (applied_by == StarterJobEndApplier::LiveAttempt
+                            || applied_by == StarterJobEndApplier::RecoveryPass))
+                    || (end_kind == StarterJobEndKind::Cancelled
+                        && applied_by == StarterJobEndApplier::LiveAttempt))
+            }
+            guard "operation_not_ended" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+            }
+            update {
+                self.op_starter_jobs.remove(operation_id);
+            }
+            to Idle
+        }
+
+        transition SettleOperationStarterJobAfterEnd {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_not_its_attempts" {
+                !(((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                        && (applied_by == StarterJobEndApplier::LiveAttempt
+                            || applied_by == StarterJobEndApplier::RecoveryPass))
+                    || (end_kind == StarterJobEndKind::Cancelled
+                        && applied_by == StarterJobEndApplier::LiveAttempt))
+            }
+            guard "operation_ended_or_not_held" {
+                !(self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring))
+            }
+            update {}
             to Idle
         }
 
@@ -29529,10 +29608,14 @@ macro_rules! meerkat_catalog_machine_dsl {
         // system-origin input (another mechanism of the runtime's own, such
         // as a detached job's durable completion prompt) and every other
         // kind keep the chain, so two system mechanisms cannot keep each
-        // other going. The two arms answer every input.
+        // other going. Both arms require that the id holds an admitted plan:
+        // the driver applies the input right after the admission that wrote
+        // the plan, and an id that was never admitted is refused. The two
+        // arms answer every admitted input.
         transition ResetStarterContinuationChain {
             per_phase [Idle, Attached, Running]
             on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
             guard "content_kind" {
                 input_kind == AdmissionInputKind::Prompt
                 || input_kind == AdmissionInputKind::PeerMessage
@@ -29550,6 +29633,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         transition ResetStarterContinuationChainKept {
             per_phase [Idle, Attached, Running]
             on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
             guard "other_kind_or_the_systems_own" {
                 input_origin == AdmissionInputOriginKind::System
                 || !(input_kind == AdmissionInputKind::Prompt

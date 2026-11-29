@@ -938,7 +938,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AbandonQueuedInput`(input_id: String, reason: InputAbandonReason)
 - `ClassifyOperationStarterContinuation`(operation_id: String)
 - `DeclareOperationStarterJob`(operation_id: String, job_id: String)
-- `WithdrawOperationStarterJob`(operation_id: String)
+- `SettleOperationStarterJob`(operation_id: String, end_kind: StarterJobEndKind, applied_by: StarterJobEndApplier)
 - `ResetStarterContinuationChain`(input_id: String, input_kind: AdmissionInputKind, input_origin: AdmissionInputOriginKind)
 - `ClassifyOperationStarterOutstanding`(operation_id: String)
 
@@ -15980,35 +15980,126 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_feed_entry_yet`
 - To: `Stopped`
 
-### `WithdrawOperationStarterJobIdle`
+### `SettleOperationStarterJobKeepsIdle`
 - From: `Idle`
-- On: `WithdrawOperationStarterJob`(operation_id)
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
 - To: `Idle`
 
-### `WithdrawOperationStarterJobAttached`
+### `SettleOperationStarterJobKeepsAttached`
 - From: `Attached`
-- On: `WithdrawOperationStarterJob`(operation_id)
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
 - To: `Attached`
 
-### `WithdrawOperationStarterJobRunning`
+### `SettleOperationStarterJobKeepsRunning`
 - From: `Running`
-- On: `WithdrawOperationStarterJob`(operation_id)
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
 - To: `Running`
 
-### `WithdrawOperationStarterJobRetired`
+### `SettleOperationStarterJobKeepsRetired`
 - From: `Retired`
-- On: `WithdrawOperationStarterJob`(operation_id)
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
 - To: `Retired`
 
-### `WithdrawOperationStarterJobStopped`
+### `SettleOperationStarterJobKeepsStopped`
 - From: `Stopped`
-- On: `WithdrawOperationStarterJob`(operation_id)
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_its_attempt_observed`
+- To: `Stopped`
+
+### `SettleOperationStarterJobWithdrawsIdle`
+- From: `Idle`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Idle`
+
+### `SettleOperationStarterJobWithdrawsAttached`
+- From: `Attached`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Attached`
+
+### `SettleOperationStarterJobWithdrawsRunning`
+- From: `Running`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Running`
+
+### `SettleOperationStarterJobWithdrawsRetired`
+- From: `Retired`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Retired`
+
+### `SettleOperationStarterJobWithdrawsStopped`
+- From: `Stopped`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_not_ended`
+- To: `Stopped`
+
+### `SettleOperationStarterJobAfterEndIdle`
+- From: `Idle`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Idle`
+
+### `SettleOperationStarterJobAfterEndAttached`
+- From: `Attached`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Attached`
+
+### `SettleOperationStarterJobAfterEndRunning`
+- From: `Running`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Running`
+
+### `SettleOperationStarterJobAfterEndRetired`
+- From: `Retired`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
+- To: `Retired`
+
+### `SettleOperationStarterJobAfterEndStopped`
+- From: `Stopped`
+- On: `SettleOperationStarterJob`(operation_id, end_kind, applied_by)
+- Guards:
+  - `end_not_its_attempts`
+  - `operation_ended_or_not_held`
 - To: `Stopped`
 
 ### `ResetStarterContinuationChainIdle`
 - From: `Idle`
 - On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
 - Guards:
+  - `input_admitted`
   - `content_kind`
   - `not_the_systems_own`
 - To: `Idle`
@@ -16017,6 +16108,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Attached`
 - On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
 - Guards:
+  - `input_admitted`
   - `content_kind`
   - `not_the_systems_own`
 - To: `Attached`
@@ -16025,6 +16117,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
 - Guards:
+  - `input_admitted`
   - `content_kind`
   - `not_the_systems_own`
 - To: `Running`
@@ -16033,6 +16126,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
 - Guards:
+  - `input_admitted`
   - `other_kind_or_the_systems_own`
 - To: `Idle`
 
@@ -16040,6 +16134,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Attached`
 - On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
 - Guards:
+  - `input_admitted`
   - `other_kind_or_the_systems_own`
 - To: `Attached`
 
@@ -16047,6 +16142,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
 - Guards:
+  - `input_admitted`
   - `other_kind_or_the_systems_own`
 - To: `Running`
 

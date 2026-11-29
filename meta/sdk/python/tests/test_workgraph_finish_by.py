@@ -26,7 +26,7 @@ async def test_finish_by_update_returns_value_and_sends_exact_operation():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation,returned", [
     ("create", None), ("goal_create", None), ("set", None),
-    ("set", "2030-01-02T03:04:05.123456788Z"),
+    ("create", 42), ("goal_create", 42), ("set", 42),
     ("clear", "2030-01-02T03:04:05.123456789Z"), ("clear", 42),
 ])
 async def test_finish_by_helpers_raise_when_the_gateway_did_not_apply_it(operation, returned):
@@ -46,17 +46,20 @@ async def test_finish_by_helpers_raise_when_the_gateway_did_not_apply_it(operati
 
 
 @pytest.mark.asyncio
-async def test_finish_by_helpers_compare_only_the_target_and_preserve_timestamp_precision():
-    value = "2030-01-02T04:04:05.123456789+01:00"
-    echoed = "2030-01-02T03:04:05.123456789Z"
+@pytest.mark.parametrize("value,echoed", [
+    # The gateway's own form of the same target.
+    ("2030-01-02T04:04:05.123456789+01:00", "2030-01-02T03:04:05.123456789Z"),
+    # Text the SDK has no reader for: the returned target still confirms.
+    ("server-accepted-spelling", "2030-01-02T03:04:05Z"),
+    ("2030-01-02T03:04:05Z", "gateway-form-the-sdk-does-not-read"),
+])
+async def test_finish_by_helpers_confirm_by_presence_and_read_no_timestamp(value, echoed):
     response = {"item": {"id": "work_test", "revision": 99, "title": "Concurrent title", "finish_by": echoed}, "attention": {}}
     handle, calls = make_mock_mob_handle({method: response for method in ["meta/workgraph/create", "meta/workgraph/goal/create", "meta/workgraph/update"]})
     assert (await handle.workgraph_create("Target", finish_by=value)).finish_by == echoed
     assert (await handle.workgraph_goal_create("Target", {"kind": "session", "session_id": "session_1"}, finish_by=value)).item.finish_by == echoed
     assert (await handle.workgraph_update("work_test", 1, finish_by={"op": "set", "value": value})).finish_by == echoed
     assert len(calls) == 3
-    handle, _ = make_mock_mob_handle({"meta/workgraph/update": {"item": {"id": "work_test", "finish_by": "2030-01-02T03:04:05.1200Z"}}})
-    await handle.workgraph_update("work_test", 1, finish_by={"op": "set", "value": "2030-01-02T03:04:05.12+00:00"})
 
 
 @pytest.mark.asyncio
@@ -69,35 +72,18 @@ async def test_finish_by_keep_does_not_assert_an_unrequested_target():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("requested,returned", [
-    ("2030- 1-2 3:4:5.1200000009 UTC", "2030-01-02T03:04:05.120Z"),
-    ("0000-01-02T01:02:03.4+01:00", "0000-01-02T00:02:03.400Z"),
-    ("0000-01-01T00:30:00+01:00", "-0001-12-31T23:30:00Z"),
-    ("2000-03-01T00:30:00+01:00", "2000-02-29T23:30:00Z"),
-    ("1900-03-01T00:30:00+01:00", "1900-02-28T23:30:00Z"),
-    ("+10000-01-02T01:02:03.1234567899+0100", "+10000-01-02T00:02:03.123456789Z"),
-    ("2016-12-31T23:59:60Z", "2016-12-31T23:59:60+00:00"),
-])
-async def test_finish_by_helper_accepts_chrono_normalized_response(requested, returned):
-    handle, calls = make_mock_mob_handle({"meta/workgraph/update": {"item": {"id": "work_test", "finish_by": returned}}})
-    assert (await handle.workgraph_update("work_test", 1, finish_by={"op": "set", "value": requested})).finish_by == returned
-    assert len(calls) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["create", "goal_create", "set", "clear", "malformed", "unrecognized_timestamp"])
+@pytest.mark.parametrize("operation", ["create", "goal_create", "set", "clear", "malformed"])
 async def test_finish_by_mismatch_preserves_committed_item_for_read_recovery(operation):
     value = "2030-01-02T03:04:05Z"
-    method = {"create": "create", "goal_create": "goal/create", "unrecognized_timestamp": "create"}.get(operation, "update")
-    returned = {"id": "work_returned", "revision": 9, "finish_by": value if operation in ("clear", "unrecognized_timestamp") else None}
+    method = {"create": "create", "goal_create": "goal/create"}.get(operation, "update")
+    returned = {"id": "work_returned", "revision": 9, "finish_by": value if operation == "clear" else None}
     handle, calls = make_mock_mob_handle({
         f"meta/workgraph/{method}": {"item": returned, "attention": {}},
         "meta/workgraph/get": {"item": returned},
     })
     with pytest.raises(ContractMismatchError, match="may already have committed") as caught:
-        if operation in ("create", "unrecognized_timestamp"):
-            requested = value if operation == "create" else "server-accepted-spelling-outside-comparator"
-            await handle.workgraph_create("Target", finish_by=requested)
+        if operation == "create":
+            await handle.workgraph_create("Target", finish_by=value)
         elif operation == "goal_create":
             await handle.workgraph_goal_create("Target", {"kind": "session", "session_id": "session_1"}, finish_by=value)
         else:

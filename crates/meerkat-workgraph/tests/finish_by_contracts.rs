@@ -7,31 +7,6 @@ use meerkat_workgraph::{
 };
 use serde_json::{Value, json};
 
-#[test]
-fn finish_by_sdk_timestamp_normalization_matches_native_serde() {
-    for (requested, expected) in [
-        ("2030- 1-2 3:4:5.1200000009 UTC", "2030-01-02T03:04:05.120Z"),
-        ("0000-01-02T01:02:03.4+01:00", "0000-01-02T00:02:03.400Z"),
-        ("0000-01-01T00:30:00+01:00", "-0001-12-31T23:30:00Z"),
-        ("2000-03-01T00:30:00+01:00", "2000-02-29T23:30:00Z"),
-        ("1900-03-01T00:30:00+01:00", "1900-02-28T23:30:00Z"),
-        (
-            "+10000-01-02T01:02:03.1234567899+0100",
-            "+10000-01-02T00:02:03.123456789Z",
-        ),
-        ("2016-12-31T23:59:60Z", "2016-12-31T23:59:60Z"),
-    ] {
-        let operation: meerkat_workgraph::WorkFinishByUpdate =
-            serde_json::from_value(json!({"op": "set", "value": requested}))
-                .expect("native timestamp parser accepts SDK fixture");
-        assert_eq!(
-            serde_json::to_value(operation).expect("native timestamp response"),
-            json!({"op": "set", "value": expected}),
-            "{requested}"
-        );
-    }
-}
-
 fn now() -> DateTime<Utc> {
     "2026-11-18T08:00:00Z".parse().expect("time")
 }

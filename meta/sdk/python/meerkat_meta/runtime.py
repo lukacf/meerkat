@@ -347,47 +347,13 @@ def _durable_member_alias(member: str) -> str:
     return member
 
 
-_FINISH_BY_RFC3339 = re.compile(
-    r"^\s*([+-][0-9]{1,6}|[0-9]{1,4})\s*-\s*([0-9]{1,2})\s*-\s*([0-9]{1,2})[Tt ]\s*"
-    r"([0-9]{1,2})\s*:\s*([0-9]{1,2})\s*:\s*([0-9]{1,2})(?:\.([0-9]+))?\s*"
-    r"([Zz]|[Uu][Tt][Cc]|[+−-][0-9]{2}[:\s]*[0-9]{2})\s*$"
-)
-
-
-def _finish_by_instant(value: str) -> tuple[int, str, bool] | None:
-    """Mirror Chrono's relaxed RFC3339 forms and nanosecond precision."""
-    match = _FINISH_BY_RFC3339.fullmatch(value)
-    if match is None:
-        return None
-    year, month, day, hour, minute, second = map(int, match.groups()[:6])
-    fraction, zone = match.groups()[6:]
-    leap_year = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
-    days_in_month = [31, 29 if leap_year else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    if not (1 <= month <= 12 and 1 <= day <= days_in_month[month - 1]
-            and 0 <= hour < 24 and 0 <= minute < 60 and 0 <= second <= 60):
-        return None
-    offset = 0
-    if zone.lower() not in ("z", "utc"):
-        digits = re.sub(r"[:\s]", "", zone[1:])
-        offset_hour, offset_minute = int(digits[:2]), int(digits[2:])
-        if offset_hour >= 24 or offset_minute >= 60:
-            return None
-        offset = (offset_hour * 60 + offset_minute) * 60
-        if zone[0] != "+":
-            offset = -offset
-    # Proleptic Gregorian civil-date arithmetic also covers year zero and
-    # Chrono's signed years, outside datetime's range. No float time conversion.
-    adjusted_year = year - (1 if month <= 2 else 0)
-    era = adjusted_year // 400
-    year_of_era = adjusted_year - era * 400
-    day_of_year = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
-    day_of_era = year_of_era * 365 + year_of_era // 4 - year_of_era // 100 + day_of_year
-    days = era * 146097 + day_of_era - 719468
-    whole = days * 86400 + hour * 3600 + minute * 60 + min(second, 59) - offset
-    return (whole, (fraction or "")[:9].rstrip("0"), second == 60)
-
-
 def _verify_finish_by(requested: Any, returned_item: Any, *, update: bool = False) -> None:
+    """Confirm, by presence and type alone, that the gateway applied a finish-by request.
+
+    A gateway that knows the field returns the target it stored; an older
+    one returns none. The target's text is the gateway's: it is not read
+    here, and no instant is compared.
+    """
     if update and requested is None:
         return  # null is Keep, not Clear.
     item = returned_item if isinstance(returned_item, dict) else {}
@@ -412,10 +378,10 @@ def _verify_finish_by(requested: Any, returned_item: Any, *, update: bool = Fals
                 "WorkGraph finish_by response cannot confirm the requested operation; "
                 "the operation may already have committed", **context
             )
-    matches = expected is None and returned is None
-    if isinstance(expected, str) and isinstance(returned, str):
-        instant = _finish_by_instant(expected)
-        matches = instant is not None and instant == _finish_by_instant(returned)
+    if expected is None:
+        matches = returned is None
+    else:
+        matches = isinstance(expected, str) and isinstance(returned, str)
     if not matches:
         raise ContractMismatchError(
             "WorkGraph finish_by was not confirmed by the gateway response; "
@@ -5740,11 +5706,13 @@ class MobHandle:
 
         ``finish_by`` omitted or None keeps it. Use
         ``{"op": "set", "value": "<RFC3339>"}`` to set the nonoperative
-        target, or ``{"op": "clear"}`` to clear it. The helper compares only
-        the returned target and raises ``ContractMismatchError`` if the gateway
-        did not apply it. The mutation may already have committed; it is not retried.
+        target, or ``{"op": "clear"}`` to clear it. The helper checks only
+        that the returned item carries a target after a set and none after a
+        clear (it reads no timestamp), and raises ``ContractMismatchError`` if
+        the gateway did not apply it. The mutation may already have committed;
+        it is not retried.
         Read the error's ``returned_item_id`` with ``workgraph_get`` when present.
-        Terminal items are refused by the gateway before this comparison.
+        Terminal items are refused by the gateway before this check.
         """
         params: dict[str, Any] = {
             "id": id,

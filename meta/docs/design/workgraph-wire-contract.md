@@ -265,12 +265,14 @@ The field is not a lifecycle fact and introduces no ledger version fence.
 An older typed writer drops it when rewriting an item, including the item in
 an update event; replaying that event preserves the loss. Older gateways may
 ignore the new request key. Meta SDK create/goal-create and explicit Set/Clear
-helpers compare only the returned finish-by target and raise the existing
-`ContractMismatchError` if it is not confirmed. Equivalent timestamp spellings
-compare at Chrono's nanosecond precision. Omitted/null updates are Keep and do
-not assert a target. A mismatch never causes an automatic retry; the mutation
-may already have committed. The SDK comparison is conservative: an unrecognized
-timestamp spelling can raise a mismatch even if the gateway accepted the write.
+helpers confirm by presence and type only and raise the existing
+`ContractMismatchError` if the request is not confirmed: after create,
+goal-create or Set with a value the returned item carries a string target,
+after Clear it carries none. A gateway that knows the field returns the
+target it stored; an older one returns none. The SDKs read no timestamp and
+compare no instant: the returned text is the gateway's own form of the
+target. Omitted/null updates are Keep and do not assert a target. A mismatch
+never causes an automatic retry; the mutation may already have committed.
 When the response contains a valid item id and revision, the error preserves
 them as `returned_item_id` / `returned_item_revision` (Python) or
 `returnedItemId` / `returnedItemRevision` (TypeScript). Read the returned id

@@ -154,9 +154,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Upgrade notes
 
-- Finish-by mutation helpers compare the returned target and raise the
-  existing `ContractMismatchError` when it is not confirmed, including when
-  an older gateway ignores the field. The write may already have committed;
+- Finish-by mutation helpers confirm by presence and type only (a string
+  target after create, goal-create or set; none after clear; they read no
+  timestamp) and raise the existing `ContractMismatchError` when the request
+  is not confirmed, including when an older gateway ignores the field. The
+  write may already have committed;
   the helpers do not retry. When the returned item has a valid id and revision,
   the error carries `returned_item_id` / `returned_item_revision` in Python and
   `returnedItemId` / `returnedItemRevision` in TypeScript. Read that id with

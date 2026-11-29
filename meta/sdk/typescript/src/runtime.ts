@@ -502,38 +502,12 @@ export type AnnouncementMemberParam =
   | AnnouncementMember
   | { readonly mob_id: string; readonly identity: string };
 
-function finishByInstant(value: string): string | null {
-  // Chrono's serde reader accepts relaxed RFC3339 and truncates after nine
-  // fraction digits. Keep those digits out of floating-point date conversion.
-  const match = /^\s*([+-]\d{1,6}|\d{1,4})\s*-\s*(\d{1,2})\s*-\s*(\d{1,2})[Tt ]\s*(\d{1,2})\s*:\s*(\d{1,2})\s*:\s*(\d{1,2})(?:\.(\d+))?\s*([Zz]|[Uu][Tt][Cc]|[+−-]\d{2}[:\s]*\d{2})\s*$/.exec(value);
-  if (!match) return null;
-  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
-  const fraction = match[7] ?? "";
-  const zone = match[8];
-  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  const monthDays = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  if (!(month >= 1 && month <= 12 && day >= 1 && day <= monthDays[month - 1]
-      && hour >= 0 && hour < 24 && minute >= 0 && minute < 60 && second >= 0 && second <= 60)) return null;
-  let offset = 0;
-  if (!["z", "utc"].includes(zone.toLowerCase())) {
-    const digits = zone.slice(1).replace(/[:\s]/g, "");
-    const offsetHour = Number(digits.slice(0, 2));
-    const offsetMinute = Number(digits.slice(2));
-    if (offsetHour >= 24 || offsetMinute >= 60) return null;
-    offset = (offsetHour * 60 + offsetMinute) * 60 * (zone[0] === "+" ? 1 : -1);
-  }
-  // Proleptic Gregorian civil-date arithmetic supports year zero and signed
-  // Chrono years without JS Date's range or millisecond-precision limitations.
-  const adjustedYear = year - (month <= 2 ? 1 : 0);
-  const era = Math.floor(adjustedYear / 400);
-  const yearOfEra = adjustedYear - era * 400;
-  const dayOfYear = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
-  const dayOfEra = yearOfEra * 365 + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear;
-  const days = era * 146097 + dayOfEra - 719468;
-  const whole = days * 86400 + hour * 3600 + minute * 60 + Math.min(second, 59) - offset;
-  return `${whole}:${fraction.slice(0, 9).replace(/0+$/, "")}:${second === 60}`;
-}
-
+/**
+ * Confirm, by presence and type alone, that the gateway applied a finish-by
+ * request. A gateway that knows the field returns the target it stored; an
+ * older one returns none. The target's text is the gateway's: it is not read
+ * here, and no instant is compared.
+ */
 function verifyFinishBy(requested: unknown, returnedItem: unknown, update = false): void {
   if (requested === undefined || (update && requested === null)) return;
   const item = asWireRecord(returnedItem);
@@ -551,11 +525,9 @@ function verifyFinishBy(requested: unknown, returnedItem: unknown, update = fals
     else if (operation.op === "set" && Object.keys(operation).length === 2 && "value" in operation) expected = operation.value;
     else throw new ContractMismatchError("WorkGraph finish_by response cannot confirm the requested operation; the operation may already have committed", context);
   }
-  let matches = expected === null && (returned === undefined || returned === null);
-  if (typeof expected === "string" && typeof returned === "string") {
-    const instant = finishByInstant(expected);
-    matches = instant !== null && instant === finishByInstant(returned);
-  }
+  const matches = expected === null
+    ? returned === undefined || returned === null
+    : typeof expected === "string" && typeof returned === "string";
   if (!matches) {
     throw new ContractMismatchError(
       "WorkGraph finish_by was not confirmed by the gateway response; the operation may already have committed",
@@ -5636,7 +5608,9 @@ export class MobHandle {
 
   /** A finish-by mismatch preserves a valid returned item id/revision on the
    * error; use workgraphGet to inspect the possibly committed update.
-   * The gateway refuses updates to terminal items before this comparison. */
+   * The helper checks presence and type only: a target after a set, none
+   * after a clear; it reads no timestamp.
+   * The gateway refuses updates to terminal items before this check. */
   async workgraphUpdate(
     id: string,
     expectedRevision: number,

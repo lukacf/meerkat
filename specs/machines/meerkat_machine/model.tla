@@ -21351,6 +21351,57 @@ ReserveStarterJobEndedTurnWithheldRunning(runtime_running) ==
     /\ UnchangedFrame_0cb8efe107084274
 
 
+ReleaseStarterJobEndedTurnReleasedIdle ==
+    /\ phase = "Idle"
+    /\ (starter_continuation_chain > 0)
+    /\ phase' = "Idle"
+    /\ model_step_count' = model_step_count + 1
+    /\ starter_continuation_chain' = (starter_continuation_chain - 1)
+    /\ UnchangedFrame_471b437d61513ecf
+
+
+ReleaseStarterJobEndedTurnReleasedAttached ==
+    /\ phase = "Attached"
+    /\ (starter_continuation_chain > 0)
+    /\ phase' = "Attached"
+    /\ model_step_count' = model_step_count + 1
+    /\ starter_continuation_chain' = (starter_continuation_chain - 1)
+    /\ UnchangedFrame_471b437d61513ecf
+
+
+ReleaseStarterJobEndedTurnReleasedRunning ==
+    /\ phase = "Running"
+    /\ (starter_continuation_chain > 0)
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ starter_continuation_chain' = (starter_continuation_chain - 1)
+    /\ UnchangedFrame_471b437d61513ecf
+
+
+ReleaseStarterJobEndedTurnKeptIdle ==
+    /\ phase = "Idle"
+    /\ (starter_continuation_chain = 0)
+    /\ phase' = "Idle"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_0cb8efe107084274
+
+
+ReleaseStarterJobEndedTurnKeptAttached ==
+    /\ phase = "Attached"
+    /\ (starter_continuation_chain = 0)
+    /\ phase' = "Attached"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_0cb8efe107084274
+
+
+ReleaseStarterJobEndedTurnKeptRunning ==
+    /\ phase = "Running"
+    /\ (starter_continuation_chain = 0)
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_0cb8efe107084274
+
+
 ClassifyOperationDurabilityDiscardIdle(operation_id, kind) ==
     /\ phase = "Idle"
     /\ (kind = "BackgroundToolCapacitySlot")
@@ -42401,6 +42452,12 @@ Next ==
     \/ (phase = "Idle") /\ \E runtime_running \in BOOLEAN : ReserveStarterJobEndedTurnWithheldIdle(runtime_running)
     \/ (phase = "Attached") /\ \E runtime_running \in BOOLEAN : ReserveStarterJobEndedTurnWithheldAttached(runtime_running)
     \/ (phase = "Running") /\ \E runtime_running \in BOOLEAN : ReserveStarterJobEndedTurnWithheldRunning(runtime_running)
+    \/ ReleaseStarterJobEndedTurnReleasedIdle
+    \/ ReleaseStarterJobEndedTurnReleasedAttached
+    \/ ReleaseStarterJobEndedTurnReleasedRunning
+    \/ ReleaseStarterJobEndedTurnKeptIdle
+    \/ ReleaseStarterJobEndedTurnKeptAttached
+    \/ ReleaseStarterJobEndedTurnKeptRunning
     \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E kind \in OperationKindValues : ClassifyOperationDurabilityDiscardIdle(operation_id, kind)
     \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E kind \in OperationKindValues : ClassifyOperationDurabilityRetainIdle(operation_id, kind)
     \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E status \in OperationStatusValues : \E kind \in OperationKindValues : \E terminal_outcome_present \in BOOLEAN : \E terminal_payload_present \in BOOLEAN : \E completion_sequence_present \in BOOLEAN : ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present)

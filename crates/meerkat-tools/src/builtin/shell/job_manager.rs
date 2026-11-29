@@ -827,6 +827,7 @@ impl JobManager {
     /// handoff. A refusal publishes no job and spawns nothing. This is the
     /// only start whose job, when it ends, gives the session's idle agent a
     /// turn of its own with the result.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_job_for_call_in_run_entering(
         &self,
         command: &str,

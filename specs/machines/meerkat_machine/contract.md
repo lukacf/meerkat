@@ -944,6 +944,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyOperationStarterOutstanding`(operation_id: String)
 - `ClassifyOperationStarterResume`(operation_id: String)
 - `ReserveStarterJobEndedTurn`(runtime_running: Bool)
+- `ReleaseStarterJobEndedTurn`
 
 ## Signals
 - `Initialize`
@@ -16281,6 +16282,48 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `chain_at_bound`
 - Emits: `StarterJobEndedTurnReservation`
+- To: `Running`
+
+### `ReleaseStarterJobEndedTurnReleasedIdle`
+- From: `Idle`
+- On: `ReleaseStarterJobEndedTurn`()
+- Guards:
+  - `holds_a_place`
+- To: `Idle`
+
+### `ReleaseStarterJobEndedTurnReleasedAttached`
+- From: `Attached`
+- On: `ReleaseStarterJobEndedTurn`()
+- Guards:
+  - `holds_a_place`
+- To: `Attached`
+
+### `ReleaseStarterJobEndedTurnReleasedRunning`
+- From: `Running`
+- On: `ReleaseStarterJobEndedTurn`()
+- Guards:
+  - `holds_a_place`
+- To: `Running`
+
+### `ReleaseStarterJobEndedTurnKeptIdle`
+- From: `Idle`
+- On: `ReleaseStarterJobEndedTurn`()
+- Guards:
+  - `chain_restarted`
+- To: `Idle`
+
+### `ReleaseStarterJobEndedTurnKeptAttached`
+- From: `Attached`
+- On: `ReleaseStarterJobEndedTurn`()
+- Guards:
+  - `chain_restarted`
+- To: `Attached`
+
+### `ReleaseStarterJobEndedTurnKeptRunning`
+- From: `Running`
+- On: `ReleaseStarterJobEndedTurn`()
+- Guards:
+  - `chain_restarted`
 - To: `Running`
 
 ### `ClassifyOperationDurabilityDiscardIdle`

@@ -14,7 +14,7 @@
 //! ceilings. Nothing is borrowed and no authority outlives its turn.
 
 use meerkat_core::retained_work::RetainedWorkIdentity;
-use meerkat_core::types::{SessionId, SystemNoticeMessage};
+use meerkat_core::types::{SessionId, SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
 use sha2::{Digest, Sha256};
 
 /// One ended starter job as the carrier delivers it.
@@ -42,8 +42,28 @@ pub struct StarterJobEnd {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait StarterJobEndCarrier: Send + Sync {
     /// Commit `end` as a delivery owed to `session_id`, idempotently by the
-    /// job. An error leaves the end with the runtime, which asks again.
-    async fn deliver(&self, session_id: &SessionId, end: StarterJobEnd) -> Result<(), String>;
+    /// job, and say whether this call committed it or an earlier one had.
+    /// An error leaves the end with the runtime, which asks again.
+    async fn deliver(
+        &self,
+        session_id: &SessionId,
+        end: StarterJobEnd,
+    ) -> Result<StarterJobEndDelivery, String>;
+}
+
+/// What a carrier did with one ended starter job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StarterJobEndDelivery {
+    /// This call committed the delivery: one governed turn will be asked.
+    Committed,
+    /// An earlier call had committed it; nothing new was committed.
+    AlreadyCommitted,
+    /// An earlier end of this session is committed and neither admitted
+    /// nor refused yet: nothing was committed. The runtime asks again, and
+    /// this end is handed over once that delivery is settled, unless the
+    /// turn it starts has told this end by then.
+    EarlierPending,
 }
 
 /// The digest a delivery of `record` names as its committed result: the
@@ -54,8 +74,17 @@ pub trait StarterJobEndCarrier: Send + Sync {
 /// again by the registration that confirms the committed delivery, and both
 /// must name the same result.
 pub fn starter_job_end_result_digest(record: &SystemNoticeMessage) -> Result<String, String> {
-    let bytes = serde_json::to_vec(&(&record.kind, &record.body, &record.blocks))
-        .map_err(|error| error.to_string())?;
+    starter_job_end_facts_digest(&record.kind, record.body.as_deref(), &record.blocks)
+}
+
+/// [`starter_job_end_result_digest`] over the result facts themselves, as a
+/// committed delivery's body holds them (kind, body, blocks and no time).
+pub fn starter_job_end_facts_digest(
+    kind: &SystemNoticeKind,
+    body: Option<&str>,
+    blocks: &[SystemNoticeBlock],
+) -> Result<String, String> {
+    let bytes = serde_json::to_vec(&(kind, body, blocks)).map_err(|error| error.to_string())?;
     let digest = Sha256::digest(&bytes);
     let mut rendered = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -132,6 +161,13 @@ mod tests {
         assert_eq!(
             starter_job_end_result_digest(&first).unwrap(),
             starter_job_end_result_digest(&second).unwrap()
+        );
+        // The same digest from the facts alone, as a committed body holds
+        // them.
+        assert_eq!(
+            super::starter_job_end_facts_digest(&first.kind, first.body.as_deref(), &first.blocks)
+                .unwrap(),
+            starter_job_end_result_digest(&first).unwrap()
         );
     }
 

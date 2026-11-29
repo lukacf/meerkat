@@ -11874,9 +11874,11 @@ pub(super) mod tests {
     /// rows of an earlier ledger whose head was lost gets its closed head
     /// at the first start of a host that opted in, and that start is
     /// refused with that reason; the next start finds the ledger and is
-    /// refused because it exists closed. The settling reading agrees both
-    /// times: the witness does not carry it, and nothing starts until a
-    /// declared restore.
+    /// refused because it exists closed. Beside such a ledger a read of its
+    /// records answers the typed "not carried" with no act made, at the
+    /// first start and at the next, so the state is never only a line in a
+    /// log. The settling reading agrees both times: the witness does not
+    /// carry it, and nothing starts until a declared restore.
     #[tokio::test]
     async fn attention_ledger_that_is_closed_is_refused_typed_at_each_start() {
         let scene = Durable::new(true);
@@ -11899,6 +11901,17 @@ pub(super) mod tests {
         );
         let head = scene.store.attention_ledger_head().expect("the head");
         assert_eq!((head.epoch, head.enrolled), (2, false));
+        // A read beside the closed ledger, before any act.
+        let read = scene.store.attention_records_awaiting_reconciliation_at(
+            &item.realm_id,
+            &item.namespace,
+            attention_dsl::AttentionReconciliationScope::NamedRecord,
+            Utc::now(),
+        );
+        assert!(
+            matches!(read, Err(AttentionLedgerError::ContinuityNotCarried)),
+            "beside the ledger created closed: {read:?}"
+        );
         assert!(
             !scene
                 .store
@@ -11913,6 +11926,16 @@ pub(super) mod tests {
         assert!(
             matches!(second, Err(AttentionLedgerNotEnrolled::ExistsClosed)),
             "{second:?}"
+        );
+        let read = scene.store.attention_records_awaiting_reconciliation_at(
+            &item.realm_id,
+            &item.namespace,
+            attention_dsl::AttentionReconciliationScope::NamedRecord,
+            Utc::now(),
+        );
+        assert!(
+            matches!(read, Err(AttentionLedgerError::ContinuityNotCarried)),
+            "beside the existing closed ledger: {read:?}"
         );
         assert!(
             !scene

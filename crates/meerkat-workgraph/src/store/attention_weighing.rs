@@ -4277,7 +4277,7 @@ struct LedgerMovement {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ForcedCommitFailure {
+pub(crate) enum ForcedCommitFailure {
     /// The call fails and nothing was committed.
     BeforeItCommits,
     /// The transaction is committed and the call still answers a failure.
@@ -4289,6 +4289,25 @@ enum ForcedCommitFailure {
 thread_local! {
     static FORCED_COMMIT_FAILURE: std::cell::Cell<Option<ForcedCommitFailure>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Make the next ledger commit call on this thread fail as `how`. For the
+/// rows of this crate only: the one seam through which a row, of this
+/// module or of a caller's, meets `AttentionLedgerError::CommitNotKnown`.
+/// The storage engine is not made to fail.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fail_the_next_ledger_commit_call(how: ForcedCommitFailure) {
+    FORCED_COMMIT_FAILURE.with(|forced| forced.set(Some(how)));
+}
+
+/// Whether the failure a row asked for was taken by a commit call: `false`
+/// while it still waits, so a row can tell that the act it meant reached
+/// its commit.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn forced_ledger_commit_failure_is_spent() -> bool {
+    FORCED_COMMIT_FAILURE.with(std::cell::Cell::get).is_none()
 }
 
 /// Commit a transaction of the ledger. A failed commit call says nothing
@@ -10053,14 +10072,10 @@ pub(super) mod tests {
     async fn attention_failed_commit_call_answers_that_whether_it_committed_is_not_known() {
         use attention_dsl::AttentionWeighingRecord as Record;
 
-        fn fail_the_next_commit_call(how: super::ForcedCommitFailure) {
-            super::FORCED_COMMIT_FAILURE.with(|forced| forced.set(Some(how)));
-        }
-        fn seam_is_spent() -> bool {
-            super::FORCED_COMMIT_FAILURE
-                .with(std::cell::Cell::get)
-                .is_none()
-        }
+        use super::{
+            ForcedCommitFailure, fail_the_next_ledger_commit_call as fail_the_next_commit_call,
+            forced_ledger_commit_failure_is_spent as seam_is_spent,
+        };
         fn try_start(
             scene: &Durable,
             binding: &WorkAttentionBinding,
@@ -10090,7 +10105,7 @@ pub(super) mod tests {
         let item = scene.move_item(&item).await;
         scene.mark(&binding).expect("mark");
         let owed = scene.row(&binding).expect("row");
-        fail_the_next_commit_call(super::ForcedCommitFailure::BeforeItCommits);
+        fail_the_next_commit_call(ForcedCommitFailure::BeforeItCommits);
         let failed = try_start(&scene, &binding, &item);
         assert!(
             matches!(failed, Err(AttentionLedgerError::CommitNotKnown { .. })),
@@ -10117,7 +10132,7 @@ pub(super) mod tests {
             .await;
         let item = scene.move_item(&item).await;
         scene.mark(&binding).expect("mark");
-        fail_the_next_commit_call(super::ForcedCommitFailure::AfterItCommitted);
+        fail_the_next_commit_call(ForcedCommitFailure::AfterItCommitted);
         let failed = try_start(&scene, &binding, &item);
         assert!(
             matches!(failed, Err(AttentionLedgerError::CommitNotKnown { .. })),
@@ -10139,7 +10154,7 @@ pub(super) mod tests {
 
         // The declared restore's commit call.
         let head = scene.store.attention_ledger_head().expect("the head");
-        fail_the_next_commit_call(super::ForcedCommitFailure::BeforeItCommits);
+        fail_the_next_commit_call(ForcedCommitFailure::BeforeItCommits);
         let restored = scene.store.declare_attention_weighing_restored();
         assert!(
             matches!(restored, Err(AttentionLedgerError::CommitNotKnown { .. })),

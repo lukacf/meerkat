@@ -40,7 +40,8 @@ mod attention_weighing;
 #[allow(unused_imports)]
 pub(crate) use attention_weighing::{
     AttentionLedgerCreation, AttentionReconciliation, AttentionTurnStartDecision,
-    AttentionTurnStartOffer, tests::KeptWitness,
+    AttentionTurnStartOffer, ForcedCommitFailure, fail_the_next_ledger_commit_call,
+    forced_ledger_commit_failure_is_spent, tests::KeptWitness,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

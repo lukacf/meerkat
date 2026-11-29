@@ -148275,7 +148275,7 @@
           },
           {
             "const": "live_channel_unread",
-            "description": "A member's session has had a live channel opened since it was\nregistered. The mob cannot read live channel work, and the fact\nis not withdrawn when the channel closes: the cause stands until\nthat session is registered anew.",
+            "description": "A member's live channel work is not vouched for: the replay of\nthe rows a closed live channel left did not end cleanly (a row\nof the closed channel is not in the transcript, or whether\nevery row landed is not known), or that replay is still\noutstanding for a member that has gone dormant. While a live\nchannel is open, or its replay runs under a member hosted\nhere, the mob reads busy. A live channel that closed cleanly\nleaves no cause. A replay that did not end cleanly stands\nuntil a later live channel of that session has closed cleanly\nor the session is registered anew.",
             "type": "string"
           },
           {
@@ -208790,7 +208790,7 @@
       },
       {
         "const": "live_channel_unread",
-        "description": "A member's session has had a live channel opened since it was\nregistered. The mob cannot read live channel work, and the fact\nis not withdrawn when the channel closes: the cause stands until\nthat session is registered anew.",
+        "description": "A member's live channel work is not vouched for: the replay of\nthe rows a closed live channel left did not end cleanly (a row\nof the closed channel is not in the transcript, or whether\nevery row landed is not known), or that replay is still\noutstanding for a member that has gone dormant. While a live\nchannel is open, or its replay runs under a member hosted\nhere, the mob reads busy. A live channel that closed cleanly\nleaves no cause. A replay that did not end cleanly stands\nuntil a later live channel of that session has closed cleanly\nor the session is registered anew.",
         "type": "string"
       },
       {

@@ -303,11 +303,18 @@ pub enum MobUnknownCause {
     /// still exiting, or one is still exiting under a session this actor
     /// never bound ([`MobUnread::exits_pending_unbound`]).
     SessionExitUnread,
-    /// A member's session has admitted a live channel since it was
-    /// registered. The mob cannot read live channel work, and the runtime's
-    /// count of admitted opens only grows for a registration: the cause
-    /// stands, also after the channel has closed, until the session is
-    /// registered anew.
+    /// A member's live channel work is not vouched for by this read. The
+    /// replay of the rows a closed channel left did not end cleanly, so a
+    /// row of the closed channel is not in the transcript or whether every
+    /// row landed is not known; or that replay is still outstanding for a
+    /// member the machine holds dormant; or the replay is still running
+    /// under a registered member (the member's work is accounted beside
+    /// the cause, so the mob stands busy). An open channel is a run in the
+    /// released counts: the scan is not asked and the mob stands busy. A
+    /// channel whose close's replay ended cleanly, or that went away on a
+    /// path that detaches none, leaves no cause. A replay that did not end
+    /// cleanly stands until a later live channel of the session has closed
+    /// cleanly or the session is registered anew.
     LiveChannelUnread,
     /// The last scan of the remote turn intents could not read its store.
     RemoteTurnIntentsUnread,
@@ -402,7 +409,7 @@ pub struct MobUnread {
     /// never bound: the evidence behind
     /// [`MobUnknownCause::SessionExitUnread`] when the read itself answered.
     pub exits_pending_unbound: usize,
-    /// Members whose live channel work cannot be read
+    /// Members whose live channel work is not vouched for
     /// ([`MobUnknownCause::LiveChannelUnread`]).
     pub live_channel_unread: usize,
     /// [`MobUnknownCause::RemoteTurnIntentsUnread`].

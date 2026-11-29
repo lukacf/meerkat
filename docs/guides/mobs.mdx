@@ -2835,7 +2835,7 @@ between the observation and idle. There is always at least one, and
 | `detached_work_lost` | A task the mob owned ended without settling its work (it panicked or was aborted) |
 | `aborted_task_left_work` | The actor aborted a task it had spawned, and what that task had started in a member's runtime is held by nothing the observation reads |
 | `session_exit_unread` | The session service could not say which removed session actors are still exiting, or one is still exiting under a session this mob never bound |
-| `live_channel_unread` | A member's session has had a live channel opened since it was registered: the mob cannot read live channel work, and the cause stands after the channel has closed |
+| `live_channel_unread` | The replay of the rows a member's closed live channel left did not end cleanly, so a row of that channel may be missing from the transcript, or that replay is still outstanding for a member that has gone dormant. A live channel that closed cleanly leaves no cause |
 | `remote_turn_intents_unread` | The last scan of the remote turn intents could not read its store |
 | `previous_attachment_cleanup` | A member's previous attachment was still stopping when this actor took the member over |
 | `inputs_owed_to_no_registration` | A member's resume failed after its inputs were requeued, and its run state has not been read again since |
@@ -2847,13 +2847,18 @@ between the observation and idle. There is always at least one, and
 `machine_held` whose documentation says so are provisional: they serve
 observation only and may change in a later release.
 
-Two of the causes are standing limits of this release, not conditions that
-pass by themselves:
+Two of the causes can stand for good, not as conditions that pass by
+themselves:
 
-- `live_channel_unread` stands for a member whose session has had a live
-  channel opened since it was registered, also after the channel has
-  closed. Such a mob does not stand idle again until that member's session
-  is registered anew.
+- `live_channel_unread` passes by itself in the ordinary case: once a
+  member's live channel has closed and the rows its close left have been
+  written, the mob can stand idle again. It stays when that replay did
+  not end cleanly (the session refused a row, or the replay's task went
+  away before it reported an end). It then stands until a later live
+  channel of that session has closed cleanly or the session is registered
+  anew. While a channel is open, or its replay is running under a member
+  hosted here, the mob reads busy. A member that went dormant while such
+  a replay was still outstanding keeps the cause until the replay ends.
 - `session_exit_unread` stands on every observation of a mob whose session
   service cannot say which of its removed session actors are still exiting.
   The session services shipped with Meerkat answer that read. A host's own

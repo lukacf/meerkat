@@ -226,6 +226,28 @@ struct MemberGeneration {
     runtime: Option<u64>,
 }
 
+/// Whether a registered session's live channel work is something this
+/// observation does not vouch for, from the session machine's fact of the
+/// replay a live channel's close detaches.
+///
+/// Not a cause: no live open was ever admitted for the registration; the
+/// channel went away on a path that detaches no replay; or the replay of
+/// the last close ended cleanly (every row it held was applied). Nothing a
+/// close detached is then in flight or missing.
+///
+/// A cause: a channel is open or a close's replay is still running (the
+/// runtime's read is not quiet then either, so the member's work is
+/// accounted beside it), the last replay did not end cleanly (a row of the
+/// closed channel is not in the transcript, or whether every row landed is
+/// not known), or a value this build does not know.
+fn live_channel_unread(replay: meerkat_runtime::SessionLiveCloseReplay) -> bool {
+    use meerkat_runtime::SessionLiveCloseReplay as Replay;
+    !matches!(
+        replay,
+        Replay::NeverOpened | Replay::NoneBegun | Replay::EndedCleanly
+    )
+}
+
 /// One pass's read of one local member.
 #[derive(Default)]
 struct MemberSample {
@@ -238,8 +260,9 @@ struct MemberSample {
     work_unvalidated: bool,
     /// The runtime holds no registration of the session.
     not_registered: bool,
-    /// The session's registration ever admitted a live open.
-    live_opens_admitted: bool,
+    /// The session's live channel work is not vouched for by the read
+    /// ([`live_channel_unread`]).
+    live_unread: bool,
     /// The member operations standing in the session's registry, when the
     /// session read registered.
     standing: Option<StandingRead>,
@@ -321,6 +344,33 @@ enum UnregisteredWork {
     /// The session is registered after all: it changed under the scan.
     Changed,
     NotReadable,
+}
+
+/// What the two reads of a dormant member's session add to the
+/// observation: the store's answer for its durable work, and whether a
+/// live channel's close replay of the session is still outstanding in the
+/// process. An outstanding replay is the live channel cause whatever the
+/// store says: rows of a closed channel may still be written.
+fn dormant_member_evidence(
+    replay_outstanding: bool,
+    work: UnregisteredWork,
+    accounted: &mut MobAccountedWork,
+    unread: &mut MobUnread,
+) {
+    if replay_outstanding {
+        unread.live_channel_unread = unread.live_channel_unread.saturating_add(1);
+    }
+    match work {
+        UnregisteredWork::HoldsWork => {
+            accounted.durable_unregistered_work =
+                accounted.durable_unregistered_work.saturating_add(1);
+        }
+        UnregisteredWork::Nothing => {}
+        UnregisteredWork::Changed => unread.unstable = true,
+        UnregisteredWork::NotReadable => {
+            unread.sessions_not_readable = unread.sessions_not_readable.saturating_add(1);
+        }
+    }
 }
 
 /// What a marked object's inbox read as at step 6.
@@ -737,20 +787,20 @@ impl MobActor {
                 // accounted, a store that does not answer in time is a
                 // session not readable, and a session that reads registered
                 // while the machine holds it Dormant is evidence that moved.
+                // The replay a live channel's close detached before the
+                // member went dormant may still be writing rows: the
+                // runtime says, without waiting, whether one is outstanding.
                 (ScanAsk::Dormant, session_id, _, _) => {
                     if let (Some(session_id), Some(runtime)) = (session_id, runtime.as_ref()) {
-                        match idle_scan_unregistered_work(runtime, session_id, budget).await {
-                            UnregisteredWork::HoldsWork => {
-                                accounted.durable_unregistered_work =
-                                    accounted.durable_unregistered_work.saturating_add(1);
-                            }
-                            UnregisteredWork::Nothing => {}
-                            UnregisteredWork::Changed => unread.unstable = true,
-                            UnregisteredWork::NotReadable => {
-                                unread.sessions_not_readable =
-                                    unread.sessions_not_readable.saturating_add(1);
-                            }
-                        }
+                        let replay_outstanding =
+                            runtime.session_live_close_replay_outstanding(session_id);
+                        let work = idle_scan_unregistered_work(runtime, session_id, budget).await;
+                        dormant_member_evidence(
+                            replay_outstanding,
+                            work,
+                            &mut accounted,
+                            &mut unread,
+                        );
                     }
                     continue;
                 }
@@ -779,7 +829,7 @@ impl MobActor {
             if one.work_unvalidated || two.work_unvalidated {
                 unread.member_work_unvalidated = unread.member_work_unvalidated.saturating_add(1);
             }
-            if one.live_opens_admitted || two.live_opens_admitted {
+            if one.live_unread || two.live_unread {
                 unread.live_channel_unread = unread.live_channel_unread.saturating_add(1);
             }
             // The member operations standing under this session, in each
@@ -1315,10 +1365,9 @@ async fn idle_scan_member(
             if !quiescence.is_quiet() {
                 sample.work = true;
             }
-            // A live open admitted for this registration, ever: history,
-            // not part of `is_quiet`. What a live channel's close leaves
-            // behind is not read by this observation.
-            sample.live_opens_admitted = quiescence.live_opens_admitted > 0;
+            // What a live channel's close leaves behind is the session
+            // machine's fact, read here beside `is_quiet`.
+            sample.live_unread = live_channel_unread(quiescence.live_close_replay);
             // The members seated under this session, by the child each
             // names: not work of this session, and not counted among its
             // open operations.
@@ -1513,6 +1562,69 @@ pub(in crate::runtime) mod test_seam {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The live channel cause, value by value of the session machine's fact
+    /// of the replay a close detaches: only the three settled values drop
+    /// it.
+    #[test]
+    fn the_live_channel_cause_stands_unless_the_closes_replay_is_settled() {
+        use meerkat_runtime::{SessionLiveCloseReplay as Replay, SessionLiveCloseReplayEnd as End};
+        for settled in [Replay::NeverOpened, Replay::NoneBegun, Replay::EndedCleanly] {
+            assert!(!live_channel_unread(settled), "{settled:?} is not a cause");
+        }
+        for unread in [
+            Replay::ChannelOpen,
+            Replay::Running,
+            Replay::EndedOtherwise(End::RowsUnrecorded),
+            Replay::EndedOtherwise(End::Interrupted),
+        ] {
+            assert!(live_channel_unread(unread), "{unread:?} keeps the cause");
+        }
+    }
+
+    /// A dormant member's evidence, value by value: an outstanding close
+    /// replay is the live channel cause whatever the store answers, and
+    /// with none outstanding only the store's answer counts.
+    #[test]
+    fn a_dormant_members_outstanding_close_replay_is_never_read_as_idle() {
+        use crate::runtime::admission_close::MobUnknownCause;
+        let read = |outstanding: bool, work: UnregisteredWork| {
+            let mut accounted = MobAccountedWork::default();
+            let mut unread = MobUnread::default();
+            dormant_member_evidence(outstanding, work, &mut accounted, &mut unread);
+            (accounted, unread)
+        };
+        let (accounted, unread) = read(false, UnregisteredWork::Nothing);
+        assert!(
+            accounted.is_none() && unread.is_none(),
+            "nothing: idle may follow"
+        );
+        for work in [
+            UnregisteredWork::Nothing,
+            UnregisteredWork::HoldsWork,
+            UnregisteredWork::Changed,
+            UnregisteredWork::NotReadable,
+        ] {
+            let (_, unread) = read(true, work);
+            assert_eq!(unread.live_channel_unread, 1, "{unread:?}");
+            assert!(
+                unread
+                    .causes()
+                    .any(|cause| cause == MobUnknownCause::LiveChannelUnread),
+                "{unread:?}"
+            );
+        }
+        let (accounted, unread) = read(false, UnregisteredWork::HoldsWork);
+        assert_eq!(accounted.durable_unregistered_work, 1, "{accounted:?}");
+        assert!(unread.is_none(), "{unread:?}");
+        let (_, unread) = read(false, UnregisteredWork::Changed);
+        assert!(
+            unread.unstable && unread.live_channel_unread == 0,
+            "{unread:?}"
+        );
+        let (_, unread) = read(false, UnregisteredWork::NotReadable);
+        assert_eq!(unread.sessions_not_readable, 1, "{unread:?}");
+    }
 
     /// The store bound is one deadline for the observation: taken at the
     /// first ask, shared by every later ask, and spent for good.

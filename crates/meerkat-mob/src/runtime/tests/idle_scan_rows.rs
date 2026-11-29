@@ -3039,3 +3039,142 @@ async fn a_dormant_member_whose_store_does_not_answer_keeps_the_mob_unknown() {
     store.fail_recovery_work_reads(false);
     scene.observed_idle().await;
 }
+
+/// Drive one live channel of `session` on the member runtime's machine,
+/// through the machine's own inputs: an admitted open, the replay its
+/// close detaches recorded before the close, the close, and the replay's
+/// end with `outcome`. The mob is observed after the open, after the replay
+/// is recorded and after the close: at each of them the channel's work is
+/// not settled and the mob reads busy, never idle. While the channel is
+/// open the released counts read the member as running (an open live
+/// channel is a run), so the scan is not asked. From the close until the
+/// replay's end the counts are idle and the scan answers: the member's
+/// work is accounted, with the live channel cause beside it.
+async fn live_channel_opened_and_closed(
+    scene: &Scene,
+    session: &SessionId,
+    channel: &str,
+    outcome: meerkat_runtime::meerkat_machine::dsl::LiveCloseReplayOutcome,
+) {
+    let machine = Arc::clone(&scene.service.runtime_adapter);
+    let unsettled = |step: &'static str, channel_open: bool| {
+        let handle = scene.handle.clone();
+        async move {
+            let direct = handle.observe_idle().await.expect("observe");
+            assert_ne!(
+                direct.standing(),
+                MobStanding::Idle,
+                "{step}: a mob with a member's live channel work unsettled never stands idle: \
+                 {direct:?}"
+            );
+            let observed = observed_on(&handle, step, |observed| {
+                if channel_open {
+                    observed.busy.runs >= 1
+                } else {
+                    observed.busy.is_idle()
+                        && observed.unread.live_channel_unread == 1
+                        && observed.accounted.member_work >= 1
+                }
+            })
+            .await;
+            eprintln!("ROW a member's live channel, {step}: {observed:?}");
+            assert_eq!(
+                observed.standing(),
+                MobStanding::Busy,
+                "{step}: {observed:?}"
+            );
+        }
+    };
+    assert!(
+        machine
+            .__admit_live_open_for_test(session, channel)
+            .await
+            .expect("the machine answers the admission"),
+        "the live open is admitted"
+    );
+    unsettled("the channel open", true).await;
+    machine
+        .__begin_live_close_replay_for_test(session, channel)
+        .await
+        .expect("the replay is recorded while the channel is bound");
+    unsettled("the replay recorded, the channel still open", true).await;
+    machine
+        .__record_live_close_for_test(session, channel)
+        .await
+        .expect("the close is recorded");
+    unsettled("the channel closed, its replay running", false).await;
+    machine
+        .__end_live_close_replay_for_test(session, channel, outcome)
+        .await
+        .expect("the replay's end is recorded");
+}
+
+/// A MEMBER'S LIVE CHANNEL, CLOSED AND SETTLED: THE MOB STANDS IDLE AGAIN.
+/// While the channel is open, and from its close until the replay of the
+/// rows the close left has ended, the member's work is counted and the live
+/// channel cause stands beside it: never idle. Once that replay has ended
+/// cleanly nothing a close detached is in flight or missing, and the mob
+/// reads idle again with nothing unread: the cause does not outlive the
+/// channel.
+#[tokio::test]
+async fn a_members_live_channel_closed_and_settled_lets_the_mob_stand_idle_again() {
+    use meerkat_runtime::meerkat_machine::dsl::LiveCloseReplayOutcome;
+    let scene = Scene::two_wired_members("live-clean").await;
+    scene.observed_idle().await;
+
+    live_channel_opened_and_closed(
+        &scene,
+        &scene.first_session,
+        "row-live-clean",
+        LiveCloseReplayOutcome::Clean,
+    )
+    .await;
+    let settled = idle_on_a_direct_ask(&scene.handle, "after the clean close", &[]).await;
+    eprintln!("ROW a member's live channel, closed and its replay ended cleanly: {settled:?}");
+    assert!(settled.unread.is_none(), "{settled:?}");
+    assert!(settled.accounted.is_none(), "{settled:?}");
+}
+
+/// A REPLAY THAT DID NOT END CLEANLY KEEPS THE MOB UNKNOWN. The session
+/// refused a row of the closed channel, so that row is not in the
+/// transcript: nothing is in flight, and the mob still does not stand idle.
+/// It reads unknown with the live channel cause alone, on every ask, until
+/// a later live channel of the same session has closed cleanly.
+#[tokio::test]
+async fn a_live_close_replay_that_did_not_end_cleanly_keeps_the_mob_unknown() {
+    use meerkat_runtime::meerkat_machine::dsl::LiveCloseReplayOutcome;
+    let scene = Scene::two_wired_members("live-refused").await;
+    scene.observed_idle().await;
+
+    live_channel_opened_and_closed(
+        &scene,
+        &scene.first_session,
+        "row-live-refused-row",
+        LiveCloseReplayOutcome::RowsUnrecorded,
+    )
+    .await;
+    for ask in ["the first ask", "a second ask"] {
+        let direct = scene.handle.observe_idle().await.expect("observe");
+        assert_ne!(direct.standing(), MobStanding::Idle, "{ask}: {direct:?}");
+        let unknown = observed_on(&scene.handle, ask, |observed| {
+            causes_of(observed) == [MobUnknownCause::LiveChannelUnread]
+        })
+        .await;
+        eprintln!("ROW a live close replay that did not end cleanly, {ask}: {unknown:?}");
+        assert_eq!(unknown.unread.live_channel_unread, 1, "{unknown:?}");
+        assert!(
+            unknown.accounted.is_none(),
+            "nothing is in flight: {unknown:?}"
+        );
+    }
+
+    live_channel_opened_and_closed(
+        &scene,
+        &scene.first_session,
+        "row-live-later-clean",
+        LiveCloseReplayOutcome::Clean,
+    )
+    .await;
+    let settled = idle_on_a_direct_ask(&scene.handle, "after a later clean close", &[]).await;
+    assert!(settled.unread.is_none(), "{settled:?}");
+}

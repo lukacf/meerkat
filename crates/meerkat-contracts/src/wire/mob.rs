@@ -1588,10 +1588,16 @@ tolerant_wire_vocabulary! {
         /// read, or one is still exiting under a session this mob never
         /// bound.
         SessionExitUnread => "session_exit_unread",
-        /// A member's session has had a live channel opened since it was
-        /// registered. The mob cannot read live channel work, and the fact
-        /// is not withdrawn when the channel closes: the cause stands until
-        /// that session is registered anew.
+        /// A member's live channel work is not vouched for: the replay of
+        /// the rows a closed live channel left did not end cleanly (a row
+        /// of the closed channel is not in the transcript, or whether
+        /// every row landed is not known), or that replay is still
+        /// outstanding for a member that has gone dormant. While a live
+        /// channel is open, or its replay runs under a member hosted
+        /// here, the mob reads busy. A live channel that closed cleanly
+        /// leaves no cause. A replay that did not end cleanly stands
+        /// until a later live channel of that session has closed cleanly
+        /// or the session is registered anew.
         LiveChannelUnread => "live_channel_unread",
         /// The last scan of the remote turn intents could not read its
         /// store.

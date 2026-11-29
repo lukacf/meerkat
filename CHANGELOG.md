@@ -115,6 +115,15 @@ them.
 
 ### Added
 
+- `meerkat-workgraph`: `AttentionLedgerHostStartOutcome` has the variant
+  `TakenAttentionTurnsClosed { reason }`, and its reason is the public enum
+  `AttentionTurnsClosed` (`LedgerExistsClosed`,
+  `LedgerCreatedClosedOverEarlierRows`, `ContinuityNotCarried`). A store
+  answers it to the start of a host that opted in to starting attention
+  turns and goes on with them closed: a state of its attention weighing
+  ledger, not a failure of the start. An exhaustive `match` on the answer
+  has an arm for it.
+
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 
   | Standing | Meaning |

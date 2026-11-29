@@ -784,7 +784,9 @@ async fn persist_row(
         .unwrap_or_else(|error| panic!("{backend}: persist a row: {error}"));
 }
 
-/// A cold start over each kind of input row the store keeps, with one row
+/// A cold start over each kind of input row the store keeps (a durable, a
+/// derived and an unrecorded-durability unfinished row, a terminal ephemeral
+/// and a terminal durable row), with one row
 /// of unfinished ephemeral work beside them. The start completes at once:
 /// the store's rule for a recovery delete and the recovery's own choice of
 /// what to discard are the same, so nothing is refused and nothing is tried
@@ -804,6 +806,13 @@ async fn a_cold_start_keeps_the_rows_the_store_keeps(store: Arc<dyn RuntimeStore
     durable.state.idempotency_key = Some(key.clone());
     let (derived_id, derived) =
         unfinished_row("a derived unfinished input", InputDurability::Derived);
+    // A row that records no durability, as an older release stored it: the
+    // recovery keeps it (its classifier discards `Ephemeral` only).
+    let (unset_id, mut unset) = unfinished_row(
+        "an unfinished input of unrecorded durability",
+        InputDurability::Durable,
+    );
+    unset.state.durability = None;
     let (ephemeral_id, ephemeral) =
         unfinished_row("an ephemeral unfinished input", InputDurability::Ephemeral);
     // Closed terminal rows, one ephemeral and one durable: each ended while
@@ -825,6 +834,7 @@ async fn a_cold_start_keeps_the_rows_the_store_keeps(store: Arc<dyn RuntimeStore
         terminal("a durable input that ended", InputDurability::Durable);
     persist_row(&store, &rid, durable, backend).await;
     persist_row(&store, &rid, derived, backend).await;
+    persist_row(&store, &rid, unset, backend).await;
     persist_row(&store, &rid, ephemeral, backend).await;
     persist_row(&store, &rid, terminal_ephemeral, backend).await;
     persist_row(&store, &rid, terminal_durable, backend).await;
@@ -839,6 +849,7 @@ async fn a_cold_start_keeps_the_rows_the_store_keeps(store: Arc<dyn RuntimeStore
     for (input_id, what) in [
         (&durable_id, "the durable unfinished row"),
         (&derived_id, "the derived unfinished row"),
+        (&unset_id, "the unfinished row of unrecorded durability"),
         (&terminal_ephemeral_id, "the terminal ephemeral row"),
         (&terminal_durable_id, "the terminal durable row"),
     ] {

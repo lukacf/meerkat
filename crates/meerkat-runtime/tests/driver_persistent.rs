@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -67,6 +67,11 @@ struct FailPersistInputStore {
     fail_persist_input_state: AtomicBool,
     fail_atomic_apply: AtomicBool,
     fail_commit_machine_lifecycle: AtomicBool,
+    /// Answer every recovery input write that carries a mutation as the
+    /// store's refusal of a recovery delete, naming the first mutation.
+    refuse_recovery_deletes: AtomicBool,
+    /// Recovery input writes asked of this store.
+    recovery_writes: AtomicUsize,
 }
 
 impl FailPersistInputStore {
@@ -76,6 +81,8 @@ impl FailPersistInputStore {
             fail_persist_input_state: AtomicBool::new(true),
             fail_atomic_apply: AtomicBool::new(false),
             fail_commit_machine_lifecycle: AtomicBool::new(false),
+            refuse_recovery_deletes: AtomicBool::new(false),
+            recovery_writes: AtomicUsize::new(0),
         }
     }
 
@@ -85,6 +92,8 @@ impl FailPersistInputStore {
             fail_persist_input_state: AtomicBool::new(false),
             fail_atomic_apply: AtomicBool::new(false),
             fail_commit_machine_lifecycle: AtomicBool::new(false),
+            refuse_recovery_deletes: AtomicBool::new(false),
+            recovery_writes: AtomicUsize::new(0),
         }
     }
 
@@ -94,7 +103,37 @@ impl FailPersistInputStore {
             fail_persist_input_state: AtomicBool::new(false),
             fail_atomic_apply: AtomicBool::new(false),
             fail_commit_machine_lifecycle: AtomicBool::new(true),
+            refuse_recovery_deletes: AtomicBool::new(false),
+            recovery_writes: AtomicUsize::new(0),
         }
+    }
+
+    fn refusing_recovery_deletes(inner: Arc<InMemoryRuntimeStore>) -> Self {
+        let store = Self::passthrough(inner);
+        store.refuse_recovery_deletes.store(true, Ordering::SeqCst);
+        store
+    }
+
+    /// The refusal a store answers for a recovery delete of a row it keeps,
+    /// when this double is told to refuse.
+    fn refused_recovery_delete(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+        mutations: &[RecoveryInputStateMutation],
+    ) -> Option<RuntimeStoreError> {
+        self.recovery_writes.fetch_add(1, Ordering::SeqCst);
+        if !self.refuse_recovery_deletes.load(Ordering::SeqCst) {
+            return None;
+        }
+        let input_id = mutations.iter().find_map(|mutation| match mutation {
+            RecoveryInputStateMutation::Delete(delete) => Some(delete.input_id().to_string()),
+            RecoveryInputStateMutation::Upsert(_) => None,
+        })?;
+        Some(RuntimeStoreError::RecoveryInputDeleteRefused {
+            runtime_id: runtime_id.to_string(),
+            input_id,
+            refusal: meerkat_runtime::store::RecoveryInputDeleteRefusal::NotEphemeral,
+        })
     }
 }
 
@@ -354,6 +393,9 @@ impl RuntimeStore for FailPersistInputStore {
         expected_revision: RecoveryInputSetRevision,
         mutations: &[RecoveryInputStateMutation],
     ) -> Result<InputStateBatchCasOutcome, RuntimeStoreError> {
+        if let Some(refused) = self.refused_recovery_delete(runtime_id, mutations) {
+            return Err(refused);
+        }
         self.inner
             .compare_and_swap_recovery_input_states_atomically(
                 runtime_id,
@@ -370,6 +412,9 @@ impl RuntimeStore for FailPersistInputStore {
         mutations: &[RecoveryInputStateMutation],
         write_fence: Arc<dyn RuntimeStoreWriteFence>,
     ) -> Result<FencedInputStateBatchCasOutcome, RuntimeStoreError> {
+        if let Some(refused) = self.refused_recovery_delete(runtime_id, mutations) {
+            return Err(refused);
+        }
         self.inner
             .compare_and_swap_recovery_input_states_atomically_with_fence(
                 runtime_id,
@@ -711,6 +756,191 @@ async fn recover_discards_machine_classified_ephemeral_inputs() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+/// An unfinished input row of `durability`, as an admission stored it.
+fn unfinished_row(text: &str, durability: InputDurability) -> (InputId, StoredInputState) {
+    let mut input = make_prompt(text);
+    if let Input::Prompt(ref mut prompt) = input {
+        prompt.header.durability = durability;
+    }
+    let input_id = input.id().clone();
+    let mut state = InputState::new_accepted(input_id.clone());
+    state.persisted_input = Some(input);
+    state.durability = Some(durability);
+    (input_id, stored_accepted(state))
+}
+
+async fn persist_row(
+    store: &Arc<dyn RuntimeStore>,
+    runtime_id: &LogicalRuntimeId,
+    stored: StoredInputState,
+    backend: &str,
+) {
+    store
+        .persist_input_state(runtime_id, &persistable(stored))
+        .await
+        .unwrap_or_else(|error| panic!("{backend}: persist a row: {error}"));
+}
+
+/// A cold start over each kind of input row the store keeps, with one row
+/// of unfinished ephemeral work beside them. The start completes at once:
+/// the store's rule for a recovery delete and the recovery's own choice of
+/// what to discard are the same, so nothing is refused and nothing is tried
+/// again. Every kept row is still stored afterwards, the durable input's
+/// idempotency key still answers deduplicated, and only the unfinished
+/// ephemeral row is gone.
+async fn a_cold_start_keeps_the_rows_the_store_keeps(store: Arc<dyn RuntimeStore>, backend: &str) {
+    let session_id = SessionId::new();
+    let rid = LogicalRuntimeId::for_session(&session_id);
+    let key = meerkat_runtime::identifiers::IdempotencyKey::new("kept-across-the-cold-start");
+
+    let (durable_id, mut durable) =
+        unfinished_row("a durable unfinished input", InputDurability::Durable);
+    if let Some(Input::Prompt(prompt)) = durable.state.persisted_input.as_mut() {
+        prompt.header.idempotency_key = Some(key.clone());
+    }
+    durable.state.idempotency_key = Some(key.clone());
+    let (derived_id, derived) =
+        unfinished_row("a derived unfinished input", InputDurability::Derived);
+    let (ephemeral_id, ephemeral) =
+        unfinished_row("an ephemeral unfinished input", InputDurability::Ephemeral);
+    // Closed terminal rows, one ephemeral and one durable: each ended while
+    // queued, at an orderly stop.
+    let terminal = |text: &str, durability: InputDurability| {
+        let (input_id, mut stored) = unfinished_row(text, durability);
+        stored.seed.phase = meerkat_runtime::input_state::InputLifecycleState::Abandoned;
+        stored.seed.terminal_outcome = Some(
+            meerkat_runtime::input_state::InputTerminalOutcome::Abandoned {
+                reason: meerkat_runtime::input_state::InputAbandonReason::Stopped,
+            },
+        );
+        stored.seed.recovery_lane = None;
+        (input_id, stored)
+    };
+    let (terminal_ephemeral_id, terminal_ephemeral) =
+        terminal("an ephemeral input that ended", InputDurability::Ephemeral);
+    let (terminal_durable_id, terminal_durable) =
+        terminal("a durable input that ended", InputDurability::Durable);
+    persist_row(&store, &rid, durable, backend).await;
+    persist_row(&store, &rid, derived, backend).await;
+    persist_row(&store, &rid, ephemeral, backend).await;
+    persist_row(&store, &rid, terminal_ephemeral, backend).await;
+    persist_row(&store, &rid, terminal_durable, backend).await;
+
+    let adapter = MeerkatMachine::persistent(Arc::clone(&store), memory_blob_store())
+        .expect("persistent machine");
+    adapter
+        .register_session(session_id.clone())
+        .await
+        .unwrap_or_else(|error| panic!("{backend}: the cold start completes: {error}"));
+
+    for (input_id, what) in [
+        (&durable_id, "the durable unfinished row"),
+        (&derived_id, "the derived unfinished row"),
+        (&terminal_ephemeral_id, "the terminal ephemeral row"),
+        (&terminal_durable_id, "the terminal durable row"),
+    ] {
+        assert!(
+            store
+                .load_input_state(&rid, input_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "{backend}: {what} is still stored after the cold start"
+        );
+    }
+    assert!(
+        store
+            .load_input_state(&rid, &ephemeral_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "{backend}: the unfinished ephemeral row is deleted at the cold start"
+    );
+
+    let mut again = make_prompt("the same key again");
+    if let Input::Prompt(ref mut prompt) = again {
+        prompt.header.idempotency_key = Some(key);
+    }
+    let outcome = adapter.accept_input(&session_id, again).await.unwrap();
+    assert!(
+        outcome.is_deduplicated(),
+        "{backend}: the durable input's key still answers deduplicated after the cold start"
+    );
+}
+
+#[tokio::test]
+async fn a_cold_start_keeps_every_input_row_the_in_memory_store_keeps() {
+    a_cold_start_keeps_the_rows_the_store_keeps(Arc::new(InMemoryRuntimeStore::new()), "memory")
+        .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn a_cold_start_keeps_every_input_row_the_sqlite_store_keeps() {
+    let directory = tempfile::TempDir::new().expect("a temporary directory");
+    let store =
+        meerkat_runtime::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite3"))
+            .expect("a runtime database");
+    a_cold_start_keeps_the_rows_the_store_keeps(Arc::new(store), "sqlite").await;
+}
+
+/// A recovery delete the store refuses ends the cold start once, as
+/// recovery corruption that names the row and the reason. It is not a
+/// backoff: the store is asked for the recovery write exactly once, since
+/// asking again would be refused for the same row every time.
+#[tokio::test]
+async fn a_refused_recovery_delete_ends_the_cold_start_once_and_typed() {
+    let inner = Arc::new(InMemoryRuntimeStore::new());
+    let session_id = SessionId::new();
+    let rid = LogicalRuntimeId::for_session(&session_id);
+    let (ephemeral_id, ephemeral) =
+        unfinished_row("an ephemeral unfinished input", InputDurability::Ephemeral);
+    inner
+        .persist_input_state(&rid, &persistable(ephemeral))
+        .await
+        .unwrap();
+    let store = Arc::new(FailPersistInputStore::refusing_recovery_deletes(
+        Arc::clone(&inner),
+    ));
+
+    let adapter = MeerkatMachine::persistent(
+        Arc::clone(&store) as Arc<dyn RuntimeStore>,
+        memory_blob_store(),
+    )
+    .expect("persistent machine");
+    let error = adapter
+        .register_session(session_id.clone())
+        .await
+        .expect_err("a start whose recovery delete the store refuses does not complete");
+    let shown = format!("{error:?} / {error}");
+    assert!(
+        shown.contains("RecoveryCorruption") || shown.contains("Recovery corruption"),
+        "the start ends as recovery corruption, not as a backoff: {shown}"
+    );
+    assert!(
+        !shown.contains("back off") && !shown.contains("RecoveryBackoff"),
+        "the start is not answered as a backoff: {shown}"
+    );
+    assert!(
+        shown.contains(&ephemeral_id.to_string())
+            && shown.contains("the row's durability is not ephemeral"),
+        "the failure names the row and the reason: {shown}"
+    );
+    assert_eq!(
+        store.recovery_writes.load(Ordering::SeqCst),
+        1,
+        "the recovery write is asked once, never again for the same refusal"
+    );
+    assert!(
+        inner
+            .load_input_state(&rid, &ephemeral_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the refused row is still stored"
     );
 }
 

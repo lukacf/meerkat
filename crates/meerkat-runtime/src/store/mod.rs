@@ -3666,9 +3666,10 @@ impl PreparedRecoveryInputSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecoveryInputDeleteRefusal {
-    /// The row is terminal (consumed, superseded, coalesced or abandoned, or
-    /// it carries a terminal outcome): it is the input's record, and its
-    /// idempotency key keeps answering for it.
+    /// The row's phase is terminal (consumed, superseded, coalesced or
+    /// abandoned): it is the input's record, and its idempotency key keeps
+    /// answering for it. A cold recovery never names such a row: it draws
+    /// its deletes from the nonterminal set, by the same predicate.
     TerminalRow,
     /// The row's durability is not ephemeral: durable, derived, or not
     /// recorded.
@@ -3690,20 +3691,19 @@ impl std::fmt::Display for RecoveryInputDeleteRefusal {
 /// removes a row, so that a durable or terminal row is kept by the store
 /// itself and not only because the one producer of the delete never names
 /// one.
+///
+/// The two tests are the cold recovery's own. "Unfinished" is
+/// [`input_state_is_recovery_nonterminal`], the predicate that selects the
+/// rows a recovery classifies (and its SQL twin for the stored index), and
+/// "ephemeral" is the stored durability the generated classifier reads, which
+/// answers discard for `Ephemeral` only. So a cold start is never refused
+/// for a row its own classification discards: a refusal means a delete was
+/// produced some other way.
 pub fn refuse_recovery_delete_of_a_kept_input_row(
     runtime_id: &LogicalRuntimeId,
     current: &StoredInputState,
 ) -> Result<(), RuntimeStoreError> {
-    use crate::input_state::InputLifecycleState;
-    let terminal = current.seed.terminal_outcome.is_some()
-        || matches!(
-            current.seed.phase,
-            InputLifecycleState::Consumed
-                | InputLifecycleState::Superseded
-                | InputLifecycleState::Coalesced
-                | InputLifecycleState::Abandoned
-        );
-    let refusal = if terminal {
+    let refusal = if !input_state_is_recovery_nonterminal(current) {
         RecoveryInputDeleteRefusal::TerminalRow
     } else if current.state.durability != Some(crate::input::InputDurability::Ephemeral) {
         RecoveryInputDeleteRefusal::NotEphemeral

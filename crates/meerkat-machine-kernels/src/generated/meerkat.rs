@@ -14578,6 +14578,7 @@ pub struct State {
     pub op_terminal_payload: std::collections::BTreeMap<String, OpTerminalPayload>,
     pub op_kinds: std::collections::BTreeMap<String, OperationKind>,
     pub op_sources: std::collections::BTreeMap<String, OperationSource>,
+    pub op_starter_jobs: std::collections::BTreeMap<String, String>,
     pub op_peer_ready: std::collections::BTreeMap<String, bool>,
     pub op_progress_counts: std::collections::BTreeMap<String, u64>,
     pub active_op_count: u64,
@@ -15474,6 +15475,7 @@ impl std::fmt::Debug for State {
             .field("op_terminal_payload", &self.op_terminal_payload)
             .field("op_kinds", &self.op_kinds)
             .field("op_sources", &self.op_sources)
+            .field("op_starter_jobs", &self.op_starter_jobs)
             .field("op_peer_ready", &self.op_peer_ready)
             .field("op_progress_counts", &self.op_progress_counts)
             .field("active_op_count", &self.active_op_count)
@@ -19361,6 +19363,7 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveEmptyResumeRetirement {
         pub queued_input_present: bool,
+        pub starter_job_outstanding: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClaimCompositionResidency {
@@ -19449,10 +19452,19 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyOperationStarterContinuation {
         pub operation_id: String,
-        pub kind: OperationKind,
-        pub source: Option<OperationSource>,
-        pub status: OperationStatus,
-        pub registered_live: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeclareOperationStarterJob {
+        pub operation_id: String,
+        pub job_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct WithdrawOperationStarterJob {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResetStarterContinuationChain {
+        pub input_id: String,
     }
 }
 
@@ -19899,6 +19911,9 @@ pub enum Input {
     ConsumeCompactionRequest(inputs::ConsumeCompactionRequest),
     AbandonQueuedInput(inputs::AbandonQueuedInput),
     ClassifyOperationStarterContinuation(inputs::ClassifyOperationStarterContinuation),
+    DeclareOperationStarterJob(inputs::DeclareOperationStarterJob),
+    WithdrawOperationStarterJob(inputs::WithdrawOperationStarterJob),
+    ResetStarterContinuationChain(inputs::ResetStarterContinuationChain),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20512,6 +20527,9 @@ impl Input {
             Self::ClassifyOperationStarterContinuation(_) => {
                 InputKind::ClassifyOperationStarterContinuation
             }
+            Self::DeclareOperationStarterJob(_) => InputKind::DeclareOperationStarterJob,
+            Self::WithdrawOperationStarterJob(_) => InputKind::WithdrawOperationStarterJob,
+            Self::ResetStarterContinuationChain(_) => InputKind::ResetStarterContinuationChain,
         }
     }
 }
@@ -20946,6 +20964,9 @@ pub enum InputKind {
     ConsumeCompactionRequest,
     AbandonQueuedInput,
     ClassifyOperationStarterContinuation,
+    DeclareOperationStarterJob,
+    WithdrawOperationStarterJob,
+    ResetStarterContinuationChain,
 }
 
 pub mod signals {
@@ -26676,11 +26697,27 @@ pub enum TransitionId {
     RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning,
     ResolveAdmissionPlanStarterJobEndedContinuationIdle,
     ResolveAdmissionPlanStarterJobEndedContinuationAttached,
-    ResolveAdmissionPlanStarterJobEndedContinuationRunning,
     ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle,
     ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached,
     ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning,
     ClassifyOperationStarterContinuationIdle,
+    ClassifyOperationStarterContinuationAttached,
+    ClassifyOperationStarterContinuationRunning,
+    ClassifyOperationStarterContinuationRetired,
+    ClassifyOperationStarterContinuationStopped,
+    DeclareOperationStarterJobIdle,
+    DeclareOperationStarterJobAttached,
+    DeclareOperationStarterJobRunning,
+    DeclareOperationStarterJobRetired,
+    DeclareOperationStarterJobStopped,
+    WithdrawOperationStarterJobIdle,
+    WithdrawOperationStarterJobAttached,
+    WithdrawOperationStarterJobRunning,
+    WithdrawOperationStarterJobRetired,
+    WithdrawOperationStarterJobStopped,
+    ResetStarterContinuationChainIdle,
+    ResetStarterContinuationChainAttached,
+    ResetStarterContinuationChainRunning,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -26948,6 +26985,7 @@ pub fn initial_state() -> State {
         op_terminal_payload: Default::default(),
         op_kinds: Default::default(),
         op_sources: Default::default(),
+        op_starter_jobs: Default::default(),
         op_peer_ready: Default::default(),
         op_progress_counts: Default::default(),
         active_op_count: 0,

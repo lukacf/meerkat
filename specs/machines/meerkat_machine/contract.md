@@ -201,6 +201,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `op_terminal_payload`: `Map<String, OpTerminalPayload>`
 - `op_kinds`: `Map<String, OperationKind>`
 - `op_sources`: `Map<String, OperationSource>`
+- `op_starter_jobs`: `Map<String, String>`
 - `op_peer_ready`: `Map<String, Bool>`
 - `op_progress_counts`: `Map<String, u64>`
 - `active_op_count`: `u64`
@@ -918,7 +919,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `SuspendRunForStop`(run_id: RunId, durable_session: Bool, cause: RunSuspensionCause)
 - `ReplayAppliedRunContributor`(input_id: String, run_id: RunId, lane: InputLane)
 - `AuthorizeOperatorDurableTailRepair`(session_id: SessionId, candidate_id: String, candidate_run_id: RunId, class: DurableTailRecoveryClass, observed_lifecycle: DurableRecoveryObservedLifecycle, observed_current_run: DurableRecoveryObservedRun, last_committed_sequence: u64, prior_commit: DurableRecoveryPriorCommit, input_evidence: DurableRecoveryInputEvidence)
-- `ResolveEmptyResumeRetirement`(queued_input_present: Bool)
+- `ResolveEmptyResumeRetirement`(queued_input_present: Bool, starter_job_outstanding: Bool)
 - `ClaimCompositionResidency`(session_id: SessionId, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, generation: Option<Generation>)
 - `HoldInputController`(input_id: String)
 - `ReleaseInputController`(input_id: String)
@@ -935,7 +936,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RequestCompaction`
 - `ConsumeCompactionRequest`(run_id: RunId)
 - `AbandonQueuedInput`(input_id: String, reason: InputAbandonReason)
-- `ClassifyOperationStarterContinuation`(operation_id: String, kind: OperationKind, source: Option<OperationSource>, status: OperationStatus, registered_live: Bool)
+- `ClassifyOperationStarterContinuation`(operation_id: String)
+- `DeclareOperationStarterJob`(operation_id: String, job_id: String)
+- `WithdrawOperationStarterJob`(operation_id: String)
+- `ResetStarterContinuationChain`(input_id: String)
 
 ## Signals
 - `Initialize`
@@ -1257,7 +1261,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ### `AuthorizedAcceptedInputMaterialization`
 - Authority: `AuthorizedAcceptedInputMaterialization`
 - Source Inputs: `ResolveAdmissionPlan`, `QueueAccepted`, `SteerAccepted`
-- Transitions: `ResolveAdmissionPlanRequestedTerminalQueueIdle`, `ResolveAdmissionPlanRequestedTerminalQueueAttached`, `ResolveAdmissionPlanRequestedTerminalQueueRunning`, `ResolveAdmissionPlanRequestedTerminalSteerIdle`, `ResolveAdmissionPlanRequestedTerminalSteerAttached`, `ResolveAdmissionPlanRequestedTerminalSteerRunning`, `ResolveAdmissionPlanRequestedQueueIdle`, `ResolveAdmissionPlanRequestedQueueAttached`, `ResolveAdmissionPlanRequestedQueueRunning`, `ResolveAdmissionPlanRequestedSteerIdle`, `ResolveAdmissionPlanRequestedSteerAttached`, `ResolveAdmissionPlanRequestedSteerRunning`, `ResolveAdmissionPlanDefaultQueueKindIdle`, `ResolveAdmissionPlanDefaultQueueKindAttached`, `ResolveAdmissionPlanDefaultQueueKindRunning`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning`, `ResolveAdmissionPlanPeerResponseProgressIdle`, `ResolveAdmissionPlanPeerResponseProgressAttached`, `ResolveAdmissionPlanPeerResponseProgressRunning`, `ResolveAdmissionPlanDefaultPeerResponseTerminalIdle`, `ResolveAdmissionPlanDefaultPeerResponseTerminalAttached`, `ResolveAdmissionPlanDefaultPeerResponseTerminalRunning`, `ResolveAdmissionPlanDefaultContinuationIdle`, `ResolveAdmissionPlanDefaultContinuationAttached`, `ResolveAdmissionPlanDefaultContinuationRunning`, `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`, `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`, `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`, `ResolveAdmissionPlanStarterJobEndedContinuationIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationRunning`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`, `ResolveAdmissionPlanOperationIdle`, `ResolveAdmissionPlanOperationAttached`, `ResolveAdmissionPlanOperationRunning`, `QueueAcceptedIdle`, `QueueAcceptedAttached`, `QueueAcceptedRunning`, `QueueAcceptedRetired`, `QueueAcceptedStopped`, `SteerAcceptedIdle`, `SteerAcceptedAttached`, `SteerAcceptedRunning`, `SteerAcceptedRetired`, `SteerAcceptedStopped`
+- Transitions: `ResolveAdmissionPlanRequestedTerminalQueueIdle`, `ResolveAdmissionPlanRequestedTerminalQueueAttached`, `ResolveAdmissionPlanRequestedTerminalQueueRunning`, `ResolveAdmissionPlanRequestedTerminalSteerIdle`, `ResolveAdmissionPlanRequestedTerminalSteerAttached`, `ResolveAdmissionPlanRequestedTerminalSteerRunning`, `ResolveAdmissionPlanRequestedQueueIdle`, `ResolveAdmissionPlanRequestedQueueAttached`, `ResolveAdmissionPlanRequestedQueueRunning`, `ResolveAdmissionPlanRequestedSteerIdle`, `ResolveAdmissionPlanRequestedSteerAttached`, `ResolveAdmissionPlanRequestedSteerRunning`, `ResolveAdmissionPlanDefaultQueueKindIdle`, `ResolveAdmissionPlanDefaultQueueKindAttached`, `ResolveAdmissionPlanDefaultQueueKindRunning`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning`, `ResolveAdmissionPlanPeerResponseProgressIdle`, `ResolveAdmissionPlanPeerResponseProgressAttached`, `ResolveAdmissionPlanPeerResponseProgressRunning`, `ResolveAdmissionPlanDefaultPeerResponseTerminalIdle`, `ResolveAdmissionPlanDefaultPeerResponseTerminalAttached`, `ResolveAdmissionPlanDefaultPeerResponseTerminalRunning`, `ResolveAdmissionPlanDefaultContinuationIdle`, `ResolveAdmissionPlanDefaultContinuationAttached`, `ResolveAdmissionPlanDefaultContinuationRunning`, `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`, `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`, `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`, `ResolveAdmissionPlanStarterJobEndedContinuationIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`, `ResolveAdmissionPlanOperationIdle`, `ResolveAdmissionPlanOperationAttached`, `ResolveAdmissionPlanOperationRunning`, `QueueAcceptedIdle`, `QueueAcceptedAttached`, `QueueAcceptedRunning`, `QueueAcceptedRetired`, `QueueAcceptedStopped`, `SteerAcceptedIdle`, `SteerAcceptedAttached`, `SteerAcceptedRunning`, `SteerAcceptedRetired`, `SteerAcceptedStopped`
 - Guard Expansion:
   - `ResolveAdmissionPlanRequestedTerminalQueueIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `terminal_queue_override`
   - `ResolveAdmissionPlanRequestedTerminalQueueAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `terminal_queue_override`
@@ -1289,9 +1293,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
-  - `ResolveAdmissionPlanStarterJobEndedContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`
-  - `ResolveAdmissionPlanStarterJobEndedContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`
-  - `ResolveAdmissionPlanStarterJobEndedContinuationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`, `no_active_turn`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`, `no_active_turn`
   - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_at_bound`
   - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_at_bound`
   - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_at_bound`
@@ -4564,52 +4567,57 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementRetireIdle`
 - From: `Idle`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `nothing_queued`
+  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Idle`
 
 ### `ResolveEmptyResumeRetirementRetireAttached`
 - From: `Attached`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `nothing_queued`
+  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Attached`
 
 ### `ResolveEmptyResumeRetirementRetireRunning`
 - From: `Running`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `nothing_queued`
+  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Running`
 
 ### `ResolveEmptyResumeRetirementRetireRetired`
 - From: `Retired`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `nothing_queued`
+  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Retired`
 
 ### `ResolveEmptyResumeRetirementRetireStopped`
 - From: `Stopped`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `nothing_queued`
+  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Stopped`
 
 ### `ResolveEmptyResumeRetirementKeepServingIdle`
 - From: `Idle`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `queued_or_composition_owned`
 - Emits: `EmptyResumeRetirementResolved`
@@ -4617,7 +4625,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementKeepServingAttached`
 - From: `Attached`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `queued_or_composition_owned`
 - Emits: `EmptyResumeRetirementResolved`
@@ -4625,7 +4633,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementKeepServingRunning`
 - From: `Running`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `queued_or_composition_owned`
 - Emits: `EmptyResumeRetirementResolved`
@@ -4633,7 +4641,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementKeepServingRetired`
 - From: `Retired`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `queued_or_composition_owned`
 - Emits: `EmptyResumeRetirementResolved`
@@ -4641,7 +4649,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementKeepServingStopped`
 - From: `Stopped`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
 - Guards:
   - `queued_or_composition_owned`
 - Emits: `EmptyResumeRetirementResolved`
@@ -10937,6 +10945,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `turn_append_shape_matches_kind`
   - `starter_job_ended_continuation`
   - `chain_below_bound`
+  - `no_active_turn`
 - Emits: `AdmissionResolved`
 - To: `Idle`
 
@@ -10950,21 +10959,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `turn_append_shape_matches_kind`
   - `starter_job_ended_continuation`
   - `chain_below_bound`
+  - `no_active_turn`
 - Emits: `AdmissionResolved`
 - To: `Attached`
-
-### `ResolveAdmissionPlanStarterJobEndedContinuationRunning`
-- From: `Running`
-- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
-- Guards:
-  - `exact_input_authority_binding`
-  - `same_authority_supersession`
-  - `runtime_running_matches_phase`
-  - `turn_append_shape_matches_kind`
-  - `starter_job_ended_continuation`
-  - `chain_below_bound`
-- Emits: `AdmissionResolved`
-- To: `Running`
 
 ### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
 - From: `Idle`
@@ -15763,9 +15760,124 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyOperationStarterContinuationIdle`
 - From: `Idle`
-- On: `ClassifyOperationStarterContinuation`(operation_id, kind, source, status, registered_live)
+- On: `ClassifyOperationStarterContinuation`(operation_id)
 - Emits: `OperationStarterContinuationClassified`
 - To: `Idle`
+
+### `ClassifyOperationStarterContinuationAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Emits: `OperationStarterContinuationClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterContinuationRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Emits: `OperationStarterContinuationClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterContinuationRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Emits: `OperationStarterContinuationClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterContinuationStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Emits: `OperationStarterContinuationClassified`
+- To: `Stopped`
+
+### `DeclareOperationStarterJobIdle`
+- From: `Idle`
+- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+- To: `Idle`
+
+### `DeclareOperationStarterJobAttached`
+- From: `Attached`
+- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+- To: `Attached`
+
+### `DeclareOperationStarterJobRunning`
+- From: `Running`
+- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+- To: `Running`
+
+### `DeclareOperationStarterJobRetired`
+- From: `Retired`
+- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+- To: `Retired`
+
+### `DeclareOperationStarterJobStopped`
+- From: `Stopped`
+- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- Guards:
+  - `background_tool_operation`
+  - `operation_not_ended`
+  - `job_named`
+- To: `Stopped`
+
+### `WithdrawOperationStarterJobIdle`
+- From: `Idle`
+- On: `WithdrawOperationStarterJob`(operation_id)
+- To: `Idle`
+
+### `WithdrawOperationStarterJobAttached`
+- From: `Attached`
+- On: `WithdrawOperationStarterJob`(operation_id)
+- To: `Attached`
+
+### `WithdrawOperationStarterJobRunning`
+- From: `Running`
+- On: `WithdrawOperationStarterJob`(operation_id)
+- To: `Running`
+
+### `WithdrawOperationStarterJobRetired`
+- From: `Retired`
+- On: `WithdrawOperationStarterJob`(operation_id)
+- To: `Retired`
+
+### `WithdrawOperationStarterJobStopped`
+- From: `Stopped`
+- On: `WithdrawOperationStarterJob`(operation_id)
+- To: `Stopped`
+
+### `ResetStarterContinuationChainIdle`
+- From: `Idle`
+- On: `ResetStarterContinuationChain`(input_id)
+- Guards:
+  - `input_named`
+- To: `Idle`
+
+### `ResetStarterContinuationChainAttached`
+- From: `Attached`
+- On: `ResetStarterContinuationChain`(input_id)
+- Guards:
+  - `input_named`
+- To: `Attached`
+
+### `ResetStarterContinuationChainRunning`
+- From: `Running`
+- On: `ResetStarterContinuationChain`(input_id)
+- Guards:
+  - `input_named`
+- To: `Running`
 
 ### `ClassifyOperationDurabilityDiscardIdle`
 - From: `Idle`

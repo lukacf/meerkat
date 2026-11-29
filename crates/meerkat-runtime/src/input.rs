@@ -941,9 +941,28 @@ pub enum ContinuationKind {
     /// A background job the session's own agent started has ended: re-enter
     /// as a fresh queued content turn that carries the job's result. The
     /// operation registry's generated classifier decides which ended
-    /// operations produce one; admission counts them and withholds the turn
-    /// (an ordinary resume) once the chain bound is reached.
+    /// operations produce one. Admission gives it a turn of its own only
+    /// while no turn is active (otherwise it refuses the input and the
+    /// producer asks again), counts such turns, and past the chain bound
+    /// admits it as the ordinary wake, with no turn of its own.
     StarterJobEnded,
+}
+
+/// Whether admitting `input` resets the chain of job-end turns
+/// ([`ContinuationKind::StarterJobEnded`]): a prompt, peer message or request,
+/// external event or flow step whose typed origin is not the system. The
+/// machine counts the chain and applies the reset; this names the inputs that
+/// are someone else's word to the agent rather than the runtime's own.
+pub(crate) fn resets_starter_continuation_chain(input: &Input) -> bool {
+    let content_kind = matches!(
+        input.kind(),
+        crate::identifiers::InputKind::Prompt
+            | crate::identifiers::InputKind::PeerMessage
+            | crate::identifiers::InputKind::PeerRequest
+            | crate::identifiers::InputKind::ExternalEvent
+            | crate::identifiers::InputKind::FlowStep
+    );
+    content_kind && !matches!(input.header().source, InputOrigin::System)
 }
 
 /// Explicit continuation request that asks the runtime to keep draining

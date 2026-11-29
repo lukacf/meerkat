@@ -2629,7 +2629,10 @@ fn empty_resume_keeps_member_live_witness() -> CompositionWitness {
             witness_input(
                 "meerkat",
                 "ResolveEmptyResumeRetirement",
-                vec![witness_field("queued_input_present", Expr::Bool(false))],
+                vec![
+                    witness_field("queued_input_present", Expr::Bool(false)),
+                    witness_field("starter_job_outstanding", Expr::Bool(false)),
+                ],
             ),
         ],
         expected_routes: vec![

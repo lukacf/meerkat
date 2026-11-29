@@ -6854,6 +6854,19 @@ impl EphemeralRuntimeDriver {
             Self::resolve_admission_plan_input(&authority),
             "ResolveAdmissionPlan",
         )?;
+        // An admitted content input that is not the system's own lets the
+        // chain of job-end turns start again. The origin is the header's
+        // typed fact; a system-origin input (another mechanism of the
+        // runtime's own, such as a detached job's durable completion prompt)
+        // resets nothing.
+        if crate::input::resets_starter_continuation_chain(&input) {
+            self.dsl_apply(
+                mm_dsl::MeerkatMachineInput::ResetStarterContinuationChain {
+                    input_id: Self::dsl_key(&input_id),
+                },
+                "ResetStarterContinuationChain",
+            )?;
+        }
         self.bind_input_context_target(&input_id, &input)?;
         // The original destination witness, kept on the row for result
         // disclosure after the machine forgets the input.

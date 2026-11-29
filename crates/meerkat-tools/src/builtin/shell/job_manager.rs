@@ -15,8 +15,8 @@ use meerkat_core::completion_feed::{
     CompletionEnrichment, CompletionEnrichmentData, CompletionEnrichmentProvider,
 };
 use meerkat_core::ops_lifecycle::{
-    OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSource,
-    OperationSpec, OpsLifecycleError, OpsLifecycleRegistry,
+    OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSpec,
+    OpsLifecycleError, OpsLifecycleRegistry,
 };
 use meerkat_core::types::SessionId;
 use meerkat_core::{BlobId, BlobPayload, BlobStore, ExecutionPlacement};
@@ -90,18 +90,37 @@ const SESSION_TOOL_MONITOR_VERSION: &str = "v2";
 
 /// Who starts a background shell job.
 ///
-/// Only the session's own `shell` tool call registers the job's operation
-/// with its detached-job source, the typed fact from which the operation
-/// registry lets the job's end give that agent a turn of its own. The host's
-/// start, every monitor (its declared delivery governs it) and every
-/// registration made for an existing job (recovery, a re-attached monitor, a
-/// cancellation that found no registration) register none.
+/// Only for the session's own `shell` tool call does the shell declare the
+/// job as its operation's starter job
+/// (`OpsLifecycleRegistry::declare_operation_starter_job`), the typed fact
+/// from which the operation registry lets the job's end give that agent a
+/// turn of its own. The host's start, every monitor (its declared delivery
+/// governs it) and every registration made for an existing job (recovery, a
+/// re-attached monitor, a cancellation that found no registration) declare
+/// none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackgroundJobStarter {
     /// The session's own `shell` tool call, in a run of its agent.
     SessionTool,
     /// The host, or any caller that is not the session's own tool call.
     Host,
+}
+
+/// Who applies a job's end to its operation.
+///
+/// Only an end the job's own live attempt observed (it completed, failed or
+/// was cancelled under that attempt) may give the starting agent a turn. An
+/// end applied by anyone else, and a lost worker or a job that needs
+/// attention whoever applies it, is an end nobody watched happen: the shell
+/// withdraws the operation's starter fact before it applies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndAppliedBy {
+    /// The attempt that ran the job, at its own settlement.
+    LiveAttempt,
+    /// A recovery pass that found the job ended in the job store.
+    RecoveryPass,
+    /// A cancel entry that ended a job no attempt was running.
+    CancelEntry,
 }
 
 /// Who starts a monitor, as its job records it.
@@ -665,7 +684,7 @@ impl JobManager {
                         "job delivery recovery failed for {public_job_id}: {error}"
                     ))
                 })?;
-            let operation_id = self.register_operation(&public_job_id, None)?;
+            let operation_id = self.register_operation(&public_job_id)?;
             if self
                 .ops_registry
                 .snapshot(&operation_id)
@@ -687,8 +706,13 @@ impl JobManager {
                 Ok(hydrated) => hydrated.status,
                 Err(error) => terminal_projection_status(terminal_result, error.to_string()),
             };
-            project_legacy_operation(&*self.ops_registry, &operation_id, &status)
-                .map_err(shell_ops_error)?;
+            project_legacy_operation(
+                &*self.ops_registry,
+                &operation_id,
+                &status,
+                EndAppliedBy::RecoveryPass,
+            )
+            .map_err(shell_ops_error)?;
             durable
                 .delivery_projector
                 .acknowledge_applied(public_job_id.as_ref())
@@ -718,11 +742,7 @@ impl JobManager {
         }
     }
 
-    fn register_operation(
-        &self,
-        job_id: &JobId,
-        operation_source: Option<OperationSource>,
-    ) -> Result<OperationId, ShellError> {
+    fn register_operation(&self, job_id: &JobId) -> Result<OperationId, ShellError> {
         let operation_id = operation_id_for_job(job_id);
         if self
             .ops_registry
@@ -744,7 +764,7 @@ impl JobManager {
                     owner_session_id: self.owner_bridge_session_id.clone(),
                     display_name: format!("shell background job {job_id}"),
                     source_label: "durable_shell_job".to_string(),
-                    operation_source,
+                    operation_source: None,
                     child_session_id: None,
                     expect_peer_channel: false,
                 },
@@ -1135,15 +1155,7 @@ impl JobManager {
             Err(error) => return Err(shell_job_error(error)),
         };
         let write = AttemptWriteAuthority::from(&claim);
-        // The one registration that can carry the starter's source: a fresh
-        // start of a background shell job (never a monitor) by the session's
-        // own tool call.
-        let starter_source = (monitor.is_none()
-            && job_starter == Some(BackgroundJobStarter::SessionTool))
-        .then(|| {
-            OperationSource::detached_job(durable.realm_id.as_str(), public_job_id.to_string())
-        });
-        let operation_id = match self.register_operation(&public_job_id, starter_source) {
+        let operation_id = match self.register_operation(&public_job_id) {
             Ok(operation_id) => operation_id,
             Err(error) => {
                 terminal_fail(
@@ -1167,6 +1179,23 @@ impl JobManager {
                 return Err(error);
             }
         };
+
+        // The one start that declares the starter fact: a fresh start of a
+        // background shell job (never a monitor) by the session's own tool
+        // call, before the job's process exists. A registry that cannot hold
+        // the fact refuses: the job runs, and its end is a notice only.
+        if monitor.is_none()
+            && job_starter == Some(BackgroundJobStarter::SessionTool)
+            && let Err(error) = self
+                .ops_registry
+                .declare_operation_starter_job(&operation_id, public_job_id.as_ref())
+        {
+            debug!(
+                job_id = %public_job_id,
+                %error,
+                "the operation registry holds no starter fact for this job; its end will be a notice only"
+            );
+        }
 
         let submission_key = format!("{runner_label}:{}:{stable_call}", durable.origin_session_id);
         let spawner = if monitor.is_some() {
@@ -1355,7 +1384,7 @@ impl JobManager {
             .await
             .map_err(shell_job_error)?;
         let write = AttemptWriteAuthority::from(&claim);
-        let operation_id = self.register_operation(&public_job_id, None)?;
+        let operation_id = self.register_operation(&public_job_id)?;
         let redactions = configured_redactions(&self.config);
         let mut environment = super::custody_spawn::environment(&self.config, &resolved_dir);
         environment.insert(
@@ -1570,11 +1599,12 @@ impl JobManager {
                 .project_job(job_id.as_ref())
                 .await
                 .map_err(|error| shell_io(format!("job delivery failed: {error}")))?;
-            let operation_id = self.register_operation(job_id, None)?;
+            let operation_id = self.register_operation(job_id)?;
             project_legacy_operation(
                 &*self.ops_registry,
                 &operation_id,
                 &JobStatus::Cancelled { duration_secs: 0.0 },
+                EndAppliedBy::CancelEntry,
             )
             .map_err(shell_ops_error)?;
             durable
@@ -1691,7 +1721,7 @@ impl JobManager {
             ));
         }
         let job_id = JobId::new();
-        self.register_operation(&job_id, None)?;
+        self.register_operation(&job_id)?;
         self.projections.lock().await.insert(
             job_id.clone(),
             JobProjection {
@@ -2575,9 +2605,12 @@ async fn finalize_attempt_projection(
                 .await
             {
                 Ok(()) => {
-                    if let Err(error) =
-                        project_legacy_operation(ops_registry, operation_id, &view_status)
-                    {
+                    if let Err(error) = project_legacy_operation(
+                        ops_registry,
+                        operation_id,
+                        &view_status,
+                        EndAppliedBy::LiveAttempt,
+                    ) {
                         warn!(
                             job_id = %public_job_id,
                             %error,
@@ -2928,7 +2961,18 @@ fn project_legacy_operation(
     registry: &dyn OpsLifecycleRegistry,
     operation_id: &OperationId,
     status: &JobStatus,
+    applied_by: EndAppliedBy,
 ) -> Result<(), OpsLifecycleError> {
+    // Only an end the live attempt itself observed keeps the starter fact.
+    let observed_by_live_attempt = applied_by == EndAppliedBy::LiveAttempt
+        && matches!(
+            status,
+            JobStatus::Completed { .. } | JobStatus::Failed { .. } | JobStatus::Cancelled { .. }
+        );
+    let ends = !matches!(status, JobStatus::Queued | JobStatus::Running { .. });
+    if ends && !observed_by_live_attempt {
+        registry.withdraw_operation_starter_job(operation_id)?;
+    }
     match status {
         JobStatus::Completed {
             stdout,
@@ -5383,13 +5427,17 @@ mod durable_tests {
     }
 
     /// Only the session tool's own fresh start of a background shell job
-    /// registers the job's operation with its detached-job source, the fact
-    /// from which the registry lets the job's end give its agent a turn. The
-    /// host's start, the session tool's own monitor, the registration a
-    /// second manager's recovery pass makes for the same ended job on another
-    /// registry, and a job whose worker was lost all register none.
+    /// declares the job as its operation's starter job, the fact from which
+    /// the registry lets the job's end give its agent a turn; and only an end
+    /// the job's live attempt observed keeps it. The host's start and the
+    /// session tool's own monitor declare none. A recovery pass that finds
+    /// the worker of the agent's own job lost, in the registration that
+    /// started it, withdraws the fact before it applies the failure; so does
+    /// a cancel entry that ends a job no attempt was running. The
+    /// registration a second manager's recovery pass makes for the same
+    /// ended job on another registry declares none.
     #[tokio::test]
-    async fn only_the_session_tools_own_background_start_registers_the_starter_source() {
+    async fn only_the_session_tools_own_background_start_declares_the_starter_job() {
         use meerkat_core::ops_lifecycle::{OperationStarterJob, OperationStatus};
 
         async fn ended(
@@ -5415,16 +5463,35 @@ mod durable_tests {
                 .classify_operation_starter_continuation(&operation_id_for_job(job_id))
                 .expect("classify")
         };
+        // A background shell job of this session as the job store records
+        // one, under its own submission key.
+        let shell_job = |session_id: &SessionId, key: &str| {
+            JobSpec::new(
+                "test-realm",
+                session_id.clone(),
+                ExecutionIntentId::from_string(format!("intent:{key}")).expect("intent"),
+                InteractionLineageId::from_string(format!("lineage:{key}")).expect("lineage"),
+                ToolIdentity::new("shell", "v1").expect("tool"),
+                RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                RestartClass::NonResumable,
+                CanonicalArgumentsHash::new("sha256:test").expect("hash"),
+                JobSubmissionKey::new(key).expect("submission"),
+            )
+            .with_runner_specification_ref(
+                RunnerSpecificationRef::new("sha256:runner").expect("runner ref"),
+            )
+        };
 
         let temp = TempDir::new().expect("tempdir");
         let session_id = SessionId::new();
         let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
         let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
         let manager = JobManager::new(config.clone())
             .bind_canonical_async_ops(session_id.clone(), registry.clone())
             .with_durable_job_runtime(runtime.clone());
 
-        // The session tool's own start.
+        // The session tool's own start, ended by its live attempt.
         let own = manager
             .spawn_job_for_call_in_run_entering("printf own", None, 5, "own-call", None, None)
             .await
@@ -5432,13 +5499,12 @@ mod durable_tests {
         let own_end = ended(&registry, &own).await;
         assert_eq!(own_end.status, OperationStatus::Completed);
         assert_eq!(
-            own_end.operation_source,
-            Some(OperationSource::detached_job("test-realm", own.to_string()))
+            own_end.operation_source, None,
+            "the operation's source is untouched"
         );
         assert_eq!(
             starter(&registry, &own),
             Some(OperationStarterJob {
-                realm_id: "test-realm".into(),
                 job_id: own.to_string(),
             })
         );
@@ -5450,7 +5516,6 @@ mod durable_tests {
             .expect("the host's start");
         let hosts_end = ended(&registry, &hosts).await;
         assert_eq!(hosts_end.status, OperationStatus::Completed);
-        assert_eq!(hosts_end.operation_source, None);
         assert_eq!(starter(&registry, &hosts), None);
 
         // The session tool's own monitor: its declared delivery governs it.
@@ -5466,48 +5531,35 @@ mod durable_tests {
             )
             .await
             .expect("the session tool's own monitor");
-        let monitor_end = ended(&registry, &monitor).await;
-        assert_eq!(monitor_end.operation_source, None);
+        ended(&registry, &monitor).await;
         assert_eq!(starter(&registry, &monitor), None);
 
-        // A job of this session whose worker was lost: a claimed attempt
-        // whose lease ran out, as a host crash leaves it.
-        let service = DetachedJobService::new(job_store);
+        // The agent's own job whose worker is lost while the registration
+        // that started it lives: the job as the store holds it after a claim
+        // whose lease ran out, its operation held with the starter fact as
+        // the agent's start left it. The pass withdraws, then fails it.
         let lost = service
-            .submit(test_job_spec(session_id.clone()))
+            .submit(shell_job(&session_id, "lost-worker"))
             .await
             .expect("submit");
         service
             .claim_attempt(
                 &lost.job_id,
                 AttemptClaim::new(
-                    WorkerId::new("worker-before-crash").expect("worker"),
+                    WorkerId::new("worker-before-loss").expect("worker"),
                     10,
                     10_000,
-                    RunnerHandleRef::new("pid-before-crash").expect("handle"),
+                    RunnerHandleRef::new("pid-before-loss").expect("handle"),
                 ),
             )
             .await
             .expect("claim");
         let lost_id = JobId::from_string(lost.job_id.as_str());
-
-        // A replaced registration: another registry, another manager on the
-        // same durable jobs. Its recovery pass registers what it finds ended.
-        let replaced_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
-        let replaced = JobManager::new(config)
-            .bind_canonical_async_ops(session_id, replaced_registry.clone())
-            .with_durable_job_runtime(runtime);
-        replaced.ensure_recovered().await.expect("recovery pass");
-
-        let own_again = ended(&replaced_registry, &own).await;
-        assert_eq!(own_again.status, OperationStatus::Completed);
-        assert_eq!(
-            own_again.operation_source, None,
-            "the recovery pass registered the agent's own ended job without the source"
-        );
-        assert_eq!(starter(&replaced_registry, &own), None);
-
-        let lost_end = ended(&replaced_registry, &lost_id).await;
+        let lost_operation = manager.register_operation(&lost_id).expect("register");
+        registry
+            .declare_operation_starter_job(&lost_operation, lost_id.as_ref())
+            .expect("declare");
+        manager.ensure_recovered().await.expect("recovery pass");
         assert_eq!(
             service
                 .get(&lost.job_id)
@@ -5517,8 +5569,52 @@ mod durable_tests {
                 .phase,
             JobPhase::WorkerLost
         );
+        let lost_end = ended(&registry, &lost_id).await;
         assert_eq!(lost_end.status, OperationStatus::Failed);
-        assert_eq!(lost_end.operation_source, None);
+        assert_eq!(
+            starter(&registry, &lost_id),
+            None,
+            "a lost worker in the registration that started the job continues nothing"
+        );
+
+        // The agent's own job that no attempt is running (still queued),
+        // ended by the cancel entry itself: withdrawn, then cancelled.
+        let queued = service
+            .submit(shell_job(&session_id, "queued-then-cancelled"))
+            .await
+            .expect("submit");
+        let queued_id = JobId::from_string(queued.job_id.as_str());
+        let queued_operation = manager.register_operation(&queued_id).expect("register");
+        registry
+            .declare_operation_starter_job(&queued_operation, queued_id.as_ref())
+            .expect("declare");
+        manager
+            .cancel_job_entering(&queued_id, None)
+            .await
+            .expect("the cancel entry ends the queued job");
+        let queued_end = ended(&registry, &queued_id).await;
+        assert_eq!(queued_end.status, OperationStatus::Cancelled);
+        assert_eq!(
+            starter(&registry, &queued_id),
+            None,
+            "an end applied by the cancel entry continues nothing"
+        );
+
+        // A replaced registration: another registry, another manager on the
+        // same durable jobs. Its recovery pass registers what it finds ended
+        // and declares nothing.
+        let replaced_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let replaced = JobManager::new(config)
+            .bind_canonical_async_ops(session_id, replaced_registry.clone())
+            .with_durable_job_runtime(runtime);
+        replaced.ensure_recovered().await.expect("recovery pass");
+        let own_again = ended(&replaced_registry, &own).await;
+        assert_eq!(own_again.status, OperationStatus::Completed);
+        assert_eq!(
+            starter(&replaced_registry, &own),
+            None,
+            "the recovery pass registered the agent's own ended job without the starter fact"
+        );
         assert_eq!(starter(&replaced_registry, &lost_id), None);
     }
 
@@ -6679,7 +6775,7 @@ mod durable_tests {
                 .with_durable_job_runtime(runtime.clone());
             let public_job_id = JobId::from_string(receipt.job_id.as_str());
             let operation_id = manager
-                .register_operation(&public_job_id, None)
+                .register_operation(&public_job_id)
                 .expect("register operation");
             manager.projections.lock().await.insert(
                 public_job_id.clone(),

@@ -2876,9 +2876,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveAdmissionPlanStarterJobEndedContinuationAttached`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ResolveAdmissionPlanStarterJobEndedContinuationRunning`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
 - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4323,6 +4320,57 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyOperationStarterContinuationIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `WithdrawOperationStarterJobIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `WithdrawOperationStarterJobAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `WithdrawOperationStarterJobRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `WithdrawOperationStarterJobRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `WithdrawOperationStarterJobStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyOperationDurabilityDiscardIdle`

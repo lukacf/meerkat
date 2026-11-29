@@ -2809,6 +2809,60 @@ for (const path of [
     "and keeps the package's own unit row, the default-feature build",
   );
   assert.equal(schema(facade.main_feature_unit_shards).length, 1, "main runs meerkat-contracts' schema suite");
+  // Three packages keep unit tests behind a feature their own unit row leaves
+  // off (meerkat-schedule and meerkat-workgraph `schema`, meerkat-store
+  // `sqlite`). A main push ran them only where the row the package was packed
+  // into resolved the feature through another member, so each has a suite of
+  // its own: in a pull request that changes the package, and on every push
+  // that reaches Core, whichever package it changes. A pull request that
+  // changes another package, and a push that reaches no Core package, run
+  // none of them.
+  const ownFeatureSuites = [
+    ["meerkat-schedule", "crates/meerkat-schedule/src/types.rs", ["schedule[schema]", "-p meerkat-schedule --features schema", "--lib"]],
+    ["meerkat-workgraph", "crates/meerkat-workgraph/src/types.rs", ["workgraph[schema]", "-p meerkat-workgraph --features schema", "--lib"]],
+    ["meerkat-store", "crates/meerkat-store/src/sqlite_store.rs", ["store[sqlite]", "-p meerkat-store --features sqlite", "--lib"]],
+  ];
+  const ownFeatureRows = (suites) => suites
+    .filter((suite) => ownFeatureSuites.some(([, , [name]]) => name === suite.name))
+    .map((suite) => [suite.name, suite.package_flags, suite.targets]);
+  const allOwnFeatureRows = ownFeatureSuites.map(([, , row]) => row);
+  for (const [name, source, row] of ownFeatureSuites) {
+    assert.deepEqual(
+      ownFeatureRows(unitOf(planFor([source], ["--event", "pull_request"])).suites),
+      [row],
+      `a pull request that changes ${name} runs its own feature suite and no other package's`,
+    );
+    assert.deepEqual(
+      ownFeatureRows(planFor([source], ["--event", "push"]).main_feature_unit_shards),
+      allOwnFeatureRows,
+      `a push that changes ${name} runs the three feature suites`,
+    );
+  }
+  // The pushes whose packed rows stopped resolving those features when a
+  // member left meerkat-core's row (UNIT_ROWS_APART), and the whole workspace.
+  for (const [label, changed] of [
+    ["the whole workspace", [".github/workflows/ci.yml"]],
+    ["meerkat-contracts", ["crates/meerkat-contracts/src/wire/mob.rs"]],
+    ["meerkat-tools", ["crates/meerkat-tools/src/lib.rs"]],
+    ["meerkat-runtime", ["crates/meerkat-runtime/src/lib.rs"]],
+    ["meerkat-comms", ["crates/meerkat-comms/src/lib.rs"]],
+  ]) {
+    assert.deepEqual(
+      ownFeatureRows(planFor(changed, ["--event", "push"]).main_feature_unit_shards),
+      allOwnFeatureRows,
+      `a push that changes ${label} runs the three feature suites`,
+    );
+  }
+  assert.deepEqual(
+    ownFeatureRows(unitOf(contracts).suites),
+    [],
+    "a pull request that changes another package runs none of them",
+  );
+  assert.deepEqual(
+    ownFeatureRows(planFor(["meta/crates/meerkat-meta/src/lib.rs"], ["--event", "push"]).main_feature_unit_shards),
+    [],
+    "a push that reaches no Core package runs none of them",
+  );
   // meerkat-meta's library test binary compiles in parts (UNIT_SPLIT_PACKAGES):
   // its own unit row and each of its feature suites are rows of its parts,
   // `<row> part k of n`, each with the split feature and its own part

@@ -385,17 +385,17 @@ export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitio
 // processes; hosted runners (15 GiB) dropped that row on the 0.9.16 tree.
 // meerkat-gemini's tests need it too. Measured on 2026-11-29 with four build
 // jobs, each rustc under /usr/bin/time and the row's compilers summed every
-// five seconds: the row core+3 (core, gemini, jobs, llm-core) held 13.88 GiB
-// at once while meerkat_core's lib test (10.77 GiB) and meerkat_runtime's
-// library (6.66 GiB) compiled together, on a runner of 15.61 GiB that adds
+// five seconds: the row core+3 (core, gemini, jobs, llm-core) held 14,211 MiB
+// at once while meerkat_core's lib test (11,030 MiB) and meerkat_runtime's
+// library (6,818 MiB) compiled together, on a runner of 15,983 MiB that adds
 // no swap for it. Its first hosted run (pull request run 46267426034) was
 // cancelled at the job's time limit, leaving no log; locally it passed in
 // six minutes. With gemini in a row of its own, core's lib test compiles
-// alone: 10.21 GiB in that phase. What stays in both rows is
-// meerkat_machine_schema's library (9.2-9.4 GiB), which core's own tests
-// need and which its row built before the regrouping too: 12.46 GiB at once
-// in core's row and 12.95 GiB in gemini's while it compiles beside smaller
-// crates.
+// alone: 10,209 MiB in that phase. What stays in both rows is
+// meerkat_machine_schema's library (9,408 to 9,605 MiB), which core's own
+// tests need and which its row built before the regrouping too: 12,760 MiB
+// at once in core's row and 13,266 MiB in gemini's while it compiles beside
+// smaller crates.
 export const UNIT_ROWS_APART = [{ keep: "meerkat-core", builds: "meerkat-runtime" }];
 // Packages whose library test binary compiles in parts. A crate's lib test
 // is one rustc of the whole crate with every unit test, and its memory
@@ -640,6 +640,23 @@ export const FEATURE_UNIT_SUITES = [
   // feature on (nightly's workspace unit lane), never in the rows of a change
   // to meerkat-contracts itself.
   { package: "meerkat-contracts", id: "schema", features: ["schema"] },
+  // Three packages whose unit tests behind a non-default feature no row
+  // built by name: meerkat-schedule's schema test (types.rs, schema_tests),
+  // meerkat-workgraph's (types.rs, the manual work item schema) and
+  // meerkat-store's SQLite stores (sqlite_store.rs and
+  // schedule_sqlite_store.rs, 104 tests on 2026-11-29). Each package's own
+  // unit row leaves the feature off, so these tests ran only where Cargo's
+  // feature unification turned it on for the packed row the package sat in,
+  // through another member of that row: in most plans, not in the package's
+  // own pull request, and for schedule and workgraph not in a
+  // whole-workspace push. A repacking moved them in and out with every plan
+  // key equal (UNIT_ROWS_APART took them out of several single-package
+  // pushes). Each suite builds its package under the feature by name and
+  // runs the whole lib under it, so the package's other lib tests run a
+  // second time there.
+  { package: "meerkat-schedule", id: "schema", features: ["schema"] },
+  { package: "meerkat-workgraph", id: "schema", features: ["schema"] },
+  { package: "meerkat-store", id: "sqlite", features: ["sqlite"] },
   { package: "meerkat-mob", id: "openai-live", features: ["experimental-gpt-live", "schema"] },
   { package: "meerkat-mob-mcp", id: "openai-live", features: ["experimental-gpt-live-gate0-harness"] },
   { package: "meerkat-rpc", id: "openai-live", features: ["experimental-gpt-live"] },

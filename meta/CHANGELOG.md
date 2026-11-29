@@ -144,13 +144,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   mob the host loaded a moment ago no longer answers `private_requester`
   to an agent that is private to no one. The host reads who a mob's members
   are private to just after it loads the mob, and a call that arrived
-  before that read finished treated every member as private: an agent's
-  change, plan or withdrawal was refused `private_requester`, its list and
-  directory showed it no agent, and a peer named in a create was answered
-  `peer_unknown`. Such a call now waits for the read, at most 2 seconds,
-  as a control request for the mob already does, and is answered from what
-  the read found. A read that has not finished by then is answered as
-  before.
+  before that read finished treated every member as private. Such a call
+  now waits for the read, at most 2 seconds, as a control request for the
+  mob already does, and is answered from what the read found. A read that
+  has not finished by then is answered as before.
 
 ### Upgrade notes
 

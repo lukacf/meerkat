@@ -19,6 +19,11 @@
 //! current rules (the host's retained-resume check, installed here). A wake
 //! never borrows another turn's authority and never fabricates one.
 //!
+//! The turn needs the host's delivery owner: the low-level runtime-backed
+//! composition arms none, so the rig arms one over the realm's own delivery
+//! inbox, as a stock host does. A host that arms none gets no job-end turn
+//! for a governed starter.
+//!
 //! What the rows show:
 //! - an authorized starter's background job ends while it is idle: ONE
 //!   governed turn starts, under a retained resume the host was asked for,
@@ -46,8 +51,14 @@ use futures::StreamExt;
 use meerkat::governed_realm::{
     GovernedRealmBootstrap, RealmGovernance, open_governed_realm_persistence_with_provider,
 };
-use meerkat::surface::{PersistentRuntimeExecutor, build_runtime_backed_service};
-use meerkat::{AgentFactory, DiskStorageProvider, FactoryAgentBuilder, PersistentSessionService};
+use meerkat::surface::{
+    PersistentRuntimeExecutor, SessionServiceDeliveryHost, build_runtime_backed_service,
+};
+use meerkat::{
+    AgentFactory, DetachedJobService, DiskStorageProvider, FactoryAgentBuilder,
+    PersistentSessionService, RuntimeDeliveryOwner, RuntimeDeliveryOwnerHandle,
+    RuntimeDeliveryPass,
+};
 use meerkat_authorization::clock::HostAuthorizationClock;
 use meerkat_authorization::grant_policy::{
     AdmittedWorkPolicyOwner, ControllerAdmissionAllowance, OperationPolicyOwner, WorkOwnerAllowance,
@@ -829,6 +840,9 @@ struct Governed {
     events: Events,
     /// How many prompts the row bound: each is an original of its own.
     prompts: AtomicUsize,
+    /// The host's delivery owner and its passes.
+    _delivery: RuntimeDeliveryOwnerHandle,
+    delivery_passes: tokio::sync::watch::Receiver<RuntimeDeliveryPass>,
 }
 
 async fn open_realm(root: &Path, governance: RealmGovernance) -> meerkat::PersistenceBundle {
@@ -893,9 +907,28 @@ impl Governed {
         let factory = AgentFactory::new(root.join("sessions")).shell(true);
         let mut builder = FactoryAgentBuilder::new(factory, config);
         builder.default_llm_client = Some(Arc::clone(&stand_in) as Arc<dyn LlmClient>);
+        // The realm's delivery inbox and job store, for the host's delivery
+        // owner below.
+        let delivery_inbox = bundle.runtime_delivery_inbox();
+        let job_store = bundle.job_store();
         let (service, machine) = build_runtime_backed_service(builder, 4, bundle)
             .expect("compose the runtime-backed service");
         let service = Arc::new(service);
+        // The host's delivery owner, armed over the realm's own inbox as a
+        // stock host arms it: the low-level composition arms none, and a
+        // committed continuation row is drained by this owner alone.
+        let delivery_host = SessionServiceDeliveryHost::new(
+            &service,
+            &machine,
+            DetachedJobService::new(job_store.clone()),
+            Some(REALM.to_string()),
+        );
+        let delivery = RuntimeDeliveryOwner::new(job_store, delivery_inbox)
+            .with_attachment_commits(machine.subscribe_attachment_commits())
+            .with_run_settlements(machine.subscribe_run_settlements())
+            .arm(Arc::new(delivery_host))
+            .expect("arm the host's delivery owner");
+        let delivery_passes = delivery.subscribe_passes();
 
         // The session, prepared as a governed host prepares it: bindings,
         // the session built on them, its executor, its pinned controller.
@@ -1011,6 +1044,8 @@ impl Governed {
             target: Mutex::new(target),
             events,
             prompts: AtomicUsize::new(0),
+            _delivery: delivery,
+            delivery_passes,
         }
     }
 
@@ -1242,6 +1277,10 @@ async fn an_authorized_governed_starters_job_end_starts_one_governed_turn_under_
         .and_then(|act| realm.stand_in.answer(&act.call_id));
     println!(
         "OBS {row} after the release (+{released_at} ms): woke={woke}; new model requests {new_requests}; runs started {runs_started}, completed {runs_completed}; retained resumes the host was asked: {resumes:?}; durable records in the new run's first request: {records:?}"
+    );
+    println!(
+        "OBS {row} the host's delivery owner's last pass: {:?}",
+        realm.delivery_passes.borrow().clone()
     );
     println!(
         "OBS {row} the stand-in's acts: {acted:?}; tool calls the host's operation owner was asked in the new turn: {tools_in_the_turn:?}; the status call's answer: {}; requests without controller authorization {}; events: {}",

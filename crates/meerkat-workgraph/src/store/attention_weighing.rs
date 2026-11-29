@@ -440,7 +440,10 @@ pub(crate) trait AttentionLedgerView {
 /// the intent before it, the commit after it. A cut between the two leaves
 /// an intent that names exactly one attempt; the witness settles it at its
 /// next `reading` from the ledger's own row. Nothing is handed over before
-/// `start_committed` succeeded.
+/// `start_committed` succeeded. A seated witness names the ledger only when
+/// both counts are level and no start is pending: counts of starts that
+/// differ after the settling, and a start the settling can roll neither
+/// forward nor back, unseat it.
 ///
 /// A resolution (a completion, a withdrawal, a reconciliation) is told to
 /// the witness in the same two steps: `intend_resolution` before the ledger
@@ -4480,8 +4483,9 @@ pub(super) mod tests {
     /// at a reading from the ledger's own row; the count of resolutions it
     /// was told to expect; the ledger's count taken when the ledger holds
     /// exactly that many; unseated for good once the ledger holds fewer or
-    /// more, commits a count that was never announced, or counts other
-    /// starts than the witness after the pending start is settled. Its
+    /// more, commits a count that was never announced, counts other starts
+    /// than the witness after the pending start is settled, or leaves a
+    /// start the settling could not settle. Its
     /// reading that settles nothing names nothing, and says so, while a
     /// resolution it was told of is not counted. A
     /// row can make its next call of one kind fail (for a call with no
@@ -4629,6 +4633,13 @@ pub(super) mod tests {
                     // The pending start is settled, or could not be: the
                     // two counts of starts must now be equal. A ledger
                     // ahead of the witness or behind it is a mismatch.
+                    state.unseated = true;
+                }
+                if state.pending.is_some() {
+                    // A start the settling left at level counts: the
+                    // binding's row holds it and the ledger's count does
+                    // not. The witness names the ledger only with no start
+                    // pending; the start is kept as the evidence.
                     state.unseated = true;
                 }
             }
@@ -12016,5 +12027,47 @@ pub(super) mod tests {
             scene.decide(&binding, &item, 1),
             AttentionTurnStartDecision::ContinuityNotCarried
         );
+    }
+
+    /// A START THE SETTLING LEFT. The witness holds a pending start, the
+    /// binding's row holds that start, and the ledger's count of starts is
+    /// level with the witness's: the settling can roll the start neither
+    /// forward (the ledger does not count it) nor back (the row holds it).
+    /// A witness names the ledger only when both counts are level and no
+    /// start is pending, so it unseats itself and keeps the start as the
+    /// evidence; nothing is decided on that ledger and nothing is written.
+    #[tokio::test]
+    async fn attention_witness_with_a_start_it_cannot_settle_unseats_at_level_counts() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("a start nobody can settle").await;
+        let item = scene.move_item(&item).await;
+        scene.witness.refuse_next("start_committed");
+        let refused = try_decide(&scene, &binding, &item, 0);
+        assert!(
+            matches!(refused, Err(AttentionLedgerError::ContinuityWitness { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(head_counts(&scene), (1, 0));
+        assert_eq!(scene.witness.counts(), (0, 0));
+        assert!(scene.witness.pending().is_some());
+
+        // The ledger's count of starts is put level with the witness's
+        // while the binding's row keeps the start.
+        scene
+            .raw()
+            .execute(
+                "UPDATE workgraph_attention_weighing_head SET committed_starts = 0 WHERE id = 1",
+                [],
+            )
+            .expect("the count lowered");
+        let scene = scene.reopen();
+        let rows = scene.ledger_rows();
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::ContinuityNotCarried
+        );
+        assert!(scene.witness.unseated());
+        assert!(scene.witness.pending().is_some(), "the start is kept");
+        assert_eq!(scene.ledger_rows(), rows, "nothing is written");
     }
 }

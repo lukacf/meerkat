@@ -7,8 +7,11 @@
 \* between them, so the machine counts them (starter_continuation_chain) and
 \* bounds the chain at eight: at the bound the continuation is admitted as
 \* the ordinary detached wake, which starts no turn of its own, until the
-\* driver resets the chain (ResetStarterContinuationChain, applied when it
-\* admits a content input whose origin is not the system). A turn of its own
+\* chain is reset. The driver applies ResetStarterContinuationChain after
+\* every admission, with the admitted input's kind and origin: the arm that
+\* sets the chain to zero takes a content kind (prompt, peer message, peer
+\* request, external event, flow step) whose origin is not the system, and
+\* the Kept arm takes every other pair and changes nothing. A turn of its own
 \* is admitted only while no turn is active: with a run in flight or an
 \* active turn boundary, below the bound, no arm admits the continuation and
 \* its producer keeps the completion and asks again.
@@ -20,7 +23,8 @@
 \* continuation under every requested lane, with and without a silent
 \* intent match, a run in flight and an active turn boundary; every
 \* admission arm with a second input of every admission input kind; and the
-\* chain reset. Neither input is governed (no authority binding), and the
+\* chain reset for a prompt of an operator, a prompt of the system and a
+\* continuation. Neither input is governed (no authority binding), and the
 \* job-end continuation carries the one turn-append shape admission accepts
 \* for it (Untyped). Properties:
 \*
@@ -45,7 +49,14 @@
 \*     is admitted without a turn of its own only at the bound, and leaves
 \*     the chain as it is;
 \*   AuditOnlyResetZeroesTheChain (action property): only the reset lowers
-\*     the chain, and it sets it to zero.
+\*     the chain, and it sets it to zero;
+\*   AuditResetArmsAnswerExactlyWhenDue (invariant): for every input kind
+\*     and origin the zeroing arm is enabled exactly for a content kind
+\*     whose origin is not the system, and the Kept arm exactly otherwise
+\*     (read in every state a lifecycle step leaves, so in every phase);
+\*   AuditResetOnlyForAContentInputNotTheSystems (action property): the
+\*     zeroing arm is taken only for such an input, and the Kept arm only
+\*     for another and leaves the chain as it is.
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. The eight job-end
@@ -53,17 +64,18 @@
 \* runner looks for them in a narrow space (AuditPathSpec: one job-end
 \* request, no second input): every step of it is a step of the whole space
 \* (AuditSpec), so what it reaches the whole space reaches. With --mutants
-\* the runner also checks that eight seeded defects are refused, each by the
-\* property it breaks: a turn arm without its bound guard, a turn arm whose
-\* bound admits one more, a turn that does not count, a turn admitted with
-\* an active turn boundary, a turn arm that refuses the steer lane, a
+\* the runner also checks that eleven seeded defects are refused, each by
+\* the property it breaks: a turn arm without its bound guard, a turn arm
+\* whose bound admits one more, a turn that does not count, a turn admitted
+\* with an active turn boundary, a turn arm that refuses the steer lane, a
 \* withheld arm without its bound guard, a prompt admission that zeroes the
-\* chain, and an ordinary continuation arm that also admits a job-end
-\* continuation.
+\* chain, an ordinary continuation arm that also admits a job-end
+\* continuation, a reset without its origin guard, a reset without its kind
+\* guard, and a Kept arm without its guard.
 \*
-\* Not covered here: which admissions the driver follows with the reset (a
-\* content input whose origin is not the system). The reset input carries an
-\* input id only; the rule is the driver's code.
+\* Not covered here: that the driver applies the reset after every admission
+\* and hands it the admitted input's own kind and origin. That is the
+\* driver's code.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* starter_continuation_chain_audit.sh.
@@ -75,9 +87,11 @@ VARIABLES
     audit_step,              \* the kind of the last audit step
     audit_step_active_turn,  \* the last job-end request named a run in flight
                              \* or an active turn boundary
+    audit_step_restarts,     \* the last reset named a content kind whose
+                             \* origin is not the system
     audit_bound_reached      \* the chain has been at the bound
 
-auditVars == <<audit_step, audit_step_active_turn, audit_bound_reached>>
+auditVars == <<audit_step, audit_step_active_turn, audit_step_restarts, audit_bound_reached>>
 
 AuditSession == "sessionid_1"
 AuditRuntime == "runtime_1"
@@ -174,13 +188,26 @@ AuditOtherArms(p) ==
 
 AuditAnyArm(p) == AuditTurnArms(p) \/ AuditWithheldArms(p) \/ AuditOtherArms(p)
 
-\* The reset as the driver applies it (the admitted input's id), and with
-\* the empty id its guard refuses.
-AuditReset ==
-    \E input \in {AuditOther, ""} :
-        \/ ResetStarterContinuationChainIdle(input)
-        \/ ResetStarterContinuationChainAttached(input)
-        \/ ResetStarterContinuationChainRunning(input)
+\* The reset input restarts the chain for a content kind whose origin is not
+\* the system, written out as the two arms' guards read it.
+AuditRestarts(kind, origin) == kind \in AuditContentKinds /\ origin # "System"
+
+\* The arm that sets the chain to zero, and the arm that keeps it.
+AuditResetArms(kind, origin) ==
+    \/ ResetStarterContinuationChainIdle(AuditOther, kind, origin)
+    \/ ResetStarterContinuationChainAttached(AuditOther, kind, origin)
+    \/ ResetStarterContinuationChainRunning(AuditOther, kind, origin)
+AuditResetKeptArms(kind, origin) ==
+    \/ ResetStarterContinuationChainKeptIdle(AuditOther, kind, origin)
+    \/ ResetStarterContinuationChainKeptAttached(AuditOther, kind, origin)
+    \/ ResetStarterContinuationChainKeptRunning(AuditOther, kind, origin)
+
+\* The reset inputs the audit takes as steps: a prompt of an operator, a
+\* prompt of the system and a continuation of an operator. The invariant
+\* AuditResetArmsAnswerExactlyWhenDue reads the arms for every kind and
+\* origin.
+AuditResetSteps ==
+    {<<"Prompt", "Operator">>, <<"Prompt", "System">>, <<"Continuation", "Operator">>}
 
 AuditLifecycle ==
     \/ Initialize
@@ -189,9 +216,10 @@ AuditLifecycle ==
     \/ PrepareIdle(AuditSession, AuditRun)
     \/ PrepareAttached(AuditSession, AuditRun)
 
-AuditHistory(step, active) ==
+AuditHistory(step, active, restarts) ==
     /\ audit_step' = step
     /\ audit_step_active_turn' = active
+    /\ audit_step_restarts' = restarts
     /\ audit_bound_reached' =
          (audit_bound_reached \/ starter_continuation_chain' = AuditChainBound)
 
@@ -199,19 +227,24 @@ AuditHistory(step, active) ==
 \* the second input. A job-end request taken by any arm but its own two is
 \* recorded as such.
 AuditStepsOver(job_end_requests, other_requests) ==
-    \/ AuditLifecycle /\ AuditHistory("lifecycle", FALSE)
+    \/ AuditLifecycle /\ AuditHistory("lifecycle", FALSE, FALSE)
     \/ \E p \in job_end_requests :
         \/ /\ AuditTurnArms(p) \/ AuditWithheldArms(p)
-           /\ AuditHistory("job_end", p.running \/ p.boundary)
+           /\ AuditHistory("job_end", p.running \/ p.boundary, FALSE)
         \/ /\ AuditOtherArms(p)
-           /\ AuditHistory("job_end_by_another_arm", p.running \/ p.boundary)
-    \/ \E p \in other_requests : AuditAnyArm(p) /\ AuditHistory("other", FALSE)
-    \/ AuditReset /\ AuditHistory("reset", FALSE)
+           /\ AuditHistory("job_end_by_another_arm", p.running \/ p.boundary, FALSE)
+    \/ \E p \in other_requests : AuditAnyArm(p) /\ AuditHistory("other", FALSE, FALSE)
+    \/ \E r \in AuditResetSteps :
+        \/ /\ AuditResetArms(r[1], r[2])
+           /\ AuditHistory("reset", FALSE, AuditRestarts(r[1], r[2]))
+        \/ /\ AuditResetKeptArms(r[1], r[2])
+           /\ AuditHistory("reset_kept", FALSE, AuditRestarts(r[1], r[2]))
 
 AuditInit ==
     /\ Init
     /\ audit_step = "init"
     /\ audit_step_active_turn = FALSE
+    /\ audit_step_restarts = FALSE
     /\ audit_bound_reached = FALSE
 
 \* The whole space.
@@ -281,6 +314,24 @@ AuditOnlyResetZeroesTheChain ==
          (audit_step' = "reset" /\ starter_continuation_chain' = 0)
       ]_<<vars, auditVars>>
 
+\* The reset arms read the phase, the kind and the origin only, so they are
+\* read in every state a lifecycle step leaves (each phase is entered by
+\* one), not in every state.
+AuditResetArmsAnswerExactlyWhenDue ==
+    audit_step = "lifecycle" =>
+        \A kind \in AdmissionInputKindValues, origin \in AdmissionInputOriginKindValues :
+            /\ (ENABLED AuditResetArms(kind, origin)) =
+                 (phase \in {"Idle", "Attached", "Running"} /\ AuditRestarts(kind, origin))
+            /\ (ENABLED AuditResetKeptArms(kind, origin)) =
+                 (phase \in {"Idle", "Attached", "Running"} /\ ~AuditRestarts(kind, origin))
+
+AuditResetOnlyForAContentInputNotTheSystems ==
+    [][/\ audit_step' = "reset" => audit_step_restarts'
+       /\ audit_step' = "reset_kept" =>
+            (/\ ~audit_step_restarts'
+             /\ starter_continuation_chain' = starter_continuation_chain)
+      ]_<<vars, auditVars>>
+
 \* Reachability goals (step goals), each checked as an expected violation of
 \* its negation.
 \* The eighth job-end turn in a row brings the chain to the bound.
@@ -300,6 +351,11 @@ AuditWitnessResetFromTheBoundStep ==
     /\ audit_step' = "reset"
     /\ starter_continuation_chain = AuditChainBound
     /\ starter_continuation_chain' = 0
+\* A reset input that is not due leaves the chain at the bound.
+AuditWitnessResetKeptAtTheBoundStep ==
+    /\ audit_step' = "reset_kept"
+    /\ starter_continuation_chain = AuditChainBound
+    /\ starter_continuation_chain' = AuditChainBound
 \* After the bound and a reset a job-end turn is admitted again.
 AuditWitnessTurnAfterResetStep ==
     AuditJobEndTurnStep /\ audit_bound_reached /\ starter_continuation_chain' = 1
@@ -314,6 +370,8 @@ NotAuditWitnessWithheldWhileRunning ==
     [][~AuditWitnessWithheldWhileRunningStep]_<<vars, auditVars>>
 NotAuditWitnessResetFromTheBound ==
     [][~AuditWitnessResetFromTheBoundStep]_<<vars, auditVars>>
+NotAuditWitnessResetKeptAtTheBound ==
+    [][~AuditWitnessResetKeptAtTheBoundStep]_<<vars, auditVars>>
 NotAuditWitnessTurnAfterReset ==
     [][~AuditWitnessTurnAfterResetStep]_<<vars, auditVars>>
 ====

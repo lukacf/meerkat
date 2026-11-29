@@ -5,22 +5,24 @@
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's finite
-# model values (one session, one runtime id, one run id), its two invariants,
-# its six action properties and its step bound, and checks them over the
-# whole bounded space (AuditSpec). It first requires that the audit names
-# every admission arm of the generated model, so an arm added later cannot
-# stay outside it. It then runs the audit's narrow space (AuditPathSpec,
-# whose steps are steps of the whole space) once per reachability witness,
-# with that witness's negation as an extra action property, and requires TLC
-# to report exactly that violation, so the properties are not vacuous. With
-# --mutants it then seeds eight defects into a copy of the generated model (a
-# turn arm without its bound guard, a turn arm whose bound admits one more,
-# a turn that does not count, a turn admitted with an active turn boundary,
-# a turn arm that refuses the steer lane, a withheld arm without its bound
-# guard, a prompt admission that zeroes the chain, an ordinary continuation
-# arm that also admits a job-end continuation), checks each with the one
-# audit property it breaks (and every generated invariant; the two defects
-# that show only at the bound in the narrow space, the others in the whole
+# model values (one session, one runtime id, one run id), its three
+# invariants, its seven action properties and its step bound, and checks
+# them over the whole bounded space (AuditSpec). It first requires that the
+# audit names every admission arm of the generated model, so an arm added
+# later cannot stay outside it. It then runs the audit's narrow space
+# (AuditPathSpec, whose steps are steps of the whole space) once per
+# reachability witness, with that witness's negation as an extra action
+# property, and requires TLC to report exactly that violation, so the
+# properties are not vacuous. With --mutants it then seeds eleven defects
+# into a copy of the generated model (a turn arm without its bound guard, a
+# turn arm whose bound admits one more, a turn that does not count, a turn
+# admitted with an active turn boundary, a turn arm that refuses the steer
+# lane, a withheld arm without its bound guard, a prompt admission that
+# zeroes the chain, an ordinary continuation arm that also admits a job-end
+# continuation, a reset without its origin guard, a reset without its kind
+# guard, a Kept arm without its guard), checks each with the one audit
+# property it breaks (and every generated invariant; the two defects that
+# show only at the bound in the narrow space, the others in the whole
 # space), and requires TLC to refuse it with that property. An anchor this
 # script expects but cannot find fails the run.
 # Each TLC run is held to the canonical lane's per-run cap (tlc_run_cap.sh)
@@ -47,13 +49,15 @@ work_dir="$(mktemp -d "${TMPDIR:-/tmp}/starter-continuation-chain-audit.XXXXXX")
 trap 'if declare -F tlc_run_cap_reap >/dev/null; then tlc_run_cap_reap; fi; rm -rf "${work_dir}"' EXIT
 
 audit_invariants="AuditChainNeverAboveTheBound
-AuditJobEndArmsAnswerExactlyWhenDue"
+AuditJobEndArmsAnswerExactlyWhenDue
+AuditResetArmsAnswerExactlyWhenDue"
 audit_properties="AuditJobEndAdmittedOnlyByItsArms
 AuditChainCountsJobEndTurns
 AuditJobEndTurnOnlyBelowTheBound
 AuditJobEndTurnOnlyWhileNoTurnIsActive
 AuditWithheldOnlyAtTheBound
-AuditOnlyResetZeroesTheChain"
+AuditOnlyResetZeroesTheChain
+AuditResetOnlyForAContentInputNotTheSystems"
 
 # The audit's "no other arm admits a job-end continuation" covers the arms it
 # names: require that it names every admission arm the generated model has.
@@ -145,7 +149,7 @@ if [[ "${safety_status}" != "0" ]] \
 fi
 
 for witness in ChainReachesTheBound TurnWhileAttached WithheldAtTheBound WithheldWhileRunning \
-  ResetFromTheBound TurnAfterReset; do
+  ResetFromTheBound ResetKeptAtTheBound TurnAfterReset; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" AuditPathSpec "${audit_properties}
 NotAuditWitness${witness}" "${audit_invariants}"
@@ -171,6 +175,8 @@ path = os.environ["MODEL"]
 text = open(path).read()
 TURN = "ResolveAdmissionPlanStarterJobEndedContinuationIdle"
 WITHHELD = "ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle"
+RESET = "ResetStarterContinuationChainIdle"
+KEPT = "ResetStarterContinuationChainKeptIdle"
 
 def _replace_body(arm, edit):
     global text
@@ -287,5 +293,17 @@ PY
   # admit a job-end continuation, also below the bound with a turn active.
   mutate ordinary_continuation_arm_admits_a_job_end AuditSpec "Action property" AuditJobEndAdmittedOnlyByItsArms \
     'replace_guard("ResolveAdmissionPlanDefaultContinuationIdle", "(continuation_kind = \"Ordinary\")", "((input_kind = \"Continuation\") /\\ (requested_lane = None) /\\ (silent_intent_match = FALSE))")' "$@"
+  # The reset without its origin guard: the system's own prompt (another
+  # mechanism of the runtime) would open the chain again.
+  mutate reset_for_the_systems_own_input AuditSpec "Action property" AuditResetOnlyForAContentInputNotTheSystems \
+    'drop_guard(RESET, "(input_origin # \"System\")")' "$@"
+  # The reset without its kind guard: a continuation would open the chain
+  # again, so a chain of job-end turns would never reach the bound.
+  mutate reset_for_any_kind AuditSpec "Action property" AuditResetOnlyForAContentInputNotTheSystems \
+    'drop_guard(RESET, "(input_kind = \"Prompt\")")' "$@"
+  # The Kept arm without its guard: both arms would answer a content input
+  # whose origin is not the system.
+  mutate reset_kept_for_every_input AuditSpec "Invariant" AuditResetArmsAnswerExactlyWhenDue \
+    'drop_guard(KEPT, "(input_origin = \"System\")")' "$@"
 fi
 echo "starter continuation chain audit passed at model_step_count <= ${max_steps}"

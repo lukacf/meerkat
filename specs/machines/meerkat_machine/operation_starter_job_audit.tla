@@ -1,5 +1,6 @@
 ---- MODULE operation_starter_job_audit ----
-\* Hand-written bounded audit of the starter fact of a background job.
+\* Hand-written bounded audit of the starter fact of a background job and of
+\* the two classifiers that answer from it.
 \*
 \* When the session's own agent starts a background job, the shell declares
 \* the job on the operation it registered for it (DeclareOperationStarterJob).
@@ -10,9 +11,22 @@
 \* own live attempt did not observe: the shell withdraws it first
 \* (WithdrawOperationStarterJob), and a withdrawal that arrives after the end
 \* changes nothing, so the order of two tasks cannot change the answer.
-\* Recovery never writes the fact: a record read back after a restart names no
-\* starter. The fact stays through a collect and goes with the eviction of
-\* the operation's completion-feed entry.
+\* Nothing but a declaration writes the fact, and a registration, a rollback
+\* and a recovered record begin without one: a record read back after a
+\* restart, and a later operation of the same id, name no starter. The fact
+\* stays through a collect and goes with the eviction of the operation's
+\* completion-feed entry.
+\*
+\* Two classifiers answer from the fact, each as two arms with complementary
+\* guards, so the answer is which arm is enabled:
+\*   ClassifyOperationStarterContinuation (Continues, Declines): the end
+\*     continues its starter exactly when the operation holds the fact and
+\*     its stored end is completed, failed or cancelled;
+\*   ClassifyOperationStarterOutstanding (Owed, Settled): the job is still
+\*     owed its end's turn exactly when the operation holds the fact and has
+\*     not ended, or has ended so with a feed sequence that neither the
+\*     runtime's wake nor the agent's own boundary has taken (both cursors
+\*     are below it).
 \*
 \* This audit keeps the generated MeerkatMachine model unchanged and drives,
 \* in Idle (the phase an operations registry's own instance stays in; every
@@ -21,41 +35,62 @@
 \* the retire request, every end (completed, failed, cancelled, aborted,
 \* retired, terminated), the rollback of an unreturned registration, the
 \* declaration with a named and with an empty job, the withdrawal, the
-\* eviction, the collect, and the recovery of an operation record (an ended
+\* eviction, the collect, the recovery of an operation record (an ended
 \* background tool operation, a running job wait) and of a completion-feed
-\* entry. Properties:
+\* entry, and the advance of either completion cursor. Properties:
 \*
 \*   every generated invariant of ci.cfg (kept);
+\*   AuditFactNamesAHeldOperation (invariant): every fact names an operation
+\*     the instance holds or whose completion-feed entry it keeps;
+\*   AuditContinuationAnswersExactly (invariant): Continues is enabled
+\*     exactly for the fact with a completed, failed or cancelled stored
+\*     end, and Declines exactly otherwise;
+\*   AuditOutstandingAnswersExactly (invariant): Owed is enabled exactly for
+\*     the fact of an operation that has not ended, or has ended so with a
+\*     feed sequence above both cursors, and Settled exactly otherwise;
 \*   AuditDeclareOnlyForLiveBackgroundToolOperation (action property): a
 \*     declaration is taken only for a registered background tool operation
 \*     that has not ended (Provisioning or Running) and for a named job, and
 \*     records that job for that operation alone;
-\*   AuditOnlyDeclareWithdrawEvictWriteTheFact (action property): no other
-\*     step changes the starter facts: not a recovery, a collect, an end, a
-\*     start, a registration or a rollback;
+\*   AuditOnlyADeclarationWritesAFact (action property): no other step adds
+\*     a fact or changes the job one names: not a recovery, a registration
+\*     or an end;
+\*   AuditFactGoesOnlyWithItsOperation (action property): a fact is removed
+\*     only by a step on its own operation, and only by a withdrawal, an
+\*     eviction, a rollback, a registration or a recovered record: a collect,
+\*     an end and a recovered feed entry keep it;
 \*   AuditWithdrawRemovesOnlyBeforeTheEnd (action property): a withdrawal
 \*     removes the fact of an operation that has not ended (Provisioning,
 \*     Running or Retiring) and changes nothing for one that has ended or is
 \*     not held;
 \*   AuditEvictRemovesTheFact (action property): an eviction removes the
-\*     fact of the evicted operation and no other.
+\*     fact of the evicted operation and no other;
+\*   AuditOperationBeginsWithoutAFact (action property): a rollback, a
+\*     registration and a recovered record leave their operation without a
+\*     fact and every other fact as it was.
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. With --mutants
-\* the runner also checks that eight seeded defects are refused, each by the
-\* property it breaks: a declaration without its kind guard, without its
-\* not-ended guard or without its job guard, a withdrawal that removes after
-\* the end, a withdrawal that never removes, a recovery that writes the
-\* fact, an eviction that keeps it and a collect that drops it.
+\* the runner also checks that seeded defects are refused, each by the
+\* property it breaks; the runner lists them. Both kinds of run search a
+\* narrow space (AuditPathSpec: one operation id), every step of which is a
+\* step of the whole space (AuditSpec). A refusal also shows its
+\* state reached, so there is no witness for: a withdrawal after the end,
+\* a rollback, a registration and a recovered record of an operation that
+\* holds a fact, and a held fact beside an end the registry made itself.
 \*
-\* Not covered here, by construction of the generated model:
-\*   - the classifier's answer (ClassifyOperationStarterContinuation). It is
-\*     a field of an emitted effect, and the generated model holds no
-\*     effects: the arm is a step that changes nothing. The witness
-\*     DeclaredOperationEnds only shows the state the answer is computed
-\*     from (the fact and a completed feed outcome) is reached.
-\*   - the registry's read starter_job_outstanding, which is shell code over
-\*     this state, and the shell's choice of when to declare and withdraw.
+\* Not covered here:
+\*   - the walk over the operations that hold the fact, which asks the
+\*     outstanding classifier for each and hands the empty-resume verdict
+\*     one boolean: it is shell code (the empty-resume residency audit
+\*     covers the verdict that takes the boolean), as is the shell's choice
+\*     of when to declare and withdraw;
+\*   - a recovered completion-feed entry for an operation that holds the
+\*     fact and has not ended: the machine takes it, and Continues then
+\*     answers for an operation that has not ended. The shell recovers feed
+\*     entries only into a new instance, which holds no fact. This audit
+\*     therefore does not state that Continues answers only for an ended
+\*     operation.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* operation_starter_job_audit.sh.
@@ -93,6 +128,24 @@ AuditTerminated == [tag |-> "Terminated", reason |-> "alpha"]
 AuditNotEnded(op) ==
     op \in DOMAIN op_statuses /\ op_statuses[op] \in {"Provisioning", "Running", "Retiring"}
 
+\* The operation's stored end is one its producer's attempt applied.
+AuditObservedEnd(op) ==
+    /\ op \in DOMAIN completion_feed_terminal_outcomes
+    /\ completion_feed_terminal_outcomes[op] \in {"Completed", "Failed", "Cancelled"}
+
+\* Neither the runtime's wake nor the agent's boundary has taken the
+\* operation's completion.
+AuditEndNotTaken(op) ==
+    /\ op \in DOMAIN completion_feed_sequences
+    /\ completion_feed_sequences[op] > completion_runtime_injected_cursor
+    /\ completion_feed_sequences[op] > completion_agent_applied_cursor
+
+\* The two answers, written out as the classifiers' guards read them.
+AuditContinues(op) == op \in DOMAIN op_starter_jobs /\ AuditObservedEnd(op)
+AuditOwed(op) ==
+    /\ op \in DOMAIN op_starter_jobs
+    /\ (AuditNotEnded(op) \/ (AuditObservedEnd(op) /\ AuditEndNotTaken(op)))
+
 AuditEnd(op) ==
     \/ CompleteOpIdle(op, "Completed", AuditCompleted)
     \/ FailOpIdle(op, "Failed", AuditFailed)
@@ -101,24 +154,35 @@ AuditEnd(op) ==
     \/ RetireCompletedOpIdle(op, "Retired", AuditRetired)
     \/ TerminateOpIdle(op, "Terminated", AuditTerminated)
 
-\* What a restart reads back: an ended background tool operation, a running
-\* job wait, and a completion-feed entry whose operation record is gone.
-AuditRecover(op) ==
+\* What a restart reads back: an ended background tool operation and a
+\* running job wait,
+AuditRecoverRecord(op) ==
     \/ \E seq \in 1..2 :
         RecoverOpRecordIdle(op, "Completed", "BackgroundToolOp", None, FALSE, 0,
                             Some("Completed"), Some(AuditCompleted), Some(seq))
     \/ RecoverOpRecordIdle(op, "Running", "DetachedJobWait", Some(AuditJobSource), FALSE, 0,
                            None, None, None)
-    \/ \E seq \in 1..2 :
+
+\* and a completion-feed entry whose operation record is gone.
+AuditRecoverFeedEntry(op) ==
+    \E seq \in 1..2 :
         RecoverCompletionFeedEntryIdle(op, "BackgroundToolOp", "Completed", AuditCompleted, seq)
+
+\* The wake's and the boundary's cursor move past the first completion; a
+\* second completion stays above both.
+AuditTake ==
+    \/ AdvanceRuntimeInjectedCompletionCursorIdle(1)
+    \/ AdvanceAgentCompletionCursorIdle(1)
 
 AuditStepIs(kind, op) == audit_step' = kind /\ audit_step_op' = op
 
-AuditNext ==
+\* The audit's steps over a set of operation ids.
+AuditStepsOver(ops) ==
     \/ Initialize /\ AuditStepIs("lifecycle", "none")
-    \/ \E op \in AuditOps :
+    \/ AuditTake /\ AuditStepIs("take", "none")
+    \/ \E op \in ops :
         \/ /\ \E kind \in AuditKinds : RegisterOpAcceptedIdle(op, kind, AuditSourceOf(kind), None)
-           /\ AuditStepIs("lifecycle", op)
+           /\ AuditStepIs("register", op)
         \/ (StartOpIdle(op) \/ RetireRequestedOpIdle(op)) /\ AuditStepIs("lifecycle", op)
         \/ RollbackUnreturnedOpIdle(op) /\ AuditStepIs("rollback", op)
         \/ AuditEnd(op) /\ AuditStepIs("end", op)
@@ -127,16 +191,49 @@ AuditNext ==
         \/ WithdrawOperationStarterJobIdle(op) /\ AuditStepIs("withdraw", op)
         \/ EvictCompletedOpIdle(op) /\ AuditStepIs("evict", op)
         \/ CollectCompletedOpIdle(op) /\ AuditStepIs("collect", op)
-        \/ AuditRecover(op) /\ AuditStepIs("recover", op)
+        \/ AuditRecoverRecord(op) /\ AuditStepIs("recover_record", op)
+        \/ AuditRecoverFeedEntry(op) /\ AuditStepIs("recover_feed_entry", op)
 
 AuditInit ==
     /\ Init
     /\ audit_step = "init"
     /\ audit_step_op = "none"
 
+\* The whole space: both operation ids.
+AuditNext == AuditStepsOver(AuditOps)
 AuditSpec == AuditInit /\ [][AuditNext]_<<vars, auditVars>>
 
+\* The narrow space of the witness and seeded-defect runs: one operation id.
+\* Its steps are steps of AuditNext, so what it reaches the whole space
+\* reaches, and a property it refuses a defect by is refused in the whole
+\* space too.
+AuditPathOps == {"operation_1"}
+AuditPathNext == AuditStepsOver(AuditPathOps)
+AuditPathSpec == AuditInit /\ [][AuditPathNext]_<<vars, auditVars>>
+
 AuditStateConstraint == model_step_count <= AuditMaxSteps
+
+\* Every fact names an operation the instance holds or whose completion-feed
+\* entry it keeps.
+AuditFactNamesAHeldOperation ==
+    \A op \in DOMAIN op_starter_jobs :
+        op \in DOMAIN op_statuses \/ op \in DOMAIN completion_feed_sequences
+
+\* The continuation classifier: exactly one arm answers, and Continues
+\* exactly for the fact with an end its producer's attempt applied.
+AuditContinuationAnswersExactly ==
+    phase = "Idle" =>
+        \A op \in AuditOps :
+            /\ (ENABLED ClassifyOperationStarterContinuationContinuesIdle(op)) = AuditContinues(op)
+            /\ (ENABLED ClassifyOperationStarterContinuationDeclinesIdle(op)) = ~AuditContinues(op)
+
+\* The outstanding classifier: exactly one arm answers, and Owed exactly for
+\* the fact of an operation that has not ended, or whose end is not taken.
+AuditOutstandingAnswersExactly ==
+    phase = "Idle" =>
+        \A op \in AuditOps :
+            /\ (ENABLED ClassifyOperationStarterOutstandingOwedIdle(op)) = AuditOwed(op)
+            /\ (ENABLED ClassifyOperationStarterOutstandingSettledIdle(op)) = ~AuditOwed(op)
 
 \* A declaration is taken only for a registered background tool operation
 \* that has not ended and for a named job; it records that job for that
@@ -155,9 +252,21 @@ AuditDeclareOnlyForLiveBackgroundToolOperation ==
               /\ (other \in DOMAIN op_starter_jobs => op_starter_jobs'[other] = op_starter_jobs[other])
       ]_<<vars, auditVars>>
 
-\* Only a declaration, a withdrawal and an eviction change the starter facts.
-AuditOnlyDeclareWithdrawEvictWriteTheFact ==
-    [][op_starter_jobs' # op_starter_jobs => audit_step' \in {"declare", "withdraw", "evict"}
+\* Only a declaration adds a fact or changes the job a fact names.
+AuditOnlyADeclarationWritesAFact ==
+    [][\A op \in AuditOps :
+         (/\ op \in DOMAIN op_starter_jobs'
+          /\ (op \in DOMAIN op_starter_jobs => op_starter_jobs'[op] # op_starter_jobs[op]))
+             => (audit_step' = "declare" /\ audit_step_op' = op)
+      ]_<<vars, auditVars>>
+
+\* A fact is removed only by a step on its own operation, and only by a
+\* withdrawal, an eviction, a rollback, a registration or a recovered record.
+AuditFactGoesOnlyWithItsOperation ==
+    [][\A op \in AuditOps :
+         (op \in DOMAIN op_starter_jobs /\ op \notin DOMAIN op_starter_jobs')
+             => /\ audit_step_op' = op
+                /\ audit_step' \in {"withdraw", "evict", "rollback", "register", "recover_record"}
       ]_<<vars, auditVars>>
 
 \* A withdrawal removes the fact of an operation that has not ended and
@@ -174,8 +283,15 @@ AuditEvictRemovesTheFact ==
     [][audit_step' = "evict" => op_starter_jobs' = MapRemove(op_starter_jobs, audit_step_op')
       ]_<<vars, auditVars>>
 
-\* Reachability goals (step goals), each checked as an expected violation of
-\* its negation.
+\* A rollback, a registration and a recovered record leave their operation
+\* without a fact and every other fact as it was.
+AuditOperationBeginsWithoutAFact ==
+    [][audit_step' \in {"rollback", "register", "recover_record"} =>
+         op_starter_jobs' = MapRemove(op_starter_jobs, audit_step_op')
+      ]_<<vars, auditVars>>
+
+\* Reachability goals. Step goals first, each checked as an expected
+\* violation of its negation (an action property).
 \* A declaration records the fact.
 AuditWitnessFactDeclaredStep ==
     /\ audit_step' = "declare"
@@ -186,13 +302,6 @@ AuditWitnessFactWithdrawnStep ==
     /\ audit_step' = "withdraw"
     /\ audit_step_op' \in DOMAIN op_starter_jobs
     /\ audit_step_op' \notin DOMAIN op_starter_jobs'
-\* A withdrawal after the end leaves the fact.
-AuditWitnessWithdrawAfterEndKeepsFactStep ==
-    /\ audit_step' = "withdraw"
-    /\ audit_step_op' \in DOMAIN op_starter_jobs
-    /\ audit_step_op' \in DOMAIN op_statuses
-    /\ ~AuditNotEnded(audit_step_op')
-    /\ audit_step_op' \in DOMAIN op_starter_jobs'
 \* An eviction removes a fact that was held.
 AuditWitnessFactEvictedStep ==
     /\ audit_step' = "evict"
@@ -204,28 +313,45 @@ AuditWitnessFactKeptThroughCollectStep ==
     /\ audit_step_op' \in DOMAIN op_starter_jobs
     /\ audit_step_op' \notin DOMAIN op_statuses'
     /\ audit_step_op' \in DOMAIN op_starter_jobs'
-\* A recovery restores an operation record and no fact.
-AuditWitnessRecoveredRecordHoldsNoFactStep ==
-    /\ audit_step' = "recover"
-    /\ audit_step_op' \in DOMAIN op_statuses'
-    /\ audit_step_op' \notin DOMAIN op_starter_jobs'
-\* A declared operation ends completed: the fact and a completed feed
-\* outcome are held together.
-AuditWitnessDeclaredOperationEndsStep ==
-    /\ audit_step' = "end"
-    /\ audit_step_op' \in DOMAIN op_starter_jobs'
-    /\ audit_step_op' \in DOMAIN completion_feed_terminal_outcomes'
-    /\ completion_feed_terminal_outcomes'[audit_step_op'] = "Completed"
+
+\* State goals, each checked as an expected violation of its negation (an
+\* invariant).
+\* The end of a declared operation continues its starter.
+AuditWitnessContinuesForADeclaredEnd ==
+    \E op \in AuditOps : ENABLED ClassifyOperationStarterContinuationContinuesIdle(op)
+\* A declared job that has not ended is owed its turn.
+AuditWitnessOwedBeforeTheEnd ==
+    \E op \in AuditOps :
+        AuditNotEnded(op) /\ ENABLED ClassifyOperationStarterOutstandingOwedIdle(op)
+\* A declared job that has ended is owed its turn until its end is taken.
+AuditWitnessOwedUntilTheEndIsTaken ==
+    \E op \in AuditOps :
+        ~AuditNotEnded(op) /\ ENABLED ClassifyOperationStarterOutstandingOwedIdle(op)
+\* It is settled once the runtime's wake has taken the end.
+AuditWitnessSettledOnceTheWakeTookTheEnd ==
+    \E op \in AuditOps :
+        /\ AuditContinues(op)
+        /\ op \in DOMAIN completion_feed_sequences
+        /\ completion_feed_sequences[op] <= completion_runtime_injected_cursor
+        /\ completion_feed_sequences[op] > completion_agent_applied_cursor
+        /\ ENABLED ClassifyOperationStarterOutstandingSettledIdle(op)
+\* It is settled once the agent's own boundary has taken the end.
+AuditWitnessSettledOnceTheBoundaryTookTheEnd ==
+    \E op \in AuditOps :
+        /\ AuditContinues(op)
+        /\ op \in DOMAIN completion_feed_sequences
+        /\ completion_feed_sequences[op] > completion_runtime_injected_cursor
+        /\ completion_feed_sequences[op] <= completion_agent_applied_cursor
+        /\ ENABLED ClassifyOperationStarterOutstandingSettledIdle(op)
 
 NotAuditWitnessFactDeclared == [][~AuditWitnessFactDeclaredStep]_<<vars, auditVars>>
 NotAuditWitnessFactWithdrawn == [][~AuditWitnessFactWithdrawnStep]_<<vars, auditVars>>
-NotAuditWitnessWithdrawAfterEndKeepsFact ==
-    [][~AuditWitnessWithdrawAfterEndKeepsFactStep]_<<vars, auditVars>>
 NotAuditWitnessFactEvicted == [][~AuditWitnessFactEvictedStep]_<<vars, auditVars>>
 NotAuditWitnessFactKeptThroughCollect ==
     [][~AuditWitnessFactKeptThroughCollectStep]_<<vars, auditVars>>
-NotAuditWitnessRecoveredRecordHoldsNoFact ==
-    [][~AuditWitnessRecoveredRecordHoldsNoFactStep]_<<vars, auditVars>>
-NotAuditWitnessDeclaredOperationEnds ==
-    [][~AuditWitnessDeclaredOperationEndsStep]_<<vars, auditVars>>
+NotAuditWitnessContinuesForADeclaredEnd == ~AuditWitnessContinuesForADeclaredEnd
+NotAuditWitnessOwedBeforeTheEnd == ~AuditWitnessOwedBeforeTheEnd
+NotAuditWitnessOwedUntilTheEndIsTaken == ~AuditWitnessOwedUntilTheEndIsTaken
+NotAuditWitnessSettledOnceTheWakeTookTheEnd == ~AuditWitnessSettledOnceTheWakeTookTheEnd
+NotAuditWitnessSettledOnceTheBoundaryTookTheEnd == ~AuditWitnessSettledOnceTheBoundaryTookTheEnd
 ====

@@ -362,11 +362,12 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # runner's coverage parsing stays pinned to that form.
 # empty_resume_residency_audit.sh requires its five witnesses violated, and
 # with --mutants each seeded defect's invariant or property violated.
-# starter_continuation_chain_audit.sh requires its six witnesses violated,
-# and with --mutants each of its eight seeded defects' invariant or action
+# starter_continuation_chain_audit.sh requires its seven witnesses violated,
+# and with --mutants each of its eleven seeded defects' invariant or action
 # property violated.
-# operation_starter_job_audit.sh requires its seven witnesses violated, and
-# with --mutants each of its eight seeded defects' action property violated.
+# operation_starter_job_audit.sh requires its nine witnesses violated (four
+# as action properties, five as invariants), and with --mutants each of its
+# sixteen seeded defects' invariant or action property violated.
 # switch_turn_withdrawal_audit.sh requires its seven witnesses violated, and
 # with --mutants each seeded defect's property or invariant violated.
 # durable_tail_classification_audit.sh requires its Ready witness violated,
@@ -826,26 +827,36 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessWithheldAtTheBound is violated."' \
   'echo "Error: Action property NotAuditWitnessWithheldWhileRunning is violated."' \
   'echo "Error: Action property NotAuditWitnessResetFromTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessResetKeptAtTheBound is violated."' \
   'echo "Error: Action property NotAuditWitnessTurnAfterReset is violated."' \
   'echo "Error: Invariant AuditChainNeverAboveTheBound is violated."' \
   'echo "Error: Invariant AuditJobEndArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Invariant AuditResetArmsAnswerExactlyWhenDue is violated."' \
   'echo "Error: Action property AuditJobEndAdmittedOnlyByItsArms is violated."' \
   'echo "Error: Action property AuditChainCountsJobEndTurns is violated."' \
   'echo "Error: Action property AuditJobEndTurnOnlyBelowTheBound is violated."' \
   'echo "Error: Action property AuditJobEndTurnOnlyWhileNoTurnIsActive is violated."' \
   'echo "Error: Action property AuditWithheldOnlyAtTheBound is violated."' \
   'echo "Error: Action property AuditOnlyResetZeroesTheChain is violated."' \
+  'echo "Error: Action property AuditResetOnlyForAContentInputNotTheSystems is violated."' \
   'echo "Error: Action property NotAuditWitnessFactDeclared is violated."' \
   'echo "Error: Action property NotAuditWitnessFactWithdrawn is violated."' \
-  'echo "Error: Action property NotAuditWitnessWithdrawAfterEndKeepsFact is violated."' \
   'echo "Error: Action property NotAuditWitnessFactEvicted is violated."' \
   'echo "Error: Action property NotAuditWitnessFactKeptThroughCollect is violated."' \
-  'echo "Error: Action property NotAuditWitnessRecoveredRecordHoldsNoFact is violated."' \
-  'echo "Error: Action property NotAuditWitnessDeclaredOperationEnds is violated."' \
+  'echo "Error: Invariant NotAuditWitnessContinuesForADeclaredEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwedBeforeTheEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwedUntilTheEndIsTaken is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSettledOnceTheWakeTookTheEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSettledOnceTheBoundaryTookTheEnd is violated."' \
+  'echo "Error: Invariant AuditFactNamesAHeldOperation is violated."' \
+  'echo "Error: Invariant AuditContinuationAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditOutstandingAnswersExactly is violated."' \
   'echo "Error: Action property AuditDeclareOnlyForLiveBackgroundToolOperation is violated."' \
-  'echo "Error: Action property AuditOnlyDeclareWithdrawEvictWriteTheFact is violated."' \
+  'echo "Error: Action property AuditOnlyADeclarationWritesAFact is violated."' \
+  'echo "Error: Action property AuditFactGoesOnlyWithItsOperation is violated."' \
   'echo "Error: Action property AuditWithdrawRemovesOnlyBeforeTheEnd is violated."' \
   'echo "Error: Action property AuditEvictRemovesTheFact is violated."' \
+  'echo "Error: Action property AuditOperationBeginsWithoutAFact is violated."' \
   'echo "Error: Action property NotAuditWitnessQueuedInputKept is violated."' \
   'echo "Error: Action property NotAuditWitnessStoppedWithdrawn is violated."' \
   'echo "Error: Action property AuditAbortWithdrawsOnlyTheRequest is violated."' \
@@ -1497,7 +1508,7 @@ lane_part_output() {
 audit_lines() {
   grep -E '^running (bounded .* TLC audit|member [a-z]+ TLC audit|MobMachine arm coverage gate)$' | sort
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ad"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ad audits-ah"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 idle_shards=""

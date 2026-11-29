@@ -1,21 +1,30 @@
 #!/usr/bin/env bash
-# Bounded TLC audit of the starter fact of a background job (op_starter_jobs).
+# Bounded TLC audit of the starter fact of a background job (op_starter_jobs)
+# and of the two classifiers that answer from it.
 #
 # usage: operation_starter_job_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
-# generated constant and invariant, unchanged), then adds the audit's four
-# action properties and its step bound, and checks them over the whole
-# bounded space. It then reruns the same space once per reachability witness,
-# with that witness's negation as an extra action property, and requires TLC
-# to report exactly that violation, so the properties are not vacuous. With
-# --mutants it then seeds eight defects into a copy of the generated model (a
-# declaration without its kind guard, without its not-ended guard or without
-# its job guard, a withdrawal that removes after the end, a withdrawal that
-# never removes, a recovery that writes the fact, an eviction that keeps it
-# and a collect that drops it), checks each with the one audit property it
-# breaks (and every generated invariant), and requires TLC to refuse it with
-# that property. An anchor this script expects but cannot find fails the run.
+# generated constant and invariant, unchanged), then adds the audit's three
+# invariants, its six action properties and its step bound, and checks them
+# over the whole bounded space (AuditSpec, two operation ids). It then runs
+# the audit's narrow space (AuditPathSpec, one operation id, whose steps are
+# steps of the whole space) once per reachability witness, with that
+# witness's negation as an extra action property (a step goal) or invariant
+# (a state goal), and requires TLC to report exactly that violation, so the
+# properties are not vacuous. With --mutants it then seeds sixteen defects
+# into a copy of the generated model:
+# a declaration without its kind guard, without its not-ended guard or
+# without its job guard; a withdrawal that removes after the end and one
+# that never removes; a recovery that writes the fact; an eviction that
+# keeps it; a collect that drops it; a rollback, a registration and a
+# recovered record that keep a fact; a continuation classifier that answers
+# yes without the fact and one that answers yes for any stored end; an
+# outstanding classifier that answers yes without the fact, and one each
+# that still answers yes after the wake or the boundary took the end. It
+# checks each in the narrow space with the one audit property it breaks
+# (and every generated invariant) and requires TLC to refuse it with that
+# property. An anchor this script expects but cannot find fails the run.
 # Each TLC run is held to the canonical lane's per-run cap (tlc_run_cap.sh)
 # and fails closed as TLC INCOMPLETE.
 set -euo pipefail
@@ -28,8 +37,8 @@ if [[ "${1:-}" == "--mutants" ]]; then
   run_mutants=true
   shift
 fi
-if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 5 )); then
-  echo "error: max-steps must be an integer >= 5 (the longest witness is 5 steps)" >&2
+if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 6 )); then
+  echo "error: max-steps must be an integer >= 6 (the deepest seeded defect is 6 steps)" >&2
   exit 2
 fi
 
@@ -39,10 +48,15 @@ work_dir="$(mktemp -d "${TMPDIR:-/tmp}/operation-starter-job-audit.XXXXXX")"
 # An interrupted or killed run ends its TLC child too (tlc_run_cap.sh).
 trap 'if declare -F tlc_run_cap_reap >/dev/null; then tlc_run_cap_reap; fi; rm -rf "${work_dir}"' EXIT
 
+audit_invariants="AuditFactNamesAHeldOperation
+AuditContinuationAnswersExactly
+AuditOutstandingAnswersExactly"
 audit_properties="AuditDeclareOnlyForLiveBackgroundToolOperation
-AuditOnlyDeclareWithdrawEvictWriteTheFact
+AuditOnlyADeclarationWritesAFact
+AuditFactGoesOnlyWithItsOperation
 AuditWithdrawRemovesOnlyBeforeTheEnd
-AuditEvictRemovesTheFact"
+AuditEvictRemovesTheFact
+AuditOperationBeginsWithoutAFact"
 
 replace_exact_line() {
   local from="$1" to="$2" file="$3"
@@ -57,21 +71,25 @@ replace_exact_line() {
   mv "${file}.next" "${file}"
 }
 
-# usage: write_cfg <file> <property names, one per line>
+# usage: indented_lines <names, one per line>; prints each as a config line
+indented_lines() {
+  local name
+  while IFS= read -r name; do
+    [[ -n "${name}" ]] && printf '\n  %s' "${name}"
+  done <<< "$1"
+  return 0
+}
+
+# usage: write_cfg <file> <AuditSpec|AuditPathSpec> <property names> <invariant names>
+# (names one per line)
 write_cfg() {
-  local cfg="$1" properties="$2"
-  local property_lines=""
-  local property
-  while IFS= read -r property; do
-    [[ -n "${property}" ]] && property_lines+="
-  ${property}"
-  done <<< "${properties}"
+  local cfg="$1" spec="$2" properties="$3" invariants="$4"
   cp "${ci_cfg}" "${cfg}"
-  replace_exact_line "SPECIFICATION Spec" "SPECIFICATION AuditSpec" "${cfg}"
+  replace_exact_line "SPECIFICATION Spec" "SPECIFICATION ${spec}" "${cfg}"
   replace_exact_line "CONSTANTS" "CONSTANTS
   AuditMaxSteps = ${max_steps}" "${cfg}"
-  replace_exact_line "INVARIANTS" "PROPERTIES${property_lines}
-INVARIANTS" "${cfg}"
+  replace_exact_line "INVARIANTS" "PROPERTIES$(indented_lines "${properties}")
+INVARIANTS$(indented_lines "${invariants}")" "${cfg}"
   replace_exact_line "  CiStateConstraint" "  AuditStateConstraint" "${cfg}"
   printf 'CHECK_DEADLOCK FALSE\n' >> "${cfg}"
 }
@@ -105,7 +123,7 @@ run_tlc() {
 }
 
 safety_cfg="${work_dir}/safety.cfg"
-write_cfg "${safety_cfg}" "${audit_properties}"
+write_cfg "${safety_cfg}" AuditSpec "${audit_properties}" "${audit_invariants}"
 safety_status=0
 run_tlc safety "${safety_cfg}" "$@" || safety_status=$?
 cat "${work_dir}/safety.log"
@@ -115,21 +133,37 @@ if [[ "${safety_status}" != "0" ]] \
   exit 1
 fi
 
-for witness in FactDeclared FactWithdrawn WithdrawAfterEndKeepsFact FactEvicted \
-  FactKeptThroughCollect RecoveredRecordHoldsNoFact DeclaredOperationEnds; do
-  cfg="${work_dir}/witness-${witness}.cfg"
-  write_cfg "${cfg}" "${audit_properties}
-NotAuditWitness${witness}"
-  status=0
-  run_tlc "witness-${witness}" "${cfg}" "$@" || status=$?
-  log="${work_dir}/witness-${witness}.log"
-  if ! grep -q "Error: Action property NotAuditWitness${witness} is violated" "${log}"; then
+# usage: witness <"Action property"|"Invariant"> <name>
+witness() {
+  local kind="$1" name="$2"
+  shift 2
+  local cfg="${work_dir}/witness-${name}.cfg"
+  if [[ "${kind}" == "Invariant" ]]; then
+    write_cfg "${cfg}" AuditPathSpec "${audit_properties}" "${audit_invariants}
+NotAuditWitness${name}"
+  else
+    write_cfg "${cfg}" AuditPathSpec "${audit_properties}
+NotAuditWitness${name}" "${audit_invariants}"
+  fi
+  local status=0
+  run_tlc "witness-${name}" "${cfg}" "$@" || status=$?
+  local log="${work_dir}/witness-${name}.log"
+  if ! grep -q "Error: ${kind} NotAuditWitness${name} is violated" "${log}"; then
     cat "${log}"
-    echo "error: witness ${witness} is not reachable at bound ${max_steps} (tlc exit ${status})" >&2
+    echo "error: witness ${name} is not reachable at bound ${max_steps} (tlc exit ${status})" >&2
     exit 1
   fi
+  local depth
   depth="$(grep -cE '^State [0-9]+:' "${log}" || true)"
-  echo "witness ${witness} reached in ${depth} states"
+  echo "witness ${name} reached in ${depth} states"
+}
+
+for name in FactDeclared FactWithdrawn FactEvicted FactKeptThroughCollect; do
+  witness "Action property" "${name}" "$@"
+done
+for name in ContinuesForADeclaredEnd OwedBeforeTheEnd OwedUntilTheEndIsTaken \
+  SettledOnceTheWakeTookTheEnd SettledOnceTheBoundaryTookTheEnd; do
+  witness "Invariant" "${name}" "$@"
 done
 
 if [[ "${run_mutants}" == "true" ]]; then
@@ -140,6 +174,11 @@ if [[ "${run_mutants}" == "true" ]]; then
 import os, re
 path = os.environ["MODEL"]
 text = open(path).read()
+DECLARE = "DeclareOperationStarterJobIdle"
+WITHDRAW = "WithdrawOperationStarterJobIdle"
+CONTINUES = "ClassifyOperationStarterContinuationContinuesIdle"
+OWED = "ClassifyOperationStarterOutstandingOwedIdle"
+HOLDS_FACT = "(operation_id \\in DOMAIN op_starter_jobs)"
 
 def _replace_body(arm, edit):
     global text
@@ -181,72 +220,133 @@ def frame_with(arm, var, assignment):
         return "\n".join(lines)
     _replace_body(arm, edit)
 
-def drop_guard(arm, needle):
-    """Delete the one guard line of the arm that contains `needle`."""
+def _guard(arm, needle, rewrite):
     def edit(body):
         lines = body.split("\n")
         hits = [i for i, line in enumerate(lines)
                 if line.startswith("    /\\ ") and "'" not in line and needle in line]
         assert len(hits) == 1, f"expected one guard with {needle!r} in {arm}, found {len(hits)}"
+        lines[hits[0]:hits[0] + 1] = rewrite(lines[hits[0]])
+        return "\n".join(lines)
+    _replace_body(arm, edit)
+
+def drop_guard(arm, needle):
+    """Delete the one guard line of the arm that contains `needle`."""
+    _guard(arm, needle, lambda line: [])
+
+def drop_exact_guard(arm, guard):
+    """Delete the guard line of the arm that is exactly `guard`."""
+    def edit(body):
+        lines = body.split("\n")
+        hits = [i for i, line in enumerate(lines) if line == "    /\\ " + guard]
+        assert len(hits) == 1, f"expected one guard {guard!r} in {arm}, found {len(hits)}"
         del lines[hits[0]]
         return "\n".join(lines)
     _replace_body(arm, edit)
+
+def replace_guard(arm, needle, replacement):
+    """Put `replacement` in place of the one guard of the arm that contains `needle`."""
+    _guard(arm, needle, lambda line: ["    /\\ " + replacement])
+
+def replace_in_guard(arm, needle, old, new):
+    """Replace every `old` by `new` inside the one guard of the arm that contains `needle`."""
+    def rewrite(line):
+        assert old in line, f"{old!r} is not in the guard with {needle!r} of {arm}"
+        return [line.replace(old, new)]
+    _guard(arm, needle, rewrite)
 
 def save():
     open(path, "w").write(text)
 PY
 
-  # usage: mutate <name> <audit property> <python edit> [extra tlc args...]
-  # Checks the mutated model with that one audit property (and every
-  # generated invariant) and requires TLC to refuse it with that property.
+  # usage: mutate <name> <"Invariant"|"Action property"> <audit property> <python edit> [extra tlc args...]
+  # Checks the mutated model in the narrow space with that one audit
+  # property (and every generated invariant) and requires TLC to refuse it
+  # with that property.
   mutate() {
-    local name="$1" property="$2" edit="$3"
-    shift 3
+    local name="$1" kind="$2" property="$3" edit="$4"
+    shift 4
     local dir="${work_dir}/mutant-${name}"
     mkdir -p "${dir}"
     cp "${spec_dir}"/*.tla "${dir}/"
     printf '%s\n%s\nsave()\n' "${mutant_prelude}" "${edit}" | MODEL="${dir}/model.tla" python3 -
     local cfg="${work_dir}/mutant-${name}.cfg"
-    write_cfg "${cfg}" "${property}"
+    if [[ "${kind}" == "Invariant" ]]; then
+      write_cfg "${cfg}" AuditPathSpec "" "${property}"
+    else
+      write_cfg "${cfg}" AuditPathSpec "${property}" ""
+    fi
     local status=0
     (cd "${dir}" && run_tlc "mutant-${name}" "${cfg}" "$@") || status=$?
     local log="${work_dir}/mutant-${name}.log"
-    if ! grep -q "Error: Action property ${property} is violated" "${log}"; then
+    if ! grep -q "Error: ${kind} ${property} is violated" "${log}"; then
       cat "${log}"
       echo "error: mutant ${name} was not refused by ${property} (tlc exit ${status})" >&2
       exit 1
     fi
-    echo "mutant ${name} refused by Action property ${property} (tlc exit ${status})"
+    echo "mutant ${name} refused by ${kind} ${property} (tlc exit ${status})"
   }
 
   # A declaration without its kind guard: a job wait would name a starter.
-  mutate declare_ignores_kind AuditDeclareOnlyForLiveBackgroundToolOperation \
-    'drop_guard("DeclareOperationStarterJobIdle", "Some(\"BackgroundToolOp\")")' "$@"
+  mutate declare_ignores_kind "Action property" AuditDeclareOnlyForLiveBackgroundToolOperation \
+    'drop_guard(DECLARE, "Some(\"BackgroundToolOp\")")' "$@"
   # A declaration without its not-ended guard: an operation that has ended
   # would be given a starter after its end.
-  mutate declare_after_the_end AuditDeclareOnlyForLiveBackgroundToolOperation \
-    'drop_guard("DeclareOperationStarterJobIdle", "Some(\"Provisioning\")")' "$@"
+  mutate declare_after_the_end "Action property" AuditDeclareOnlyForLiveBackgroundToolOperation \
+    'drop_guard(DECLARE, "Some(\"Provisioning\")")' "$@"
   # A declaration without its job guard: the fact would name no job.
-  mutate declare_unnamed_job AuditDeclareOnlyForLiveBackgroundToolOperation \
-    'drop_guard("DeclareOperationStarterJobIdle", "(job_id # \"\")")' "$@"
+  mutate declare_unnamed_job "Action property" AuditDeclareOnlyForLiveBackgroundToolOperation \
+    'drop_guard(DECLARE, "(job_id # \"\")")' "$@"
   # A withdrawal that removes the fact whatever the operation's status: a
   # late withdrawal would change the answer for an end already stored.
-  mutate withdraw_after_the_end AuditWithdrawRemovesOnlyBeforeTheEnd \
-    'set_update("WithdrawOperationStarterJobIdle", "op_starter_jobs", "MapRemove(op_starter_jobs, operation_id)")' "$@"
+  mutate withdraw_after_the_end "Action property" AuditWithdrawRemovesOnlyBeforeTheEnd \
+    'set_update(WITHDRAW, "op_starter_jobs", "MapRemove(op_starter_jobs, operation_id)")' "$@"
   # A withdrawal that never removes: an end no live attempt observed would
   # still continue the agent.
-  mutate withdraw_never_removes AuditWithdrawRemovesOnlyBeforeTheEnd \
-    'keep_var("WithdrawOperationStarterJobIdle", "op_starter_jobs")' "$@"
+  mutate withdraw_never_removes "Action property" AuditWithdrawRemovesOnlyBeforeTheEnd \
+    'keep_var(WITHDRAW, "op_starter_jobs")' "$@"
   # A recovery that writes the fact: a record read back after a restart
   # would name a starter.
-  mutate recovery_writes_the_fact AuditOnlyDeclareWithdrawEvictWriteTheFact \
-    'frame_with("RecoverOpRecordIdle", "op_starter_jobs", "MapSet(op_starter_jobs, operation_id, \"job_1\")")' "$@"
+  mutate recovery_writes_the_fact "Action property" AuditOnlyADeclarationWritesAFact \
+    'set_update("RecoverOpRecordIdle", "op_starter_jobs", "MapSet(op_starter_jobs, operation_id, \"job_1\")")' "$@"
   # An eviction that keeps the fact.
-  mutate evict_keeps_the_fact AuditEvictRemovesTheFact \
+  mutate evict_keeps_the_fact "Action property" AuditEvictRemovesTheFact \
     'keep_var("EvictCompletedOpIdle", "op_starter_jobs")' "$@"
   # A collect that drops the fact: the end of a collected operation would no
   # longer continue the agent.
-  mutate collect_drops_the_fact AuditOnlyDeclareWithdrawEvictWriteTheFact \
+  mutate collect_drops_the_fact "Action property" AuditFactGoesOnlyWithItsOperation \
     'frame_with("CollectCompletedOpIdle", "op_starter_jobs", "MapRemove(op_starter_jobs, operation_id)")' "$@"
+  # A rollback that keeps the fact: it would name an operation the instance
+  # no longer holds, and no step could remove it.
+  mutate rollback_keeps_the_fact "Invariant" AuditFactNamesAHeldOperation \
+    'keep_var("RollbackUnreturnedOpIdle", "op_starter_jobs")' "$@"
+  # A registration that keeps a fact: a later operation of the same id would
+  # begin with an earlier operation's starter.
+  mutate registration_keeps_a_kept_fact "Action property" AuditOperationBeginsWithoutAFact \
+    'keep_var("RegisterOpAcceptedIdle", "op_starter_jobs")' "$@"
+  # A recovered record that keeps a fact: a record read back would name a
+  # starter.
+  mutate recovery_keeps_a_kept_fact "Action property" AuditOperationBeginsWithoutAFact \
+    'keep_var("RecoverOpRecordIdle", "op_starter_jobs")' "$@"
+  # A continuation classifier that answers yes without the fact: the end of
+  # an operation nobody declared would continue the agent.
+  mutate continues_without_the_fact "Invariant" AuditContinuationAnswersExactly \
+    'drop_exact_guard(CONTINUES, HOLDS_FACT)' "$@"
+  # A continuation classifier that answers yes for any stored end: an end
+  # the registry made itself (aborted, retired, terminated) would continue
+  # the agent.
+  mutate continues_for_any_stored_end "Invariant" AuditContinuationAnswersExactly \
+    'replace_guard(CONTINUES, "Some(\"Completed\")", "(operation_id \\in DOMAIN completion_feed_terminal_outcomes)")' "$@"
+  # An outstanding classifier that answers yes without the fact: an
+  # operation nobody declared would keep the registration serving.
+  mutate owed_without_the_fact "Invariant" AuditOutstandingAnswersExactly \
+    'drop_exact_guard(OWED, HOLDS_FACT)' "$@"
+  # An outstanding classifier that ignores the wake's cursor: an end the
+  # wake has taken would keep the registration serving for ever.
+  mutate owed_after_the_wake_took_the_end "Invariant" AuditOutstandingAnswersExactly \
+    'replace_in_guard(OWED, "completion_runtime_injected_cursor", "> completion_runtime_injected_cursor", "> 0")' "$@"
+  # The same for the agent's own boundary.
+  mutate owed_after_the_boundary_took_the_end "Invariant" AuditOutstandingAnswersExactly \
+    'replace_in_guard(OWED, "completion_agent_applied_cursor", "> completion_agent_applied_cursor", "> 0")' "$@"
 fi
 echo "operation starter job audit passed at model_step_count <= ${max_steps}"

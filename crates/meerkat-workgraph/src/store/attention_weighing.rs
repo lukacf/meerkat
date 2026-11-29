@@ -4419,11 +4419,28 @@ pub(super) mod tests {
             Ok(())
         }
 
+        /// As the file witness: a seated witness counts a committed
+        /// resolution within what was announced, changes nothing for one it
+        /// counts already, and refuses one above every announcement and
+        /// unseats itself, keeping its counts. A witness that is not seated
+        /// lets the call pass by.
         fn resolutions_committed(&self, ledger_resolutions_after: u64) -> Result<(), String> {
             let mut state = self.state();
             state.called("resolutions_committed")?;
-            state.resolutions = state.resolutions.max(ledger_resolutions_after);
-            state.announced = state.announced.max(state.resolutions);
+            if state.seated.is_none() || state.unseated {
+                return Ok(());
+            }
+            if ledger_resolutions_after <= state.resolutions {
+                return Ok(());
+            }
+            if ledger_resolutions_after > state.announced {
+                state.unseated = true;
+                return Err(format!(
+                    "a committed resolution count of {ledger_resolutions_after} was never announced (announced: {})",
+                    state.announced
+                ));
+            }
+            state.resolutions = ledger_resolutions_after;
             Ok(())
         }
 

@@ -126,20 +126,28 @@ struct PortTaken(String);
 /// in between: every loopback connection and every `:0` bind draws on the
 /// same ports. A row that returns [`PortTaken`] is run again from the start,
 /// on another port (and, in the row, on a new state directory), at most
-/// [`FIXED_PORT_ATTEMPTS`] times; nothing else is tried again. Returns what
-/// the gateways said on the attempts that found the port taken.
+/// [`FIXED_PORT_ATTEMPTS`] times; nothing else is tried again. Each attempt
+/// that found the port taken prints one line, so a row that passed after
+/// one leaves a trace. Returns what the gateways said on those attempts.
 fn on_a_fixed_port(row: impl Fn(&str) -> Result<(), PortTaken>) -> Vec<String> {
     let mut taken = Vec::new();
     while taken.len() < FIXED_PORT_ATTEMPTS {
         let address = format!("127.0.0.1:{}", probe_port());
         match row(&address) {
             Ok(()) => return taken,
-            Err(PortTaken(said)) => taken.push(said),
+            Err(PortTaken(said)) => {
+                eprintln!(
+                    "[{}] attempt {} of {FIXED_PORT_ATTEMPTS}: the gateway found its port \
+                     {address} in use, the row is run again: {said}",
+                    thread::current().name().unwrap_or("fixed-port row"),
+                    taken.len() + 1
+                );
+                taken.push(said);
+            }
         }
     }
     panic!(
-        "another process took the row's port on each of {FIXED_PORT_ATTEMPTS} attempts: \
-         {taken:#?}"
+        "the gateway found its port in use on each of {FIXED_PORT_ATTEMPTS} attempts: {taken:#?}"
     );
 }
 
@@ -413,8 +421,11 @@ impl Gateway {
 
     /// [`PortTaken`] when this gateway found its fixed port taken: it lists
     /// a member broken by [`PORT_TAKEN`] and no member active. With a member
-    /// active the port is held by the gateway itself, and a second member
-    /// that met it is the gateway's own doing, which the row must fail on.
+    /// active the port is held by the gateway itself; nothing is read as
+    /// taken then, and the row goes on to its own assertions. The refusal
+    /// rows fail there on a second member that met the port
+    /// (`assert_refused_cleanly`); the roster rows' wait takes a broken
+    /// second member whatever its reason is, as it did before this read.
     fn found_its_port_free(&mut self) -> Result<(), PortTaken> {
         let entries = self.member_entries();
         if entries.iter().any(|entry| entry["state"] == "active") {

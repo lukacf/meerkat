@@ -141,8 +141,9 @@ struct PortTaken(String);
 ///
 /// A row that returns [`PortTaken`] is run again from the start, on two new
 /// ports (and, in the row, on new state directories and keys), at most
-/// [`PORT_ATTEMPTS`] times; nothing else is tried again. Returns the init
-/// answers of the attempts that found a port taken.
+/// [`PORT_ATTEMPTS`] times; nothing else is tried again. Each attempt that
+/// found a port taken prints one line, so a row that passed after one
+/// leaves a trace. Returns the init answers of those attempts.
 fn on_two_control_ports(row: impl Fn(&str, &str) -> Result<(), PortTaken>) -> Vec<String> {
     let mut taken = Vec::new();
     while taken.len() < PORT_ATTEMPTS {
@@ -151,10 +152,20 @@ fn on_two_control_ports(row: impl Fn(&str, &str) -> Result<(), PortTaken>) -> Ve
         let control_b = format!("tcp://127.0.0.1:{port_b}");
         match row(&control_a, &control_b) {
             Ok(()) => return taken,
-            Err(PortTaken(answer)) => taken.push(answer),
+            Err(PortTaken(answer)) => {
+                eprintln!(
+                    "[{}] attempt {} of {PORT_ATTEMPTS} on {control_a} and {control_b}: a gateway \
+                     found its control port in use, the row is run again: {answer}",
+                    thread::current().name().unwrap_or("two-process row"),
+                    taken.len() + 1
+                );
+                taken.push(answer);
+            }
         }
     }
-    panic!("another process took a control port on each of {PORT_ATTEMPTS} attempts: {taken:#?}");
+    panic!(
+        "a gateway found its control port in use on each of {PORT_ATTEMPTS} attempts: {taken:#?}"
+    );
 }
 
 struct Gateway {

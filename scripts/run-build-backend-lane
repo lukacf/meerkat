@@ -169,6 +169,11 @@ prebuild_e2e_system_other_tests() {
     --features workspace-tests \
     --test realm_mcp_original_session \
     --no-run
+  "${cargo_bin}" test \
+    -p meerkat-rpc \
+    --features workspace-tests \
+    --test job_end_wakes_starter_process \
+    --no-run
 }
 
 prebuild_e2e_system_bins() {

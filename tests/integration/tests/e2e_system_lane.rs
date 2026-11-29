@@ -68,6 +68,14 @@ system_suite!(
     e2e_system_rpc_mcp_other_realm_no_credential,
     "rpc-mcp-other-realm-no-credential"
 );
+system_suite!(
+    e2e_system_rpc_job_end_wakes_starting_agent,
+    "rpc-job-end-wakes-starting-agent"
+);
+system_suite!(
+    e2e_system_rpc_host_started_job_end_starts_no_run,
+    "rpc-host-started-job-end-starts-no-run"
+);
 system_suite!(e2e_system_rest_resume_metadata, "rest-resume-metadata");
 system_suite!(
     e2e_system_cli_capabilities_and_config,

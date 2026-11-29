@@ -2660,6 +2660,12 @@ async fn refused_for_good_in_the_next_life(
 // continuation committed and undelivered. It then ends: by an ordinary stop
 // (the life ended in order, the process exits) in one row, killed in the
 // other. This process then opens the same state as the next host.
+//
+// A stated limit the two rows read from both sides: after an ordinary stop
+// the next lifetime's operation registry holds nothing of the job, so its
+// end is told only once a shell job call finds the job again (the stop row
+// reads the notice in the request after its shell call); after a kill the
+// end is still owed, and its notice rides the next turn's first request.
 
 /// Arms the child fixture and says how the child ends: `stop` or `kill`.
 const CHILD_PHASE_ENV: &str = "MEERKAT_GOVERNED_JOB_END_CHILD_PHASE";

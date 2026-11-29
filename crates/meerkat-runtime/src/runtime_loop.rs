@@ -7219,22 +7219,39 @@ fn batch_has_generated_wake_completion(
 /// transcript history and must stay small.
 const STARTER_JOB_RECORD_DETAIL_MAX_CHARS: usize = 4096;
 
-/// The first not-yet-delivered completion in `batch` that continues the agent
-/// that started it, as the registry's generated classifier answers it, with
-/// the durable record its turn carries.
+/// The most ended jobs one starter continuation carries a record for. Jobs
+/// past it are told by the ordinary completion notice of the same request.
+const STARTER_JOB_RECORDS_MAX: usize = 8;
+
+/// One ended job of the session's own agent, as its record names it.
+struct EndedStarterJob {
+    display_name: String,
+    job_id: String,
+    status: meerkat_core::event::BackgroundJobTerminalStatus,
+    detail: String,
+}
+
+/// The not-yet-delivered completions in `batch` that continue the agent that
+/// started them, as the registry's generated classifier answers each, in feed
+/// order and at most [`STARTER_JOB_RECORDS_MAX`] of them.
 ///
 /// A registry that cannot answer, or an answer it refuses to give, yields
-/// `None`: the wake then stays the ordinary notice-only continuation.
-fn batch_starter_job_record(
+/// nothing for that entry: with none, the wake stays the ordinary notice-only
+/// continuation.
+fn batch_ended_starter_jobs(
     batch: &meerkat_core::completion_feed::CompletionBatch,
     delivered_through: meerkat_core::completion_feed::CompletionSeq,
     registry: &dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry,
-) -> Option<meerkat_core::types::SystemNoticeMessage> {
+) -> Vec<EndedStarterJob> {
+    let mut ended = Vec::new();
     for entry in batch
         .entries
         .iter()
         .filter(|entry| entry.seq > delivered_through)
     {
+        if ended.len() == STARTER_JOB_RECORDS_MAX {
+            break;
+        }
         let job = match registry.classify_operation_starter_continuation(&entry.operation_id) {
             Ok(Some(job)) => job,
             Ok(None) | Err(meerkat_core::ops_lifecycle::OpsLifecycleError::Unsupported(_)) => {
@@ -7245,7 +7262,7 @@ fn batch_starter_job_record(
                     operation_id = %entry.operation_id,
                     error = %err,
                     "generated starter-continuation authority rejected runtime feed entry; \
-                     the wake stays notice-only"
+                     its end stays a notice"
                 );
                 continue;
             }
@@ -7258,18 +7275,58 @@ fn batch_starter_job_record(
             detail.truncate(cut);
             detail.push_str("\n[truncated; the job holds the whole output]");
         }
-        return Some(
-            meerkat_core::types::SystemNoticeMessage::persisted_background_job(
-                &entry.display_name,
-                &job.job_id,
-                meerkat_core::event::BackgroundJobTerminalStatus::from_terminal_outcome(
-                    &entry.terminal_outcome,
-                ),
-                detail,
+        ended.push(EndedStarterJob {
+            display_name: entry.display_name.clone(),
+            job_id: job.job_id,
+            status: meerkat_core::event::BackgroundJobTerminalStatus::from_terminal_outcome(
+                &entry.terminal_outcome,
             ),
-        );
+            detail,
+        });
     }
-    None
+    ended
+}
+
+/// The durable record a starter continuation's turn carries: one persisted
+/// `BackgroundJob` block per ended job, each with its own job id, status and
+/// result. One job is the record a detached job's completion always was
+/// (`SystemNoticeMessage::persisted_background_job`); several are one notice
+/// whose blocks each open with the line that names their job.
+fn starter_jobs_record(
+    mut ended: Vec<EndedStarterJob>,
+) -> Option<meerkat_core::types::SystemNoticeMessage> {
+    use meerkat_core::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+    if ended.len() <= 1 {
+        let job = ended.pop()?;
+        return Some(SystemNoticeMessage::persisted_background_job(
+            &job.display_name,
+            &job.job_id,
+            job.status,
+            job.detail,
+        ));
+    }
+    let body = format!("{} background jobs finished:", ended.len());
+    let blocks = ended
+        .into_iter()
+        .map(|job| SystemNoticeBlock::BackgroundJob {
+            detail: Some(format!(
+                "Background {} job {} finished ({}):\n{}",
+                job.display_name,
+                job.job_id,
+                job.status.as_str(),
+                job.detail
+            )),
+            job_id: job.job_id,
+            display_name: Some(job.display_name),
+            status: job.status,
+            persisted: true,
+        })
+        .collect();
+    Some(SystemNoticeMessage::with_blocks(
+        SystemNoticeKind::BackgroundJob,
+        Some(body),
+        blocks,
+    ))
 }
 
 async fn maybe_inject_feed_wake(
@@ -7366,12 +7423,18 @@ async fn maybe_inject_feed_wake(
     }
     drop(d);
 
-    // A background job the session's own agent started gives the idle agent
-    // a turn that carries its result; every other wake-worthy completion keeps
-    // the ordinary continuation, which starts no turn of its own. Admission
-    // bounds a chain of such turns and withholds the turn past the bound.
+    // Background jobs the session's own agent started give the idle agent
+    // one turn that carries each one's result; every other wake-worthy
+    // completion keeps the ordinary continuation, which starts no turn of its
+    // own. Admission gives the turn only while no turn is active (a refusal
+    // leaves the completions visible for the next wake), bounds a chain of
+    // such turns and withholds the turn past the bound.
     let input = crate::input::Input::Continuation(
-        match batch_starter_job_record(&batch, delivered_through, registry) {
+        match starter_jobs_record(batch_ended_starter_jobs(
+            &batch,
+            delivered_through,
+            registry,
+        )) {
             Some(record) => crate::input::ContinuationInput::starter_job_ended(record),
             None => crate::input::ContinuationInput::detached_background_op_completed(),
         },
@@ -16325,16 +16388,13 @@ mod tests {
         let driver = make_shared_ephemeral_driver("feed-starter");
         let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::new();
 
-        let spec = OperationSpec {
-            operation_source: Some(meerkat_core::ops_lifecycle::OperationSource::detached_job(
-                "realm-a",
-                "job_feed_starter",
-            )),
-            ..background_spec("shell background job job_feed_starter")
-        };
+        let spec = background_spec("shell background job job_feed_starter");
         let op_id = spec.id.clone();
         registry.register_operation(spec).unwrap();
         registry.provisioning_succeeded(&op_id).unwrap();
+        registry
+            .declare_operation_starter_job(&op_id, "job_feed_starter")
+            .unwrap();
         registry
             .complete_operation(&op_id, op_result(&op_id, "the job's output"))
             .unwrap();
@@ -16399,6 +16459,188 @@ mod tests {
             semantics.execution_kind,
             meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
             "admission gives the starter continuation a turn of its own"
+        );
+    }
+
+    /// The driver resets the chain of job-end turns when it admits a content
+    /// input that is not the system's own, and only then: the count rises
+    /// with each admitted job-end turn, a system-origin prompt leaves it, an
+    /// operator's prompt puts it back to zero.
+    #[tokio::test]
+    async fn the_driver_resets_the_job_end_chain_only_for_a_content_input_that_is_not_the_systems()
+    {
+        fn starter() -> Input {
+            Input::Continuation(ContinuationInput::starter_job_ended(
+                meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+                    "shell background job job_chain",
+                    "job_chain",
+                    meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                    "done".to_string(),
+                ),
+            ))
+        }
+        let driver = make_shared_ephemeral_driver("chain-reset");
+        let mut guard = driver.lock().await;
+        let chain = |guard: &crate::meerkat_machine::DriverEntry| {
+            let crate::meerkat_machine::DriverEntry::Ephemeral(ephemeral) = guard else {
+                panic!("test uses an ephemeral driver");
+            };
+            ephemeral.with_dsl_state(|state| state.starter_continuation_chain)
+        };
+
+        for _ in 0..2 {
+            guard
+                .as_driver_mut()
+                .accept_input(starter())
+                .await
+                .expect("a job-end turn is admitted while no turn is active");
+        }
+        assert_eq!(chain(&guard), 2);
+
+        // The system's own prompt: a detached job's durable completion.
+        let system_prompt = Input::Prompt(crate::input::PromptInput::detached_job_completed(
+            "job:fork-1",
+            meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+                "fork",
+                "fork-1",
+                meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                "done".to_string(),
+            ),
+        ));
+        assert!(!crate::input::resets_starter_continuation_chain(
+            &system_prompt
+        ));
+        guard
+            .as_driver_mut()
+            .accept_input(system_prompt)
+            .await
+            .expect("the system's prompt is admitted");
+        assert_eq!(chain(&guard), 2, "a system-origin prompt resets nothing");
+
+        // Neither does the ordinary detached wake.
+        guard
+            .as_driver_mut()
+            .accept_input(Input::Continuation(
+                ContinuationInput::detached_background_op_completed(),
+            ))
+            .await
+            .expect("the ordinary wake is admitted");
+        assert_eq!(chain(&guard), 2);
+
+        let operator_prompt = Input::Prompt(crate::input::PromptInput::new("go on", None));
+        assert!(crate::input::resets_starter_continuation_chain(
+            &operator_prompt
+        ));
+        guard
+            .as_driver_mut()
+            .accept_input(operator_prompt)
+            .await
+            .expect("the operator's prompt is admitted");
+        assert_eq!(chain(&guard), 0, "an operator's prompt resets the chain");
+    }
+
+    /// Every job of the agent's own that ended in one batch is carried: one
+    /// continuation, one record with a block per job, each with its own id
+    /// and result, in feed order. A job that is not the agent's own, ended in
+    /// the same batch, gets no block.
+    #[tokio::test]
+    async fn maybe_inject_feed_wake_carries_a_record_for_each_starter_job_ended_in_the_batch() {
+        let driver = make_shared_ephemeral_driver("feed-starter-batch");
+        let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::new();
+        let end = |job_id: Option<&str>, name: &str, output: &str| {
+            let spec = background_spec(name);
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            if let Some(job_id) = job_id {
+                registry
+                    .declare_operation_starter_job(&op_id, job_id)
+                    .unwrap();
+            }
+            registry
+                .complete_operation(&op_id, op_result(&op_id, output))
+                .unwrap();
+        };
+        end(
+            Some("job_first"),
+            "shell background job job_first",
+            "first output",
+        );
+        end(None, "shell background job job_of_the_host", "host output");
+        end(
+            Some("job_second"),
+            "shell background job job_second",
+            "second output",
+        );
+
+        let feed = registry.completion_feed_handle();
+        let mut observed_seq = 0;
+        let mut last_injected_seq = 0;
+        let injected = maybe_inject_feed_wake(
+            &driver,
+            Some(feed.as_ref()),
+            &mut observed_seq,
+            &mut last_injected_seq,
+            None,
+            Some(&registry),
+            &RuntimeLoopAuthorityBinding::detached_for_test(),
+        )
+        .await;
+        assert_eq!(injected, FeedWakeOutcome::Injected);
+
+        let mut guard = driver.lock().await;
+        assert_eq!(
+            guard.as_driver().active_input_ids().len(),
+            1,
+            "one continuation"
+        );
+        let crate::meerkat_machine::DriverEntry::Ephemeral(ephemeral) = &mut *guard else {
+            panic!("test uses an ephemeral driver");
+        };
+        let (_input_id, input) = ephemeral
+            .peek_next_queued_input_for_test()
+            .expect("the continuation is queued");
+        let Input::Continuation(continuation) = &input else {
+            panic!("expected a continuation, got {input:?}");
+        };
+        let append = continuation.turn_append.as_ref().expect("the record");
+        let meerkat_core::lifecycle::run_primitive::CoreRenderable::SystemNotice { blocks, .. } =
+            &append.content
+        else {
+            panic!("the record is a typed system notice: {append:?}");
+        };
+        let named: Vec<(&str, bool, Option<&str>)> = blocks
+            .iter()
+            .map(|block| match block {
+                meerkat_core::types::SystemNoticeBlock::BackgroundJob {
+                    job_id,
+                    persisted,
+                    detail,
+                    ..
+                } => (job_id.as_str(), *persisted, detail.as_deref()),
+                other => panic!("unexpected block {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (
+                    "job_first",
+                    true,
+                    Some(
+                        "Background shell background job job_first job job_first finished \
+                         (completed):\nfirst output"
+                    )
+                ),
+                (
+                    "job_second",
+                    true,
+                    Some(
+                        "Background shell background job job_second job job_second finished \
+                         (completed):\nsecond output"
+                    )
+                ),
+            ]
         );
     }
 

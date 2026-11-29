@@ -11282,8 +11282,21 @@ impl MeerkatMachine {
     ) -> Result<GatedBeginUnregister, RuntimeDriverError> {
         if yield_to == BeginUnregisterYield::EmptyResumeVerdict {
             let queued_input_present = driver.lock().await.has_queued_input_in_any_lane();
+            // Whether a job the session's own agent started is still owed
+            // its end's turn, read from the session's operation registry. A
+            // session without one holds no such job.
+            let starter_job_outstanding = {
+                let sessions = self.sessions.read().await;
+                sessions
+                    .get(session_id)
+                    .is_some_and(|entry| entry.ops_lifecycle.starter_job_outstanding())
+            };
             match self
-                .resolve_empty_resume_retirement(session_id, queued_input_present)
+                .resolve_empty_resume_retirement(
+                    session_id,
+                    queued_input_present,
+                    starter_job_outstanding,
+                )
                 .await?
             {
                 crate::meerkat_machine::dsl::EmptyResumeRetirementVerdict::KeepServing => {
@@ -11319,9 +11332,11 @@ impl MeerkatMachine {
     }
 
     /// MeerkatMachine's verdict for an empty resume
-    /// (`ResolveEmptyResumeRetirement`): `Retire` when nothing is queued and
-    /// the registration is session-owned, `KeepServing` when input is queued
-    /// or the composition owns the registration's residency. A pure verdict:
+    /// (`ResolveEmptyResumeRetirement`): `Retire` when nothing is queued, no
+    /// job of the session's own agent is still owed its end's turn, and the
+    /// registration is session-owned; `KeepServing` when input is queued,
+    /// such a job is outstanding, or the composition owns the registration's
+    /// residency. A pure verdict:
     /// it changes no machine state. The caller holds the session mutation
     /// gate, so the queued-input observation it passes stays true until it
     /// acts on the verdict.
@@ -11329,12 +11344,14 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         queued_input_present: bool,
+        starter_job_outstanding: bool,
     ) -> Result<crate::meerkat_machine::dsl::EmptyResumeRetirementVerdict, RuntimeDriverError> {
         let (_, effects) = self
             .apply_session_dsl_input(
                 session_id,
                 crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveEmptyResumeRetirement {
                     queued_input_present,
+                    starter_job_outstanding,
                 },
                 "ResolveEmptyResumeRetirement",
             )

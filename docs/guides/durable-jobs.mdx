@@ -44,24 +44,35 @@ input. The first model request of that turn holds the job's durable completion
 record: a `BackgroundJob` system notice with the `job_id` of the receipt, the
 terminal status, and the result (its first 4096 characters;
 `shell_job_status` returns the whole output). The record stays in the
-transcript.
+transcript. When several of the agent's own jobs have ended by the time the
+turn starts, the turn carries one record for each, each with its own job id
+and result, up to eight; any further job is reported by the ordinary notice
+in the same request.
+
+While one of the agent's own jobs is still running, the session stays loaded
+for it: a notice for something else (a host's job, a monitor) does not unload
+the session the agent is waiting in.
 
 Everything else is reported as a notice at the agent's next model request and
 starts no turn of its own:
 
 - A job that ends while a turn of the agent is running. That turn's next
-  model request carries the notice.
+  model request carries the notice. If the turn ends before another model
+  request, the agent gets its turn for the job then.
 - A job the host started for the session, and a script monitor. A monitor's
   declared delivery decides how its signals arrive.
 - A job whose worker was lost, and a job that a rebuilt session or a
-  restarted host finds again. Only the registration made by the agent's own
-  start wakes it, and that registration does not survive either.
-- A cancellation that is only requested. The committed cancellation is the
-  end.
+  restarted host finds again. Only an end that the job's own running attempt
+  observed wakes the agent, and only in the session that started the job.
+- A cancellation that is only requested, and the cancellation of a job that
+  was not running. A running job's committed cancellation is the end that
+  wakes the agent.
 
-Such turns are bounded. After eight in a row with no prompt, peer message or
-request, external event or flow step admitted between them, further job ends
-are reported as notices only, until one of those inputs is admitted.
+This is a bounded behaviour, not automatic continuation without end: at most
+eight such turns in a row, then the ordinary notice. The count starts again
+when the agent is given a prompt, a peer message or request, an external
+event or a flow step. An input the runtime produces itself, such as another
+detached job's completion, does not restart it.
 
 The job record and its terminal delivery survive restart, but the Unix process
 does not become resumable. If the process is lost, the current attempt becomes

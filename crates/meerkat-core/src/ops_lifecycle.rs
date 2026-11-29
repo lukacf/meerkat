@@ -275,12 +275,11 @@ impl OperationPublicResultClass {
     }
 }
 
-/// The detached job an ended operation was registered for by the agent that
-/// started it, as the registry's generated classifier answers it
+/// The job an ended operation was started for by the session's own agent, as
+/// the registry's generated classifier answers it
 /// ([`OpsLifecycleRegistry::classify_operation_starter_continuation`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationStarterJob {
-    pub realm_id: String,
     pub job_id: String,
 }
 
@@ -614,16 +613,46 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         ))
     }
 
+    /// Declare that the session's own agent started this operation for
+    /// `job_id`: the producer calls it right after it registered the
+    /// operation for the agent's own fresh start of a background job, and for
+    /// no other registration. The fact is held by this registry instance
+    /// only (recovery never restores it) and is what
+    /// [`Self::classify_operation_starter_continuation`] answers from. This
+    /// call is the only way an operation comes to give its owner a turn at
+    /// its end: nothing in an operation's registration spec does.
+    ///
+    /// The provided answer is `Unsupported`: a registry that cannot hold the
+    /// fact continues no starter.
+    fn declare_operation_starter_job(
+        &self,
+        _id: &OperationId,
+        _job_id: &str,
+    ) -> Result<(), OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "declare_operation_starter_job".into(),
+        ))
+    }
+
+    /// Withdraw the starter fact of an operation that has not ended: the
+    /// producer calls it before it applies an end that its live attempt did
+    /// not observe (a recovery pass that found the worker lost, a cancel
+    /// entry that ended a job no attempt was running). An operation that has
+    /// already ended keeps what it holds, so a late withdrawal cannot change
+    /// the answer for that end.
+    fn withdraw_operation_starter_job(&self, _id: &OperationId) -> Result<(), OpsLifecycleError> {
+        Ok(())
+    }
+
     /// Whether an ended operation continues the agent that started it with a
     /// turn of its own, and for which job.
     ///
-    /// `Some` only when the registry's generated classifier says so from the
-    /// facts this registry instance holds for the operation: a background
-    /// tool operation that this instance registered itself with a
-    /// detached-job source (the agent's own fresh start of a background job),
-    /// ended by its producer (completed, failed or cancelled). Every other
-    /// operation, a record read back after a restart, and an end the registry
-    /// made itself answer `None`.
+    /// `Some` only when the registry's generated classifier says so from what
+    /// this registry instance holds for the operation: the starter fact
+    /// ([`Self::declare_operation_starter_job`], not withdrawn) and a stored
+    /// end that is completed, failed or cancelled. Every other operation, a
+    /// record read back after a restart, an end applied after a withdrawal
+    /// and an end the registry made itself answer `None`.
     fn classify_operation_starter_continuation(
         &self,
         _id: &OperationId,

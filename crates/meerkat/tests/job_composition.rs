@@ -2665,11 +2665,14 @@ mod shell_family_monitor {
 /// `shell_job_status` call from that block's job id, and otherwise answers
 /// plain text. No row uses a test-only switch of the product.
 ///
-/// - R1: the agent starts a background job in its own turn and goes idle.
-///   The job's end, and nothing else (no prompt, no status read, no other
-///   input), gives that agent one new run whose first request holds the
-///   job's durable record: its id as the start answer named it, its status
-///   and its result. The stand-in's call built from that block is answered.
+/// - R1 (the acceptance row): the agent starts a background job in its own
+///   turn and goes idle. The job's end, and nothing else (no prompt, no
+///   status read, no other input), gives that agent one new run whose first
+///   request holds the job's durable record: its id as the start answer
+///   named it, its status and its result. The agent's observed next action
+///   is derived from the matched result: the stand-in's call carries the
+///   result that record holds. A twin job of the same agent with another
+///   result shows another action.
 /// - R2: the session is taken down while its job runs (its registration
 ///   unregistered, its live actor discarded): the end starts no run.
 /// - R3: the session is taken down and built again while its job runs, so
@@ -2689,25 +2692,38 @@ mod shell_family_monitor {
 ///   says failed. A job of the session whose worker was lost (a claimed
 ///   attempt whose lease ran out, as a host crash leaves it) starts none:
 ///   the session's recovery pass finds the loss in a host turn, the session
-///   is told the end there, and no run follows.
-/// - R9: the chain is bounded. An agent whose every wake starts another job
-///   gets eight such runs in a row; the ninth end starts none (it is taken
-///   as the notice-only wake every other job end is). After the host
-///   prompts the session again, the next end starts a run again. The reset
-///   by an admitted prompt, peer, external or flow-step input itself is
-///   pinned on the machine (`meerkat-runtime`, `policy_table`).
+///   is told the end there, and no run follows. The loss of the agent's own
+///   job inside the registration that started it is staged in the shell's
+///   unit row on the starter job: the pass withdraws the starter fact before
+///   it applies the failure.
+/// - R9: the chain is a bounded behaviour. An agent whose every wake starts
+///   another job gets eight such runs in a row; the ninth end starts none
+///   (it is the ordinary notice). The agent holds a long job of its own all
+///   along, so the registration keeps serving; a host prompt on the same
+///   session reopens the chain, and the held job gets its turn last. The reset
+///   itself (an admitted content input that is not the system's own) is
+///   pinned in `meerkat-runtime` (`policy_table`, and the driver row in
+///   `runtime_loop`), as is the refusal of the turn while a turn is active.
 /// - R10: a cancellation that is only requested starts no run; the committed
 ///   cancellation starts one that says cancelled.
+/// - R11: a notice-only wake that comes first does not take the turn away:
+///   a host's job ends while the agent's own job still runs (no run, the
+///   registration keeps serving), then the agent's job ends and starts its
+///   run.
+/// - R12: two of the agent's own jobs end together, while the turn that
+///   started them waits for its last answer: one run after it, a record for
+///   each with its own id and result, the agent acts on each, and each stays
+///   in the transcript once.
 ///
 /// What the rows do not cover: a process restart (the registry's unit rows
-/// pin that a record read back after one continues nothing), a monitor (its
-/// declared delivery governs it; the shell's unit row pins that it registers
-/// no starter source), and a published stock gateway (these rows compose the
+/// pin that a record read back after one names no starter), a monitor (its
+/// declared delivery governs it; the shell's unit row pins that it declares
+/// no starter job), and a published stock gateway (these rows compose the
 /// service in the test process).
 #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
 mod job_end_wakes_starter_rows {
     use std::collections::VecDeque;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -2848,6 +2864,12 @@ mod job_end_wakes_starter_rows {
         ReadStatus,
         /// Start another background job (the chain row).
         StartAnotherJob,
+        /// Use the job's RESULT: for a durable record it has not acted on,
+        /// anywhere in the request, write the result the record carries (the
+        /// last line of its detail) into the file named by the record's job
+        /// id. The argument of the call is the result itself, so the action
+        /// can only come from that job's record.
+        UseResult,
     }
 
     /// One act of the stand-in: the request whose new part held the block,
@@ -2867,16 +2889,32 @@ mod job_end_wakes_starter_rows {
         requests: Mutex<Vec<Vec<Message>>>,
         acted: Mutex<Vec<Acted>>,
         on_job_block: Mutex<OnJobBlock>,
+        /// Where `UseResult` writes each job's result, one file per job id.
+        results_dir: PathBuf,
+        /// While set, a plain-text answer (the last request of a turn) waits
+        /// until this file exists: the row decides when the turn may end.
+        hold_answer_until: Mutex<Option<PathBuf>>,
     }
 
     impl StandIn {
-        fn new() -> Self {
+        fn new(results_dir: PathBuf) -> Self {
             Self {
                 queue: Mutex::new(VecDeque::new()),
                 requests: Mutex::new(Vec::new()),
                 acted: Mutex::new(Vec::new()),
                 on_job_block: Mutex::new(OnJobBlock::ReadStatus),
+                results_dir,
+                hold_answer_until: Mutex::new(None),
             }
+        }
+
+        fn on_job_block(&self, mode: OnJobBlock) {
+            *self.on_job_block.lock().expect("on job block") = mode;
+        }
+
+        /// What `UseResult` wrote for `job_id`, if it acted on that job.
+        fn result_used_for(&self, job_id: &str) -> Option<String> {
+            std::fs::read_to_string(self.results_dir.join(job_id)).ok()
         }
 
         fn push(&self, id: &str, name: &'static str, args: serde_json::Value) {
@@ -2931,11 +2969,20 @@ mod job_end_wakes_starter_rows {
             let queued = self.queue.lock().expect("queue").pop_front();
             let next = queued.or_else(|| {
                 let mut acted = self.acted.lock().expect("acted");
-                let block = job_blocks(new_part(&request.messages))
+                let mode = *self.on_job_block.lock().expect("on job block");
+                let candidates = if mode == OnJobBlock::UseResult {
+                    job_blocks(&request.messages)
+                        .into_iter()
+                        .filter(|block| block.persisted)
+                        .collect()
+                } else {
+                    job_blocks(new_part(&request.messages))
+                };
+                let block = candidates
                     .into_iter()
                     .find(|block| acted.iter().all(|done| done.block.job_id != block.job_id))?;
                 let call_id = format!("stand_in_act_{}", acted.len());
-                let call = match *self.on_job_block.lock().expect("on job block") {
+                let call = match mode {
                     OnJobBlock::ReadStatus => (
                         call_id.clone(),
                         "shell_job_status",
@@ -2946,6 +2993,23 @@ mod job_end_wakes_starter_rows {
                         "shell",
                         serde_json::json!({ "command": CHAINED_JOB, "background": true }),
                     ),
+                    OnJobBlock::UseResult => {
+                        let result = block
+                            .detail
+                            .as_deref()
+                            .and_then(|detail| detail.lines().last())
+                            .unwrap_or_default();
+                        (
+                            call_id.clone(),
+                            "shell",
+                            serde_json::json!({
+                                "command": format!(
+                                    "printf '%s' '{result}' > '{}'",
+                                    self.results_dir.join(&block.job_id).display()
+                                )
+                            }),
+                        )
+                    }
                 };
                 acted.push(Acted {
                     request: index,
@@ -2978,7 +3042,25 @@ mod job_end_wakes_starter_rows {
                     },
                 ],
             };
-            Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+            let hold = if events
+                .iter()
+                .any(|event| matches!(event, LlmEvent::TextDelta { .. }))
+            {
+                self.hold_answer_until.lock().expect("hold answer").clone()
+            } else {
+                None
+            };
+            Box::pin(
+                futures::stream::once(async move {
+                    if let Some(path) = hold {
+                        while !path.exists() {
+                            tokio::time::sleep(SAMPLE).await;
+                        }
+                    }
+                    futures::stream::iter(events.into_iter().map(Ok))
+                })
+                .flatten(),
+            )
         }
 
         fn provider(&self) -> meerkat_core::Provider {
@@ -3091,7 +3173,9 @@ mod job_end_wakes_starter_rows {
             let runtime_inbox = RuntimeDeliveryInbox::new(persistence.runtime_store());
             let jobs = meerkat::DetachedJobService::new(job_store.clone());
 
-            let stand_in = Arc::new(StandIn::new());
+            let results_dir = temp.path().join("results-used");
+            std::fs::create_dir_all(&results_dir).expect("results directory");
+            let stand_in = Arc::new(StandIn::new(results_dir));
             let factory = AgentFactory::new(temp.path().join("sessions")).shell(true);
             let mut config = Config::default();
             config.shell.program = "sh".to_string();
@@ -3412,107 +3496,136 @@ mod job_end_wakes_starter_rows {
         )
     }
 
+    /// The acceptance row. The agent starts a background job in its own turn
+    /// and goes idle; the job's end, and nothing else, gives it one run; the
+    /// agent's observed next action in that run is derived from the matched
+    /// result: the stand-in's call carries the result the record of THIS job
+    /// holds. A twin job of the same agent with another result shows another
+    /// action, so the action cannot come from anywhere but the record.
     #[tokio::test]
     async fn an_agents_background_job_end_wakes_it_into_a_turn_that_carries_the_result() {
+        const FIRST_RESULT: &str = "r1-first-result-4f1c";
+        const TWIN_RESULT: &str = "r1-twin-result-9b7e";
         let host = Host::open("R1").await;
         let row = host.row;
         let agent = host.agent().await;
-        let release = host.temp.path().join("RELEASE");
-        let job_id = agent
-            .start_job("r1_start", &held_job(&release, "r1-result-token"))
-            .await;
+        host.stand_in.on_job_block(OnJobBlock::UseResult);
 
-        // Idle, by reads that are not the stand-in's: the start turn's own
-        // completion returned above, the service says no turn runs, and for
-        // a window with the job still held nothing asks the model anything.
-        let requests_idle = host.stand_in.calls();
-        let active_before = agent.is_active().await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let requests_while_held = host.stand_in.calls() - requests_idle;
-        println!(
-            "OBS {row} before the release: the service says is_active={active_before:?}; model requests in 1 s with the job held: {requests_while_held}"
-        );
-        assert_eq!(active_before, Some(false), "the agent was not idle");
-        assert_eq!(requests_while_held, 0, "the idle agent asked the model");
+        for (round, call_id, result) in [
+            ("first", "r1_start", FIRST_RESULT),
+            ("twin", "r1_twin_start", TWIN_RESULT),
+        ] {
+            let release = host.temp.path().join(format!("RELEASE-{round}"));
+            let job_id = agent.start_job(call_id, &held_job(&release, result)).await;
 
-        // The job's own end is the only thing that happens from here on: the
-        // row sends no input and reads no job status until the new run is
-        // over.
-        let released_at = host.now();
-        std::fs::write(&release, b"go").expect("release the job");
-        let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
-        tokio::time::sleep(QUIET_WINDOW).await;
-        agent.print_events(released_at);
+            // Idle, by reads that are not the stand-in's: the start turn's
+            // own completion returned above, the service says no turn runs,
+            // and for a window with the job still held nothing asks the
+            // model anything.
+            let requests_idle = host.stand_in.calls();
+            let acts_idle = host.stand_in.acted().len();
+            let active_before = agent.is_active().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let requests_while_held = host.stand_in.calls() - requests_idle;
+            println!(
+                "OBS {row} {round}: before the release the service says is_active={active_before:?}; model requests in 1 s with the job held: {requests_while_held}"
+            );
+            assert_eq!(active_before, Some(false), "the agent was not idle");
+            assert_eq!(requests_while_held, 0, "the idle agent asked the model");
+            assert_eq!(
+                host.stand_in.result_used_for(&job_id),
+                None,
+                "the agent acted on a result before the job ended"
+            );
 
-        let new_requests = host.stand_in.calls() - requests_idle;
-        let runs_started = agent.events_named("run_started", released_at);
-        let runs_completed = agent.events_named("run_completed", released_at);
-        let first = host.stand_in.request(requests_idle).unwrap_or_default();
-        let blocks = job_blocks(new_part(&first));
-        let acted = host.stand_in.acted();
-        println!(
-            "OBS {row} after the release (+{released_at} ms): woke={woke}; new model requests {new_requests}; runs started {runs_started}, completed {runs_completed}"
-        );
-        println!("OBS {row} job blocks in the new part of the first new request: {blocks:?}");
-        println!(
-            "OBS {row} user messages in that request: {:?}; in its new part: {:?}",
-            user_texts(&first),
-            user_texts(new_part(&first))
-        );
-        println!("OBS {row} the stand-in's acts: {acted:?}");
+            // The job's own end is the only thing that happens from here on:
+            // the row sends no input and reads no job status until the new
+            // run is over.
+            let released_at = host.now();
+            std::fs::write(&release, b"go").expect("release the job");
+            let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+            tokio::time::sleep(QUIET_WINDOW).await;
+            agent.print_events(released_at);
 
-        assert!(woke, "the job's end started no model request");
-        assert_eq!(runs_started, 1, "the end did not start exactly one run");
-        assert_eq!(runs_completed, 1, "the new run did not complete");
-        let record: Vec<&JobBlock> = blocks.iter().filter(|block| block.persisted).collect();
+            let new_requests = host.stand_in.calls() - requests_idle;
+            let runs_started = agent.events_named("run_started", released_at);
+            let runs_completed = agent.events_named("run_completed", released_at);
+            let first = host.stand_in.request(requests_idle).unwrap_or_default();
+            let blocks = job_blocks(new_part(&first));
+            let acted: Vec<Acted> = host.stand_in.acted().split_off(acts_idle);
+            let used = host.stand_in.result_used_for(&job_id);
+            println!(
+                "OBS {row} {round}: after the release (+{released_at} ms) woke={woke}; new model requests {new_requests}; runs started {runs_started}, completed {runs_completed}"
+            );
+            println!(
+                "OBS {row} {round}: job blocks in the new part of the first new request: {blocks:?}"
+            );
+            println!(
+                "OBS {row} {round}: user messages in the new part of that request: {:?}",
+                user_texts(new_part(&first))
+            );
+            println!(
+                "OBS {row} {round}: the agent's next action: {acted:?}; the result it used for {job_id}: {used:?}"
+            );
+
+            assert!(woke, "the job's end started no model request");
+            assert_eq!(runs_started, 1, "the end did not start exactly one run");
+            assert_eq!(runs_completed, 1, "the new run did not complete");
+            let record: Vec<&JobBlock> = blocks.iter().filter(|block| block.persisted).collect();
+            assert_eq!(
+                record.len(),
+                1,
+                "the new run's first request does not hold exactly one durable job record"
+            );
+            assert_eq!(
+                record[0].job_id, job_id,
+                "the record names another job than the start answer"
+            );
+            assert_eq!(record[0].status, JobEndStatus::Completed);
+            assert_eq!(
+                record[0].detail.as_deref(),
+                Some(result),
+                "the record does not carry this job's result"
+            );
+            assert!(
+                blocks.iter().all(|block| block.job_id == job_id),
+                "the request names a job other than the one that ended"
+            );
+            assert!(
+                user_texts(new_part(&first)).is_empty(),
+                "a user message is newer than the agent's last answer"
+            );
+            // The observed next action, derived from the matched result.
+            assert_eq!(acted.len(), 1, "the agent did not act exactly once");
+            assert_eq!(
+                acted[0].request, requests_idle,
+                "the action was not taken in the new run's first request"
+            );
+            assert_eq!(acted[0].block.job_id, job_id);
+            assert!(acted[0].block.persisted);
+            assert_eq!(
+                used.as_deref(),
+                Some(result),
+                "the agent's next action did not use this job's result"
+            );
+            assert!(
+                host.stand_in.answer(&acted[0].call_id).is_some(),
+                "the agent's action was not answered"
+            );
+            assert_eq!(
+                new_requests, 2,
+                "the new run made other requests than the record's and the action's answer"
+            );
+        }
         assert_eq!(
-            record.len(),
-            1,
-            "the new run's first request does not hold exactly one durable job record"
-        );
-        assert_eq!(
-            record[0].job_id, job_id,
-            "the record names another job than the start answer"
-        );
-        assert_eq!(record[0].status, JobEndStatus::Completed);
-        assert!(
-            record[0]
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("r1-result-token")),
-            "the record does not carry the job's result"
-        );
-        assert!(
-            blocks.iter().all(|block| block.job_id == job_id),
-            "the request names a job the agent did not start"
-        );
-        assert_eq!(
-            user_texts(&first),
-            [START_PROMPT],
-            "the new request holds a user message other than the start prompt"
-        );
-        assert!(
-            user_texts(new_part(&first)).is_empty(),
-            "a user message is newer than the agent's last answer"
-        );
-        assert_eq!(acted.len(), 1, "the stand-in did not act exactly once");
-        assert_eq!(acted[0].request, requests_idle);
-        assert_eq!(acted[0].block.job_id, job_id);
-        let status_answer = host
-            .stand_in
-            .answer(&acted[0].call_id)
-            .expect("the call built from the block was not answered");
-        println!(
-            "OBS {row} the answer to the call built from the block: {}",
-            clip(&status_answer)
-        );
-        assert!(
-            status_answer.contains("r1-result-token"),
-            "the agent's next action did not reach the job's result"
-        );
-        assert_eq!(
-            new_requests, 2,
-            "the new run made other requests than the block's and the call's answer"
+            user_texts(
+                &host
+                    .stand_in
+                    .request(host.stand_in.calls() - 1)
+                    .unwrap_or_default()
+            ),
+            [START_PROMPT, START_PROMPT],
+            "the transcript holds a user message other than the two start prompts"
         );
     }
 
@@ -3554,12 +3667,17 @@ mod job_end_wakes_starter_rows {
         println!("OBS {row} the job's durable record after the take-down: {after_take_down}");
         std::fs::write(&release, b"go").expect("release the job");
         let process_finished = host.wait_for_file(&finished, Duration::from_secs(3)).await;
+        let terminal = host.durable_terminal_within(&job_id, JOB_END_BOUND).await;
         let unasked = host.requests_in_quiet_window(requests_idle).await;
         let (at_the_end, _) = host.durable(&job_id).await;
         println!(
-            "OBS {row} after the release: the job's own process finished: {process_finished:?}; model requests {unasked}; the durable record: {at_the_end}"
+            "OBS {row} after the release: the job's own process finished: {process_finished:?}; the durable terminal {terminal:?}; model requests {unasked}; the durable record: {at_the_end}"
         );
 
+        assert!(
+            process_finished.is_some() && terminal.is_some(),
+            "the job did not end: the row shows nothing"
+        );
         assert_eq!(
             unasked, 0,
             "the end of a job whose session was taken down asked the model"
@@ -3797,8 +3915,21 @@ mod job_end_wakes_starter_rows {
         // Twice the quiet window: a second run for the same end would show.
         tokio::time::sleep(QUIET_WINDOW * 2).await;
         let runs_before_prompt = agent.events_named("run_started", from);
-        // A later turn of the host's: the same end must not come again.
+        // A later turn of the host's: the same end must not come again, as
+        // a record or as a plain notice.
+        let requests_before_prompt = host.stand_in.calls();
         let outcome = agent.host_prompt("anything else?").await;
+        let told_again: Vec<(usize, Vec<JobBlock>)> = (requests_before_prompt
+            ..host.stand_in.calls())
+            .filter_map(|index| {
+                let messages = host.stand_in.request(index)?;
+                let blocks: Vec<JobBlock> = job_blocks(new_part(&messages))
+                    .into_iter()
+                    .filter(|block| block.job_id == job_id)
+                    .collect();
+                (!blocks.is_empty()).then_some((index, blocks))
+            })
+            .collect();
         let last = host
             .stand_in
             .request(host.stand_in.calls() - 1)
@@ -3813,7 +3944,7 @@ mod job_end_wakes_starter_rows {
         let runs = agent.events_named("run_started", from);
         let acted = host.stand_in.acted();
         println!(
-            "OBS {row} job {job_id}: woke={woke}; runs started before the host's second prompt {runs_before_prompt}, in all {runs}; durable records in the last request {records:?}; acts {}; model requests after the last turn {unasked}",
+            "OBS {row} job {job_id}: woke={woke}; runs started before the host's second prompt {runs_before_prompt}, in all {runs}; durable records in the last request {records:?}; job blocks in the new part of the later turn's requests {told_again:?}; acts {}; model requests after the last turn {unasked}",
             acted.len()
         );
 
@@ -3830,10 +3961,9 @@ mod job_end_wakes_starter_rows {
             "the transcript does not hold the job's durable record exactly once"
         );
         assert_eq!(records[0].job_id, job_id);
-        assert_eq!(
-            acted.len(),
-            1,
-            "the end reached the stand-in more than once"
+        assert!(
+            told_again.is_empty(),
+            "the later turn was told the job's end again: {told_again:?}"
         );
         assert_eq!(unasked, 0);
     }
@@ -3874,13 +4004,23 @@ mod job_end_wakes_starter_rows {
         );
     }
 
+    /// The chain is a bounded behaviour: at most eight job-end turns in a
+    /// row, then the ordinary notice. The agent also holds one long job of
+    /// its own the whole time, so the registration keeps serving past the
+    /// bound; a host prompt on the SAME session then reopens the chain, and
+    /// the held job still gets its own turn at the end.
     #[tokio::test]
     async fn a_chain_of_job_end_runs_stops_at_eight_until_a_prompt_is_admitted() {
         let host = Host::open("R9").await;
         let row = host.row;
         let agent = host.agent().await;
+        let release = host.temp.path().join("RELEASE");
+        let held = agent
+            .start_job("r9_held", &held_job(&release, "r9-held-result"))
+            .await;
+
         // Every wake starts another job: an agent that never stops by itself.
-        *host.stand_in.on_job_block.lock().expect("on job block") = OnJobBlock::StartAnotherJob;
+        host.stand_in.on_job_block(OnJobBlock::StartAnotherJob);
         let from = host.now();
         agent.start_job("r9_start", CHAINED_JOB).await;
 
@@ -3898,32 +4038,20 @@ mod job_end_wakes_starter_rows {
             }
         }
         let chained = host.stand_in.acted().len();
-        let requests_at_the_stop = host.stand_in.calls();
-        println!(
-            "OBS {row} the chain stopped at +{} ms: runs started {runs} (the start turn and {} for job ends); jobs the stand-in started from a job block {chained}",
-            host.now(),
-            runs - 1
-        );
-
-        // The ninth end was taken as the notice-only wake every other job
-        // end is: on this composition that wake's empty resume retires the
-        // session's registration, as it does on main. The host builds the
-        // stored session again and prompts it: the chain may start again.
-        // The stand-in now only reads a job's status, so the row ends.
         let registered = host
             .adapter
             .ops_lifecycle_registry(&agent.session_id)
             .await
             .is_some();
         println!(
-            "OBS {row} after the ninth end the session still has a registration: {registered}"
+            "OBS {row} the chain stopped at +{} ms: runs started {runs} (the start turn and {} for job ends); jobs the stand-in started from a job block {chained}; the session still has its registration: {registered}",
+            host.now(),
+            runs.saturating_sub(1)
         );
-        *host.stand_in.on_job_block.lock().expect("on job block") = OnJobBlock::ReadStatus;
-        let agent = if registered {
-            agent
-        } else {
-            host.rebuild(&agent.session_id).await
-        };
+
+        // A prompt on the same session: the chain may start again. The
+        // stand-in now only reads a job's status, so the row ends.
+        host.stand_in.on_job_block(OnJobBlock::ReadStatus);
         let prompt_from = host.now();
         let job_after_prompt = agent
             .start_job("r9_again", "sleep 0.4; printf after-the-prompt")
@@ -3944,7 +4072,29 @@ mod job_end_wakes_starter_rows {
             .filter(|block| block.persisted)
             .collect();
         println!(
-            "OBS {row} after the host's prompt: job {job_after_prompt}; its end woke the agent: {woke_again}; runs started since the prompt {runs_after_prompt}; the durable record in the new run's first request: {record_after:?}"
+            "OBS {row} after the host's prompt on the same session: job {job_after_prompt}; its end woke the agent: {woke_again}; runs started since the prompt {runs_after_prompt}; the durable record in the new run's first request: {record_after:?}"
+        );
+
+        // The job the agent held through all of it ends last.
+        let requests_before_release = host.stand_in.calls();
+        let release_from = host.now();
+        std::fs::write(&release, b"go").expect("release the held job");
+        let held_woke = host
+            .request_after(requests_before_release, JOB_END_BOUND)
+            .await;
+        tokio::time::sleep(QUIET_WINDOW).await;
+        let held_record: Vec<JobBlock> = job_blocks(new_part(
+            &host
+                .stand_in
+                .request(requests_before_release)
+                .unwrap_or_default(),
+        ))
+        .into_iter()
+        .filter(|block| block.persisted)
+        .collect();
+        println!(
+            "OBS {row} the held job {held}: its end woke the agent: {held_woke}; runs started since its release {}; its record: {held_record:?}",
+            agent.events_named("run_started", release_from)
         );
 
         assert_eq!(
@@ -3953,8 +4103,12 @@ mod job_end_wakes_starter_rows {
         );
         assert_eq!(chained, 8, "each of the eight runs started one more job");
         assert!(
-            requests_at_the_stop > 0 && woke_again,
-            "after an admitted prompt a job's end did not start a run again"
+            registered,
+            "the ninth end's notice-only wake retired the registration the agent's own job runs in"
+        );
+        assert!(
+            woke_again,
+            "after a prompt on the same session a job's end did not start a run again"
         );
         assert_eq!(
             runs_after_prompt, 2,
@@ -3962,6 +4116,229 @@ mod job_end_wakes_starter_rows {
         );
         assert_eq!(record_after.len(), 1);
         assert_eq!(record_after[0].job_id, job_after_prompt);
+        assert!(held_woke, "the held job's end started no run");
+        assert_eq!(held_record.len(), 1);
+        assert_eq!(held_record[0].job_id, held);
+        assert_eq!(held_record[0].detail.as_deref(), Some("r9-held-result"));
+    }
+
+    /// A notice-only wake that comes first does not take the agent's turn
+    /// away. The agent's own job is still running when a job the host
+    /// started for the session ends: that end is a notice and starts no run,
+    /// and the registration keeps serving because the agent's job is still
+    /// owed its turn. The agent's job then ends and starts its one run.
+    #[tokio::test]
+    async fn an_own_job_keeps_its_turn_after_a_notice_only_wake_for_another_job() {
+        let host = Host::open("R11").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        host.stand_in.on_job_block(OnJobBlock::UseResult);
+        let release = host.temp.path().join("RELEASE");
+        let own = agent
+            .start_job("r11_start", &held_job(&release, "r11-own-result"))
+            .await;
+        let requests_idle = host.stand_in.calls();
+        let from = host.now();
+
+        // The host's job ends first: a notice-only wake.
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let hosts = manager
+            .spawn_job_for_call("sleep 1; printf r11-host-result", None, 30, "r11-host-call")
+            .await
+            .expect("the host starts a background job for the session")
+            .to_string();
+        let hosts_terminal = host.durable_terminal_within(&hosts, JOB_END_BOUND).await;
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        let registered = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .is_some();
+        let (own_record_then, _) = host.durable(&own).await;
+        println!(
+            "OBS {row} the host's job {hosts} ended first: {hosts_terminal:?}; model requests since {unasked}; runs started {}; the session still has its registration: {registered}; the agent's own job then: {own_record_then}",
+            agent.events_named("run_started", from)
+        );
+
+        // Then the agent's own job ends.
+        let released_at = host.now();
+        std::fs::write(&release, b"go").expect("release the job");
+        let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+        tokio::time::sleep(QUIET_WINDOW).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", released_at);
+        let first = host.stand_in.request(requests_idle).unwrap_or_default();
+        let record: Vec<JobBlock> = job_blocks(new_part(&first))
+            .into_iter()
+            .filter(|block| block.persisted)
+            .collect();
+        let used = host.stand_in.result_used_for(&own);
+        println!(
+            "OBS {row} the agent's own job {own}: woke={woke}; runs started since its release {runs}; its record: {record:?}; the result the agent used: {used:?}"
+        );
+
+        assert!(
+            matches!(
+                hosts_terminal,
+                Some(meerkat::JobTerminalResult::Succeeded { .. })
+            ),
+            "the host's job did not end first"
+        );
+        assert_eq!(unasked, 0, "the host's job asked the model");
+        assert!(
+            registered,
+            "the notice-only wake retired the registration the agent's own job runs in"
+        );
+        assert!(woke, "the agent's own job ended and started no run");
+        assert_eq!(runs, 1, "the agent's own job did not start exactly one run");
+        assert_eq!(record.len(), 1);
+        assert_eq!(record[0].job_id, own);
+        assert_eq!(used.as_deref(), Some("r11-own-result"));
+        assert_eq!(
+            host.stand_in.result_used_for(&hosts),
+            None,
+            "the agent acted on the host's job as on a result of its own"
+        );
+    }
+
+    /// Two of the agent's own jobs end together. Both end while the turn
+    /// that started them is still waiting for its last answer, so neither is
+    /// told in that turn; when the turn ends, one run carries the record of
+    /// each, each with its own id and result, the agent acts on each result,
+    /// and each record stays in the transcript once.
+    #[tokio::test]
+    async fn two_own_jobs_that_end_together_get_one_run_with_a_record_each() {
+        let host = Host::open("R12").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        host.stand_in.on_job_block(OnJobBlock::UseResult);
+        let release = host.temp.path().join("RELEASE");
+        let answer = host.temp.path().join("ANSWER");
+        for (call_id, result) in [
+            ("r12_first", "r12-first-result"),
+            ("r12_second", "r12-second-result"),
+        ] {
+            host.stand_in.push(
+                call_id,
+                "shell",
+                serde_json::json!({ "command": held_job(&release, result), "background": true }),
+            );
+        }
+        // The turn's last answer waits for the row.
+        *host.stand_in.hold_answer_until.lock().expect("hold answer") = Some(answer.clone());
+        let from = host.now();
+        let (outcome, (first, second)) = futures::future::join(agent.host_prompt(START_PROMPT), async {
+            // The third request is the turn's last: both start calls are
+            // answered by then.
+            assert!(
+                host.request_after(2, TURN_BOUND).await,
+                "the turn did not reach its last request"
+            );
+            let job_of = |call_id: &str| {
+                job_id_in(&host.stand_in.answer(call_id).unwrap_or_default())
+                    .expect("the start call's answer names no job id")
+            };
+            let (first, second) = (job_of("r12_first"), job_of("r12_second"));
+            std::fs::write(&release, b"go").expect("release both jobs");
+            let first_end = host.durable_terminal_within(&first, JOB_END_BOUND).await;
+            let second_end = host.durable_terminal_within(&second, JOB_END_BOUND).await;
+            // Both ends are in the registry before the turn may end.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            println!(
+                "OBS {row} both jobs ended while the turn waited for its last answer (+{} ms): {first} {first_end:?}; {second} {second_end:?}; model requests so far {}",
+                host.now(),
+                host.stand_in.calls()
+            );
+            assert!(first_end.is_some() && second_end.is_some(), "a job did not end");
+            std::fs::write(&answer, b"go").expect("let the turn end");
+            (first, second)
+        })
+        .await;
+        assert_eq!(outcome, "completed", "the start turn did not complete");
+        let requests_after_turn = host.stand_in.calls();
+        assert_eq!(
+            requests_after_turn, 3,
+            "the start turn made a request after the jobs ended"
+        );
+        let turn_ended_at = host.now();
+        let woke = host.request_after(requests_after_turn, JOB_END_BOUND).await;
+        tokio::time::sleep(QUIET_WINDOW).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", turn_ended_at);
+        let first_request = host
+            .stand_in
+            .request(requests_after_turn)
+            .unwrap_or_default();
+        let mut records: Vec<JobBlock> = job_blocks(new_part(&first_request))
+            .into_iter()
+            .filter(|block| block.persisted)
+            .collect();
+        records.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        let used = (
+            host.stand_in.result_used_for(&first),
+            host.stand_in.result_used_for(&second),
+        );
+        println!(
+            "OBS {row} after the turn ended (+{turn_ended_at} ms): woke={woke}; runs started {runs}; durable records in the new run's first request: {records:?}; the results the agent used: {used:?}"
+        );
+
+        // A later turn of the host's: each record is in the transcript once.
+        let later = agent.host_prompt("anything else?").await;
+        let last = host
+            .stand_in
+            .request(host.stand_in.calls() - 1)
+            .unwrap_or_default();
+        let kept = |job_id: &str| {
+            job_blocks(&last)
+                .iter()
+                .filter(|block| block.persisted && block.job_id == job_id)
+                .count()
+        };
+        println!(
+            "OBS {row} a later turn {later}: records kept for {first}: {}; for {second}: {}",
+            kept(&first),
+            kept(&second)
+        );
+
+        assert!(woke, "the two ends started no run");
+        assert_eq!(runs, 1, "the two ends did not start exactly one run");
+        let mut expected = vec![
+            (first.clone(), "r12-first-result"),
+            (second.clone(), "r12-second-result"),
+        ];
+        expected.sort();
+        assert_eq!(
+            records
+                .iter()
+                .map(|block| (
+                    block.job_id.clone(),
+                    block.status,
+                    block
+                        .detail
+                        .as_deref()
+                        .and_then(|detail| detail.lines().last())
+                ))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(job_id, result)| (job_id.clone(), JobEndStatus::Completed, Some(*result)))
+                .collect::<Vec<_>>(),
+            "the run does not carry one record per job, each with its own id and result"
+        );
+        assert_eq!(
+            used,
+            (
+                Some("r12-first-result".to_string()),
+                Some("r12-second-result".to_string())
+            ),
+            "the agent did not act on each job's own result"
+        );
+        assert_eq!(later, "completed");
+        assert_eq!(
+            (kept(&first), kept(&second)),
+            (1, 1),
+            "each record is in the transcript once"
+        );
     }
 
     #[tokio::test]

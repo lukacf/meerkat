@@ -13,9 +13,7 @@
 # The safety run admits the late Steer input as a Prompt. That stands for every
 # content input kind: the admission writes the kind only into input_is_prompt,
 # and nothing in the generated model that changes state reads that flag's
-# value, so every kind reaches the Prompt run's states up to the flag. (The
-# admission also reads the kind for the execution kind and for the reset of
-# starter_continuation_chain; both write one value for every content kind.) (A
+# value, so every kind reaches the Prompt run's states up to the flag. (A
 # generated verdict classifier, an action that changes no state but the step
 # count, may read it: this audit takes none, and the script fails if it names
 # one.) This script checks both premises on the generated model before it
@@ -121,9 +119,7 @@ fi
 
 # The premises that let the Prompt safety run stand for every content kind.
 # 1. The late admission's updates read the kind only to set input_is_prompt
-#    (and the execution kind, which is "ContentTurn" for every content kind,
-#    and starter_continuation_chain, which is reset to 0 for every content
-#    kind: the five kinds its condition names are the content kinds).
+#    (and the execution kind, which is "ContentTurn" for every content kind).
 # 2. The generated model never reads input_is_prompt's values: it appears only
 #    in its own updates, Init, the variable lists and the DOMAIN sizes of the
 #    state constraints. Verdict classifiers are the one exception: an action
@@ -172,8 +168,7 @@ PY
   )"
   expected_admission_kind_updates="$(printf '%s\n' \
     "    /\\ input_runtime_execution_kind' = MapSet(input_runtime_execution_kind, input_id, (IF (input_kind = \"Continuation\") THEN \"ResumePending\" ELSE \"ContentTurn\"))" \
-    "    /\\ input_is_prompt' = MapSet(input_is_prompt, input_id, (input_kind = \"Prompt\"))" \
-    "    /\\ starter_continuation_chain' = IF (IF (input_kind = \"Prompt\") THEN TRUE ELSE (IF (input_kind = \"PeerMessage\") THEN TRUE ELSE (IF (input_kind = \"PeerRequest\") THEN TRUE ELSE (IF (input_kind = \"ExternalEvent\") THEN TRUE ELSE (input_kind = \"FlowStep\"))))) THEN 0 ELSE starter_continuation_chain")"
+    "    /\\ input_is_prompt' = MapSet(input_is_prompt, input_id, (input_kind = \"Prompt\"))")"
   if [[ "${admission_kind_updates}" != "${expected_admission_kind_updates}" ]]; then
     printf '%s\n' "${admission_kind_updates}" >&2
     echo "error: ResolveAdmissionPlanRequestedSteerRunning now writes the input kind elsewhere; the Prompt safety run no longer stands for every content kind (run with DURABLE_STEER_AUDIT_ALL_KINDS=1 and widen the default)" >&2

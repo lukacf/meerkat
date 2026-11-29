@@ -1128,4 +1128,27 @@ fi
   fail "the link smoke ran after a failed archive check without a CARGO_TARGET_DIR"
 echo "release packaging rows: a failing smoke after the removal still fails, a failing archive check ends the run before the removal"
 
+# The Nightly's packaging job gives the check no CARGO_TARGET_DIR. The
+# workflow sets one for all its jobs, and with it the check keeps the
+# per-crate directories (the caller's row above): the job's step unsets it
+# on the line before the check, so there the directories are the run's own
+# and are removed before the smoke (the first row above).
+nightly_packaging_job="$(awk '
+  /^  release-packaging:[[:space:]]*$/ { in_job = 1; next }
+  in_job && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { in_job = 0 }
+  in_job { print }
+' "$REPO_ROOT/.github/workflows/nightly.yml")"
+[[ -n "$nightly_packaging_job" ]] ||
+  fail "nightly.yml has no release-packaging job"
+nightly_packaging_run="$(printf '%s\n' "$nightly_packaging_job" | awk '
+  { line = $0; sub(/^[[:space:]]+/, "", line) }
+  line == "make check-rust-release-packaging" { print before_last; print last }
+  { before_last = last; last = line }
+')"
+if [[ "$nightly_packaging_run" != $'run: |\nunset CARGO_TARGET_DIR' ]]; then
+  fail "the Nightly's packaging step does not unset CARGO_TARGET_DIR on the line before the check" \
+    "$nightly_packaging_run"
+fi
+echo "release packaging rows: the Nightly's packaging step gives the check no CARGO_TARGET_DIR"
+
 echo "release packaging isolation contract holds"

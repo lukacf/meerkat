@@ -532,9 +532,12 @@ impl MobActor {
             &mut profile,
             spec.tool_category_overrides,
         );
+        // A council source restriction stays in the role's definition
+        // profile, where each council reads it: the member's record
+        // holds no copy that could outlive it.
         let effective_profile_override = (full_profile_override_requested
             || spec.tool_category_overrides != meerkat_core::ToolCategoryOverrides::default())
-        .then(|| profile.clone());
+        .then(|| crate::council_restriction::member_record_of(&profile));
         let explicit_workgraph = profile.tools.workgraph;
         let binding = resolve_binding(
             spec.binding.clone(),

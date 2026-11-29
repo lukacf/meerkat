@@ -115,6 +115,19 @@ pub struct ToolConfig {
     /// the vocabularies. To validate an MCP tool name at build, map it in the
     /// server's `tool_names`. Denied tools stay listed and the execution gate
     /// refuses every call by name.
+    ///
+    /// One entry form is no tool name: `council outside <mob> <mob> ...`, a
+    /// council source restriction. It denies the `council` tool to members
+    /// of this profile for every council that takes a participant from a mob
+    /// it does not name, and grants nothing. It is read at each council from
+    /// the inline profile of the member's role in its mob's definition, and
+    /// from nowhere else: a realm profile and a spawn's own profile are
+    /// refused with it, a member's recorded profile holds no copy, and a
+    /// profile that leaves the definition (compiled for another host, or
+    /// handed to a fork) carries the plain `council` deny in its place. The
+    /// form holds whitespace, so a release that does not know it refuses the
+    /// definition as a malformed deny entry instead of running the mob
+    /// without the restriction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
     /// MCP server names this profile connects to.

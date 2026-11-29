@@ -1152,6 +1152,81 @@ impl AgentMobToolSurface {
             .await
     }
 
+    /// The restriction a council source restriction puts on a council over
+    /// `sources`, every one of which the existing admission has let through
+    /// before this is asked.
+    ///
+    /// The restriction is an entry of the deny list (`council outside <mob>
+    /// ...`) of an inline profile in the effective definition of the mob
+    /// this surface's session is a member of, read under the profile its
+    /// roster entry holds. A council with a source that entry does not name
+    /// is refused with the answer the admission itself gives
+    /// (`access_denied`), so a caller cannot tell the two apart; the host's
+    /// log names the mob, the profile and the sources. A profile with no
+    /// such entry is admitted as before. A lookup that fails refuses: the
+    /// restriction is never skipped because it could not be read.
+    ///
+    /// Who is bound, and who is not. The convener is looked up among the
+    /// mobs THIS state manages, by its session. A convener whose mob this
+    /// state manages is bound by the entry of its role's profile. A session
+    /// the lookup does not find is admitted as before, and that is two
+    /// cases: a session that is no member of any mob (no definition speaks
+    /// of it), and a member whose tools are served by another state than
+    /// the one that manages its mob. The second is a member placed on
+    /// another host, and its profile there carries the plain `council` deny
+    /// in the restriction's place, as does the profile a fork of a
+    /// restricted member runs on in a council: neither convenes at all.
+    ///
+    /// The restriction is read when a council is convened. A council
+    /// admitted before the mob's definition changed keeps running, and its
+    /// recovery does not read the restriction again.
+    ///
+    /// It can only refuse. It reads the convener's own mob and the ids of
+    /// the source mobs; no member, role or roster fact of a source mob.
+    ///
+    /// The refusal is composed here, after MobMachine's own verdict for
+    /// every source, and is not a machine verdict: the machine has no
+    /// input for a profile's deny list.
+    async fn ensure_council_source_restriction_admits(
+        &self,
+        call: ToolCallView<'_>,
+        sources: &[MobId],
+    ) -> Result<(), ToolError> {
+        let Some((mob_id, handle, identity)) = self
+            .state
+            .member_handle_for_bridge_session(&self.owner_bridge_session_id)
+            .await
+            .map_err(|error| Self::map_seat_lookup_error(call, error))?
+        else {
+            return Ok(());
+        };
+        let Some(profile) = handle
+            .roster()
+            .await
+            .get(&identity)
+            .map(|entry| entry.role.clone())
+        else {
+            // The seat went between the two reads: nothing says under which
+            // profile the restriction is to be read.
+            return Err(ToolError::access_denied(call.name));
+        };
+        let outside = handle
+            .definition()
+            .council_sources_outside_restriction(&profile, sources);
+        if outside.is_empty() {
+            return Ok(());
+        }
+        tracing::warn!(
+            tool = call.name,
+            mob_id = mob_id.as_str(),
+            profile = profile.as_str(),
+            sources = ?outside,
+            "a council is refused: the council source restriction of the convener's profile \
+             does not name these source mobs"
+        );
+        Err(ToolError::access_denied(call.name))
+    }
+
     /// The member this surface's session is bound to in the mob `handle`
     /// serves, if any. Resolved from that mob's roster and the session
     /// binding, never from arguments or from the mob id again.
@@ -3089,6 +3164,9 @@ impl AgentMobToolSurface {
         // Whether a source mob of a participant has a member tool audience:
         // the council's own failure is then answered as a fixed text.
         let mut guarded = false;
+        // The source mob of every participant, for the convener's council
+        // source restriction.
+        let mut council_sources = Vec::with_capacity(args.participants.len());
         for (index, participant) in args.participants.into_iter().enumerate() {
             let source_mob_id = MobId::from(participant.mob_id);
             let source = self
@@ -3123,6 +3201,7 @@ impl AgentMobToolSurface {
                 ToolError::invalid_arguments(call.name, "too many council participants")
             })?;
             admitted_sources.admit(order, source.incarnation());
+            council_sources.push(source_mob_id.clone());
             let target_profile = ProfileName::from(format!("council_p{order}"));
             definition.profiles.insert(
                 target_profile.clone(),
@@ -3143,6 +3222,15 @@ impl AgentMobToolSurface {
             target_identities.push(target_identity);
             participants.push(spec);
         }
+
+        // Every participant is admitted by the checks above, which alone
+        // say what this caller may use: a participant they refuse has left
+        // this function already, with their answer. A council source
+        // restriction of the convener's own profile can only take away
+        // from that. It is read here, after them and before anything is
+        // created.
+        self.ensure_council_source_restriction_admits(call, &council_sources)
+            .await?;
 
         let merge_back =
             lower_agent_council_merge(call, args.merge, &target_identities, args.max_result_bytes)?;

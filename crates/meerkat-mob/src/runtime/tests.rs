@@ -4,6 +4,8 @@ mod before_activation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod boot_obligation_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod council_source_restriction_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod created_identity_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod declared_apply_rows;

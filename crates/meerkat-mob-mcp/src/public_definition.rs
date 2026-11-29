@@ -121,7 +121,10 @@ fn decode_resume_override_field(
 /// stay empty. A standalone profile (a realm profile write, a spawn-time
 /// profile) cannot opt into tool bundles: the opt-in belongs to an inline
 /// profile of a child mob's own definition, so a `tools.bundles` entry is
-/// refused.
+/// refused. Nor can it hold a council source restriction (`council outside
+/// <mob> ...` in `tools.deny`): the council tool reads one from an inline
+/// profile of a mob definition only, so a standalone profile that holds it
+/// is refused instead of being kept where nothing reads it.
 pub fn decode_public_profile(input: MobProfileInput) -> Result<Profile, String> {
     if let Some(bundle) = input.tools.bundles.first() {
         return Err(format!(
@@ -129,7 +132,11 @@ pub fn decode_public_profile(input: MobProfileInput) -> Result<Profile, String> 
              own definition may opt into tool bundles"
         ));
     }
-    decode_profile(input)
+    let profile = decode_profile(input)?;
+    if let Some(refusal) = profile.council_source_restriction_refusal("a standalone profile") {
+        return Err(refusal);
+    }
+    Ok(profile)
 }
 
 /// The `tools.bundles` opt-in, refused when a name is empty or repeated.

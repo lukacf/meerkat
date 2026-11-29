@@ -38119,9 +38119,12 @@ impl MobActor {
                 &mut profile,
                 tool_category_overrides,
             );
+            // A council source restriction stays in the role's definition
+            // profile, where each council reads it: the member's record
+            // holds no copy that could outlive it.
             let effective_profile_override = (full_profile_override_requested
                 || tool_category_overrides != meerkat_core::ToolCategoryOverrides::default())
-            .then(|| profile.clone());
+            .then(|| crate::council_restriction::member_record_of(&profile));
             tracing::debug!(
                 mob_id = %self.definition.id,
                 agent_identity = %agent_identity,
@@ -40406,6 +40409,10 @@ impl MobActor {
                     .await?
             }
         };
+        // The member host has no definition to read a council source
+        // restriction from, so the profile it builds from carries the plain
+        // `council` deny in its place: no council at all there.
+        crate::council_restriction::hand_out_of_definition(&mut profile);
         if let Some(model) = model_override {
             profile.model = model;
         }
@@ -40720,9 +40727,12 @@ impl MobActor {
         if let Err(error) = self.ask_placed_profile_check(&placed_profile_check, &profile) {
             fail!(error);
         }
+        // A council source restriction stays in the role's definition
+        // profile, where each council reads it: the member's record
+        // holds no copy that could outlive it.
         let effective_profile_override = (full_profile_override_requested
             || tool_category_overrides != meerkat_core::ToolCategoryOverrides::default())
-        .then(|| profile.clone());
+        .then(|| crate::council_restriction::member_record_of(&profile));
         // ADJ-6: explicit fact, captured before the inherited-open mutation.
         let explicit_workgraph = profile.tools.workgraph;
         if inherited_tool_filter.is_some() && effective_profile_override.is_none() {

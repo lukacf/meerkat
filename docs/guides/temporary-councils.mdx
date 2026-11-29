@@ -353,6 +353,79 @@ The tool schema advertises the bounds the tool enforces: `max_rounds` 1 to 16,
 The tool is available only when the calling agent's generated mob authority can
 create a temporary mob and manage every source mob in the participant list.
 
+## Restricting The Sources Of A Convener
+
+A mob's author can keep the members of one profile to councils over named
+source mobs. The restriction is one entry of that profile's `tools.deny` list:
+
+```toml
+[profiles.lead.tools]
+comms = true
+mob = true
+deny = ["council outside research review"]
+```
+
+`council outside <mob> <mob> ...` denies the `council` tool to a member of the
+profile for every council that takes a participant from a mob the entry does
+not name. Here a `lead` may convene over members of `research` and `review`,
+alone or together, and a council with a participant from any other mob is
+refused before anything is created.
+
+- **It only takes away.** Naming a mob grants nothing: the convener still
+  needs manage authority over every source mob, as above. A council the
+  restriction refuses is answered `access_denied`, the same answer the
+  authority check gives, and the host's log names the mob, the profile and
+  the sources.
+- **One spelling.** The words are separated by single spaces, with none before
+  or after; at least one mob is named, none twice, and none of the form
+  reserved for a council's own mob (`council--...`). A profile holds at most
+  one restriction. Anything else that starts with `council ` is refused as a
+  definition error (`malformed_tool_deny`) that says what is wrong. To deny
+  every council, use the plain `council` entry; it also wins when both are
+  present.
+- **It is the profile's own.** It binds the members whose role is that
+  profile, in the mob whose definition holds it. Another profile of the same
+  mob is not affected, nor is a session that is no member of a mob. A helper
+  a restricted member delegates to, and a member of a mob it creates, are
+  members of other mobs: the restriction does not go with them, and they
+  hold only the source authority that is their own.
+- **It is read at each council**, from the mob's current definition. A
+  definition update that changes or removes the entry applies to the next
+  council; a council already admitted keeps running.
+- **Only an inline profile of a mob definition holds it.** A realm profile and
+  a spawn's own profile are refused with it (a member build refuses a realm
+  profile that holds one). A member's recorded profile never carries a copy.
+  Where a profile leaves its mob's definition (a member placed on another
+  host, and the fork of a member that a council seats), the restriction goes
+  with it as the plain `council` deny: that member or fork convenes nothing.
+
+### Releases that do not know the restriction
+
+A release before this one reads the entry as a malformed tool name, because it
+holds a space, and refuses the definition that holds it. It does not run the
+mob without the restriction:
+
+- creating a mob from such a definition, and updating a mob to one, is refused
+  with `definition error: malformed_tool_deny: profiles.<name> tools.deny[<i>]
+  "council outside ..." is not a tool name`;
+- resuming a mob whose **current** definition holds the entry is refused with
+  the same error. The mob is not served by that release while the restriction
+  stands: a host that manages several mobs quarantines that one store and
+  serves the others; a gateway whose launch mob it is does not start.
+
+The store itself stays readable. The entry is a string in a list of strings,
+and only the current definition is validated, so earlier definitions that hold
+a restriction do not keep an older release from the mob.
+
+To run a restricted mob on an older release, remove the restriction first:
+update the definition to one without the entry (or with the plain `council`
+entry, which every release enforces). The older release then resumes the mob.
+The update can be made under this release before stepping back, or under the
+older release where it offers a definition update for a mob that is not
+running (the storage-level update validates only the incoming definition).
+Moving forward again needs nothing: this release resumes the mob, and the
+restriction can be declared again.
+
 ## Errors
 
 Malformed input, missing mob authority, and an unknown source member are

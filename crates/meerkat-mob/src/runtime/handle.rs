@@ -10225,6 +10225,9 @@ impl MobHandle {
     /// Per-spawn profile and model overrides are applied. A definition-level
     /// realm reference without a captured override is refused because
     /// re-resolving mutable realm state would not prove what built the source.
+    /// A council source restriction of the member's role (`council outside
+    /// <mob> ...` in `tools.deny`) is answered as the plain `council` deny:
+    /// the profile is for a fork that runs outside this mob's definition.
     pub async fn effective_member_profile(
         &self,
         identity: &AgentIdentity,
@@ -10266,6 +10269,19 @@ impl MobHandle {
         profile.image_generation_provider = profile
             .image_generation_provider
             .or(self.definition.image_generation_provider);
+        // The profile is handed to a fork of the member, which runs in
+        // another mob: a council source restriction of the member's role in
+        // this mob's definition goes with it as the plain `council` deny, so
+        // the fork convenes nothing where the member is restricted. The
+        // role's current profile is asked, since a member's recorded profile
+        // holds no copy of the restriction.
+        crate::council_restriction::hand_out_of_role(
+            &mut profile,
+            self.definition
+                .profiles
+                .get(&entry.role)
+                .and_then(crate::profile::ProfileBinding::as_inline),
+        );
         Ok(MemberExecutionProfileWitness {
             generation: entry.generation,
             profile,

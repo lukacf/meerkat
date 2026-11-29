@@ -276,6 +276,10 @@ pub(crate) async fn compile_desired_member_material(
             // placement, which would drop the gate, refused a gated profile
             // before this compile.
             profile.tools.grant_gated = meerkat_core::tool_grant::GrantGatedTools::default();
+            // Nor a council source restriction: the council tool reads it
+            // from the role's definition profile at each council, so the
+            // sealed material holds no copy that could outlive it.
+            crate::council_restriction::leave_out_of_member_record(&mut profile);
             if let Some(model) = &declaration.model_override {
                 profile.model.clone_from(model);
             }
@@ -999,6 +1003,51 @@ mod tests {
             first.digest,
             portable_member_spec_digest(&first.spec).expect("recompute"),
         );
+    }
+
+    /// The material an identity seals from its role's definition profile
+    /// holds no council source restriction: the council tool reads it from
+    /// the role's current definition profile at each council, so the sealed
+    /// copy carries the profile's tool names only, and no plain `council`
+    /// deny in its place (the member stays in its mob).
+    #[tokio::test]
+    async fn sealed_desired_material_holds_no_council_source_restriction() {
+        let identity = AgentIdentity::from("worker-a");
+        let mut profile = worker_profile();
+        profile.tools.deny = vec![
+            "shell".to_string(),
+            "council outside syn-a syn-b".to_string(),
+        ];
+        let definition = definition();
+        let declaration = IdentityProfileMemberDeclaration {
+            profile_name: ProfileName::from("worker"),
+            profile_override: None,
+            model_override: None,
+            external_addressable_override: None,
+            context: None,
+            labels: None,
+            additional_instructions: None,
+            system_prompt_override: Some(PortableSystemPrompt::Disable),
+            tool_access_policy: None,
+            auth_binding: None,
+            budget_limits: None,
+            runtime_mode: Some(meerkat_contracts::wire::WireMobRuntimeMode::TurnDriven),
+            required_env_keys: Vec::new(),
+            required_local_callback_tools: Vec::new(),
+            execution: DesiredExecution::ControllingSession,
+        };
+        let material = compile_desired_member_material(CompileDesiredMemberMaterialParams {
+            agent_identity: &identity,
+            declaration: &declaration,
+            resolved_profile: Some(&profile),
+            definition: &definition,
+            base_prompt: None,
+            non_portable_disabled: Vec::new(),
+        })
+        .await
+        .expect("the material seals");
+        material.validate().expect("sealed material round-trips");
+        assert_eq!(material.profile.tools.deny, ["shell"]);
     }
 
     /// An exact MCP access ceiling survives the real desired-material seal

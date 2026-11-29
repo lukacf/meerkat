@@ -368,6 +368,11 @@ mob = true
 deny = ["mob_wire", "mob_unwire", "mob_spawn_member"]
 ```
 
+One entry form is no tool name: `council outside <mob> ...` keeps the profile's
+members to councils over the named source mobs. See
+[Restricting the sources of a convener](/guides/temporary-councils#restricting-the-sources-of-a-convener),
+which also says how a release that does not know the form treats it.
+
 Unlike `read_only`, a deny list works by name, so denied tools are hidden from
 the member's tool catalog (the tool list sent to the model) on every build, a
 resume included. A call to a denied name is still refused with an ordinary

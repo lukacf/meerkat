@@ -71,8 +71,10 @@ pub enum DiagnosticCode {
     /// A runtime or profile model-fallback configuration is invalid.
     InvalidModelFallback,
     /// A `tools.deny` entry is empty or contains whitespace, so it cannot
-    /// name a tool. Whether a well-formed name belongs to the profile's
-    /// composed tool families is checked when a member is built.
+    /// name a tool, and it is no council source restriction (`council
+    /// outside <mob> ...`) in its one spelling either; or a profile holds a
+    /// second such restriction. Whether a well-formed name belongs to the
+    /// profile's composed tool families is checked when a member is built.
     MalformedToolDeny,
     /// A definition update drops a profile (a rename drops the old name)
     /// that a created agent's row names: the agent could not be seated,
@@ -237,14 +239,36 @@ pub fn validate_definition(def: &MobDefinition) -> Vec<Diagnostic> {
 
         // A deny entry must be a well-formed tool name; whether a member's
         // composed families provide it is checked when the member is built.
+        // The one entry that is no tool name is a council source restriction
+        // (`council outside <mob> ...`), read here in its one spelling and
+        // at most once per profile.
+        let mut council_source_restriction: Option<usize> = None;
         for (i, entry) in profile.tools.deny.iter().enumerate() {
-            if entry.trim().is_empty() || entry.chars().any(char::is_whitespace) {
+            let refusal = match crate::council_restriction::parse_entry(entry) {
+                Ok(Some(_)) => council_source_restriction.replace(i).map(|first| {
+                    format!(
+                        "profiles.{} tools.deny[{i}] {entry:?} is a second council source \
+                         restriction (the first is tools.deny[{first}]): name every source in one",
+                        name.as_str()
+                    )
+                }),
+                Err(reason) => Some(format!(
+                    "profiles.{} tools.deny[{i}] {entry:?} is no council source restriction: \
+                     {reason}",
+                    name.as_str()
+                )),
+                Ok(None) => (entry.trim().is_empty() || entry.chars().any(char::is_whitespace))
+                    .then(|| {
+                        format!(
+                            "profiles.{} tools.deny[{i}] {entry:?} is not a tool name",
+                            name.as_str()
+                        )
+                    }),
+            };
+            if let Some(message) = refusal {
                 diagnostics.push(Diagnostic {
                     code: DiagnosticCode::MalformedToolDeny,
-                    message: format!(
-                        "profiles.{} tools.deny[{i}] {entry:?} is not a tool name",
-                        name.as_str()
-                    ),
+                    message,
                     location: Some(format!("profiles.{}.tools.deny[{i}]", name.as_str())),
                     severity: DiagnosticSeverity::Error,
                 });
@@ -647,6 +671,99 @@ mod tests {
             diagnostics.len(),
             2,
             "a well-formed name is not a diagnostic"
+        );
+    }
+
+    /// The deny list of `lead` in a valid definition, validated.
+    fn deny_diagnostics(deny: &[&str]) -> Vec<Diagnostic> {
+        let mut def = valid_definition();
+        def.profiles
+            .get_mut(&ProfileName::from("lead"))
+            .unwrap()
+            .as_inline_mut()
+            .unwrap()
+            .tools
+            .deny = deny.iter().map(ToString::to_string).collect();
+        validate_definition(&def)
+    }
+
+    /// A council source restriction is the one deny entry that is no tool
+    /// name: in its one spelling it is no diagnostic, beside tool names and
+    /// beside the plain `council` entry.
+    #[test]
+    fn a_council_source_restriction_is_a_valid_deny_entry() {
+        for deny in [
+            &["council outside syn-a"][..],
+            &["mob_wire", "council outside syn-a syn-b"][..],
+            &["council", "council outside syn-a"][..],
+        ] {
+            let diagnostics = deny_diagnostics(deny);
+            assert!(diagnostics.is_empty(), "{deny:?}: {diagnostics:?}");
+        }
+    }
+
+    /// An entry that starts as a restriction and is not one is refused under
+    /// the code of a malformed deny entry, at its place, with the reason;
+    /// any other entry with whitespace is still "not a tool name".
+    #[test]
+    fn a_malformed_council_source_restriction_is_refused_with_its_reason() {
+        for (entry, reason) in [
+            ("council outside", "at least one mob"),
+            ("council  outside syn-a", "single spaces"),
+            ("council outside syn-a ", "single spaces"),
+            ("council only syn-a", "council outside <mob>"),
+            ("council outside syn-a syn-a", "named twice"),
+            (
+                "council outside council--one",
+                "reserved for a temporary council",
+            ),
+        ] {
+            let diagnostics = deny_diagnostics(&["mob_wire", entry]);
+            assert_eq!(diagnostics.len(), 1, "{entry:?}: {diagnostics:?}");
+            let diagnostic = &diagnostics[0];
+            assert_eq!(diagnostic.code, DiagnosticCode::MalformedToolDeny);
+            assert_eq!(diagnostic.severity, DiagnosticSeverity::Error);
+            assert_eq!(
+                diagnostic.location.as_deref(),
+                Some("profiles.lead.tools.deny[1]")
+            );
+            assert!(
+                diagnostic
+                    .message
+                    .contains("is no council source restriction")
+                    && diagnostic.message.contains(reason),
+                "{entry:?}: {}",
+                diagnostic.message
+            );
+        }
+
+        let other = deny_diagnostics(&["mob unwire"]);
+        assert_eq!(other.len(), 1, "{other:?}");
+        assert!(
+            other[0].message.ends_with("is not a tool name"),
+            "{}",
+            other[0].message
+        );
+    }
+
+    /// A profile holds at most one restriction: a second is refused at its
+    /// place and names the first.
+    #[test]
+    fn a_second_council_source_restriction_is_refused() {
+        let diagnostics =
+            deny_diagnostics(&["council outside syn-a", "mob_wire", "council outside syn-b"]);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::MalformedToolDeny);
+        assert_eq!(
+            diagnostics[0].location.as_deref(),
+            Some("profiles.lead.tools.deny[2]")
+        );
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("second council source restriction (the first is tools.deny[0])"),
+            "{}",
+            diagnostics[0].message
         );
     }
 

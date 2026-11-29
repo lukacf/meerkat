@@ -4028,8 +4028,10 @@ mod job_end_wakes_starter_rows {
     /// The chain is a bounded behaviour: at most eight job-end turns in a
     /// row, then the ordinary notice. The agent also holds one long job of
     /// its own the whole time, so the registration keeps serving past the
-    /// bound; a host prompt on the SAME session then reopens the chain, and
-    /// the held job still gets its own turn at the end.
+    /// bound. The system's own prompt (a detached job's completion record)
+    /// then gets its turn and does NOT reopen the chain: a job started in
+    /// that turn ends and starts no run. A host prompt on the SAME session
+    /// reopens it, and the held job still gets its own turn at the end.
     #[tokio::test]
     async fn a_chain_of_job_end_runs_stops_at_eight_until_a_prompt_is_admitted() {
         let host = Host::open("R9").await;
@@ -4068,6 +4070,59 @@ mod job_end_wakes_starter_rows {
             "OBS {row} the chain stopped at +{} ms: runs started {runs} (the start turn and {} for job ends); jobs the stand-in started from a job block {chained}; the session still has its registration: {registered}",
             host.now(),
             runs.saturating_sub(1)
+        );
+
+        // The system's own prompt: a content input whose origin is the
+        // system. It gets its turn, in which the stand-in (still starting a
+        // job for every job block) starts one more job. The chain stays
+        // stopped: that job's end starts no run.
+        let system_from = host.now();
+        let acts_before_system = host.stand_in.acted().len();
+        let system_prompt = Input::Prompt(PromptInput::detached_job_completed(
+            "job:r9-the-systems-own",
+            meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+                "fork_off",
+                "r9-the-systems-own",
+                JobEndStatus::Completed,
+                "the-systems-result".to_string(),
+            ),
+        ));
+        let system_turn = match host
+            .adapter
+            .accept_input_with_completion(&agent.session_id, system_prompt)
+            .await
+        {
+            Err(error) => format!("REFUSED at admission: {error:?}"),
+            Ok((_outcome, None)) => "accepted without a completion handle".to_string(),
+            Ok((_outcome, Some(handle))) => {
+                match tokio::time::timeout(TURN_BOUND, handle.wait()).await {
+                    Ok(Ok(CompletionOutcome::Completed(_))) => "completed".to_string(),
+                    Ok(Ok(other)) => format!("other outcome: {other:?}"),
+                    Ok(Err(error)) => format!("waiter error: {error:?}"),
+                    Err(_) => "timed out".to_string(),
+                }
+            }
+        };
+        let started_in_system_turn: Vec<String> = host
+            .stand_in
+            .acted()
+            .split_off(acts_before_system)
+            .iter()
+            .filter_map(|act| host.stand_in.answer(&act.call_id))
+            .filter_map(|answer| job_id_in(&answer))
+            .collect();
+        let mut ended_after_system = Vec::new();
+        for job_id in &started_in_system_turn {
+            ended_after_system.push(
+                host.durable_terminal_within(job_id, JOB_END_BOUND)
+                    .await
+                    .is_some(),
+            );
+        }
+        tokio::time::sleep(QUIET_WINDOW).await;
+        let runs_after_system = agent.events_named("run_started", system_from);
+        println!(
+            "OBS {row} the system's own prompt at +{system_from} ms: its turn {system_turn}; jobs the stand-in started in it {started_in_system_turn:?}; each ended {ended_after_system:?}; runs started since the prompt, a quiet window after the last end: {runs_after_system}"
         );
 
         // A prompt on the same session: the chain may start again. The
@@ -4126,6 +4181,22 @@ mod job_end_wakes_starter_rows {
         assert!(
             registered,
             "the ninth end's notice-only wake retired the registration the agent's own job runs in"
+        );
+        assert_eq!(
+            system_turn, "completed",
+            "the system's own prompt got no turn"
+        );
+        assert!(
+            !started_in_system_turn.is_empty(),
+            "no job was started in the system's turn, so its end shows nothing"
+        );
+        assert!(
+            ended_after_system.iter().all(|ended| *ended),
+            "a job started in the system's turn did not end: {ended_after_system:?}"
+        );
+        assert_eq!(
+            runs_after_system, 1,
+            "the system's own prompt reopened the chain: a job's end after it started a run"
         );
         assert!(
             woke_again,

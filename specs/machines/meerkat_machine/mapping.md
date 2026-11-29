@@ -4394,19 +4394,49 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `DeclareOperationStarterJobStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `WithdrawOperationStarterJobIdle`
+- `SettleOperationStarterJobKeepsIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `WithdrawOperationStarterJobAttached`
+- `SettleOperationStarterJobKeepsAttached`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `WithdrawOperationStarterJobRunning`
+- `SettleOperationStarterJobKeepsRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `WithdrawOperationStarterJobRetired`
+- `SettleOperationStarterJobKeepsRetired`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `WithdrawOperationStarterJobStopped`
+- `SettleOperationStarterJobKeepsStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ResetStarterContinuationChainIdle`

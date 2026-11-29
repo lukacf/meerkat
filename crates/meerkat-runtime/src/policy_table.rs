@@ -446,17 +446,33 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{name} was refused: {error:?}"));
         };
+        // The reset is taken only for an input this machine admitted: an id
+        // that holds no admitted plan is refused, whatever its kind and
+        // origin, and the chain stays where it is.
+        assert!(
+            mm_dsl::MeerkatMachineMutator::apply(
+                &mut authority,
+                mm_dsl::MeerkatMachineInput::ResetStarterContinuationChain {
+                    input_id: "never-admitted".to_string(),
+                    input_kind: mm_dsl::AdmissionInputKind::Prompt,
+                    input_origin: mm_dsl::AdmissionInputOriginKind::Operator,
+                },
+            )
+            .is_err(),
+            "a reset for an input that was never admitted was taken"
+        );
         // The system's own prompt (a job's completion record) and an
-        // operator-origin continuation keep the chain where it is.
+        // operator-origin continuation keep the chain where it is. Each id
+        // is one this authority admitted above.
         reset(
             &mut authority,
-            "the-systems-prompt",
+            "prompt-7",
             mm_dsl::AdmissionInputKind::Prompt,
             mm_dsl::AdmissionInputOriginKind::System,
         );
         reset(
             &mut authority,
-            "a-continuation",
+            "ordinary-7",
             mm_dsl::AdmissionInputKind::Continuation,
             mm_dsl::AdmissionInputOriginKind::Operator,
         );
@@ -467,7 +483,7 @@ mod tests {
         );
         reset(
             &mut authority,
-            "an-operators-prompt",
+            "prompt-6",
             mm_dsl::AdmissionInputKind::Prompt,
             mm_dsl::AdmissionInputOriginKind::Operator,
         );
@@ -528,7 +544,9 @@ mod tests {
                 mm_dsl::MeerkatMachineMutator::apply(
                     &mut authority,
                     mm_dsl::MeerkatMachineInput::ResetStarterContinuationChain {
-                        input_id: "admitted".to_string(),
+                        // An id this authority admitted (the second job-end
+                        // turn above): the reset is refused for any other.
+                        input_id: "starter-1".to_string(),
                         input_kind: kind,
                         input_origin: origin,
                     },

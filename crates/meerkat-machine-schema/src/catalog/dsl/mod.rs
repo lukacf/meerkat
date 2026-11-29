@@ -1876,6 +1876,20 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 &["Operator", "Peer", "Flow", "System", "External"],
             ),
             NamedTypeBinding::string_enum(
+                "StarterJobEndKind",
+                &[
+                    "Completed",
+                    "Failed",
+                    "Cancelled",
+                    "WorkerLost",
+                    "NeedsAttention",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "StarterJobEndApplier",
+                &["LiveAttempt", "RecoveryPass", "CancelEntry", "StartCall"],
+            ),
+            NamedTypeBinding::string_enum(
                 "AdmissionPolicyApplyMode",
                 &["StageRunStart", "StageRunBoundary", "InjectNow", "Ignore"],
             ),
@@ -3425,7 +3439,7 @@ runtime_internal_inputs!(
         ClassifyOperationCompletionWake,
         ClassifyOperationStarterContinuation,
         DeclareOperationStarterJob,
-        WithdrawOperationStarterJob,
+        SettleOperationStarterJob,
         ResetStarterContinuationChain,
         ClassifyOperationStarterOutstanding,
         ClassifyOperationDurability,

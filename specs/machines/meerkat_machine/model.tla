@@ -4,7 +4,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 \* Generated semantic machine model for MeerkatMachine.
 
 \* RustU64Max is the TLA boundary for Expr::U64Max; production generated Rust renders u64::MAX.
-CONSTANTS AdmissionContinuationKindValues, AdmissionExistingQueuedActionKindValues, AdmissionIdempotencyResultKindValues, AdmissionInputKindValues, AdmissionInputOriginKindValues, AdmissionPeerResponseTerminalApplyIntentValues, AdmissionPlanKindValues, AdmissionPolicyApplyModeValues, AdmissionPolicyConsumePointValues, AdmissionPolicyDrainPolicyValues, AdmissionPolicyQueueModeValues, AdmissionPolicyWakeModeValues, AdmissionQueueActionKindValues, AdmissionRejectReasonKindValues, AdmissionRoutingDispositionValues, AdmissionRunApplyBoundaryValues, AdmissionRuntimeExecutionKindValues, AdmissionTurnAppendShapeValues, AdmissionValidationResultKindValues, AgentIdentityValues, AgentRuntimeIdValues, BooleanValues, CallTimeoutSourceValues, CallTimeoutVerdictValues, CommsRuntimeIdValues, CompactionRequestVerdictValues, ContentShapeValues, DrainExitReasonValues, DrainModeValues, DrainPhaseValues, DurableRecoveryInputEvidenceValues, DurableRecoveryObservedLifecycleValues, DurableRecoveryObservedRunValues, DurableRecoveryOwnershipValues, DurableRecoveryPriorCommitValues, DurableTailRecoveryClassValues, DurableTailRecoveryDispositionValues, EmptyResumeRetirementVerdictValues, ExternalToolSurfaceBaseStateValues, ExternalToolSurfaceDeltaOperationValues, ExternalToolSurfaceDeltaPhaseValues, ExternalToolSurfaceFailureCauseValues, FenceTokenValues, GenerationValues, InboundPeerRequestStateValues, InputAbandonReasonValues, InputDurabilityKindValues, InputIdValues, InputLaneValues, InputPhaseValues, InputPublicLifecycleStateValues, InputPublicTerminalOutcomeValues, InputTerminalKindValues, InteractionStreamAbandonReasonValues, InteractionStreamStateValues, LiveAssistantTurnOriginValues, LiveBoundaryDeliveryValues, LiveBoundaryJoinObservationValues, LiveBoundaryJoinPhaseValues, LiveBridgeCancellationReasonValues, LiveBridgeEffectKindValues, LiveBridgeEffectOutcomeValues, LiveBridgeOperationPhaseValues, LiveBridgeOutputKindValues, LiveBridgeSubmissionObservationValues, LiveBridgeSubmissionStateValues, LiveChannelDegradationReasonValues, LiveChannelPublicStatusValues, LiveChannelRequestPublicKindValues, LiveChannelRequestRejectionPublicErrorClassValues, LiveChannelRequestRejectionReasonValues, LiveClosePublicStatusValues, LiveCommandPublicKindValues, LiveCommandRejectionPublicErrorClassValues, LiveCommandRejectionReasonValues, LiveContextAppendObservationValues, LiveContextDeliveryReadinessValues, LiveContextPayloadAvailabilityValues, LiveContextPreparationFailureValues, LiveContextPreparationPhaseValues, LiveContextRowAuthorValues, LiveContextRowDispositionValues, LiveContextRowSourceValues, LiveConversationStartCauseValues, LiveDelegationCancellationOutcomeValues, LiveDelegationCancellationReasonValues, LiveDelegationNarrationKindValues, LiveDelegationReconciliationValues, LiveDelegationResultDeliveryObservationValues, LiveDelegationResultDispositionValues, LiveDelegationResultSpeechDispositionValues, LiveDelegationScheduleStateValues, LiveDelegationWorkerOwnershipValues, LiveDelegationWorkerPhaseValues, LiveDelegationWorkerTerminalKindValues, LiveExecutionChannelPhaseValues, LiveExecutionModeValues, LiveMemberTurnReasoningValues, LiveOpenAdmissionRejectionValues, LiveRefreshPublicStatusValues, LiveWebrtcAnswerAdmissionRejectionValues, LiveWebrtcAnswerPublicStatusValues, LiveWebsocketTokenAdmissionPublicErrorClassValues, LiveWebsocketTokenAdmissionRejectionValues, LlmFailureRecoveryKindValues, LlmRetryFailureKindValues, McpServerIdValues, McpServerStateValues, MeerkatExecutionTerminalValues, MobIdValues, MobIncarnationIdValues, MobOperatorAccessRequestKindValues, MobPeerOverlayCommandKindValues, MobToolCallerProvenanceValues, ModelRoutingHandoffRecordValues, NatValues, OpLifecycleActionKindValues, OpLifecycleRejectReasonKindValues, OpRegistrationAdmissionResultKindValues, OpRegistrationRejectReasonKindValues, OpTerminalPayloadValues, OpaquePrincipalTokenValues, OperationCompletionFeedClassValues, OperationCompletionWakeClassValues, OperationDurabilityClassValues, OperationIdValues, OperationKindValues, OperationPublicResultClassValues, OperationSourceValues, OperationStatusValues, OperationTerminalOutcomeKindValues, OutboundPeerRequestStateValues, PeerCorrelationIdValues, PeerEndpointValues, PeerIdValues, PeerIngressAdmissionDiagnosticClassValues, PeerIngressAdmittedKindValues, PeerIngressAuthClassValues, PeerIngressAuthorityPhaseClassValues, PeerIngressEnvelopeClassValues, PeerIngressInputClassValues, PeerIngressLifecycleClassValues, PeerIngressOwnerKindValues, PeerIngressReceiveOutcomeClassValues, PeerIngressRequestClassValues, PeerIngressResponseStatusValues, PeerIngressResponseTerminalityValues, PeerResponseAddresseeVerdictValues, PeerResponseSenderVerdictValues, PeerResponseTerminalObservedStatusValues, PeerTerminalDispositionValues, PostAdmissionSignalKindValues, PreRunPhaseValues, ProviderValues, QueuedInputAbandonDispositionValues, RealtimeTranscriptLaneKindValues, RealtimeTranscriptRoleKindValues, RecoveredInputKindValues, RecoveredInputNormalizationReasonKindValues, RecoveredInputObservedPhaseValues, RecoveredInputRecoveryDispositionValues, RecoveredPeerResponseTerminalApplyIntentValues, RecoveredRunApplyBoundaryValues, RecoveredRuntimeExecutionKindValues, RecoveredTerminalCompletionDispositionValues, RecoveredTerminalCompletionUnrecoverableReasonKindValues, RegistrationPhaseValues, RetainedRunSettleVerdictValues, RoutingApprovalParentKindValues, RoutingApprovalPhaseValues, RoutingDenialReasonValues, RoutingImageApprovalReasonValues, RoutingImageOperationPhaseValues, RoutingImagePlanDenialReasonValues, RoutingImageProviderErrorCodeValues, RoutingImageTerminalObservationValues, RoutingImageTerminalValues, RoutingProviderTextDispositionValues, RoutingSwitchApprovalReasonValues, RoutingSwitchTurnPhaseValues, RoutingSwitchTurnTerminalValues, RpcEventStreamTerminalErrorCodeValues, RpcEventStreamTerminalObservationKindValues, RpcEventStreamTerminalReasonValues, RunFailureSourceKindValues, RunIdValues, RunStartHoldReasonValues, RunSuspensionCauseValues, RuntimeApplyFailureCauseValues, RuntimeAuthorityObservationKindValues, RuntimeAuthorityReconcileDecisionValues, RuntimeCompletionCleanupActionValues, RuntimeCompletionFinalizationObservationValues, RuntimeCompletionLiveSessionObservationValues, RuntimeCompletionObservedOutcomeValues, RuntimeCompletionPreAdmissionActionValues, RuntimeCompletionResultClassValues, RuntimeCompletionTerminalObservationValues, RuntimeCompletionWaitFailureObservationValues, RuntimeCompletionWaitFailurePublicErrorClassValues, RuntimeCompletionWaitFailurePublicReasonValues, RuntimeEffectKindValues, RuntimeEpochIdValues, RuntimeEventKindValues, RuntimeIngressAdmissionValues, RuntimeInputAdmissionValues, RuntimeLifecycleObservedStateValues, RuntimeLifecycleTerminalityValues, RuntimeLoopRunBindingValues, RuntimeNoticeKindValues, RuntimeOpsLifecycleDurabilityActionValues, RuntimePrepareAdmissionValues, RuntimeQueueAdmissionValues, SessionIdValues, SessionLlmCapabilitySurfaceStatusValues, SessionLlmCapabilitySurfaceValues, SessionLlmIdentityValues, SessionRegistrationRejectReasonKindValues, SessionResidencyOwnerValues, SessionToolVisibilityDeltaValues, SessionToolVisibilityStateValues, SetOfOperationIdValues, SetOfPeerCorrelationIdValues, SetOfPeerEndpointValues, SetOfRunStartHoldReasonValues, SetOfStringValues, SetOfToolNameValues, SetOfU64Values, StagedSessionPhaseValues, StopInputDispositionValues, StringValues, SupervisorAuthorizeAdmissionResultKindValues, SupervisorAuthorizeRejectionKindValues, SupervisorBindAdmissionResultKindValues, SupervisorBindMaterialAdmissionKindValues, SupervisorBindRejectionKindValues, SupervisorBindingKindValues, SupervisorBridgeCommandAdmissionResultKindValues, SupervisorBridgeCommandRejectionKindValues, SupervisorCleanupCommandKindValues, SupervisorRotationObservationStatusKindValues, SupervisorRotationPhaseValues, SupervisorRotationRejectionKindValues, SupervisorRotationSubmissionResultKindValues, SurfacePendingOpValues, SurfacePhaseValues, SurfaceRequestPhaseValues, SurfaceRequestTerminalPolicyValues, SurfaceResultClassValues, SurfaceStagedOpValues, TargetReasoningEffortVerdictValues, TerminalCauseClassValues, TerminalCompletionCorrelationValues, ToolFilterValues, ToolNameValues, ToolVisibilityWitnessValues, TranscriptEditAdmissionKindValues, TurnCancellationReasonValues, TurnPhaseValues, TurnPrimitiveKindValues, TurnTerminalCauseKindValues, TurnTerminalOutcomeValues, UnregisterQueuedInputsDispositionValues, UserInterruptObservationKindValues, UserInterruptPublicResultKindValues, WaitAllAdmissionResultKindValues, WaitAllRejectReasonKindValues, WaitRequestIdValues, WorkIdValues, WorkOriginValues, RustU64Max
+CONSTANTS AdmissionContinuationKindValues, AdmissionExistingQueuedActionKindValues, AdmissionIdempotencyResultKindValues, AdmissionInputKindValues, AdmissionInputOriginKindValues, AdmissionPeerResponseTerminalApplyIntentValues, AdmissionPlanKindValues, AdmissionPolicyApplyModeValues, AdmissionPolicyConsumePointValues, AdmissionPolicyDrainPolicyValues, AdmissionPolicyQueueModeValues, AdmissionPolicyWakeModeValues, AdmissionQueueActionKindValues, AdmissionRejectReasonKindValues, AdmissionRoutingDispositionValues, AdmissionRunApplyBoundaryValues, AdmissionRuntimeExecutionKindValues, AdmissionTurnAppendShapeValues, AdmissionValidationResultKindValues, AgentIdentityValues, AgentRuntimeIdValues, BooleanValues, CallTimeoutSourceValues, CallTimeoutVerdictValues, CommsRuntimeIdValues, CompactionRequestVerdictValues, ContentShapeValues, DrainExitReasonValues, DrainModeValues, DrainPhaseValues, DurableRecoveryInputEvidenceValues, DurableRecoveryObservedLifecycleValues, DurableRecoveryObservedRunValues, DurableRecoveryOwnershipValues, DurableRecoveryPriorCommitValues, DurableTailRecoveryClassValues, DurableTailRecoveryDispositionValues, EmptyResumeRetirementVerdictValues, ExternalToolSurfaceBaseStateValues, ExternalToolSurfaceDeltaOperationValues, ExternalToolSurfaceDeltaPhaseValues, ExternalToolSurfaceFailureCauseValues, FenceTokenValues, GenerationValues, InboundPeerRequestStateValues, InputAbandonReasonValues, InputDurabilityKindValues, InputIdValues, InputLaneValues, InputPhaseValues, InputPublicLifecycleStateValues, InputPublicTerminalOutcomeValues, InputTerminalKindValues, InteractionStreamAbandonReasonValues, InteractionStreamStateValues, LiveAssistantTurnOriginValues, LiveBoundaryDeliveryValues, LiveBoundaryJoinObservationValues, LiveBoundaryJoinPhaseValues, LiveBridgeCancellationReasonValues, LiveBridgeEffectKindValues, LiveBridgeEffectOutcomeValues, LiveBridgeOperationPhaseValues, LiveBridgeOutputKindValues, LiveBridgeSubmissionObservationValues, LiveBridgeSubmissionStateValues, LiveChannelDegradationReasonValues, LiveChannelPublicStatusValues, LiveChannelRequestPublicKindValues, LiveChannelRequestRejectionPublicErrorClassValues, LiveChannelRequestRejectionReasonValues, LiveClosePublicStatusValues, LiveCommandPublicKindValues, LiveCommandRejectionPublicErrorClassValues, LiveCommandRejectionReasonValues, LiveContextAppendObservationValues, LiveContextDeliveryReadinessValues, LiveContextPayloadAvailabilityValues, LiveContextPreparationFailureValues, LiveContextPreparationPhaseValues, LiveContextRowAuthorValues, LiveContextRowDispositionValues, LiveContextRowSourceValues, LiveConversationStartCauseValues, LiveDelegationCancellationOutcomeValues, LiveDelegationCancellationReasonValues, LiveDelegationNarrationKindValues, LiveDelegationReconciliationValues, LiveDelegationResultDeliveryObservationValues, LiveDelegationResultDispositionValues, LiveDelegationResultSpeechDispositionValues, LiveDelegationScheduleStateValues, LiveDelegationWorkerOwnershipValues, LiveDelegationWorkerPhaseValues, LiveDelegationWorkerTerminalKindValues, LiveExecutionChannelPhaseValues, LiveExecutionModeValues, LiveMemberTurnReasoningValues, LiveOpenAdmissionRejectionValues, LiveRefreshPublicStatusValues, LiveWebrtcAnswerAdmissionRejectionValues, LiveWebrtcAnswerPublicStatusValues, LiveWebsocketTokenAdmissionPublicErrorClassValues, LiveWebsocketTokenAdmissionRejectionValues, LlmFailureRecoveryKindValues, LlmRetryFailureKindValues, McpServerIdValues, McpServerStateValues, MeerkatExecutionTerminalValues, MobIdValues, MobIncarnationIdValues, MobOperatorAccessRequestKindValues, MobPeerOverlayCommandKindValues, MobToolCallerProvenanceValues, ModelRoutingHandoffRecordValues, NatValues, OpLifecycleActionKindValues, OpLifecycleRejectReasonKindValues, OpRegistrationAdmissionResultKindValues, OpRegistrationRejectReasonKindValues, OpTerminalPayloadValues, OpaquePrincipalTokenValues, OperationCompletionFeedClassValues, OperationCompletionWakeClassValues, OperationDurabilityClassValues, OperationIdValues, OperationKindValues, OperationPublicResultClassValues, OperationSourceValues, OperationStatusValues, OperationTerminalOutcomeKindValues, OutboundPeerRequestStateValues, PeerCorrelationIdValues, PeerEndpointValues, PeerIdValues, PeerIngressAdmissionDiagnosticClassValues, PeerIngressAdmittedKindValues, PeerIngressAuthClassValues, PeerIngressAuthorityPhaseClassValues, PeerIngressEnvelopeClassValues, PeerIngressInputClassValues, PeerIngressLifecycleClassValues, PeerIngressOwnerKindValues, PeerIngressReceiveOutcomeClassValues, PeerIngressRequestClassValues, PeerIngressResponseStatusValues, PeerIngressResponseTerminalityValues, PeerResponseAddresseeVerdictValues, PeerResponseSenderVerdictValues, PeerResponseTerminalObservedStatusValues, PeerTerminalDispositionValues, PostAdmissionSignalKindValues, PreRunPhaseValues, ProviderValues, QueuedInputAbandonDispositionValues, RealtimeTranscriptLaneKindValues, RealtimeTranscriptRoleKindValues, RecoveredInputKindValues, RecoveredInputNormalizationReasonKindValues, RecoveredInputObservedPhaseValues, RecoveredInputRecoveryDispositionValues, RecoveredPeerResponseTerminalApplyIntentValues, RecoveredRunApplyBoundaryValues, RecoveredRuntimeExecutionKindValues, RecoveredTerminalCompletionDispositionValues, RecoveredTerminalCompletionUnrecoverableReasonKindValues, RegistrationPhaseValues, RetainedRunSettleVerdictValues, RoutingApprovalParentKindValues, RoutingApprovalPhaseValues, RoutingDenialReasonValues, RoutingImageApprovalReasonValues, RoutingImageOperationPhaseValues, RoutingImagePlanDenialReasonValues, RoutingImageProviderErrorCodeValues, RoutingImageTerminalObservationValues, RoutingImageTerminalValues, RoutingProviderTextDispositionValues, RoutingSwitchApprovalReasonValues, RoutingSwitchTurnPhaseValues, RoutingSwitchTurnTerminalValues, RpcEventStreamTerminalErrorCodeValues, RpcEventStreamTerminalObservationKindValues, RpcEventStreamTerminalReasonValues, RunFailureSourceKindValues, RunIdValues, RunStartHoldReasonValues, RunSuspensionCauseValues, RuntimeApplyFailureCauseValues, RuntimeAuthorityObservationKindValues, RuntimeAuthorityReconcileDecisionValues, RuntimeCompletionCleanupActionValues, RuntimeCompletionFinalizationObservationValues, RuntimeCompletionLiveSessionObservationValues, RuntimeCompletionObservedOutcomeValues, RuntimeCompletionPreAdmissionActionValues, RuntimeCompletionResultClassValues, RuntimeCompletionTerminalObservationValues, RuntimeCompletionWaitFailureObservationValues, RuntimeCompletionWaitFailurePublicErrorClassValues, RuntimeCompletionWaitFailurePublicReasonValues, RuntimeEffectKindValues, RuntimeEpochIdValues, RuntimeEventKindValues, RuntimeIngressAdmissionValues, RuntimeInputAdmissionValues, RuntimeLifecycleObservedStateValues, RuntimeLifecycleTerminalityValues, RuntimeLoopRunBindingValues, RuntimeNoticeKindValues, RuntimeOpsLifecycleDurabilityActionValues, RuntimePrepareAdmissionValues, RuntimeQueueAdmissionValues, SessionIdValues, SessionLlmCapabilitySurfaceStatusValues, SessionLlmCapabilitySurfaceValues, SessionLlmIdentityValues, SessionRegistrationRejectReasonKindValues, SessionResidencyOwnerValues, SessionToolVisibilityDeltaValues, SessionToolVisibilityStateValues, SetOfOperationIdValues, SetOfPeerCorrelationIdValues, SetOfPeerEndpointValues, SetOfRunStartHoldReasonValues, SetOfStringValues, SetOfToolNameValues, SetOfU64Values, StagedSessionPhaseValues, StarterJobEndApplierValues, StarterJobEndKindValues, StopInputDispositionValues, StringValues, SupervisorAuthorizeAdmissionResultKindValues, SupervisorAuthorizeRejectionKindValues, SupervisorBindAdmissionResultKindValues, SupervisorBindMaterialAdmissionKindValues, SupervisorBindRejectionKindValues, SupervisorBindingKindValues, SupervisorBridgeCommandAdmissionResultKindValues, SupervisorBridgeCommandRejectionKindValues, SupervisorCleanupCommandKindValues, SupervisorRotationObservationStatusKindValues, SupervisorRotationPhaseValues, SupervisorRotationRejectionKindValues, SupervisorRotationSubmissionResultKindValues, SurfacePendingOpValues, SurfacePhaseValues, SurfaceRequestPhaseValues, SurfaceRequestTerminalPolicyValues, SurfaceResultClassValues, SurfaceStagedOpValues, TargetReasoningEffortVerdictValues, TerminalCauseClassValues, TerminalCompletionCorrelationValues, ToolFilterValues, ToolNameValues, ToolVisibilityWitnessValues, TranscriptEditAdmissionKindValues, TurnCancellationReasonValues, TurnPhaseValues, TurnPrimitiveKindValues, TurnTerminalCauseKindValues, TurnTerminalOutcomeValues, UnregisterQueuedInputsDispositionValues, UserInterruptObservationKindValues, UserInterruptPublicResultKindValues, WaitAllAdmissionResultKindValues, WaitAllRejectReasonKindValues, WaitRequestIdValues, WorkIdValues, WorkOriginValues, RustU64Max
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -20995,48 +20995,144 @@ DeclareOperationStarterJobStopped(operation_id, job_id) ==
     /\ UnchangedFrame_6c92fc6eeeefb6d5
 
 
-WithdrawOperationStarterJobIdle(operation_id) ==
+SettleOperationStarterJobKeepsIdle(operation_id, end_kind, applied_by) ==
     /\ phase = "Idle"
+    /\ (IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt")))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
-    /\ op_starter_jobs' = IF (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))) THEN MapRemove(op_starter_jobs, operation_id) ELSE op_starter_jobs
-    /\ UnchangedFrame_6c92fc6eeeefb6d5
+    /\ UnchangedFrame_ceb0916b89c79f39
 
 
-WithdrawOperationStarterJobAttached(operation_id) ==
+SettleOperationStarterJobKeepsAttached(operation_id, end_kind, applied_by) ==
     /\ phase = "Attached"
+    /\ (IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt")))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
-    /\ op_starter_jobs' = IF (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))) THEN MapRemove(op_starter_jobs, operation_id) ELSE op_starter_jobs
-    /\ UnchangedFrame_6c92fc6eeeefb6d5
+    /\ UnchangedFrame_ceb0916b89c79f39
 
 
-WithdrawOperationStarterJobRunning(operation_id) ==
+SettleOperationStarterJobKeepsRunning(operation_id, end_kind, applied_by) ==
     /\ phase = "Running"
+    /\ (IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt")))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
-    /\ op_starter_jobs' = IF (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))) THEN MapRemove(op_starter_jobs, operation_id) ELSE op_starter_jobs
-    /\ UnchangedFrame_6c92fc6eeeefb6d5
+    /\ UnchangedFrame_ceb0916b89c79f39
 
 
-WithdrawOperationStarterJobRetired(operation_id) ==
+SettleOperationStarterJobKeepsRetired(operation_id, end_kind, applied_by) ==
     /\ phase = "Retired"
+    /\ (IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt")))
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
-    /\ op_starter_jobs' = IF (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))) THEN MapRemove(op_starter_jobs, operation_id) ELSE op_starter_jobs
-    /\ UnchangedFrame_6c92fc6eeeefb6d5
+    /\ UnchangedFrame_ceb0916b89c79f39
 
 
-WithdrawOperationStarterJobStopped(operation_id) ==
+SettleOperationStarterJobKeepsStopped(operation_id, end_kind, applied_by) ==
     /\ phase = "Stopped"
+    /\ (IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt")))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
-    /\ op_starter_jobs' = IF (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))) THEN MapRemove(op_starter_jobs, operation_id) ELSE op_starter_jobs
+    /\ UnchangedFrame_ceb0916b89c79f39
+
+
+SettleOperationStarterJobWithdrawsIdle(operation_id, end_kind, applied_by) ==
+    /\ phase = "Idle"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
+    /\ phase' = "Idle"
+    /\ model_step_count' = model_step_count + 1
+    /\ op_starter_jobs' = MapRemove(op_starter_jobs, operation_id)
     /\ UnchangedFrame_6c92fc6eeeefb6d5
+
+
+SettleOperationStarterJobWithdrawsAttached(operation_id, end_kind, applied_by) ==
+    /\ phase = "Attached"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
+    /\ phase' = "Attached"
+    /\ model_step_count' = model_step_count + 1
+    /\ op_starter_jobs' = MapRemove(op_starter_jobs, operation_id)
+    /\ UnchangedFrame_6c92fc6eeeefb6d5
+
+
+SettleOperationStarterJobWithdrawsRunning(operation_id, end_kind, applied_by) ==
+    /\ phase = "Running"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ op_starter_jobs' = MapRemove(op_starter_jobs, operation_id)
+    /\ UnchangedFrame_6c92fc6eeeefb6d5
+
+
+SettleOperationStarterJobWithdrawsRetired(operation_id, end_kind, applied_by) ==
+    /\ phase = "Retired"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
+    /\ phase' = "Retired"
+    /\ model_step_count' = model_step_count + 1
+    /\ op_starter_jobs' = MapRemove(op_starter_jobs, operation_id)
+    /\ UnchangedFrame_6c92fc6eeeefb6d5
+
+
+SettleOperationStarterJobWithdrawsStopped(operation_id, end_kind, applied_by) ==
+    /\ phase = "Stopped"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ op_starter_jobs' = MapRemove(op_starter_jobs, operation_id)
+    /\ UnchangedFrame_6c92fc6eeeefb6d5
+
+
+SettleOperationStarterJobAfterEndIdle(operation_id, end_kind, applied_by) ==
+    /\ phase = "Idle"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ ~((IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))))
+    /\ phase' = "Idle"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ceb0916b89c79f39
+
+
+SettleOperationStarterJobAfterEndAttached(operation_id, end_kind, applied_by) ==
+    /\ phase = "Attached"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ ~((IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))))
+    /\ phase' = "Attached"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ceb0916b89c79f39
+
+
+SettleOperationStarterJobAfterEndRunning(operation_id, end_kind, applied_by) ==
+    /\ phase = "Running"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ ~((IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))))
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ceb0916b89c79f39
+
+
+SettleOperationStarterJobAfterEndRetired(operation_id, end_kind, applied_by) ==
+    /\ phase = "Retired"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ ~((IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))))
+    /\ phase' = "Retired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ceb0916b89c79f39
+
+
+SettleOperationStarterJobAfterEndStopped(operation_id, end_kind, applied_by) ==
+    /\ phase = "Stopped"
+    /\ ~((IF ((IF (end_kind = "Completed") THEN TRUE ELSE (end_kind = "Failed")) /\ (IF (applied_by = "LiveAttempt") THEN TRUE ELSE (applied_by = "RecoveryPass"))) THEN TRUE ELSE ((end_kind = "Cancelled") /\ (applied_by = "LiveAttempt"))))
+    /\ ~((IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring")))))
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ceb0916b89c79f39
 
 
 ResetStarterContinuationChainIdle(input_id, input_kind, input_origin) ==
     /\ phase = "Idle"
+    /\ (input_id \in DOMAIN admission_authorized_plans)
     /\ (IF (input_kind = "Prompt") THEN TRUE ELSE (IF (input_kind = "PeerMessage") THEN TRUE ELSE (IF (input_kind = "PeerRequest") THEN TRUE ELSE (IF (input_kind = "ExternalEvent") THEN TRUE ELSE (input_kind = "FlowStep")))))
     /\ (input_origin # "System")
     /\ phase' = "Idle"
@@ -21047,6 +21143,7 @@ ResetStarterContinuationChainIdle(input_id, input_kind, input_origin) ==
 
 ResetStarterContinuationChainAttached(input_id, input_kind, input_origin) ==
     /\ phase = "Attached"
+    /\ (input_id \in DOMAIN admission_authorized_plans)
     /\ (IF (input_kind = "Prompt") THEN TRUE ELSE (IF (input_kind = "PeerMessage") THEN TRUE ELSE (IF (input_kind = "PeerRequest") THEN TRUE ELSE (IF (input_kind = "ExternalEvent") THEN TRUE ELSE (input_kind = "FlowStep")))))
     /\ (input_origin # "System")
     /\ phase' = "Attached"
@@ -21057,6 +21154,7 @@ ResetStarterContinuationChainAttached(input_id, input_kind, input_origin) ==
 
 ResetStarterContinuationChainRunning(input_id, input_kind, input_origin) ==
     /\ phase = "Running"
+    /\ (input_id \in DOMAIN admission_authorized_plans)
     /\ (IF (input_kind = "Prompt") THEN TRUE ELSE (IF (input_kind = "PeerMessage") THEN TRUE ELSE (IF (input_kind = "PeerRequest") THEN TRUE ELSE (IF (input_kind = "ExternalEvent") THEN TRUE ELSE (input_kind = "FlowStep")))))
     /\ (input_origin # "System")
     /\ phase' = "Running"
@@ -21067,6 +21165,7 @@ ResetStarterContinuationChainRunning(input_id, input_kind, input_origin) ==
 
 ResetStarterContinuationChainKeptIdle(input_id, input_kind, input_origin) ==
     /\ phase = "Idle"
+    /\ (input_id \in DOMAIN admission_authorized_plans)
     /\ (IF (input_origin = "System") THEN TRUE ELSE ~((IF (input_kind = "Prompt") THEN TRUE ELSE (IF (input_kind = "PeerMessage") THEN TRUE ELSE (IF (input_kind = "PeerRequest") THEN TRUE ELSE (IF (input_kind = "ExternalEvent") THEN TRUE ELSE (input_kind = "FlowStep")))))))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
@@ -21075,6 +21174,7 @@ ResetStarterContinuationChainKeptIdle(input_id, input_kind, input_origin) ==
 
 ResetStarterContinuationChainKeptAttached(input_id, input_kind, input_origin) ==
     /\ phase = "Attached"
+    /\ (input_id \in DOMAIN admission_authorized_plans)
     /\ (IF (input_origin = "System") THEN TRUE ELSE ~((IF (input_kind = "Prompt") THEN TRUE ELSE (IF (input_kind = "PeerMessage") THEN TRUE ELSE (IF (input_kind = "PeerRequest") THEN TRUE ELSE (IF (input_kind = "ExternalEvent") THEN TRUE ELSE (input_kind = "FlowStep")))))))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
@@ -21083,6 +21183,7 @@ ResetStarterContinuationChainKeptAttached(input_id, input_kind, input_origin) ==
 
 ResetStarterContinuationChainKeptRunning(input_id, input_kind, input_origin) ==
     /\ phase = "Running"
+    /\ (input_id \in DOMAIN admission_authorized_plans)
     /\ (IF (input_origin = "System") THEN TRUE ELSE ~((IF (input_kind = "Prompt") THEN TRUE ELSE (IF (input_kind = "PeerMessage") THEN TRUE ELSE (IF (input_kind = "PeerRequest") THEN TRUE ELSE (IF (input_kind = "ExternalEvent") THEN TRUE ELSE (input_kind = "FlowStep")))))))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -42093,11 +42194,21 @@ Next ==
     \/ (phase = "Running") /\ \E operation_id \in StringValues : \E job_id \in StringValues : DeclareOperationStarterJobRunning(operation_id, job_id)
     \/ (phase = "Retired") /\ \E operation_id \in StringValues : \E job_id \in StringValues : DeclareOperationStarterJobRetired(operation_id, job_id)
     \/ (phase = "Stopped") /\ \E operation_id \in StringValues : \E job_id \in StringValues : DeclareOperationStarterJobStopped(operation_id, job_id)
-    \/ (phase = "Idle") /\ \E operation_id \in StringValues : WithdrawOperationStarterJobIdle(operation_id)
-    \/ (phase = "Attached") /\ \E operation_id \in StringValues : WithdrawOperationStarterJobAttached(operation_id)
-    \/ (phase = "Running") /\ \E operation_id \in StringValues : WithdrawOperationStarterJobRunning(operation_id)
-    \/ (phase = "Retired") /\ \E operation_id \in StringValues : WithdrawOperationStarterJobRetired(operation_id)
-    \/ (phase = "Stopped") /\ \E operation_id \in StringValues : WithdrawOperationStarterJobStopped(operation_id)
+    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobKeepsIdle(operation_id, end_kind, applied_by)
+    \/ (phase = "Attached") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobKeepsAttached(operation_id, end_kind, applied_by)
+    \/ (phase = "Running") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobKeepsRunning(operation_id, end_kind, applied_by)
+    \/ (phase = "Retired") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobKeepsRetired(operation_id, end_kind, applied_by)
+    \/ (phase = "Stopped") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobKeepsStopped(operation_id, end_kind, applied_by)
+    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobWithdrawsIdle(operation_id, end_kind, applied_by)
+    \/ (phase = "Attached") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobWithdrawsAttached(operation_id, end_kind, applied_by)
+    \/ (phase = "Running") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobWithdrawsRunning(operation_id, end_kind, applied_by)
+    \/ (phase = "Retired") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobWithdrawsRetired(operation_id, end_kind, applied_by)
+    \/ (phase = "Stopped") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobWithdrawsStopped(operation_id, end_kind, applied_by)
+    \/ (phase = "Idle") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobAfterEndIdle(operation_id, end_kind, applied_by)
+    \/ (phase = "Attached") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobAfterEndAttached(operation_id, end_kind, applied_by)
+    \/ (phase = "Running") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobAfterEndRunning(operation_id, end_kind, applied_by)
+    \/ (phase = "Retired") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobAfterEndRetired(operation_id, end_kind, applied_by)
+    \/ (phase = "Stopped") /\ \E operation_id \in StringValues : \E end_kind \in StarterJobEndKindValues : \E applied_by \in StarterJobEndApplierValues : SettleOperationStarterJobAfterEndStopped(operation_id, end_kind, applied_by)
     \/ (phase = "Idle") /\ \E input_id \in StringValues : \E input_kind \in AdmissionInputKindValues : \E input_origin \in AdmissionInputOriginKindValues : ResetStarterContinuationChainIdle(input_id, input_kind, input_origin)
     \/ (phase = "Attached") /\ \E input_id \in StringValues : \E input_kind \in AdmissionInputKindValues : \E input_origin \in AdmissionInputOriginKindValues : ResetStarterContinuationChainAttached(input_id, input_kind, input_origin)
     \/ (phase = "Running") /\ \E input_id \in StringValues : \E input_kind \in AdmissionInputKindValues : \E input_origin \in AdmissionInputOriginKindValues : ResetStarterContinuationChainRunning(input_id, input_kind, input_origin)

@@ -3679,13 +3679,20 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         )
     }
 
-    fn withdraw_operation_starter_job(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
+    fn settle_operation_starter_job(
+        &self,
+        id: &OperationId,
+        end_kind: meerkat_core::ops_lifecycle::StarterJobEndKind,
+        applied_by: meerkat_core::ops_lifecycle::StarterJobEndApplier,
+    ) -> Result<(), OpsLifecycleError> {
         let mut state = self.write_state()?;
         state.dsl_apply(
-            mm_dsl::MeerkatMachineInput::WithdrawOperationStarterJob {
+            mm_dsl::MeerkatMachineInput::SettleOperationStarterJob {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
+                end_kind: mm_dsl::StarterJobEndKind::from(end_kind),
+                applied_by: mm_dsl::StarterJobEndApplier::from(applied_by),
             },
-            "WithdrawOperationStarterJob",
+            "SettleOperationStarterJob",
         )
     }
 
@@ -3958,6 +3965,10 @@ mod tests {
         id
     }
 
+    use meerkat_core::ops_lifecycle::{
+        StarterJobEndApplier as Applier, StarterJobEndKind as EndKind,
+    };
+
     /// The registry's answer whether a starter job is still owed its turn.
     fn outstanding(registry: &RuntimeOpsLifecycleRegistry) -> bool {
         registry
@@ -4094,7 +4105,9 @@ mod tests {
         // A recovery pass finds the worker lost: it withdraws, then fails
         // the operation the registry still holds from the agent's start.
         let lost = started_by_the_agent(&registry, "job-lost");
-        registry.withdraw_operation_starter_job(&lost).unwrap();
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
         registry
             .fail_operation(&lost, "non-resumable shell worker was lost".into())
             .unwrap();
@@ -4110,14 +4123,66 @@ mod tests {
         registry
             .cancel_operation(&observed, Some("cancelled by caller".into()))
             .unwrap();
-        registry.withdraw_operation_starter_job(&observed).unwrap();
+        registry
+            .settle_operation_starter_job(&observed, EndKind::Cancelled, Applier::CancelEntry)
+            .unwrap();
         assert_eq!(classify(&observed), starter_job("job-observed"));
 
-        // Withdrawing what was never declared, or never registered, is not an
+        // Settling what was never declared, or never registered, is not an
         // error.
         registry
-            .withdraw_operation_starter_job(&OperationId::new())
+            .settle_operation_starter_job(
+                &OperationId::new(),
+                EndKind::WorkerLost,
+                Applier::RecoveryPass,
+            )
             .unwrap();
+    }
+
+    /// Which end keeps the starter fact, read on the registry's machine for
+    /// every kind of end and every applier: a completed or failed end applied
+    /// by the attempt or by a recovery pass, and a cancellation applied by
+    /// the attempt. Every other pair withdraws the fact of a running job.
+    #[test]
+    fn only_an_end_the_jobs_own_attempt_observed_keeps_the_starter_fact() {
+        let kinds = [
+            EndKind::Completed,
+            EndKind::Failed,
+            EndKind::Cancelled,
+            EndKind::WorkerLost,
+            EndKind::NeedsAttention,
+        ];
+        let appliers = [
+            Applier::LiveAttempt,
+            Applier::RecoveryPass,
+            Applier::CancelEntry,
+            Applier::StartCall,
+        ];
+        let mut kept = Vec::new();
+        for kind in kinds {
+            for applier in appliers {
+                let registry = RuntimeOpsLifecycleRegistry::new();
+                let id = started_by_the_agent(&registry, "job-settled");
+                registry
+                    .settle_operation_starter_job(&id, kind, applier)
+                    .unwrap_or_else(|error| {
+                        panic!("{kind:?} applied by {applier:?} was refused: {error}")
+                    });
+                if outstanding(&registry) {
+                    kept.push((kind, applier));
+                }
+            }
+        }
+        assert_eq!(
+            kept,
+            vec![
+                (EndKind::Completed, Applier::LiveAttempt),
+                (EndKind::Completed, Applier::RecoveryPass),
+                (EndKind::Failed, Applier::LiveAttempt),
+                (EndKind::Failed, Applier::RecoveryPass),
+                (EndKind::Cancelled, Applier::LiveAttempt),
+            ]
+        );
     }
 
     /// A starter job is owed its turn from its declaration until its end is
@@ -4158,7 +4223,9 @@ mod tests {
 
         // A job whose fact was withdrawn owes nothing, running or ended.
         let lost = started_by_the_agent(&registry, "job-lost");
-        registry.withdraw_operation_starter_job(&lost).unwrap();
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
         assert!(!outstanding(&registry));
 
         // A declared job the registry ends itself owes nothing either.

@@ -906,6 +906,16 @@ impl Row {
             "the record does not carry the job's result: {}",
             records[0]
         );
+        // The end is told once: no other message of the request's new part
+        // is about the job (another job's notice may ride in it).
+        assert_eq!(
+            new_texts
+                .iter()
+                .filter(|text| text.contains(job_id))
+                .count(),
+            1,
+            "the run's first request tells the job's end in a second message beside the record"
+        );
         let acts: Vec<Acted> = self
             .stand_in
             .acted()
@@ -951,6 +961,11 @@ impl Row {
             history_user_texts(&history)
         );
         assert_eq!(active_after, Some(false), "the session is not idle again");
+        assert_eq!(
+            blocks.len(),
+            1,
+            "the committed history holds a second block for the job beside its record"
+        );
         let persisted: Vec<&Value> = blocks
             .iter()
             .filter(|block| block["persisted"] == true)
@@ -1161,16 +1176,22 @@ async fn integration_real_rpc_an_agents_background_job_end_wakes_it_into_a_turn_
         "the model was asked again after the first quiet window"
     );
 
-    // The request that carried the record. Its new part is runtime notices
-    // only (user-role messages on this wire), every one of them about the
-    // job of the start answer: the job's record, which says the status and
-    // carries the result, and the ordinary completion notice every request
-    // after a job's end carries once. No other user-role message is newer
-    // than the agent's last answer, and the only one before it is the start
-    // prompt.
+    // The request that carried the record. Its new part is one message, a
+    // runtime notice (a user-role message on this wire): the job's record,
+    // which names the job of the start answer, says the status and carries
+    // the result. The end is told once: no ordinary completion notice of
+    // the same job rides beside the record. No other user-role message is
+    // newer than the agent's last answer, and the only one before it is the
+    // start prompt.
     let new_texts = user_role_texts(first_new);
-    assert!(
-        !first_new.is_empty() && new_texts.len() == first_new.len(),
+    assert_eq!(
+        first_new.len(),
+        1,
+        "the new part of the run's first request is not exactly one message, the record"
+    );
+    assert_eq!(
+        new_texts.len(),
+        1,
         "the new part of the run's first request holds a message that is not a notice"
     );
     assert!(
@@ -1237,6 +1258,11 @@ async fn integration_real_rpc_an_agents_background_job_end_wakes_it_into_a_turn_
         clip(&Value::Array(blocks.clone()).to_string())
     );
     assert_eq!(active_after, Some(false), "the session is not idle again");
+    assert_eq!(
+        blocks.len(),
+        1,
+        "the committed history holds a second block for the job beside its record"
+    );
     let persisted: Vec<&Value> = blocks
         .iter()
         .filter(|block| block["persisted"] == true)

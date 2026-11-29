@@ -705,20 +705,27 @@ fi
 # Withheld arm exactly at the bound, and a reservation adds one; a
 # job-end continuation is staged as a content turn only below the bound and
 # only while no turn is active; it is admitted without a turn of its own
-# only at the bound; only the reset and the release lower the chain, the
-# reset to zero and the release by one, never below zero; the release's
-# Released arm is enabled exactly in Idle, Attached and Running with the
-# chain above zero and its Kept arm exactly there at zero; for every
-# input kind and origin the reset's zeroing arm is enabled exactly for an
-# admitted input of a content kind whose origin is not the system and its
-# Kept arm exactly for an admitted input otherwise, neither for an input
-# that was not admitted; the zeroing arm is taken only for such an input
-# and the Kept arm leaves the chain as it is. The runner first requires
-# that the audit names every admission arm of the model. It requires twelve
+# only at the bound; a reservation opens and takes the next serial, and a
+# settle is taken only for the open reservation asked last: committed it
+# keeps the place (one governed job-end turn), not committed it gives the
+# place back, and any other settle has no arm; at every state the chain is
+# the job-end turns since the last reset plus the open reservation's place
+# plus the places of the reservations left unsettled since then, so there
+# is no ninth job-end turn in a row before a content input's reset; only
+# the reset and a released settle lower the chain, the reset to the open
+# reservation's place and the release by one, never below zero; for every
+# input kind and origin the reset's restarting arms are enabled exactly for
+# an admitted input of a content kind whose origin is not the system (to
+# zero with no reservation open, to its one place with one open) and its
+# Kept arm exactly for an admitted input otherwise, none for an input that
+# was not admitted; a restarting arm is taken only for such an input and
+# the Kept arm leaves the chain as it is. The runner first requires that
+# the audit names every admission arm of the model. It requires twelve
 # witnesses reached, in the audit's narrow space (one job-end request and a
 # prompt as the second input: its steps are steps of the whole space), and
-# refuses twenty seeded defects (--mutants). 12 steps reach every witness.
-# Its whole-space run compares states by the machine's variables alone.
+# refuses twenty-nine seeded defects (--mutants). 12 steps reach every
+# witness. Its whole-space run compares states by the machine's variables
+# without the reservation serial and by the sum of the audit's two counts.
 # It runs in shard audits-ad.
 starter_continuation_chain_audit="${workspace_root}/specs/machines/meerkat_machine/starter_continuation_chain_audit.sh"
 if [[ ! -x "${starter_continuation_chain_audit}" ]]; then
@@ -1914,13 +1921,14 @@ run_machine_verify() {
 # and 461 s of those shards on those runs, so about 450-480 s, and about
 # 680 s at the pace of those shards' slowest runs (337 s locally);
 # audits-ad = the starter continuation chain audit with --mutants (0.9.20;
-# thirty-three runs of the MeerkatMachine model; its whole-space run, which
-# compares states by the machine's variables alone, finds 4426 states in
-# 38 s, 52062 in 466 s without that view), alone: 301 s locally with 4 TLC
+# forty-two runs of the MeerkatMachine model; its whole-space run, which
+# compares states without the reservation serial and by the sum of the
+# audit's two counts, finds 7462 states in 63 s, 18831 in 313 s
+# with the two counts compared apart), alone: 453 s locally with 4 TLC
 # workers, not yet measured on a hosted runner. The empty-resume residency
-# audit's seven runs of the same model take 52-64 s hosted, so thirty-three
-# runs take about 245-300 s before the whole-space run's own search: about
-# 290-430 s;
+# audit's seven runs of the same model take 52-64 s hosted, about what they
+# take here; this shard's witness runs search twelve steps deep and take
+# longer, so from the local time about 450-560 s is expected;
 # audits-ah = the operation starter job audit with --mutants (0.9.20;
 # thirty-seven runs of the same model; its whole-space run, under the same
 # kind of view, finds 9931 states in 51 s, 21912 in 117 s without it, and

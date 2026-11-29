@@ -1312,9 +1312,11 @@ class CiWorkflowTests(unittest.TestCase):
         own directory. It runs as one step of the rust-integration shard
         whose patterns select that target, after the shard's tests, so the
         seed step and rpc_gateway are built already and the step compiles
-        nothing (--built-already fails it otherwise). The runtimes are set
-        up for that shard only, and the script counts the rows the two
-        files hold."""
+        nothing (--built-already fails it otherwise). Two more steps set
+        up its runtimes, for that shard only and BEFORE the shard's build:
+        a setup action exports variables, and one a build script tracks
+        would make the step's Cargo calls rebuild if it changed after the
+        build. The script counts the rows the two files hold."""
         seed_target = "decision_notice_at_opening"
         seed_step = "seed_a_pending_question_set_for_an_sdk_row"
         workflow = load(CI_WORKFLOW)
@@ -1326,7 +1328,8 @@ class CiWorkflowTests(unittest.TestCase):
         steps = steps_of(job)
         names = [step.get("name") for step in steps]
         rows_at = names.index("SDK held-question rows on seeded directories")
-        self.assertGreater(rows_at, names.index("Integration tests"))
+        builds_at = names.index("Integration tests")
+        self.assertGreater(rows_at, builds_at)
         rows_step = steps[rows_at]
         self.assertEqual(rows_step["if"], only_that_shard)
         self.assertEqual(rows_step["run"].splitlines(), [
@@ -1338,11 +1341,17 @@ class CiWorkflowTests(unittest.TestCase):
         # no variable of its own: no provider key, no seeded directory.
         self.assertNotIn("working-directory", rows_step)
         self.assertNotIn("env", rows_step)
+        # The runtimes: for that shard only, and before the step that builds
+        # (the first Cargo call that compiles), so the build and the rows
+        # step's Cargo calls see one environment.
         for action in ("actions/setup-python", "actions/setup-node"):
             setups = [step for step in steps if uses_of(step) == action]
             self.assertEqual(len(setups), 1, action)
             self.assertEqual(setups[0]["if"], only_that_shard, action)
-            self.assertLess(steps.index(setups[0]), rows_at, action)
+            self.assertLess(steps.index(setups[0]), builds_at, action)
+        compiles_before = [step.get("name") or uses_of(step) for step in steps[:builds_at]
+                           if re.search(r"repo-cargo (build|test|nextest|check|clippy|run)\b", step.get("run", ""))]
+        self.assertEqual(compiles_before, [], "no step compiles before the runtimes are set up")
         # No other job of the workflow runs the script or names a seeded
         # directory: the SDK jobs keep their ordinary selection.
         text = CI_WORKFLOW.read_text()
@@ -1364,6 +1373,45 @@ class CiWorkflowTests(unittest.TestCase):
         typescript_text = (ROOT / "sdk/typescript" / typescript_rows).read_text()
         self.assertEqual(len(re.findall(r'(?m)^  it\("', typescript_text)), rows)
         self.assertEqual(typescript_text.count("describe("), 1)
+
+    def test_the_sdk_held_question_rows_step_sees_a_compile_under_forced_color(self):
+        """--built-already is the step's proof that it compiles nothing: the
+        script counts Cargo's `Compiling` status lines and fails on any.
+        This workflow forces color for every Cargo call (CARGO_TERM_COLOR:
+        always), and a colored status line starts with an escape sequence
+        and has one right after its word. A count over the raw lines is 0
+        whatever Cargo compiles; the script removes the sequences first.
+        Its --count-compiled mode prints the count for a log, and is fed
+        Cargo's lines here, colored and plain."""
+        self.assertEqual(load(CI_WORKFLOW)["env"]["CARGO_TERM_COLOR"], "always")
+        script = ROOT / "scripts/run-sdk-held-question-rows.sh"
+        colored = "\x1b[1m\x1b[92m   Compiling\x1b[0m meerkat-meta v0.0.0 (/checkout/meta/crates/meerkat-meta)\n"
+        colored_one_sequence = "\x1b[1;32m   Compiling\x1b[0m meerkat-core v0.0.0 (/checkout/crates/meerkat-core)\n"
+        plain = "   Compiling serde v1.0.0\n"
+        not_a_compile = ("\x1b[1m\x1b[92m    Finished\x1b[0m `test` profile [unoptimized] target(s) in 0.64s\n"
+                         "\x1b[1m\x1b[92m     Running\x1b[0m tests/decision_notice_at_opening.rs (target/debug/deps/x-0123)\n"
+                         "test a_row_named_Compiling_something ... ok\n")
+        for text, expected in (
+            (not_a_compile, 0),
+            (colored, 1),
+            (colored_one_sequence, 1),
+            (plain, 1),
+            (not_a_compile + colored + plain + colored_one_sequence + not_a_compile, 3),
+        ):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as scratch:
+                log = Path(scratch) / "cargo.log"
+                log.write_text(text)
+                counted = subprocess.run([str(script), "--count-compiled", str(log)],
+                                         capture_output=True, text=True, check=True)
+                self.assertEqual(counted.stdout.strip(), str(expected))
+                # The raw lines are what the count must not be taken over.
+                raw = len(re.findall(r"(?m)^ *Compiling ", text))
+                self.assertLessEqual(raw, expected)
+        # The step's verdict is that count, and any unit fails it.
+        source = script.read_text()
+        self.assertIn('compiled="$(count_compiled "${cargo_log}")"\n', source)
+        self.assertIn('if [[ "${built_already}" == true && "${compiled}" -ne 0 ]]; then\n  fail ', source)
+        self.assertEqual(source.count("grep -c '^ *Compiling '"), 1, "one counter, behind the removal")
 
     def test_the_unit_lane_builds_once_and_its_partitions_run_every_lib_test_once(self):
         """rust-unit-build compiles meerkat-meta's lib test harness once into

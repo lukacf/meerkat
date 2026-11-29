@@ -32,10 +32,15 @@
 # M is 0: a skipped row here could only be a silent one.
 #
 # usage: scripts/run-sdk-held-question-rows.sh [--built-already]
+#        scripts/run-sdk-held-question-rows.sh --count-compiled FILE
 #
 #   --built-already   the caller built the decision_notice_at_opening test
 #                     target before (Meta CI's rust-integration shard that
 #                     holds it): fail if Cargo compiles anything here.
+#   --count-compiled  print how many units a log of Cargo's output says it
+#                     compiled, and do nothing else. It is the count
+#                     --built-already judges; the workflow's contract test
+#                     feeds it Cargo's lines with and without color.
 #
 # Environment: CARGO (the cargo to use; default the repository's
 # scripts/repo-cargo), PYTHON (default python3). The TypeScript rows need
@@ -46,12 +51,28 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 meta_dir="$(cd -- "${script_dir}/.." && pwd)"
 repo_root="$(cd -- "${meta_dir}/.." && pwd)"
 
+# The units Cargo compiled, read from a log of its output: one `Compiling`
+# status line each. With color forced (Meta CI sets CARGO_TERM_COLOR to
+# always for every job) a status line starts with an escape sequence and its
+# word is followed by one, so the sequences are removed before the lines are
+# counted. Without that the count is 0 whatever Cargo compiles.
+count_compiled() {
+  local log="$1"
+  sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "${log}" | grep -c '^ *Compiling ' || true
+}
+
+if [[ "${1:-}" == "--count-compiled" ]]; then
+  [[ $# -eq 2 && -f "$2" ]] || { echo "usage: ${0##*/} --count-compiled FILE" >&2; exit 2; }
+  count_compiled "$2"
+  exit 0
+fi
+
 built_already=false
 for argument in "$@"; do
   case "${argument}" in
     --built-already) built_already=true ;;
     *)
-      echo "usage: ${0##*/} [--built-already]" >&2
+      echo "usage: ${0##*/} [--built-already] | --count-compiled FILE" >&2
       exit 2
       ;;
   esac
@@ -201,10 +222,10 @@ fi
 verdict typescript "${executed}" "${skipped:-0}" "${status}"
 rows_typescript_seconds=$((SECONDS - started))
 
-compiled="$(grep -c '^ *Compiling ' "${cargo_log}" || true)"
+compiled="$(count_compiled "${cargo_log}")"
 echo "cargo compiled ${compiled} units in this script"
 echo "seconds: build ${build_seconds}, seed python ${seed_python_seconds}, rows python ${rows_python_seconds}, seed typescript ${seed_typescript_seconds}, rows typescript ${rows_typescript_seconds}"
 if [[ "${built_already}" == true && "${compiled}" -ne 0 ]]; then
-  fail "--built-already: Cargo compiled ${compiled} units; the caller's own step no longer builds the ${seed_target} test target"
+  fail "--built-already: Cargo compiled ${compiled} units. The caller's own build was to leave nothing to compile: either it no longer builds the ${seed_target} test target, or an input changed after it (a source, or a variable a build script tracks)"
 fi
 echo "the held-question rows of both SDKs ran on seeded directories of their own"

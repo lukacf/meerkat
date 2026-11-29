@@ -1042,6 +1042,87 @@ if [[ "$(cd "$caller_target" && cksum another-job/debug/artifact alpha/debug/dep
 fi
 echo "release packaging rows: a caller's directory called the run's own: removal refused, nothing removed"
 
+# Two more paths the removal refuses, each put in place between the last
+# archive check and the removal: this interpreter is the real one for every
+# call, and after the archive requirement check, the script's last step
+# before the removal, it changes the run's temporary directory as
+# BEFORE_REMOVAL says. "link": the run's package build directory becomes a
+# symbolic link to another job's directory. "gone": the temporary directory
+# is no longer there.
+real_python="$("$REPO_ROOT/scripts/require-python" 3.11 "$(basename "$0")")"
+changing_python="$TEST_ROOT/changing-python"
+cat > "$changing_python" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+  */check_packaged_internal_requirements.py)
+    run_tmp="\$(dirname "\$(dirname "\$3")")"
+    "$real_python" "\$@" || exit "\$?"
+    case "\${BEFORE_REMOVAL:?}" in
+      link)
+        rm -rf -- "\$run_tmp/targets"
+        ln -s "\${LINK_TO:?}" "\$run_tmp/targets"
+        ;;
+      gone)
+        rm -rf -- "\$run_tmp"
+        ;;
+    esac
+    exit 0
+    ;;
+esac
+exec "$real_python" "\$@"
+EOF
+chmod +x "$changing_python"
+
+# A link where the package build directory was: the removal refuses it and
+# says so, the smoke still gets every archive and the run passes. The
+# directory the link names is unchanged and is still there after the run,
+# whose exit removes the link with the temporary directory, not what it
+# names.
+link_state="$TEST_ROOT/own-target-link"
+link_log="$TEST_ROOT/own-target-link.log"
+link_tmp="$TEST_ROOT/own-target-link-tmp"
+mkdir -p "$link_tmp/another-job/alpha/package"
+printf 'another job\n' > "$link_tmp/another-job/alpha/package/alpha-0.0.0.crate"
+link_neighbours="$(files_with_checksums "$link_tmp")"
+status="$(run_checker_own_target "$CHECKER" "$link_state" "$link_log" "$link_tmp" \
+  PYTHON="$changing_python" BEFORE_REMOVAL=link LINK_TO="$link_tmp/another-job")"
+if [[ "$status" -ne 0 ]]; then
+  fail "a refused removal of a link changed the exit status" "$(cat "$link_log")"
+fi
+grep -Fqx "$not_own_line" "$link_log" ||
+  fail "the removal did not refuse a symbolic link in place of the package build directory" "$(cat "$link_log")"
+if grep -Fq "package build directories: removed" "$link_log"; then
+  fail "the run said it removed a symbolic link's package build directories" "$(cat "$link_log")"
+fi
+[[ -f "$link_state/facade-target" ]] ||
+  fail "the link smoke did not get every staged archive after a refused removal" "$(cat "$link_log")"
+if [[ "$(files_with_checksums "$link_tmp")" != "$link_neighbours" ]]; then
+  fail "the run changed the directory a link in its temporary directory names" \
+    "$(files_with_checksums "$link_tmp")"
+fi
+if [[ "$(find "$link_tmp" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" -ne 1 ]]; then
+  fail "the run left something beside the directory the link named" "$(find "$link_tmp" -mindepth 1 -maxdepth 1)"
+fi
+
+# No temporary directory any more: the removal says it removed nothing (an
+# `rm -rf` of a path that is not there succeeds, and would have said
+# "removed"), and the run fails at the smoke, which has no archive left.
+gone_state="$TEST_ROOT/own-target-gone"
+gone_log="$TEST_ROOT/own-target-gone.log"
+status="$(run_checker_own_target "$CHECKER" "$gone_state" "$gone_log" "$TEST_ROOT/own-target-gone-tmp" \
+  PYTHON="$changing_python" BEFORE_REMOVAL=gone)"
+if [[ "$status" -eq 0 ]]; then
+  fail "a run whose temporary directory was gone before the smoke passed" "$(cat "$gone_log")"
+fi
+grep -Fqx "$not_own_line" "$gone_log" ||
+  fail "the removal did not refuse a temporary directory that is no longer there" "$(cat "$gone_log")"
+if grep -Fq "package build directories: removed" "$gone_log"; then
+  fail "the run said it removed package build directories that were not there" "$(cat "$gone_log")"
+fi
+grep -Fq "missing staged verified archive" "$gone_log" ||
+  fail "the smoke's missing archive was not surfaced after a refused removal" "$(cat "$gone_log")"
+echo "release packaging rows: a link in place of the package build directory, and no temporary directory: removal refused, the smoke's verdict stands"
+
 # A removal that fails: this `rm` refuses the run's package build directory
 # and is the real one for everything else. The run says the directories are
 # still there, goes on to the smoke with every archive and keeps the status

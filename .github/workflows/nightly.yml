@@ -1477,7 +1477,11 @@ jobs:
         # directories on the disk and 2308 MiB free, and the smoke ended for
         # lack of space. The temporary directory is on the same filesystem
         # as the workspace (that run's readings), so the package builds keep
-        # the room they had.
+        # the room they had. One more effect, on no build: the check's
+        # `cargo metadata` call through scripts/repo-cargo that names no
+        # target (scripts/crate-license-files.sh) now takes the wrapper's
+        # default one, an empty directory of this job under the runner's
+        # cache directory, which the wrapper creates.
         run: |
           unset CARGO_TARGET_DIR
           make check-rust-release-packaging

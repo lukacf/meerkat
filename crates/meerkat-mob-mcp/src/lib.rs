@@ -52415,29 +52415,48 @@ mod tests {
                 .await
                 .expect("launch bound Flow");
             let binding_id = launched.binding.binding_id;
-            // The run ends before the process does.
-            let deadline = Instant::now() + Duration::from_secs(8);
-            loop {
-                let reconciled = before
-                    .reconcile_workgraph_flow(
-                        Some(item.realm_id.clone()),
-                        Some(item.namespace.clone()),
-                        binding_id.clone(),
-                    )
-                    .await
-                    .expect("reconcile bound Flow");
-                if reconciled.run.as_ref().is_some_and(|run| {
-                    matches!(
-                        run.status,
-                        meerkat_mob::MobRunStatus::Completed | meerkat_mob::MobRunStatus::Failed
-                    )
-                }) && reconciled.evidence_projected
-                {
-                    break;
+            // The run ends before the process does. Its end is a change of its
+            // mob's machine state, committed after the run's terminal is in
+            // the store: the wake the host's own reconciler reads a binding
+            // at. The binding is read at each such change and at no timer:
+            // every read of a run replays its authority inputs, so reading
+            // on a timer competes with the run for the processor, and how
+            // long the run then takes is the host's load, not a fact of this
+            // row. The bound is this module's hang guard, as on its other
+            // waits.
+            let mut machine_changes = before
+                .handle_for(&mob_id)
+                .await
+                .expect("predecessor mob handle")
+                .machine_state_changes();
+            tokio::time::timeout(Duration::from_mins(1), async {
+                loop {
+                    let reconciled = before
+                        .reconcile_workgraph_flow(
+                            Some(item.realm_id.clone()),
+                            Some(item.namespace.clone()),
+                            binding_id.clone(),
+                        )
+                        .await
+                        .expect("reconcile bound Flow");
+                    if reconciled.run.as_ref().is_some_and(|run| {
+                        matches!(
+                            run.status,
+                            meerkat_mob::MobRunStatus::Completed
+                                | meerkat_mob::MobRunStatus::Failed
+                        )
+                    }) && reconciled.evidence_projected
+                    {
+                        break;
+                    }
+                    machine_changes
+                        .changed()
+                        .await
+                        .expect("the mob's actor runs until its flow has ended");
                 }
-                assert!(Instant::now() < deadline, "bound Flow did not terminalize");
-                sleep(Duration::from_millis(25)).await;
-            }
+            })
+            .await
+            .expect("bound Flow did not terminalize");
             before
                 .handle_for(&mob_id)
                 .await

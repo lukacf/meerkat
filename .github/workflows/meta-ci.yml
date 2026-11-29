@@ -43,10 +43,11 @@ name: Meta CI
 #   test-typescript          - the TypeScript SDK suite
 #   test-python              - the Python SDK suite against a fresh
 #                              rpc_gateway
-#   rust-unit-build          - pull requests: Meta's lib test harness,
+#   rust-unit-build (x3)     - pull requests: Meta's lib test harness, a
+#                              part of the unit-test build per leg, each
 #                              compiled once into a nextest archive
-#   rust-unit (x4)           - pull requests: Meta's lib tests, a nextest
-#                              partition per leg, run from that archive
+#   rust-unit (x6)           - pull requests: Meta's lib tests, two nextest
+#                              partitions per part, run from its archive
 #   rust-examples            - every example built and linked (a pull
 #                              request also runs the bin tests and
 #                              meta-extension-state's suite)
@@ -56,11 +57,13 @@ name: Meta CI
 #   rust-features-check      - the no-default-features check
 #   rust-extension-state     - the extension-state feature's integration
 #                              targets
-#   rust-extension-state-lib - pull requests: that feature's lib tests
+#   rust-extension-state-lib - pull requests: that feature's lib tests, a
+#                              part of the unit-test build per leg (x3)
 #   rust-voice               - the openai-live feature's voice integration
 #                              cases (a pull request also runs the gateway
 #                              binaries' voice cases)
-#   rust-voice-lib           - pull requests: that feature's lib voice cases
+#   rust-voice-lib           - pull requests: that feature's lib voice cases,
+#                              a part of the unit-test build per leg (x3)
 #   console-backends         - the five acceptance backends and the incident
 #                              pack's two binaries, built once for the
 #                              console, console-browser and
@@ -359,10 +362,24 @@ jobs:
   # rows do: Cargo resolves features per invocation, so Core's crates then
   # compile with the same features and are those rows' sccache objects; the
   # job compiles Meta's crates only.
+  # The harness compiles in parts (the root planner's UNIT_SPLIT_PACKAGES,
+  # ci/meerkat-meta-unit-parts.json): the whole lib test binary is one rustc
+  # that held 16.5 GiB at one build job when measured, on a runner of 15.6 GiB;
+  # a part's holds about 12.1 GiB. Each leg of this job builds one part
+  # (`--features unit-split,unit-part-N`: that part's unit-test modules and
+  # the ungated ones) into an archive of its own, and the rust-unit legs run
+  # each part's archive. An ungated module compiles in every part, so the
+  # first part runs every test it compiles and each other part runs the
+  # tests under its own modules (`scripts/unit-test-parts.py filter N`,
+  # nothing for the first): each lib test runs in one part.
   rust-unit-build:
-    name: rust-unit-build
+    name: rust-unit-build (part ${{ matrix.part }}/3)
     needs: changes
     if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -471,7 +488,8 @@ jobs:
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
-        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo nextest archive -p meerkat-meta --lib --timings --archive-file "${RUNNER_TEMP}/nextest-meta-unit.tar.zst"
+          PART: ${{ matrix.part }}
+        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo nextest archive -p meerkat-meta --features "unit-split,unit-part-${PART}" --lib --timings --archive-file "${RUNNER_TEMP}/nextest-meta-unit.tar.zst"
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -483,7 +501,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta lib test, default features"
+          INSTR_SELECTION: "meerkat-meta lib test, default features, unit part ${{ matrix.part }} of 3"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -720,23 +738,30 @@ jobs:
       - name: Record the workspace path the archive was built at
         run: printf '%s\n' "${GITHUB_WORKSPACE}" > "${RUNNER_TEMP}/nextest-meta-unit.workspace"
       # The root CI's check of its own archives (main-unit-archive-build),
-      # with the legs' count partitions and nextest's default profile: the
-      # partitions' lists, together, are the archive's whole list with no
-      # test twice. It prints the count and the list's digest.
+      # with the legs' count partitions, the part's own filter (the tests a
+      # leg of this part runs: `scripts/unit-test-parts.py filter N`, empty
+      # for the first part, which runs every test it compiles) and nextest's
+      # default profile: the partitions' lists, together, are the part's
+      # whole selection with no test twice. It prints the count and the
+      # list's digest.
       - name: Verify the partitions cover every test exactly once
         working-directory: .
         shell: bash
         env:
-          PARTITIONS: "4"
+          PARTITIONS: "2"
+          PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
           archive="${RUNNER_TEMP}/nextest-meta-unit.tar.zst"
+          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+          filter=()
+          if [[ -n "${own}" ]]; then filter=(-E "${own}"); fi
           list() {
             cargo-nextest nextest list --archive-file "${archive}" --workspace-remap "${GITHUB_WORKSPACE}" \
-              --message-format oneline "$@" | LC_ALL=C sort
+              --message-format oneline "${filter[@]}" "$@" | LC_ALL=C sort
           }
           list > "${RUNNER_TEMP}/all.txt"
-          [[ -s "${RUNNER_TEMP}/all.txt" ]] || { echo "::error::the lib test archive lists no test"; exit 1; }
+          [[ -s "${RUNNER_TEMP}/all.txt" ]] || { echo "::error::part ${PART} of the lib test archive selects no test"; exit 1; }
           : > "${RUNNER_TEMP}/union.txt"
           for (( index = 1; index <= PARTITIONS; index++ )); do
             list --partition "count:${index}/${PARTITIONS}" >> "${RUNNER_TEMP}/union.txt"
@@ -744,18 +769,18 @@ jobs:
           LC_ALL=C sort "${RUNNER_TEMP}/union.txt" -o "${RUNNER_TEMP}/union.txt"
           duplicates="$(uniq -d "${RUNNER_TEMP}/union.txt" | wc -l)"
           if [[ "${duplicates}" != "0" ]] || ! cmp -s "${RUNNER_TEMP}/all.txt" "${RUNNER_TEMP}/union.txt"; then
-            echo "::error::the ${PARTITIONS} partitions do not cover the archive's $(wc -l < "${RUNNER_TEMP}/all.txt") tests exactly once (duplicates: ${duplicates})"
+            echo "::error::the ${PARTITIONS} partitions do not cover part ${PART}'s $(wc -l < "${RUNNER_TEMP}/all.txt") tests exactly once (duplicates: ${duplicates})"
             diff "${RUNNER_TEMP}/all.txt" "${RUNNER_TEMP}/union.txt" | head -20 || true
             exit 1
           fi
-          echo "meta-unit: ${PARTITIONS} partitions cover all $(wc -l < "${RUNNER_TEMP}/all.txt") tests exactly once (sha256 of the sorted list: $(sha256sum < "${RUNNER_TEMP}/all.txt" | cut -d ' ' -f 1))"
+          echo "meta-unit: part ${PART}: ${PARTITIONS} partitions cover all $(wc -l < "${RUNNER_TEMP}/all.txt") tests exactly once (sha256 of the sorted list: $(sha256sum < "${RUNNER_TEMP}/all.txt" | cut -d ' ' -f 1))"
       - name: Retain the lib test archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           # Keyed by the run, not the attempt: a rerun of one failed leg does
           # not run this job again and reads the archive of the run's first
           # attempt, and a rerun of this job replaces it.
-          name: nextest-meta-unit-${{ github.run_id }}
+          name: nextest-meta-unit-part${{ matrix.part }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/nextest-meta-unit.tar.zst
             ${{ runner.temp }}/nextest-meta-unit.workspace
@@ -769,24 +794,26 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: meta-ci-timings-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: meta-ci-timings-${{ github.job }}-part${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/target/cargo-timings/
           if-no-files-found: ignore
           retention-days: 7
 
-  # The lib tests, a quarter per leg (nextest --partition count:i/4), run
-  # from rust-unit-build's archive: a leg compiles nothing, so it sets up
+  # The lib tests, each part's in two legs (nextest --partition count:i/2
+  # of the part's own selection), run from that part's archive of
+  # rust-unit-build: a leg compiles nothing, so it sets up
   # no compiler cache, linker or registry and holds no identity. It reads
   # the archive of its own run only (the artifact's name alone: no token,
   # run or repository), the way the console jobs read the backends.
   rust-unit:
-    name: rust-unit (${{ matrix.partition }}/4)
+    name: rust-unit (part ${{ matrix.part }}, ${{ matrix.partition }}/2)
     needs: [changes, rust-unit-build]
     if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        part: [1, 2, 3]
+        partition: [1, 2]
     runs-on: ubuntu-24.04
     # The legs' limit from when each compiled the harness itself, kept.
     timeout-minutes: 90
@@ -803,7 +830,7 @@ jobs:
       - name: Fetch the lib test archive
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: nextest-meta-unit-${{ github.run_id }}
+          name: nextest-meta-unit-part${{ matrix.part }}-${{ github.run_id }}
           path: ${{ runner.temp }}/nextest-archive
       # Before any test: what was fetched is a non-empty archive and a
       # non-empty record of the path it was built at, and that path is this
@@ -837,13 +864,19 @@ jobs:
       # No resource readings here: a leg compiles nothing, and the "resource
       # reading" lines are printed where the harness is compiled, by
       # rust-unit-build's "Build the lib test archive" step.
+      # A part after the first runs the tests under its own modules (the
+      # first runs every test it compiles): see rust-unit-build.
       - name: Lib tests
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
           PARTITION: ${{ matrix.partition }}
+          PART: ${{ matrix.part }}
         run: |
-          cargo-nextest nextest run --archive-file "${RUNNER_TEMP}/nextest-archive/nextest-meta-unit.tar.zst" --workspace-remap "${GITHUB_WORKSPACE}" --no-tests=fail --partition "count:${PARTITION}/4" --no-fail-fast
+          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+          filter=()
+          if [[ -n "${own}" ]]; then filter=(-E "${own}"); fi
+          cargo-nextest nextest run --archive-file "${RUNNER_TEMP}/nextest-archive/nextest-meta-unit.tar.zst" --workspace-remap "${GITHUB_WORKSPACE}" --no-tests=fail "${filter[@]}" --partition "count:${PARTITION}/2" --no-fail-fast
 
   # Every example built and linked (Cargo's default test selection builds
   # them; the root CI only type-checks them), on every run that reaches the
@@ -1157,11 +1190,18 @@ jobs:
   # the extension_state lane (the root CI's feature suite runs them on the
   # push). The feature's lib test harness is a compile of its own (521 s on
   # 4 CPUs of the machine the budget was sized on), so it has a job of its
-  # own.
+  # own. It compiles in parts, as rust-unit-build's does and for the same
+  # reason: a leg per part builds that part with the feature and runs the
+  # job's cases that the part holds (a part after the first: those under its
+  # own modules), so each case runs in one leg.
   rust-extension-state-lib:
-    name: rust-extension-state-lib
+    name: rust-extension-state-lib (part ${{ matrix.part }}/3)
     needs: changes
     if: needs.changes.outputs.extension_state == 'true' && github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -1194,6 +1234,12 @@ jobs:
           save-if: false
           shared-key: ci-registry
           cache-targets: "false"
+      # The test step runs its cases in nextest (its filter keeps a part to
+      # its own modules).
+      - name: Install nextest
+        uses: ./.github/actions/setup-cargo-tool-ci
+        with:
+          tool: nextest
       # The runner's size, once, before the compile: processors, memory, disk
       # and swap, the lines the unit build's swap step prints first
       # (scripts/ci-resource-readings.sh --size). It adds no swap and changes
@@ -1225,7 +1271,8 @@ jobs:
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
-        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features extension-state,announcement-test-faults,console-test-faults --lib --timings --no-run
+          PART: ${{ matrix.part }}
+        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib --timings --no-run
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -1237,7 +1284,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta lib test, features extension-state,announcement-test-faults,console-test-faults, filter extension_ document_mcp_child_supply"
+          INSTR_SELECTION: "meerkat-meta lib test, features extension-state,announcement-test-faults,console-test-faults, filter extension_ document_mcp_child_supply, unit part ${{ matrix.part }} of 3"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -1470,12 +1517,21 @@ jobs:
                   say(f"unknown (a part of the report failed: {type(error).__name__})")
           PY
       # The tests, on the build of the step above: the same package, features
-      # and stack, and the job's filters.
+      # and stack, and the job's cases (a test whose name holds one of the
+      # two words), in nextest: its filter can also keep a part after the
+      # first to the tests under its own modules, which Cargo's name filters
+      # cannot, so a case in an ungated module runs in the first part only.
+      # A part that holds none of the cases passes.
       - name: Extension-state lib tests
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
-        run: ./scripts/repo-cargo test -p meerkat-meta --features extension-state,announcement-test-faults,console-test-faults --lib -- extension_ document_mcp_child_supply
+          PART: ${{ matrix.part }}
+        run: |
+          cases='test(extension_) | test(document_mcp_child_supply)'
+          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+          if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=pass --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports
@@ -1483,7 +1539,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: meta-ci-timings-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: meta-ci-timings-${{ github.job }}-part${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/target/cargo-timings/
           if-no-files-found: ignore
           retention-days: 7
@@ -1558,9 +1614,15 @@ jobs:
   # runner this job alone can pass the budget, and it runs only for a pull
   # request that changes the feature's own inputs.
   rust-voice-lib:
-    name: rust-voice-lib
+    name: rust-voice-lib (part ${{ matrix.part }}/3)
     needs: changes
     if: needs.changes.outputs.voice == 'true' && github.event_name == 'pull_request'
+    # The harness compiles in parts, a leg per part, as rust-unit-build's
+    # does and for the same reason; each of the job's cases runs in one leg.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -1593,6 +1655,12 @@ jobs:
           save-if: false
           shared-key: ci-registry
           cache-targets: "false"
+      # The test step runs its cases in nextest (its filter keeps a part to
+      # its own modules).
+      - name: Install nextest
+        uses: ./.github/actions/setup-cargo-tool-ci
+        with:
+          tool: nextest
       # The runner's size, once, before the compile: processors, memory, disk
       # and swap, the lines the unit build's swap step prints first
       # (scripts/ci-resource-readings.sh --size). It adds no swap and changes
@@ -1625,7 +1693,8 @@ jobs:
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
-        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features openai-live --lib --timings --no-run
+          PART: ${{ matrix.part }}
+        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "openai-live,unit-split,unit-part-${PART}" --lib --timings --no-run
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -1637,7 +1706,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration"
+          INSTR_SELECTION: "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration, unit part ${{ matrix.part }} of 3"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -1870,14 +1939,20 @@ jobs:
                   say(f"unknown (a part of the report failed: {type(error).__name__})")
           PY
       # The tests, on the build of the step above: the same package, feature
-      # and stack, and the job's two filters.
+      # and stack, and the job's two cases (a test whose name holds one of
+      # the two words), in nextest, whose filter keeps a part after the first
+      # to the tests under its own modules (see rust-extension-state-lib). A
+      # part that holds none of the cases passes.
       - name: Voice lib cases
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
+          PART: ${{ matrix.part }}
         run: |
-          ./scripts/repo-cargo test -p meerkat-meta --features openai-live --lib console_voice
-          ./scripts/repo-cargo test -p meerkat-meta --features openai-live --lib gateway_openai_live_registration
+          cases='test(console_voice) | test(gateway_openai_live_registration)'
+          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+          if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=pass --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports
@@ -1885,7 +1960,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: meta-ci-timings-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: meta-ci-timings-${{ github.job }}-part${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/target/cargo-timings/
           if-no-files-found: ignore
           retention-days: 7
@@ -2775,7 +2850,7 @@ jobs:
           GUARD_LANE_REASONS: "{}"
           GUARD_LANE_JOBS: ""
           # The jobs that wait for another job besides the classification.
-          LANE_UPSTREAMS: console=console-backends;console-browser*=console-backends;console-acceptance=console-backends;rust-unit*=rust-unit-build
+          LANE_UPSTREAMS: console=console-backends;console-browser*=console-backends;console-acceptance=console-backends;rust-unit*=rust-unit-build*
           # Seconds to wait before each retry of a GitHub API request that
           # answered with a server error (5xx).
           API_RETRY_DELAYS: 5 10 20

@@ -77,22 +77,30 @@ _BACKENDS_BUILD = ("./scripts/repo-cargo build -p meerkat-meta "
 INCIDENT_DIGESTS = "Record the incident pack binaries' digests"
 INCIDENT_VERIFY = "Unpack and verify the incident pack's binaries"
 _EXTENSION_STATE = "extension-state,announcement-test-faults,console-test-faults"
+# The lib test harness compiles in parts (the root planner's
+# UNIT_SPLIT_PACKAGES): a leg per part of the three jobs that compile it,
+# with the split feature and the leg's part feature after the job's own.
+UNIT_PARTS = [1, 2, 3]
+UNIT_PART_ENV = "${{ matrix.part }}"
+UNIT_PART_FEATURES = "unit-split,unit-part-${PART}"
+UNIT_PART_SELECTION = f"unit part {UNIT_PART_ENV} of {len(UNIT_PARTS)}"
 COMPILE_PATHS = {
     "rust-unit-build": (
         "Build the lib test archive",
-        "./scripts/repo-cargo nextest archive -p meerkat-meta --lib --timings "
+        f'./scripts/repo-cargo nextest archive -p meerkat-meta --features "{UNIT_PART_FEATURES}" --lib --timings '
         '--archive-file "${RUNNER_TEMP}/nextest-meta-unit.tar.zst"',
-        "meerkat-meta lib test, default features",
+        f"meerkat-meta lib test, default features, {UNIT_PART_SELECTION}",
     ),
     "rust-extension-state-lib": (
         "Build the extension-state lib tests",
-        f"./scripts/repo-cargo test -p meerkat-meta --features {_EXTENSION_STATE} --lib --timings --no-run",
-        f"meerkat-meta lib test, features {_EXTENSION_STATE}, filter extension_ document_mcp_child_supply",
+        f'./scripts/repo-cargo test -p meerkat-meta --features "{_EXTENSION_STATE},{UNIT_PART_FEATURES}" --lib --timings --no-run',
+        f"meerkat-meta lib test, features {_EXTENSION_STATE}, filter extension_ document_mcp_child_supply, {UNIT_PART_SELECTION}",
     ),
     "rust-voice-lib": (
         "Build the voice lib tests",
-        "./scripts/repo-cargo test -p meerkat-meta --features openai-live --lib --timings --no-run",
-        "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration",
+        f'./scripts/repo-cargo test -p meerkat-meta --features "openai-live,{UNIT_PART_FEATURES}" --lib --timings --no-run',
+        "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration, "
+        f"{UNIT_PART_SELECTION}",
     ),
     "console-backends": (
         "Build console acceptance backends",
@@ -101,17 +109,27 @@ COMPILE_PATHS = {
     ),
 }
 # The two lib jobs whose build is a step of its own: the step that then runs
-# the tests on that build, and its whole `run` text.
+# the tests on that build, and its whole `run` text: the job's cases in
+# nextest, kept to the part's own modules in a part after the first (the
+# first part runs every case it compiles), so a case runs in one leg.
+def _lib_cases(features, cases):
+    return (
+        f"cases='{cases}'\n"
+        'own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
+        'if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
+        f'./scripts/repo-cargo nextest run -p meerkat-meta --features "{features},{UNIT_PART_FEATURES}" --lib '
+        '-E "${cases}" --no-tests=pass --no-fail-fast'
+    )
+
+
 LIB_TEST_STEPS = {
     "rust-extension-state-lib": (
         "Extension-state lib tests",
-        f"./scripts/repo-cargo test -p meerkat-meta --features {_EXTENSION_STATE} --lib "
-        "-- extension_ document_mcp_child_supply",
+        _lib_cases(_EXTENSION_STATE, "test(extension_) | test(document_mcp_child_supply)"),
     ),
     "rust-voice-lib": (
         "Voice lib cases",
-        "./scripts/repo-cargo test -p meerkat-meta --features openai-live --lib console_voice\n"
-        "./scripts/repo-cargo test -p meerkat-meta --features openai-live --lib gateway_openai_live_registration",
+        _lib_cases("openai-live", "test(console_voice) | test(gateway_openai_live_registration)"),
     ),
 }
 # The one implementation of the 30-second resource readings and of the
@@ -505,8 +523,9 @@ class CiWorkflowTests(unittest.TestCase):
                     self.assertRegex(line, r"^make (test-python|e2e-live) CARGO=\.\./scripts/repo-cargo$")
         self.assertEqual(sum(line.startswith("make ") for line in commands), 2)
         # Two more than before the lib jobs' builds became steps of their
-        # own: each of the two jobs gained one build command.
-        self.assertEqual(len(commands), 26, commands)
+        # own (each of the two jobs gained one build command), and one fewer
+        # since the voice lib job runs its two cases in one nextest command.
+        self.assertEqual(len(commands), 25, commands)
         self.assertNotIn("repo-cargo", INSTALLER_WORKFLOW.read_text())
 
     def test_the_no_workspace_rule_passes_only_the_archive_remap_flag(self):
@@ -1250,15 +1269,19 @@ class CiWorkflowTests(unittest.TestCase):
         for entry in env["LANE_UPSTREAMS"].split(";"):
             waiter, _, upstreams = entry.partition("=")
             declared[waiter] = set(upstreams.split("|"))
+        # A job with a matrix is named by its legs' common head and `*`, as a
+        # waiter and as an upstream (rust-unit-build builds a part per leg).
+        def label_of(job):
+            return job["name"].split(" (")[0] + ("*" if "strategy" in job else "")
+
         waits = {}
         for job_id, job in meta["jobs"].items():
             needs = job.get("needs") or []
             needs = [needs] if isinstance(needs, str) else needs
-            upstream = {meta["jobs"][need]["name"] for need in needs if need != "changes"}
+            upstream = {label_of(meta["jobs"][need]) for need in needs if need != "changes"}
             if job_id == "gate" or not upstream:
                 continue
-            label = job["name"].split(" (")[0] + ("*" if "strategy" in job else "")
-            waits[label] = upstream
+            waits[label_of(job)] = upstream
         self.assertEqual(declared, waits)
 
     def test_the_integration_shards_cover_every_target_once(self):
@@ -1303,30 +1326,37 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn('read -r -a patterns <<< "${TESTS}"\n', job_block("rust-integration"))
 
     def test_the_unit_lane_builds_once_and_its_partitions_run_every_lib_test_once(self):
-        """rust-unit-build compiles meerkat-meta's lib test harness once into
-        a nextest archive, checks that the count partitions cover its tests
-        exactly once and hands it to the run's legs; each rust-unit leg runs
-        one count partition from that archive and compiles nothing. The
-        matrix is 1..N and the job's name, the build's check and the leg's
-        --partition all say N, so every test runs in exactly one leg. The
-        selection (the package's lib, default features), the nextest profile
-        (the default one) and Meta's 16 MiB stack are the ones the legs had
-        when each compiled the harness itself."""
+        """rust-unit-build compiles meerkat-meta's lib test harness once per
+        part (a leg per part of the unit-test build) into a nextest archive,
+        checks that the count partitions cover that part's tests exactly
+        once and hands it to the run's legs; each rust-unit leg runs one
+        count partition of one part from that part's archive and compiles
+        nothing. The partitions are 1..N and the job's name, the build's
+        check and the leg's --partition all say N; a part after the first
+        runs the tests under its own modules (the first runs every test it
+        compiles), in the build's check and in the leg alike, so every test
+        runs in exactly one leg. The selection (the package's lib, default
+        features, with the split feature and the part's), the nextest
+        profile (the default one) and Meta's 16 MiB stack are otherwise the
+        ones the legs had when each compiled the harness itself."""
         workflow = load(CI_WORKFLOW)
         build, job = workflow["jobs"]["rust-unit-build"], workflow["jobs"]["rust-unit"]
         legs = job["strategy"]["matrix"]["partition"]
         self.assertEqual(legs, list(range(1, len(legs) + 1)))
-        self.assertEqual(job["name"], f"rust-unit (${{{{ matrix.partition }}}}/{len(legs)})")
-        self.assertIs(job["strategy"]["fail-fast"], False)
-        self.assertEqual(build["name"], "rust-unit-build")
-        self.assertNotIn("strategy", build)
+        self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"part": UNIT_PARTS, "partition": legs}})
+        self.assertEqual(job["name"], f"rust-unit (part {UNIT_PART_ENV}, ${{{{ matrix.partition }}}}/{len(legs)})")
+        self.assertEqual(build["name"], f"rust-unit-build (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})")
+        self.assertEqual(build["strategy"], {"fail-fast": False, "matrix": {"part": UNIT_PARTS}})
         self.assertEqual(build["needs"], "changes")
         self.assertEqual(job["needs"], ["changes", "rust-unit-build"])
         self.assertEqual(build["if"], job["if"])
         archive = "nextest-meta-unit.tar.zst"
         built_at = "nextest-meta-unit.workspace"
-        artifact = "nextest-meta-unit-${{ github.run_id }}"
+        artifact = "nextest-meta-unit-part${{ matrix.part }}-${{ github.run_id }}"
         stack = "16777216"
+        # The part's own filter, as the build's check and a leg compute it.
+        own_filter = ('own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n',
+                      'if [[ -n "${own}" ]]; then filter=(-E "${own}"); fi\n')
 
         def named(owner: dict, name: str) -> tuple[int, dict]:
             found = [(index, step) for index, step in enumerate(steps_of(owner)) if step.get("name") == name]
@@ -1340,10 +1370,11 @@ class CiWorkflowTests(unittest.TestCase):
         # (test_the_resource_readings_script_exits_with_its_commands_status).
         compile_at, compile_step = named(build, "Build the lib test archive")
         self.assertEqual(compile_step["working-directory"], ".")
-        self.assertEqual(compile_step["env"], {"RUST_MIN_STACK": stack})
+        self.assertEqual(compile_step["env"], {"RUST_MIN_STACK": stack, "PART": UNIT_PART_ENV})
         self.assertEqual(compile_step["run"].strip(), f'{READINGS} {COMPILE_PATHS["rust-unit-build"][1]}')
         self.assertEqual(COMPILE_PATHS["rust-unit-build"][1],
-                         "./scripts/repo-cargo nextest archive -p meerkat-meta --lib --timings "
+                         f'./scripts/repo-cargo nextest archive -p meerkat-meta --features "{UNIT_PART_FEATURES}" '
+                         "--lib --timings "
                          f'--archive-file "${{RUNNER_TEMP}}/{archive}"')
         archives = [line for _, _, line in run_lines(workflow) if re.search(r"\bnextest archive\b", line)]
         self.assertEqual(len(archives), 1, archives)
@@ -1352,10 +1383,15 @@ class CiWorkflowTests(unittest.TestCase):
                          f"printf '%s\\n' \"${{GITHUB_WORKSPACE}}\" > \"${{RUNNER_TEMP}}/{built_at}\"")
         check_at, check = named(build, "Verify the partitions cover every test exactly once")
         self.assertEqual(check["working-directory"], ".")
-        self.assertEqual(check["env"], {"PARTITIONS": str(len(legs))})
+        self.assertEqual(check["env"], {"PARTITIONS": str(len(legs)), "PART": UNIT_PART_ENV})
         self.assertIn(f'archive="${{RUNNER_TEMP}}/{archive}"\n', check["run"])
+        for line in own_filter:
+            self.assertIn(line, check["run"])
         self.assertIn('cargo-nextest nextest list --archive-file "${archive}" '
                       '--workspace-remap "${GITHUB_WORKSPACE}" \\\n', check["run"])
+        # The whole list and each partition's are taken under the part's
+        # filter: what the check counts is what the part's legs run.
+        self.assertIn('--message-format oneline "${filter[@]}" "$@" | LC_ALL=C sort\n', check["run"])
         self.assertIn('list --partition "count:${index}/${PARTITIONS}" >> "${RUNNER_TEMP}/union.txt"\n', check["run"])
         self.assertIn('[[ -s "${RUNNER_TEMP}/all.txt" ]]', check["run"])
         self.assertIn('cmp -s "${RUNNER_TEMP}/all.txt" "${RUNNER_TEMP}/union.txt"', check["run"])
@@ -1406,7 +1442,8 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual([fetch_at, guard_at, run_at], sorted([fetch_at, guard_at, run_at]))
         self.assertEqual(run_at, len(steps_of(job)) - 1)
         self.assertEqual(step["working-directory"], ".")
-        self.assertEqual(step["env"], {"RUST_MIN_STACK": stack, "PARTITION": "${{ matrix.partition }}"})
+        self.assertEqual(step["env"], {"RUST_MIN_STACK": stack, "PARTITION": "${{ matrix.partition }}",
+                                       "PART": UNIT_PART_ENV})
         # The step that runs the tests decides its leg: nothing lets it be
         # skipped, pass on a failure or run under another shell.
         for key in ("continue-on-error", "if", "shell"):
@@ -1425,12 +1462,14 @@ class CiWorkflowTests(unittest.TestCase):
                     for key in ("continue-on-error", "if"):
                         self.assertNotIn(key, each, each.get("name") or uses_of(each))
         # A partition that selects no test is a failure, said in the command
-        # and not left to nextest's default. The command is the step's whole
-        # script: a leg holds no resource sampler (the readings are printed
-        # where the harness is compiled, by the build's step).
+        # and not left to nextest's default. The step's whole script is the
+        # part's filter and that command: a leg holds no resource sampler
+        # (the readings are printed where the harness is compiled, by the
+        # build's step).
         self.assertEqual(step["run"].strip(),
+                         f'{own_filter[0]}filter=()\n{own_filter[1]}'
                          f'cargo-nextest nextest run --archive-file "${{RUNNER_TEMP}}/nextest-archive/{archive}" '
-                         '--workspace-remap "${GITHUB_WORKSPACE}" --no-tests=fail '
+                         '--workspace-remap "${GITHUB_WORKSPACE}" --no-tests=fail "${filter[@]}" '
                          f'--partition "count:${{PARTITION}}/{len(legs)}" --no-fail-fast')
         # A leg compiles nothing and holds no identity: no wrapper, compiler
         # cache, linker or registry step, no permissions of its own.
@@ -1647,9 +1686,12 @@ class CiWorkflowTests(unittest.TestCase):
                     script.write_text(step["run"])
                     arguments = Path(tmp) / "arguments"
                     runner_temp = Path(tmp) / "runner-temp"
+                    # The step's environment names the leg's part (PART);
+                    # here the last one.
                     env = {"PATH": only_bash if path is None else path, "RUNNER_TEMP": str(runner_temp),
                            "CARGO_TARGET_DIR": str(Path(tmp) / "target"), "STAND_IN_ARGUMENTS": str(arguments),
-                           "STAND_IN_SECONDS": "2", "STAND_IN_STATUS": str(status)}
+                           "STAND_IN_SECONDS": "2", "STAND_IN_STATUS": str(status), "PART": str(UNIT_PARTS[-1])}
+                    self.assertEqual(step["env"]["PART"], UNIT_PART_ENV)
                     sink = open(output, "w") if output else None
                     try:
                         result = subprocess.run([shutil.which("bash"), "-e", str(script)], cwd=tmp, env=env, text=True,
@@ -1659,7 +1701,8 @@ class CiWorkflowTests(unittest.TestCase):
                             sink.close()
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertEqual(arguments.read_text().split("\n"),
-                                     shlex.split(command.replace("${RUNNER_TEMP}", str(runner_temp)))[1:])
+                                     shlex.split(command.replace("${RUNNER_TEMP}", str(runner_temp))
+                                                 .replace("${PART}", str(UNIT_PARTS[-1])))[1:])
                     if output is None:
                         readings = result.stdout.splitlines()
                         self.assertEqual(len(readings), 1, result.stdout)
@@ -1749,12 +1792,16 @@ class CiWorkflowTests(unittest.TestCase):
         record and no word on whether the compile had ended. The compile is
         now a step of its own: the job's own command with `--no-run` and
         Cargo's `--timings`, the same package, features and stack, run under
-        the resource readings script. The test step after it runs the same
-        command without `--timings` and with its filters, so that it finds
-        the build fresh and compiles nothing again. Before the compile one
-        step prints the runner's size; it adds no swap. Nothing else of the
-        jobs changes: the runner, the limit, the condition and the other
-        steps."""
+        the resource readings script. The test step after it runs the job's
+        cases on that build in nextest, with the same package, features and
+        stack, so that it finds the build fresh and compiles nothing again.
+        Before the compile one step prints the runner's size; it adds no
+        swap. The harness compiles in parts, a leg per part: the build and
+        the test step add the split feature and the leg's part feature, and
+        a part after the first runs the cases under its own modules, so a
+        case in an ungated module runs in the first part's leg alone.
+        Nothing else of the jobs changes: the runner, the limit, the
+        condition and the other steps."""
         workflow = load(CI_WORKFLOW)
         stack = "16777216"
         for name, (test_name, tests) in LIB_TEST_STEPS.items():
@@ -1762,6 +1809,8 @@ class CiWorkflowTests(unittest.TestCase):
                 job = workflow["jobs"][name]
                 self.assertEqual((job["runs-on"], job["timeout-minutes"]), ("ubuntu-24.04", 90))
                 self.assertNotIn("continue-on-error", job)
+                self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"part": UNIT_PARTS}})
+                self.assertEqual(job["name"], f"{name} (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})")
                 steps = steps_of(job)
                 names = [step.get("name") for step in steps]
                 build_name, build, _ = COMPILE_PATHS[name]
@@ -1773,20 +1822,28 @@ class CiWorkflowTests(unittest.TestCase):
                 for step in (compile_step, test_step):
                     self.assertEqual(sorted(step), ["env", "name", "run", "working-directory"])
                     self.assertEqual(step["working-directory"], ".")
-                    self.assertEqual(step["env"], {"RUST_MIN_STACK": stack})
+                    self.assertEqual(step["env"], {"RUST_MIN_STACK": stack, "PART": UNIT_PART_ENV})
                 self.assertEqual(compile_step["run"].strip(), f"{READINGS} {build}")
                 self.assertEqual(test_step["run"].strip(), tests)
-                # The same selection and features in the build and in every
-                # test command: what follows them is `--timings --no-run`
-                # for the build and the test's filter for a test.
+                # The same package, features and target in the build and in
+                # the test command: the build adds `--timings --no-run`, the
+                # test command the cases' filter.
                 selection = build.removesuffix(" --timings --no-run")
                 self.assertNotEqual(selection, build)
-                self.assertRegex(selection, r"^\./scripts/repo-cargo test -p meerkat-meta --features [a-z,-]+ --lib$")
-                for line in tests.splitlines():
-                    self.assertTrue(line.startswith(selection + " "), line)
+                match = re.fullmatch(r'\./scripts/repo-cargo test -p meerkat-meta --features "([a-z,-]+),'
+                                     + re.escape(UNIT_PART_FEATURES) + r'" --lib', selection)
+                self.assertIsNotNone(match, selection)
+                lines = tests.splitlines()
+                self.assertRegex(lines[0], r"^cases='test\([a-z_]+\)( \| test\([a-z_]+\))*'$")
+                self.assertEqual(lines[-1], selection.replace("repo-cargo test ", "repo-cargo nextest run ", 1)
+                                 + ' -E "${cases}" --no-tests=pass --no-fail-fast')
+                self.assertEqual(sum("repo-cargo" in line for line in lines), 1)
+                for line in lines:
                     self.assertNotIn("--timings", line)
                     self.assertNotIn("--no-run", line)
-                    self.assertRegex(line.removeprefix(selection + " "), r"^(-- )?[a-z_]+( [a-z_]+)*$")
+                # The test command needs nextest: the job installs it.
+                self.assertIn({"name": "Install nextest", "uses": "./.github/actions/setup-cargo-tool-ci",
+                               "with": {"tool": "nextest"}}, steps[:at])
                 self.assertEqual(sum(line.count("--no-run") for _, step, line in run_lines(workflow)
                                      if step is compile_step), 1)
                 # No swap, and no build-job or thread setting, in these jobs.
@@ -2031,8 +2088,13 @@ class CiWorkflowTests(unittest.TestCase):
                 # reads the name from the workflow's environment.
                 self.assertEqual(after["env"], {"INSTR_SELECTION": selection, "INSTR_PACKAGE": "meerkat-meta"})
                 # The report line names the job by its key; the run's job
-                # listing names it by `name`: the two are the same word.
-                self.assertEqual(workflow["jobs"][name]["name"], name)
+                # listing names it by `name`: the same word, and for a job
+                # that compiles the lib test harness the leg's part after
+                # it, which the report's selection states too.
+                split = name in WITH_READINGS
+                part_name = f" (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})" if split else ""
+                self.assertEqual(workflow["jobs"][name]["name"], name + part_name)
+                self.assertEqual(selection.endswith(f", {UNIT_PART_SELECTION}"), split, selection)
                 before_runs.add(before["run"])
                 after_runs.add(after["run"])
                 upload = steps[-1]
@@ -2040,13 +2102,21 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertEqual(uses_of(upload), "actions/upload-artifact")
                 self.assertIs(upload["continue-on-error"], True)
                 self.assertEqual(upload["if"], "${{ !cancelled() }}")
+                # One artifact per leg: a job with a leg per part names the
+                # part.
+                part_artifact = "-part${{ matrix.part }}" if split else ""
                 self.assertEqual(upload["with"], {
-                    "name": "meta-ci-timings-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}",
+                    "name": "meta-ci-timings-${{ github.job }}" + part_artifact
+                            + "-${{ github.run_id }}-${{ github.run_attempt }}",
                     "path": "${{ github.workspace }}/target/cargo-timings/",
                     "if-no-files-found": "ignore",
                     "retention-days": 7,
                 })
-                self.assertNotIn("strategy", workflow["jobs"][name])
+                if split:
+                    self.assertEqual(workflow["jobs"][name]["strategy"],
+                                     {"fail-fast": False, "matrix": {"part": UNIT_PARTS}})
+                else:
+                    self.assertNotIn("strategy", workflow["jobs"][name])
         # One text for each added step, whichever job it stands in.
         self.assertEqual(len(before_runs), 1)
         self.assertEqual(len(after_runs), 1)
@@ -2160,7 +2230,9 @@ class CiWorkflowTests(unittest.TestCase):
             "RUNNER_TEMP": str(temp), "CARGO_TARGET_DIR": str(target), "GITHUB_JOB": "rust-unit-build",
             "GITHUB_RUN_ID": "4242", "GITHUB_RUN_ATTEMPT": "1", "RUNNER_NAME": "fixture-runner",
             "ImageOS": "ubuntu24", "ImageVersion": "20261116.133.1",
-            "INSTR_SELECTION": COMPILE_PATHS["rust-unit-build"][2], "INSTR_PACKAGE": "meerkat-meta",
+            # The runner fills the leg's part into the selection; here part 2.
+            "INSTR_SELECTION": COMPILE_PATHS["rust-unit-build"][2].replace(UNIT_PART_ENV, "2"),
+            "INSTR_PACKAGE": "meerkat-meta",
             "SCCACHE_GCS_BUCKET_NAME": FIXTURE_LOCATION_NAME,
         }
         return env, tools_dir
@@ -2211,7 +2283,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(said, [
             "job=rust-unit-build job_id=unknown (not read by this step; join the run's job listing by name) "
             'run=4242 attempt=1 runner=fixture-runner image=ubuntu24/20261116.133.1 '
-            'selection="meerkat-meta lib test, default features"',
+            'selection="meerkat-meta lib test, default features, unit part 2 of 3"',
             'versions rustc="rustc 1.97.0 (fixture)" cargo="cargo 1.97.0 (fixture)" sccache="sccache 0.18.0" '
             "(nextest: its install step's own line, in the jobs that install it)",
             "sccache delta compile_requests=400 requests_executed=394 cache_hits=392 cache_misses=2 "

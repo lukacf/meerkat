@@ -324,5 +324,6 @@ fn record_action(pid: u32, action: &'static str) {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "deadline_tests.rs"]
 mod tests;

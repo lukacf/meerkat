@@ -161,6 +161,7 @@ pub(crate) fn unscoped_send_dedupe_key(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod tests {
     use super::*;
 

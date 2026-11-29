@@ -1562,6 +1562,7 @@ impl MetaRuntimeHandle {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod gating_identity_tests {
     use super::*;
@@ -1884,6 +1885,7 @@ mod gating_identity_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod notification_disposition_tests {
     use super::*;
@@ -1945,6 +1947,7 @@ mod notification_disposition_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod withdraw_tests {
     use super::*;

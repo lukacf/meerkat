@@ -11770,6 +11770,7 @@ ControlFlow::Break(()) => return Ok(()),
             loop_interrupt_handle,
             loop_interrupt_run_id,
             teardown_slot,
+            peer_ingress_runtime,
             drain_handle,
             rotation_handle,
             teardown_observations,
@@ -11784,6 +11785,7 @@ ControlFlow::Break(()) => return Ok(()),
                 loop_interrupt_handle,
                 loop_interrupt_run_id,
                 teardown_slot,
+                peer_ingress_runtime,
                 drain_handle,
                 rotation_slot,
                 teardown_observations,
@@ -11813,6 +11815,11 @@ ControlFlow::Break(()) => return Ok(()),
                             interrupt_handle,
                             interrupt_run_id,
                             entry.runtime_loop_teardown.clone(),
+                            // The runtime the session's drain serves,
+                            // read before the abort empties the slot:
+                            // the answers this teardown comes to owe
+                            // are sent through it (before Phase 7).
+                            entry.drain_slot.task_runtime(),
                             entry.drain_slot.abort_keeping_handle(),
                             Some(Arc::clone(&entry.supervisor_rotation_task)),
                             Arc::clone(&entry.unregister_teardown_observations),
@@ -11834,6 +11841,7 @@ ControlFlow::Break(()) => return Ok(()),
                 loop_interrupt_handle,
                 loop_interrupt_run_id,
                 teardown_slot,
+                peer_ingress_runtime,
                 drain_handle,
                 rotation_handle,
                 teardown_observations,
@@ -12523,6 +12531,14 @@ Ok::<_, RuntimeDriverError>(ControlFlow::Continue(ops_lifecycle))
 ControlFlow::Continue(ops_lifecycle) => ops_lifecycle,
 ControlFlow::Break(()) => return Ok(()),
 };
+        // The drain abandoned what was still queued. Staging the final
+        // transition closes the session's handles, so the answers the
+        // machine owes for peer inputs this teardown ended without a run
+        // are sent now, bounded, while a claim can still be applied.
+        crate::stack_relief::box_in_own_frame(|| {
+            self.send_owed_peer_unrun_answers(session_id, peer_ingress_runtime.as_ref())
+        })
+        .await;
         crate::stack_relief::box_in_own_frame(|| async {
         // Phase 7: stage + commit the final UnregisterSession.
         #[cfg(feature = "live")]

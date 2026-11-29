@@ -382,6 +382,109 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
             .map(handling_mode_from_dsl)
     }
 
+    fn message_sent(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: meerkat_core::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerMessageSent {
+                corr_id: corr_id.into(),
+                addressee: dsl_peer_id(addressee),
+            },
+            "PeerInteractionHandle::message_sent",
+        )
+    }
+
+    fn message_unrun_answer_arrived(
+        &self,
+        corr_id: PeerCorrelationId,
+        responder: meerkat_core::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerMessageUnrunAnswerArrived {
+                corr_id: corr_id.into(),
+                responder: dsl_peer_id(responder),
+            },
+            "PeerInteractionHandle::message_unrun_answer_arrived",
+        )
+    }
+
+    fn message_received(
+        &self,
+        corr_id: PeerCorrelationId,
+        sender: meerkat_core::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerMessageReceived {
+                corr_id: corr_id.into(),
+                sender: dsl_peer_id(sender),
+            },
+            "PeerInteractionHandle::message_received",
+        )
+    }
+
+    fn unrun_answer_owed(&self, corr_id: PeerCorrelationId) -> Option<meerkat_core::comms::PeerId> {
+        let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
+        let owed = self
+            .dsl
+            .snapshot_state()
+            .peer_unrun_answers_owed
+            .get(&dsl_key)
+            .cloned()?;
+        // The machine's key is always the canonical id's own rendering
+        // (`dsl_peer_id`). A value that does not parse back is a broken
+        // invariant: nothing is answered to a peer that cannot be named.
+        match meerkat_core::comms::PeerId::parse(&owed.0) {
+            Ok(peer_id) => Some(peer_id),
+            Err(error) => {
+                tracing::error!(
+                    corr_id = %corr_id,
+                    error = %error,
+                    "peer_unrun_answers_owed holds a peer id that is not canonical; no answer is sent"
+                );
+                None
+            }
+        }
+    }
+
+    fn unrun_answer_claimed(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: meerkat_core::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerUnrunAnswerClaimed {
+                corr_id: corr_id.into(),
+                addressee: dsl_peer_id(addressee),
+            },
+            "PeerInteractionHandle::unrun_answer_claimed",
+        )
+    }
+
+    fn message_input_settled(
+        &self,
+        corr_id: PeerCorrelationId,
+    ) -> Result<bool, DslTransitionError> {
+        let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
+        // The handle lists the record and applies the input only where one
+        // is listed; the transition's guard is still the judge, so a record
+        // removed in between is a rejection here, never a second removal.
+        if !self
+            .dsl
+            .snapshot_state()
+            .inbound_peer_message_senders
+            .contains_key(&dsl_key)
+        {
+            return Ok(false);
+        }
+        self.apply_input_and_dispatch_cleanup(
+            mm_dsl::MeerkatMachineInput::PeerMessageInputSettled { corr_id: dsl_key },
+            "PeerInteractionHandle::message_input_settled",
+        )
+        .map(|()| true)
+    }
+
     fn install_cleanup_observer(&self, observer: Arc<dyn PeerInteractionCleanupObserver>) {
         // Downgrade to a `Weak` so this handle does not keep the observer
         // (typically the session's `CommsRuntime`) alive. The caller retains

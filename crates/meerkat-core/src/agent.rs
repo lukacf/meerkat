@@ -5255,6 +5255,29 @@ pub trait CommsRuntime: Send + Sync {
     ) {
     }
 
+    /// Answer the peer that sent the accepted peer input `in_reply_to` (a
+    /// request or a plain message) which this runtime ended without a run:
+    /// one terminal reply "failed", in reply to that interaction, whose
+    /// result says the input ended without a run.
+    ///
+    /// The session's machine decides whether an answer is owed and to whom
+    /// ([`crate::handles::PeerInteractionHandle::unrun_answer_owed`]); a
+    /// caller names only the interaction. The owed entry is claimed before
+    /// any transport, so the answer is sent at most once: a send the
+    /// transport refuses (the peer is no longer trusted, for one) is not
+    /// repeated, and nothing is sent later. It is not a model's reply and
+    /// does not go through the reply path a model's tool uses.
+    ///
+    /// The default sends nothing.
+    async fn send_peer_input_ended_unrun(
+        &self,
+        _in_reply_to: crate::interaction::InteractionId,
+    ) -> Result<SendReceipt, SendError> {
+        Err(SendError::Unsupported(
+            "this CommsRuntime answers no peer input that ended without a run".to_string(),
+        ))
+    }
+
     /// Access the session's peer-interaction DSL handle (W1-A).
     ///
     /// Returns `None` for transport-only comms runtimes. A runtime that emits

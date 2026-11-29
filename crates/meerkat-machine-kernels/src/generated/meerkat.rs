@@ -14855,6 +14855,11 @@ pub struct State {
         std::collections::BTreeMap<PeerCorrelationId, InboundPeerRequestState>,
     pub inbound_peer_request_lanes: std::collections::BTreeMap<PeerCorrelationId, InputLane>,
     pub inbound_peer_request_requesters: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub inbound_peer_message_senders: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub peer_unrun_answers_owed: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub sent_peer_message_addressees_a: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub sent_peer_message_addressees_b: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub sent_peer_messages_recording_b: bool,
     pub last_session_context_updated_at_ms: u64,
     pub reserved_interaction_streams: std::collections::BTreeSet<PeerCorrelationId>,
     pub attached_interaction_streams: std::collections::BTreeSet<PeerCorrelationId>,
@@ -16330,6 +16335,23 @@ impl std::fmt::Debug for State {
             .field(
                 "inbound_peer_request_requesters",
                 &self.inbound_peer_request_requesters,
+            )
+            .field(
+                "inbound_peer_message_senders",
+                &self.inbound_peer_message_senders,
+            )
+            .field("peer_unrun_answers_owed", &self.peer_unrun_answers_owed)
+            .field(
+                "sent_peer_message_addressees_a",
+                &self.sent_peer_message_addressees_a,
+            )
+            .field(
+                "sent_peer_message_addressees_b",
+                &self.sent_peer_message_addressees_b,
+            )
+            .field(
+                "sent_peer_messages_recording_b",
+                &self.sent_peer_messages_recording_b,
             )
             .field(
                 "last_session_context_updated_at_ms",
@@ -19444,6 +19466,34 @@ pub mod inputs {
         pub input_id: String,
         pub reason: InputAbandonReason,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMessageSent {
+        pub corr_id: PeerCorrelationId,
+        pub addressee: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMessageUnrunAnswerArrived {
+        pub corr_id: PeerCorrelationId,
+        pub responder: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMessageReceived {
+        pub corr_id: PeerCorrelationId,
+        pub sender: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerInputEndedUnrun {
+        pub corr_id: PeerCorrelationId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerUnrunAnswerClaimed {
+        pub corr_id: PeerCorrelationId,
+        pub addressee: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMessageInputSettled {
+        pub corr_id: PeerCorrelationId,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19888,6 +19938,12 @@ pub enum Input {
     RequestCompaction(inputs::RequestCompaction),
     ConsumeCompactionRequest(inputs::ConsumeCompactionRequest),
     AbandonQueuedInput(inputs::AbandonQueuedInput),
+    PeerMessageSent(inputs::PeerMessageSent),
+    PeerMessageUnrunAnswerArrived(inputs::PeerMessageUnrunAnswerArrived),
+    PeerMessageReceived(inputs::PeerMessageReceived),
+    PeerInputEndedUnrun(inputs::PeerInputEndedUnrun),
+    PeerUnrunAnswerClaimed(inputs::PeerUnrunAnswerClaimed),
+    PeerMessageInputSettled(inputs::PeerMessageInputSettled),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20498,6 +20554,12 @@ impl Input {
             Self::RequestCompaction(_) => InputKind::RequestCompaction,
             Self::ConsumeCompactionRequest(_) => InputKind::ConsumeCompactionRequest,
             Self::AbandonQueuedInput(_) => InputKind::AbandonQueuedInput,
+            Self::PeerMessageSent(_) => InputKind::PeerMessageSent,
+            Self::PeerMessageUnrunAnswerArrived(_) => InputKind::PeerMessageUnrunAnswerArrived,
+            Self::PeerMessageReceived(_) => InputKind::PeerMessageReceived,
+            Self::PeerInputEndedUnrun(_) => InputKind::PeerInputEndedUnrun,
+            Self::PeerUnrunAnswerClaimed(_) => InputKind::PeerUnrunAnswerClaimed,
+            Self::PeerMessageInputSettled(_) => InputKind::PeerMessageInputSettled,
         }
     }
 }
@@ -20931,6 +20993,12 @@ pub enum InputKind {
     RequestCompaction,
     ConsumeCompactionRequest,
     AbandonQueuedInput,
+    PeerMessageSent,
+    PeerMessageUnrunAnswerArrived,
+    PeerMessageReceived,
+    PeerInputEndedUnrun,
+    PeerUnrunAnswerClaimed,
+    PeerMessageInputSettled,
 }
 
 pub mod signals {
@@ -26657,6 +26725,53 @@ pub enum TransitionId {
     DeferInputBehindBacklogEndedByStagedRollbackRunning,
     DeferInputBehindBacklogEndedByStagedRollbackRetired,
     DeferInputBehindBacklogEndedByStagedRollbackStopped,
+    PeerMessageSentRecordingAIdle,
+    PeerMessageSentRecordingAAttached,
+    PeerMessageSentRecordingARunning,
+    PeerMessageSentRecordingARetired,
+    PeerMessageSentRecordingAStopped,
+    PeerMessageSentRecordingBIdle,
+    PeerMessageSentRecordingBAttached,
+    PeerMessageSentRecordingBRunning,
+    PeerMessageSentRecordingBRetired,
+    PeerMessageSentRecordingBStopped,
+    PeerMessageUnrunAnswerArrivedRecordedAIdle,
+    PeerMessageUnrunAnswerArrivedRecordedAAttached,
+    PeerMessageUnrunAnswerArrivedRecordedARunning,
+    PeerMessageUnrunAnswerArrivedRecordedARetired,
+    PeerMessageUnrunAnswerArrivedRecordedAStopped,
+    PeerMessageUnrunAnswerArrivedRecordedBIdle,
+    PeerMessageUnrunAnswerArrivedRecordedBAttached,
+    PeerMessageUnrunAnswerArrivedRecordedBRunning,
+    PeerMessageUnrunAnswerArrivedRecordedBRetired,
+    PeerMessageUnrunAnswerArrivedRecordedBStopped,
+    PeerMessageReceivedIdle,
+    PeerMessageReceivedAttached,
+    PeerMessageReceivedRunning,
+    PeerMessageReceivedRetired,
+    PeerMessageReceivedStopped,
+    PeerInputEndedUnrunRequestIdle,
+    PeerInputEndedUnrunRequestAttached,
+    PeerInputEndedUnrunRequestRunning,
+    PeerInputEndedUnrunRequestRetired,
+    PeerInputEndedUnrunRequestStopped,
+    PeerInputEndedUnrunMessageIdle,
+    PeerInputEndedUnrunMessageAttached,
+    PeerInputEndedUnrunMessageRunning,
+    PeerInputEndedUnrunMessageRetired,
+    PeerInputEndedUnrunMessageStopped,
+    PeerUnrunAnswerClaimedIdle,
+    PeerUnrunAnswerClaimedAttached,
+    PeerUnrunAnswerClaimedRunning,
+    PeerUnrunAnswerClaimedRetired,
+    PeerUnrunAnswerClaimedStopped,
+    PeerUnrunAnswerClaimedDestroyed,
+    PeerMessageInputSettledIdle,
+    PeerMessageInputSettledAttached,
+    PeerMessageInputSettledRunning,
+    PeerMessageInputSettledRetired,
+    PeerMessageInputSettledStopped,
+    PeerMessageInputSettledDestroyed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27157,6 +27272,11 @@ pub fn initial_state() -> State {
         inbound_peer_requests: Default::default(),
         inbound_peer_request_lanes: Default::default(),
         inbound_peer_request_requesters: Default::default(),
+        inbound_peer_message_senders: Default::default(),
+        peer_unrun_answers_owed: Default::default(),
+        sent_peer_message_addressees_a: Default::default(),
+        sent_peer_message_addressees_b: Default::default(),
+        sent_peer_messages_recording_b: false,
         last_session_context_updated_at_ms: 0,
         reserved_interaction_streams: Default::default(),
         attached_interaction_streams: Default::default(),

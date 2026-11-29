@@ -3156,6 +3156,111 @@ pub trait PeerInteractionHandle: Send + Sync {
     /// Observe the DSL-owned handling-mode default for an inbound peer request.
     fn inbound_handling_mode(&self, corr_id: PeerCorrelationId) -> Option<HandlingMode>;
 
+    /// Fire `PeerMessageSent { corr_id, addressee }`: record the peer a
+    /// plain peer message is sent to, before its frame can leave. The record
+    /// is what admits that peer's answer for a message it ended without a
+    /// run ([`Self::message_unrun_answer_arrived`]), and nothing else rests
+    /// on it: a send is never refused or delayed because it could not be
+    /// recorded. The machine keeps the last sends only; an answer for a send
+    /// no longer on record is refused.
+    ///
+    /// The default records nothing and says so.
+    fn message_sent(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, addressee);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::message_sent",
+            "this handle keeps no record of sent peer messages",
+        ))
+    }
+
+    /// Fire `PeerMessageUnrunAnswerArrived { corr_id, responder }`: the
+    /// answer of a receiver that ended the plain message `corr_id` without a
+    /// run. `responder` is the answer frame's verified signer as ingress
+    /// admitted it ([`crate::interaction::PeerInputCandidate::from_peer_id`]).
+    ///
+    /// Guard: the message is on record and `responder` is the addressee
+    /// [`Self::message_sent`] recorded for it. The record is removed, so a
+    /// second answer for the same send is refused. Rejects an unknown id and
+    /// any other responder; the default rejects everything.
+    fn message_unrun_answer_arrived(
+        &self,
+        corr_id: PeerCorrelationId,
+        responder: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, responder);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::message_unrun_answer_arrived",
+            "this handle keeps no record of sent peer messages",
+        ))
+    }
+
+    /// Fire `PeerMessageReceived { corr_id, sender }`: record the verified
+    /// sender of an admitted inbound plain peer message
+    /// ([`crate::interaction::PeerInputCandidate::from_peer_id`]) when the
+    /// message is handed to the runtime. If the runtime then ends the
+    /// message's input without a run, that peer is owed one answer
+    /// ([`Self::unrun_answer_owed`]).
+    ///
+    /// Guard: the id holds no message, request or owed answer yet. The
+    /// default records nothing and says so.
+    fn message_received(
+        &self,
+        corr_id: PeerCorrelationId,
+        sender: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, sender);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::message_received",
+            "this handle keeps no record of received peer messages",
+        ))
+    }
+
+    /// The peer the machine owes an answer for the accepted peer input
+    /// `corr_id` (a request or a plain message) that the runtime ended
+    /// without a run: its queued input was abandoned with no attempt
+    /// counted. `None` when nothing is owed for the id. The runtime's driver
+    /// records the unrun end where it abandons the input; no caller of this
+    /// handle can.
+    fn unrun_answer_owed(&self, corr_id: PeerCorrelationId) -> Option<crate::comms::PeerId> {
+        let _ = corr_id;
+        None
+    }
+
+    /// Fire `PeerUnrunAnswerClaimed { corr_id, addressee }` before the one
+    /// answer is sent.
+    ///
+    /// Guard: an answer is owed for `corr_id` to `addressee`. The entry is
+    /// removed, and a request's inbound record with it, so the answer is
+    /// sent at most once and a send the wire refuses is not repeated. The
+    /// default rejects.
+    fn unrun_answer_claimed(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, addressee);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::unrun_answer_claimed",
+            "this handle holds no owed answers",
+        ))
+    }
+
+    /// Fire `PeerMessageInputSettled { corr_id }` when the input of the
+    /// inbound plain message `corr_id` ended and no answer is owed for it:
+    /// its sender record ends. Returns whether a record was removed; an id
+    /// with none is `Ok(false)`, which is also the default.
+    fn message_input_settled(
+        &self,
+        corr_id: PeerCorrelationId,
+    ) -> Result<bool, DslTransitionError> {
+        let _ = corr_id;
+        Ok(false)
+    }
+
     /// Install a projection-cleanup observer for the peer-interaction
     /// lifecycle. The runtime handle invokes the observer whenever a DSL
     /// transition emits `PeerInteractionCleanup`, closing the loop

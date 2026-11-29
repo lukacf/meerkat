@@ -3624,6 +3624,18 @@ runtime_internal_inputs!(
         // (`abandon_queued_input`, and `MeerkatMachine::recall_queued_input`
         // through it), which reads the machine's answer.
         AbandonQueuedInput,
+        // The outcome of an accepted peer input that ended without a run.
+        // The session's peer interaction handle applies the sender's record
+        // of a plain message, the answer's arrival, the receiver's record
+        // of a message's sender, the claim of an owed answer and a
+        // message's settlement; the session's driver applies the unrun end
+        // where it abandons the queued input. No caller can ask for any.
+        PeerMessageSent,
+        PeerMessageUnrunAnswerArrived,
+        PeerMessageReceived,
+        PeerInputEndedUnrun,
+        PeerUnrunAnswerClaimed,
+        PeerMessageInputSettled,
     ]
 );
 

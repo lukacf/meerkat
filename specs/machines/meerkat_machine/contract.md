@@ -434,6 +434,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `inbound_peer_requests`: `Map<PeerCorrelationId, InboundPeerRequestState>`
 - `inbound_peer_request_lanes`: `Map<PeerCorrelationId, InputLane>`
 - `inbound_peer_request_requesters`: `Map<PeerCorrelationId, PeerId>`
+- `inbound_peer_message_senders`: `Map<PeerCorrelationId, PeerId>`
+- `peer_unrun_answers_owed`: `Map<PeerCorrelationId, PeerId>`
+- `sent_peer_message_addressees_a`: `Map<PeerCorrelationId, PeerId>`
+- `sent_peer_message_addressees_b`: `Map<PeerCorrelationId, PeerId>`
+- `sent_peer_messages_recording_b`: `Bool`
 - `last_session_context_updated_at_ms`: `u64`
 - `reserved_interaction_streams`: `Set<PeerCorrelationId>`
 - `attached_interaction_streams`: `Set<PeerCorrelationId>`
@@ -936,6 +941,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RequestCompaction`
 - `ConsumeCompactionRequest`(run_id: RunId)
 - `AbandonQueuedInput`(input_id: String, reason: InputAbandonReason)
+- `PeerMessageSent`(corr_id: PeerCorrelationId, addressee: PeerId)
+- `PeerMessageUnrunAnswerArrived`(corr_id: PeerCorrelationId, responder: PeerId)
+- `PeerMessageReceived`(corr_id: PeerCorrelationId, sender: PeerId)
+- `PeerInputEndedUnrun`(corr_id: PeerCorrelationId)
+- `PeerUnrunAnswerClaimed`(corr_id: PeerCorrelationId, addressee: PeerId)
+- `PeerMessageInputSettled`(corr_id: PeerCorrelationId)
 
 ## Signals
 - `Initialize`
@@ -30684,6 +30695,390 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_untracked`
 - Emits: `QueuedInputAbandonResolved`
+- To: `Destroyed`
+
+### `PeerMessageSentRecordingAIdle`
+- From: `Idle`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerMessageSentRecordingAAttached`
+- From: `Attached`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerMessageSentRecordingARunning`
+- From: `Running`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerMessageSentRecordingARetired`
+- From: `Retired`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerMessageSentRecordingAStopped`
+- From: `Stopped`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerMessageSentRecordingBIdle`
+- From: `Idle`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerMessageSentRecordingBAttached`
+- From: `Attached`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerMessageSentRecordingBRunning`
+- From: `Running`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerMessageSentRecordingBRetired`
+- From: `Retired`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerMessageSentRecordingBStopped`
+- From: `Stopped`
+- On: `PeerMessageSent`(corr_id, addressee)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerMessageUnrunAnswerArrivedRecordedAIdle`
+- From: `Idle`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Idle`
+
+### `PeerMessageUnrunAnswerArrivedRecordedAAttached`
+- From: `Attached`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Attached`
+
+### `PeerMessageUnrunAnswerArrivedRecordedARunning`
+- From: `Running`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Running`
+
+### `PeerMessageUnrunAnswerArrivedRecordedARetired`
+- From: `Retired`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Retired`
+
+### `PeerMessageUnrunAnswerArrivedRecordedAStopped`
+- From: `Stopped`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+- To: `Stopped`
+
+### `PeerMessageUnrunAnswerArrivedRecordedBIdle`
+- From: `Idle`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Idle`
+
+### `PeerMessageUnrunAnswerArrivedRecordedBAttached`
+- From: `Attached`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Attached`
+
+### `PeerMessageUnrunAnswerArrivedRecordedBRunning`
+- From: `Running`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Running`
+
+### `PeerMessageUnrunAnswerArrivedRecordedBRetired`
+- From: `Retired`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Retired`
+
+### `PeerMessageUnrunAnswerArrivedRecordedBStopped`
+- From: `Stopped`
+- On: `PeerMessageUnrunAnswerArrived`(corr_id, responder)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+- To: `Stopped`
+
+### `PeerMessageReceivedIdle`
+- From: `Idle`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Idle`
+
+### `PeerMessageReceivedAttached`
+- From: `Attached`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Attached`
+
+### `PeerMessageReceivedRunning`
+- From: `Running`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Running`
+
+### `PeerMessageReceivedRetired`
+- From: `Retired`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Retired`
+
+### `PeerMessageReceivedStopped`
+- From: `Stopped`
+- On: `PeerMessageReceived`(corr_id, sender)
+- Guards:
+  - `session_registered`
+  - `not_already_recorded`
+- To: `Stopped`
+
+### `PeerInputEndedUnrunRequestIdle`
+- From: `Idle`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `request_on_record`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerInputEndedUnrunRequestAttached`
+- From: `Attached`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `request_on_record`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerInputEndedUnrunRequestRunning`
+- From: `Running`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `request_on_record`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerInputEndedUnrunRequestRetired`
+- From: `Retired`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `request_on_record`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerInputEndedUnrunRequestStopped`
+- From: `Stopped`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `request_on_record`
+  - `answer_not_owed_yet`
+- To: `Stopped`
+
+### `PeerInputEndedUnrunMessageIdle`
+- From: `Idle`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `message_on_record`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerInputEndedUnrunMessageAttached`
+- From: `Attached`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `message_on_record`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerInputEndedUnrunMessageRunning`
+- From: `Running`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `message_on_record`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerInputEndedUnrunMessageRetired`
+- From: `Retired`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `message_on_record`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerInputEndedUnrunMessageStopped`
+- From: `Stopped`
+- On: `PeerInputEndedUnrun`(corr_id)
+- Guards:
+  - `message_on_record`
+  - `not_a_request`
+  - `answer_not_owed_yet`
+- To: `Stopped`
+
+### `PeerUnrunAnswerClaimedIdle`
+- From: `Idle`
+- On: `PeerUnrunAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Idle`
+
+### `PeerUnrunAnswerClaimedAttached`
+- From: `Attached`
+- On: `PeerUnrunAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Attached`
+
+### `PeerUnrunAnswerClaimedRunning`
+- From: `Running`
+- On: `PeerUnrunAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Running`
+
+### `PeerUnrunAnswerClaimedRetired`
+- From: `Retired`
+- On: `PeerUnrunAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Retired`
+
+### `PeerUnrunAnswerClaimedStopped`
+- From: `Stopped`
+- On: `PeerUnrunAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Stopped`
+
+### `PeerUnrunAnswerClaimedDestroyed`
+- From: `Destroyed`
+- On: `PeerUnrunAnswerClaimed`(corr_id, addressee)
+- Guards:
+  - `answer_owed_to_addressee`
+- To: `Destroyed`
+
+### `PeerMessageInputSettledIdle`
+- From: `Idle`
+- On: `PeerMessageInputSettled`(corr_id)
+- Guards:
+  - `message_on_record`
+- To: `Idle`
+
+### `PeerMessageInputSettledAttached`
+- From: `Attached`
+- On: `PeerMessageInputSettled`(corr_id)
+- Guards:
+  - `message_on_record`
+- To: `Attached`
+
+### `PeerMessageInputSettledRunning`
+- From: `Running`
+- On: `PeerMessageInputSettled`(corr_id)
+- Guards:
+  - `message_on_record`
+- To: `Running`
+
+### `PeerMessageInputSettledRetired`
+- From: `Retired`
+- On: `PeerMessageInputSettled`(corr_id)
+- Guards:
+  - `message_on_record`
+- To: `Retired`
+
+### `PeerMessageInputSettledStopped`
+- From: `Stopped`
+- On: `PeerMessageInputSettled`(corr_id)
+- Guards:
+  - `message_on_record`
+- To: `Stopped`
+
+### `PeerMessageInputSettledDestroyed`
+- From: `Destroyed`
+- On: `PeerMessageInputSettled`(corr_id)
+- Guards:
+  - `message_on_record`
 - To: `Destroyed`
 
 ## Coverage

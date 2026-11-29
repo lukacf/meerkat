@@ -1572,6 +1572,18 @@ meerkat_machine_runtime_internal_inputs!(
     InputQueueLifecycle => [
         AbandonQueuedInput,
     ],
+    // The outcome of an accepted peer input that ended without a run: the
+    // session's peer interaction handle applies the sender's and the
+    // receiver's records, the claim and the settlement; the session's
+    // driver applies the unrun end where it abandons the queued input.
+    PeerRequestLifecycle => [
+        PeerMessageSent,
+        PeerMessageUnrunAnswerArrived,
+        PeerMessageReceived,
+        PeerInputEndedUnrun,
+        PeerUnrunAnswerClaimed,
+        PeerMessageInputSettled,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

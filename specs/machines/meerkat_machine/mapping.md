@@ -8705,6 +8705,147 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AbandonQueuedInputUntrackedDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `PeerMessageSentRecordingAIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingAAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingARunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingARetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingAStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedAIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedAAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedARunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedARetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedAStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedBIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedBAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedBRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedBRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageUnrunAnswerArrivedRecordedBStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerUnrunAnswerClaimedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerUnrunAnswerClaimedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerUnrunAnswerClaimedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerUnrunAnswerClaimedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerUnrunAnswerClaimedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerUnrunAnswerClaimedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`

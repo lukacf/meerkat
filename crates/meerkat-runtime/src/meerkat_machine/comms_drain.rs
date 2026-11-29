@@ -372,7 +372,73 @@ impl DrainAuthorityState {
     }
 }
 
+/// How long a registration's teardown may spend sending the answers it owes
+/// for peer inputs it ended without a run. An answer not handed to the
+/// transport within it is not sent.
+const OWED_PEER_UNRUN_ANSWER_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl MeerkatMachine {
+    /// Send, through `runtime`, every answer the session's machine holds as
+    /// owed for an accepted peer input it ended without a run
+    /// (`peer_unrun_answers_owed`). The registration's teardown calls this
+    /// after its drain abandoned what was queued and before its final stage
+    /// closes the session's handles: past that point no claim can be
+    /// applied, and nothing is sent. Each send claims its entry first
+    /// ([`meerkat_core::agent::CommsRuntime::send_peer_input_ended_unrun`]),
+    /// so an entry a completion bridge already answered is skipped by the
+    /// machine, and a send the transport refuses is not repeated. The whole
+    /// pass is bounded; without a runtime nothing is sent.
+    pub(super) async fn send_owed_peer_unrun_answers(
+        &self,
+        session_id: &SessionId,
+        runtime: Option<&Arc<dyn meerkat_core::agent::CommsRuntime>>,
+    ) {
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let Ok(authority) = self.session_dsl_authority(session_id).await else {
+            return;
+        };
+        let owed: Vec<uuid::Uuid> = {
+            let authority = authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            authority
+                .state()
+                .peer_unrun_answers_owed
+                .keys()
+                .filter_map(|corr_id| uuid::Uuid::parse_str(&corr_id.0).ok())
+                .collect()
+        };
+        if owed.is_empty() {
+            return;
+        }
+        let send_all = async {
+            for interaction in owed {
+                if let Err(error) = runtime
+                    .send_peer_input_ended_unrun(meerkat_core::InteractionId(interaction))
+                    .await
+                {
+                    tracing::debug!(
+                        %session_id,
+                        %interaction,
+                        error = %error,
+                        "teardown did not send the answer for a peer input that ended without a run"
+                    );
+                }
+            }
+        };
+        if crate::tokio::time::timeout(OWED_PEER_UNRUN_ANSWER_SEND_BOUND, send_all)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                %session_id,
+                "teardown stopped sending the answers for peer inputs that ended without a run at its bound"
+            );
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn test_authorize_direct_comms_drain_runtime(
         &self,

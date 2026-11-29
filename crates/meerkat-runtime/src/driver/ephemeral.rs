@@ -7165,6 +7165,9 @@ impl EphemeralRuntimeDriver {
                     "generated input lifecycle phase missing before abandoning input {id}"
                 ))
             })?;
+            let unrun_peer_end = (from_phase == InputLifecycleState::Queued && attempt_count == 0)
+                .then(|| self.peer_input_interaction(id))
+                .flatten();
             self.dsl_apply(
                 mm_dsl::MeerkatMachineInput::AbandonInput {
                     input_id: key.clone(),
@@ -7180,6 +7183,9 @@ impl EphemeralRuntimeDriver {
                 InputLifecycleState::Abandoned,
                 "Abandon",
             )?;
+            if let Some(corr_id) = unrun_peer_end {
+                self.record_peer_input_ended_unrun(id, corr_id);
+            }
             count += 1;
             self.events
                 .push(self.make_envelope(RuntimeEvent::InputLifecycle(
@@ -7190,6 +7196,62 @@ impl EphemeralRuntimeDriver {
                 )));
         }
         Ok(count)
+    }
+
+    /// The peer interaction a queued peer request or plain peer message
+    /// answers for: the id its sender's envelope carries, which the comms
+    /// bridge stamps on the input's header and under which the machine
+    /// records the request's requester or the message's sender. `None` for
+    /// every other input, a peer response or lifecycle notice included.
+    fn peer_input_interaction(&self, input_id: &InputId) -> Option<mm_dsl::PeerCorrelationId> {
+        let Input::Peer(peer) = self.ledger.get(input_id)?.persisted_input.as_ref()? else {
+            return None;
+        };
+        match peer.convention.as_ref() {
+            None
+            | Some(
+                crate::input::PeerConvention::Message
+                | crate::input::PeerConvention::Request { .. },
+            ) => {}
+            Some(_) => return None,
+        }
+        let correlation = peer.header.correlation_id.as_ref()?;
+        Some(mm_dsl::PeerCorrelationId::from(correlation.0))
+    }
+
+    /// Tell the machine that the queued input of the peer interaction
+    /// `corr_id` was abandoned with no attempt counted, in the same critical
+    /// section as its abandon. The machine then holds the answer its sender
+    /// is owed (`peer_unrun_answers_owed`) until the comms drain claims and
+    /// sends it. The driver lists whether the machine holds a peer record
+    /// under the id and applies the input only then; the transition's guards
+    /// are still the judge. The abandon itself never fails for this: an
+    /// input the machine refuses here ends exactly as it did before, and no
+    /// answer is owed for it.
+    fn record_peer_input_ended_unrun(
+        &mut self,
+        input_id: &InputId,
+        corr_id: mm_dsl::PeerCorrelationId,
+    ) {
+        let on_record = self.with_dsl_state(|state| {
+            !state.peer_unrun_answers_owed.contains_key(&corr_id)
+                && (state.inbound_peer_message_senders.contains_key(&corr_id)
+                    || (state.inbound_peer_requests.contains_key(&corr_id)
+                        && state.inbound_peer_request_requesters.contains_key(&corr_id)))
+        });
+        if !on_record {
+            return;
+        }
+        if let Err(error) = self.dsl_apply(
+            mm_dsl::MeerkatMachineInput::PeerInputEndedUnrun { corr_id },
+            "PeerInputEndedUnrun",
+        ) {
+            tracing::warn!(
+                %input_id,
+                %error,
+                "the machine did not record a peer input's unrun end; its sender is owed no answer"
+            );
+        }
     }
 
     pub(crate) fn abandon_staged_inputs(
@@ -7266,6 +7328,7 @@ impl EphemeralRuntimeDriver {
         reason: InputAbandonReason,
     ) -> Result<QueuedInputAbandon, RuntimeDriverError> {
         let from_phase = self.input_phase(input_id);
+        let peer_interaction = self.peer_input_interaction(input_id);
         let effects = self.dsl_apply_effects(
             mm_dsl::MeerkatMachineInput::AbandonQueuedInput {
                 input_id: Self::dsl_key(input_id),
@@ -7274,7 +7337,7 @@ impl EphemeralRuntimeDriver {
             "AbandonQueuedInput",
         )?;
         let answer = self.queued_input_abandon_answer(input_id, &effects)?;
-        if let QueuedInputAbandon::Abandoned { .. } = answer {
+        if let QueuedInputAbandon::Abandoned { attempt_count } = answer {
             let from_phase = from_phase.ok_or_else(|| {
                 RuntimeDriverError::Internal(format!(
                     "generated input lifecycle phase missing before the queued abandon of input {input_id}"
@@ -7286,6 +7349,11 @@ impl EphemeralRuntimeDriver {
                 InputLifecycleState::Abandoned,
                 "TrackedCancel",
             )?;
+            if attempt_count == 0
+                && let Some(corr_id) = peer_interaction
+            {
+                self.record_peer_input_ended_unrun(input_id, corr_id);
+            }
             self.events
                 .push(self.make_envelope(RuntimeEvent::InputLifecycle(
                     InputLifecycleEvent::Abandoned {

@@ -421,6 +421,18 @@ pub struct PromptInput {
     pub turn_metadata: Option<RuntimeTurnMetadata>,
 }
 
+/// What a sender's model is told when the peer `addressee` accepted a plain
+/// message from it and then ended the message without a run
+/// ([`PromptInput::peer_message_ended_unrun`]). It names the addressee as the
+/// sender knows it and no id: the sender's machine holds which send was
+/// answered, and the model is told the outcome, not a handle.
+pub(crate) fn peer_message_ended_unrun_notice(addressee: &str) -> String {
+    format!(
+        "A message you sent to {addressee} was accepted by its runtime and then ended without \
+         a run. {addressee} did not process it and will not."
+    )
+}
+
 impl PromptInput {
     /// Create a new operator prompt with default header.
     pub fn new(text: impl Into<String>, turn_metadata: Option<RuntimeTurnMetadata>) -> Self {
@@ -509,6 +521,30 @@ impl PromptInput {
         // The same turn metadata a continuation under that handling carries.
         prompt.turn_metadata = Some(crate::runtime_loop::for_continuation(handling_mode));
         prompt
+    }
+
+    /// Tell the sender of a plain peer message that its addressee accepted
+    /// the message and then ended it without a run.
+    ///
+    /// The receiver's runtime answers such a message once, and the sender's
+    /// machine admits the answer only from the peer the message was sent to
+    /// (`PeerMessageUnrunAnswerArrived`). This is the sender's own runtime
+    /// telling its model: a durable system notice that names the addressee
+    /// and no id, delivered like a detached job's completion record (an
+    /// idle sender runs one turn that sees it; a running one takes it as a
+    /// steer). `idempotency_key` names the answered send, so the notice is
+    /// admitted once however often the answer is delivered.
+    pub(crate) fn peer_message_ended_unrun(
+        idempotency_key: impl Into<String>,
+        addressee: &str,
+    ) -> Self {
+        Self::detached_job_completed(
+            idempotency_key,
+            meerkat_core::types::SystemNoticeMessage::new(
+                meerkat_core::types::SystemNoticeKind::Generic,
+                peer_message_ended_unrun_notice(addressee),
+            ),
+        )
     }
 
     /// An original-task continuation admitted to its owner: a durable,

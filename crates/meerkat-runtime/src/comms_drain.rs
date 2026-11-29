@@ -440,6 +440,35 @@ pub fn spawn_comms_drain(
                                 if let Err(err) =
                                     handle.response_terminal(corr_id, disposition, responder)
                                 {
+                                    // No pending request holds the id. It may
+                                    // be a plain message of this session that
+                                    // its addressee ended without a run: the
+                                    // machine admits that answer only as a
+                                    // failed terminal from the peer the
+                                    // message was sent to, and removes the
+                                    // record. The model is then told by its
+                                    // own runtime; the frame itself is never
+                                    // session input.
+                                    if disposition
+                                        == meerkat_core::handles::PeerTerminalDisposition::Failed
+                                        && handle
+                                            .message_unrun_answer_arrived(corr_id, responder)
+                                            .is_ok()
+                                    {
+                                        admit_peer_message_ended_unrun_notice(
+                                            &adapter,
+                                            &session_id,
+                                            &candidate,
+                                            responder,
+                                            corr_id,
+                                        )
+                                        .await;
+                                        commit_non_runtime_claim(
+                                            claim,
+                                            "peer message unrun answer admitted",
+                                        );
+                                        continue;
+                                    }
                                     tracing::warn!(
                                         error = %err,
                                         corr_id = %corr_id,
@@ -534,6 +563,7 @@ pub fn spawn_comms_drain(
                                             interaction_id,
                                             subscriber,
                                             handle,
+                                            None,
                                         );
                                     } else if !dsl_installed {
                                         comms_runtime.mark_interaction_complete(&interaction_id);
@@ -798,6 +828,30 @@ pub fn spawn_comms_drain(
                             &claim,
                             raw_item_id,
                         );
+                        // A plain message's verified sender is recorded with
+                        // the machine before the message is handed to the
+                        // runtime, as a request's requester is above: if the
+                        // runtime ends the message's input without a run,
+                        // that peer is owed one answer. A redelivery finds
+                        // the record made, and a runtime without machine
+                        // authority or a sender-less message records nothing
+                        // and is admitted as before.
+                        let recorded_message_sender = candidate_class
+                            == PeerInputClass::ActionableMessage
+                            && id_claim == meerkat_core::InboundIdClaim::Unclaimed
+                            && comms_runtime
+                                .peer_interaction_handle()
+                                .zip(candidate.from_peer_id())
+                                .is_some_and(|(handle, sender)| {
+                                    handle.message_received(corr_id, sender).is_ok()
+                                });
+                        // The end of a request's or a message's input is
+                        // answered or settled by the completion bridge below.
+                        let peer_input_end = (is_inbound_peer_request
+                            || candidate_class == PeerInputClass::ActionableMessage)
+                            .then_some(PeerInputEnd {
+                                settles_message: recorded_message_sender,
+                            });
                         match accept_routed_peer_ingress(
                             &adapter,
                             claim,
@@ -815,9 +869,18 @@ pub fn spawn_comms_drain(
                                         interaction_id,
                                         subscriber,
                                         handle,
+                                        peer_input_end,
                                     );
                                 } else {
                                     comms_runtime.mark_interaction_complete(&interaction_id);
+                                    // Nothing was admitted with a completion
+                                    // to wait for, so no input can end
+                                    // unrun: a sender record made above ends
+                                    // here.
+                                    if let Some(end) = peer_input_end {
+                                        settle_peer_input_end(&comms_runtime, interaction_id, end)
+                                            .await;
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -825,6 +888,13 @@ pub fn spawn_comms_drain(
                                     error = %err,
                                     "comms_drain: failed to accept peer input"
                                 );
+                                // The delivery is kept for a later attempt,
+                                // which records the message's sender again.
+                                if recorded_message_sender
+                                    && let Some(handle) = comms_runtime.peer_interaction_handle()
+                                {
+                                    let _ = handle.message_input_settled(corr_id);
+                                }
                                 notify_claim_mechanism_failure(&adapter, &session_id).await;
                                 return;
                             }
@@ -8540,6 +8610,7 @@ mod tests {
     use uuid::Uuid;
 
     mod governed_peer_ingress;
+    mod peer_input_ended_unrun;
 
     fn durable_direct_member_test_machine() -> Arc<MeerkatMachine> {
         Arc::new(
@@ -10458,6 +10529,7 @@ mod tests {
             InteractionId(Uuid::new_v4()),
             None,
             Some(pending_completion.take_handle()),
+            None,
         );
 
         drop(runtime);
@@ -19533,11 +19605,101 @@ mod tests {
 }
 
 /// Bridge between a completion handle and the comms interaction lifecycle.
+/// What the completion bridge owes the peer that sent an accepted request or
+/// plain message when that input ends.
+#[derive(Debug, Clone, Copy)]
+struct PeerInputEnd {
+    /// This delivery recorded the message's sender with the machine, so the
+    /// bridge ends that record when the input ended and nothing is owed.
+    settles_message: bool,
+}
+
+/// The end of an accepted peer request's or plain message's input.
+///
+/// When the runtime abandoned the queued input with no attempt counted, its
+/// driver recorded the unrun end and the machine holds the answer as owed to
+/// the peer that sent the input: the one answer is sent now, through
+/// [`CommsRuntime::send_peer_input_ended_unrun`], which claims the entry
+/// before any transport. A send the transport refuses (the wire to that peer
+/// is gone) is not repeated and nothing is sent later. For every other end
+/// nothing is owed, and a message's sender record ends.
+async fn settle_peer_input_end(
+    comms_runtime: &Arc<dyn CommsRuntime>,
+    interaction_id: meerkat_core::interaction::InteractionId,
+    end: PeerInputEnd,
+) {
+    let Some(handle) = comms_runtime.peer_interaction_handle() else {
+        return;
+    };
+    let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction_id.0);
+    if handle.unrun_answer_owed(corr_id).is_some() {
+        match comms_runtime
+            .send_peer_input_ended_unrun(interaction_id)
+            .await
+        {
+            Ok(_) => tracing::debug!(
+                %interaction_id,
+                "comms_drain: answered the sender of a peer input that ended without a run"
+            ),
+            Err(error) => tracing::info!(
+                %interaction_id,
+                error = %error,
+                "comms_drain: the answer for a peer input that ended without a run was not sent; nothing is sent later"
+            ),
+        }
+        return;
+    }
+    if end.settles_message
+        && let Err(error) = handle.message_input_settled(corr_id)
+    {
+        tracing::debug!(
+            %interaction_id,
+            error = %error,
+            "comms_drain: a peer message's sender record was not settled"
+        );
+    }
+}
+
+/// Notify the session that the addressee of one of its plain peer messages
+/// ended the message without a run. The machine has already admitted the
+/// answer from `responder`, the peer the message was sent to, and removed
+/// its record. The notice names that peer as ingress labelled it and no id.
+async fn admit_peer_message_ended_unrun_notice(
+    adapter: &MeerkatMachine,
+    session_id: &SessionId,
+    candidate: &PeerInputCandidate,
+    responder: meerkat_core::comms::PeerId,
+    corr_id: meerkat_core::PeerCorrelationId,
+) {
+    let addressee = candidate
+        .ingress
+        .route
+        .as_ref()
+        .map(meerkat_core::PeerRoute::label)
+        .or_else(|| candidate.ingress.display_label())
+        .unwrap_or_else(|| responder.to_string());
+    let input = crate::Input::Prompt(crate::input::PromptInput::peer_message_ended_unrun(
+        format!("peer-message-ended-unrun:{responder}:{corr_id}"),
+        &addressee,
+    ));
+    if let Err(error) = adapter
+        .accept_input_with_completion(session_id, input)
+        .await
+    {
+        tracing::warn!(
+            %session_id,
+            error = %error,
+            "comms_drain: the notice of a peer message that ended without a run was not admitted"
+        );
+    }
+}
+
 fn spawn_completion_bridge(
     comms_runtime: Option<Arc<dyn CommsRuntime>>,
     interaction_id: meerkat_core::interaction::InteractionId,
     subscriber: Option<mpsc::Sender<AgentEvent>>,
     handle: Option<crate::completion::CompletionHandle>,
+    peer_input_end: Option<PeerInputEnd>,
 ) {
     let comms_runtime = comms_runtime.map(|runtime| Arc::downgrade(&runtime));
     crate::tokio::spawn(async move {
@@ -19593,9 +19755,15 @@ fn spawn_completion_bridge(
             false
         };
 
-        if !delivered_terminal
-            && let Some(runtime) = comms_runtime.and_then(|runtime| runtime.upgrade())
-        {
+        let runtime = comms_runtime.and_then(|runtime| runtime.upgrade());
+        // The input ended (or was never admitted with a completion): answer
+        // its sender if the runtime ended it without a run, or settle its
+        // record. Whatever the waiter was answered, the machine's own record
+        // decides.
+        if let (Some(end), Some(runtime)) = (peer_input_end, runtime.as_ref()) {
+            settle_peer_input_end(runtime, interaction_id, end).await;
+        }
+        if !delivered_terminal && let Some(runtime) = runtime {
             runtime.abandon_interaction_stream(
                 &interaction_id,
                 meerkat_core::InteractionStreamAbandonReason::TerminalDeliveryFailed,

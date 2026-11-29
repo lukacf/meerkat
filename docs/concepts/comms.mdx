@@ -36,6 +36,16 @@ Names and metadata are for display and discovery, and names can collide. Trust
 is explicit, delivery is separate from runtime admission, and queueing an item
 does not itself prove that the session consumed it.
 
+A sender is told when a peer accepted its input and then ended it without a
+run. When a receiving runtime abandons a queued request or message that no run
+took (the peer was retired, reset, stopped or removed), it answers once over
+the same signed wire, while that wire stands. A request gets its terminal
+`failed` reply, with the result `ended_without_run`. The sender of a plain
+message is shown one notice by its own runtime, which names the peer. An input
+a run had taken is not reported this way, nothing is sent once the two are
+unwired, and a receiver that restarts or dies answers nothing. A refusal before
+admission is a different outcome: the send itself fails with its typed error.
+
 Live trust is installed through generated machine or composition authority,
 such as mob wiring or a pairing/binding ceremony. A non-empty
 `trusted_peers.json` is a persisted projection, not a supported startup seed,

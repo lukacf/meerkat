@@ -29493,6 +29493,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
             }
             guard "job_named" { job_id != "" }
+            // An id that already has a completion-feed entry (one recovered
+            // for an earlier operation of the same id) takes no fact: that
+            // entry's outcome is not this operation's end.
+            guard "no_feed_entry_yet" {
+                !self.completion_feed_sequences.contains_key(operation_id)
+            }
             update {
                 self.op_starter_jobs.insert(operation_id, job_id);
             }
@@ -29713,6 +29719,13 @@ macro_rules! meerkat_catalog_machine_dsl {
                     && terminal_payload.is_data_variant(OpTerminalPayload::Terminated))
             }
             update {
+                // A recovered entry is not an end this registration's own
+                // attempt observed: an operation of the same id that holds a
+                // starter fact loses it, so the entry's outcome continues
+                // nothing. The registry recovers entries only into a new
+                // instance, which holds no fact; the remove makes that true
+                // of the machine by itself.
+                self.op_starter_jobs.remove(operation_id);
                 self.completion_sequence_claims.insert(completion_sequence);
                 self.completion_feed_sequences.insert(operation_id, completion_sequence);
                 self.completion_feed_kinds.insert(operation_id, kind);

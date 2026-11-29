@@ -15937,6 +15937,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `background_tool_operation`
   - `operation_not_ended`
   - `job_named`
+  - `no_feed_entry_yet`
 - To: `Idle`
 
 ### `DeclareOperationStarterJobAttached`
@@ -15946,6 +15947,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `background_tool_operation`
   - `operation_not_ended`
   - `job_named`
+  - `no_feed_entry_yet`
 - To: `Attached`
 
 ### `DeclareOperationStarterJobRunning`
@@ -15955,6 +15957,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `background_tool_operation`
   - `operation_not_ended`
   - `job_named`
+  - `no_feed_entry_yet`
 - To: `Running`
 
 ### `DeclareOperationStarterJobRetired`
@@ -15964,6 +15967,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `background_tool_operation`
   - `operation_not_ended`
   - `job_named`
+  - `no_feed_entry_yet`
 - To: `Retired`
 
 ### `DeclareOperationStarterJobStopped`
@@ -15973,6 +15977,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `background_tool_operation`
   - `operation_not_ended`
   - `job_named`
+  - `no_feed_entry_yet`
 - To: `Stopped`
 
 ### `WithdrawOperationStarterJobIdle`

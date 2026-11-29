@@ -7220,7 +7220,8 @@ fn batch_has_generated_wake_completion(
 const STARTER_JOB_RECORD_DETAIL_MAX_CHARS: usize = 4096;
 
 /// The most ended jobs one starter continuation carries a record for. Jobs
-/// past it are told by the ordinary completion notice of the same request.
+/// past it are told by the ordinary completion notice of the same request;
+/// a job that has its record there gets no such notice beside it.
 const STARTER_JOB_RECORDS_MAX: usize = 8;
 
 /// One ended job of the session's own agent, as its record names it.
@@ -7273,7 +7274,7 @@ fn batch_ended_starter_jobs(
             .nth(STARTER_JOB_RECORD_DETAIL_MAX_CHARS)
         {
             detail.truncate(cut);
-            detail.push_str("\n[truncated; the job holds the whole output]");
+            detail.push_str("\n[truncated; shell_job_status returns the whole output]");
         }
         ended.push(EndedStarterJob {
             display_name: entry.display_name.clone(),

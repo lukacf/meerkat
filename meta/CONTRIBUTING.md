@@ -91,9 +91,11 @@ on every pull request, push and dispatch that reaches Meta's paths
 (`scripts/ci-changes.py --monorepo`): `meta-checks`, `test-typescript` and
 lanes, of which a pull request runs only those its changed files reach:
 
-- A Rust change runs `rust-unit-build` (the lib test harness, compiled once
-  into a nextest archive) and the `rust-unit` legs (the lib tests, one
-  nextest partition each, run from that archive without compiling),
+- A Rust change runs `rust-unit-build` (the lib test harness, a part of the
+  unit-test build per leg, each compiled once into a nextest archive; see
+  "Unit-test modules and parts") and the `rust-unit` legs (the lib tests,
+  two nextest partitions of each part, run from its archive without
+  compiling),
   `rust-examples` (every example; on a pull request also
   the bin tests and the `meta-extension-state` suite), `rust-conformance`
   (the `meta-store-conformance` suite), the `rust-integration` shards (the

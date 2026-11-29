@@ -21,6 +21,8 @@ every test. A module under a plain `#[cfg(test)]` is in every part.
     unit-test-parts.py apply --rebalance
                                  forget the current parts and assign afresh
     unit-test-parts.py plan      print what apply would do, change nothing
+    unit-test-parts.py filter N  print the nextest filter of part N's row
+                                 (nothing for the first part), from the list
 
 Rules (check fails on each; apply restores them):
   - a module that names a gated module (`super::NAME`, `NAME::item`, ...) is
@@ -501,8 +503,23 @@ def summary(tree, parts_of):
 
 
 def main(argv):
+    if len(argv) == 3 and argv[1] == "filter":
+        # The nextest filter of a part's row, from the list alone (no scan):
+        # nothing for the first part, the part's own modules for the others.
+        with open(LIST, encoding="utf-8") as handle:
+            config = json.load(handle)
+        if not argv[2].isdigit() or not 1 <= int(argv[2]) <= config["parts"]:
+            sys.stderr.write(f"unit-test-parts: part must be 1 to {config['parts']}\n")
+            return 2
+        modules = config["modules"].get(argv[2]) or []
+        if int(argv[2]) > 1:
+            if not modules:
+                sys.stderr.write(f"unit-test-parts: the list holds no module for part {argv[2]}\n")
+                return 1
+            print(f"test(/^({'|'.join(modules)})::/)")
+        return 0
     if len(argv) < 2 or argv[1] not in ("check", "apply", "plan"):
-        sys.stderr.write("usage: unit-test-parts.py check | apply [--rebalance] | plan [--rebalance] [--list]\n")
+        sys.stderr.write("usage: unit-test-parts.py check | apply [--rebalance] | plan [--rebalance] [--list] | filter PART\n")
         return 2
     mode = argv[1]
     with open(LIST, encoding="utf-8") as handle:

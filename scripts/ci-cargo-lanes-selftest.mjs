@@ -2773,6 +2773,17 @@ for (const path of [
     }
     const parts = spawnSync("python3", ["-I", join(root, "scripts/unit-test-parts.py"), "check"], { cwd: root, encoding: "utf8" });
     assert.equal(parts.status, 0, `scripts/unit-test-parts.py check failed: ${parts.stdout}${parts.stderr}`);
+    // Meta CI's own legs of the same parts (meta-ci.yml) take their filter
+    // from the tool: it is the planner's, part by part.
+    for (let part = 1; part <= split.parts; part += 1) {
+      const said = spawnSync("python3", ["-I", join(root, "scripts/unit-test-parts.py"), "filter", String(part)], { cwd: root, encoding: "utf8" });
+      assert.equal(said.status, 0, said.stderr);
+      assert.equal(
+        said.stdout.trim(),
+        metaRows.find((row) => row.unit_part === part).filter ?? "",
+        `scripts/unit-test-parts.py filter ${part} is the filter of the planner's part ${part} rows`,
+      );
+    }
     // The split features leave test modules out and must reach no other
     // build. The plan refuses them in the default set, behind another
     // feature, with an expansion of their own, in a workspace dependency,

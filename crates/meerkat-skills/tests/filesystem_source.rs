@@ -13,9 +13,11 @@
 //!
 //! See `docs/wave-c-prep/test-coverage-audit.md` §6 #13 for the full
 //! audit context.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use meerkat_core::skills::{SkillFilter, SkillKey, SkillName, SkillScope, SkillSource, SourceUuid};
+use meerkat_core::skills::{
+    SkillError, SkillFilter, SkillKey, SkillName, SkillScope, SkillSource, SourceUuid,
+};
 use meerkat_skills::FilesystemSkillSource;
 use std::fs;
 use std::path::Path;
@@ -199,4 +201,59 @@ async fn directories_without_skill_md_are_silently_skipped_in_list() {
     let listed = source.list(&SkillFilter::default()).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].key.skill_name.as_str(), "alpha");
+}
+
+// ---------------------------------------------------------------------------
+// Skill resources: the Markdown files of a skill's own `references` directory.
+// ---------------------------------------------------------------------------
+
+/// The source id of the resource fixtures.
+const RESOURCE_SOURCE: &str = "dc256086-0d2f-4f61-a307-320d4148107f";
+
+/// Writes one file into the `references` directory of an installed skill.
+fn write_reference(root: &Path, skill: &str, name: &str, content: &str) {
+    let dir = root.join(skill).join("references");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(name), content).unwrap();
+}
+
+fn resource_key(skill: &str) -> SkillKey {
+    SkillKey {
+        source_uuid: SourceUuid::parse(RESOURCE_SOURCE).unwrap(),
+        skill_name: SkillName::parse(skill).unwrap(),
+    }
+}
+
+/// A filesystem source over `root` as a host builds it without naming any
+/// skill for resources.
+fn resource_source(root: &Path) -> FilesystemSkillSource {
+    FilesystemSkillSource::new_with_identity(
+        root.to_path_buf(),
+        SkillScope::Project,
+        SourceUuid::parse(RESOURCE_SOURCE).unwrap(),
+        Default::default(),
+    )
+}
+
+/// Default off: a source the host did not opt in answers the typed not found
+/// for a skill it loads, although the skill's directory holds Markdown.
+#[tokio::test]
+async fn resources_default_off_source_answers_not_found_for_a_skill_with_markdown_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_skill(tmp.path(), "alpha", "body");
+    write_reference(tmp.path(), "alpha", "guide.md", "# Guide\n");
+    let source = resource_source(tmp.path());
+    let key = resource_key("alpha");
+
+    // The source loads the skill.
+    assert_eq!(source.load(&key).await.unwrap().descriptor.key, key);
+
+    match source.list_artifacts(&key).await {
+        Err(SkillError::NotFound { key: missing }) => assert_eq!(missing, key),
+        other => panic!("default off is the typed not found; got {other:?}"),
+    }
+    match source.read_artifact(&key, "references/guide.md").await {
+        Err(SkillError::NotFound { key: missing }) => assert_eq!(missing, key),
+        other => panic!("default off is the typed not found; got {other:?}"),
+    }
 }

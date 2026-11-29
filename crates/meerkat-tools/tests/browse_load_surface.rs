@@ -1134,3 +1134,227 @@ async fn list_resources_of_an_existing_skill_with_no_resources_is_an_empty_succe
     assert_eq!(json["artifacts"], serde_json::json!([]));
     assert_eq!(json["skill_name"].as_str().unwrap(), NO_RESOURCES_SKILL);
 }
+
+// ---------------------------------------------------------------------------
+// The resource tools over an installed filesystem skill.
+// ---------------------------------------------------------------------------
+
+/// The source id of the filesystem fixture.
+const FILESYSTEM_SOURCE: &str = "7a1c0f8e-5b2d-4c3a-9e6f-1d2b3c4d5e6f";
+
+/// The one Markdown file of the fixture skill's `references` directory.
+const FILESYSTEM_GUIDE: &str = "# Guide\n\nserved from the skill's own directory\n";
+
+/// Writes an installed filesystem skill: `<root>/<skill>/SKILL.md`.
+fn write_filesystem_skill(root: &std::path::Path, skill: &str) {
+    let dir = root.join(skill);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {skill}\ndescription: {skill} description\n---\n# {skill}\n"),
+    )
+    .unwrap();
+}
+
+/// Writes one file into the `references` directory of an installed skill.
+fn write_filesystem_reference(root: &std::path::Path, skill: &str, name: &str, content: &str) {
+    let dir = root.join(skill).join("references");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name), content).unwrap();
+}
+
+fn filesystem_key(skill: &str) -> SkillKey {
+    SkillKey {
+        source_uuid: SourceUuid::parse(FILESYSTEM_SOURCE).unwrap(),
+        skill_name: SkillName::parse(skill).unwrap(),
+    }
+}
+
+/// A filesystem source over `root` as a host builds it without naming any
+/// skill for resources.
+fn filesystem_source(root: &std::path::Path) -> meerkat_skills::FilesystemSkillSource {
+    meerkat_skills::FilesystemSkillSource::new_with_identity(
+        root.to_path_buf(),
+        SkillScope::Project,
+        SourceUuid::parse(FILESYSTEM_SOURCE).unwrap(),
+        Default::default(),
+    )
+}
+
+/// A runtime over the composite the resolver builds: the embedded source
+/// first, then `filesystem`.
+fn embedded_then_filesystem_runtime(
+    filesystem: meerkat_skills::FilesystemSkillSource,
+) -> Arc<SkillRuntime> {
+    let record = |source_uuid: SourceUuid, name: &str, transport_kind: SourceTransportKind| {
+        SourceIdentityRecord {
+            source_uuid,
+            display_name: name.to_string(),
+            transport_kind,
+            fingerprint: format!("fixture:{name}"),
+            status: SourceIdentityStatus::Active,
+        }
+    };
+    let embedded = record(
+        SourceUuid::builtin(),
+        "embedded",
+        SourceTransportKind::Embedded,
+    );
+    let installed = record(
+        SourceUuid::parse(FILESYSTEM_SOURCE).unwrap(),
+        "installed",
+        SourceTransportKind::Filesystem,
+    );
+    let registry = Arc::new(
+        SourceIdentityRegistry::build(
+            vec![embedded.clone(), installed.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap(),
+    );
+    let composite = CompositeSkillSource::from_named_with_registry(
+        vec![
+            NamedSource::new(
+                embedded,
+                SourceNode::Embedded(meerkat_skills::EmbeddedSkillSource::new()),
+            ),
+            NamedSource::new(installed, SourceNode::Filesystem(filesystem)),
+        ],
+        Arc::clone(&registry),
+    );
+    let engine =
+        DefaultSkillEngine::new(composite, Vec::new()).with_source_identity_registry(registry);
+    Arc::new(SkillRuntime::new(Arc::new(engine)))
+}
+
+fn key_args(key: &SkillKey) -> serde_json::Value {
+    serde_json::json!({
+        "source_uuid": key.source_uuid.to_string(),
+        "skill_name": key.skill_name.as_str(),
+    })
+}
+
+fn read_args(key: &SkillKey, path: &str) -> serde_json::Value {
+    serde_json::json!({
+        "source_uuid": key.source_uuid.to_string(),
+        "skill_name": key.skill_name.as_str(),
+        "path": path,
+    })
+}
+
+/// The text of a resource tool's execution failure.
+fn execution_failure(
+    result: Result<meerkat_tools::builtin::ToolOutput, meerkat_tools::BuiltinToolError>,
+) -> String {
+    match result {
+        Err(meerkat_tools::BuiltinToolError::ExecutionFailed(message)) => message,
+        other => panic!("expected an execution failure; got {other:?}"),
+    }
+}
+
+/// What `skill_list_resources` answers for a listed skill for which no
+/// source returned a resource listing.
+fn listed_without_listing(key: &SkillKey) -> String {
+    format!(
+        "The skill {key} is listed, but no source returned a resource listing for it. \
+         This is not an empty listing. If load_skill is available, call it with this key to \
+         use the skill."
+    )
+}
+
+/// Default off, filesystem skill: a host that names no skill for resources
+/// gets the answers of before, byte for byte, although the skill's directory
+/// holds Markdown: the listed-skill error for the listing, not found for the
+/// read.
+#[tokio::test]
+async fn resource_tools_default_off_answer_a_filesystem_skill_as_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_filesystem_skill(tmp.path(), "alpha");
+    write_filesystem_reference(tmp.path(), "alpha", "guide.md", FILESYSTEM_GUIDE);
+    let runtime = embedded_then_filesystem_runtime(filesystem_source(tmp.path()));
+    let key = filesystem_key("alpha");
+
+    let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
+        .call(key_args(&key))
+        .await;
+    assert_eq!(execution_failure(listing), listed_without_listing(&key));
+
+    let read = SkillReadResourceTool::new(runtime)
+        .call(read_args(&key, "references/guide.md"))
+        .await;
+    assert_eq!(
+        execution_failure(read),
+        SkillError::NotFound { key }.to_string()
+    );
+}
+
+/// Default off, embedded skill: beside a filesystem source that serves no
+/// resources, the embedded skills answer what they register, byte for byte.
+#[tokio::test]
+async fn resource_tools_default_off_answer_an_embedded_skill_as_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_filesystem_skill(tmp.path(), "alpha");
+    write_filesystem_reference(tmp.path(), "alpha", "guide.md", FILESYSTEM_GUIDE);
+    let runtime = embedded_then_filesystem_runtime(filesystem_source(tmp.path()));
+    assert_embedded_skills_answer_as_registered(&runtime).await;
+}
+
+/// The two embedded fixture skills answer exactly what they register: one
+/// reference document listed and read, and an empty listing.
+async fn assert_embedded_skills_answer_as_registered(runtime: &Arc<SkillRuntime>) {
+    let with_reference = SkillKey::builtin(SkillName::parse(LATER_SOURCE_SKILL).unwrap());
+    let listing = SkillListResourcesTool::new(Arc::clone(runtime))
+        .call(key_args(&with_reference))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        listing,
+        serde_json::json!({
+            "source_uuid": SourceUuid::builtin().to_string(),
+            "skill_name": LATER_SOURCE_SKILL,
+            "artifacts": [{
+                "path": "references/guide.md",
+                "mime_type": "text/markdown",
+                "byte_length": LATER_SOURCE_REFERENCE.len(),
+            }],
+        })
+    );
+    let read = SkillReadResourceTool::new(Arc::clone(runtime))
+        .call(read_args(&with_reference, "references/guide.md"))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        read,
+        serde_json::json!({
+            "source_uuid": SourceUuid::builtin().to_string(),
+            "skill_name": LATER_SOURCE_SKILL,
+            "artifact": {
+                "path": "references/guide.md",
+                "mime_type": "text/markdown",
+                "content": LATER_SOURCE_REFERENCE,
+            },
+        })
+    );
+
+    let without = SkillKey::builtin(SkillName::parse(NO_RESOURCES_SKILL).unwrap());
+    let empty = SkillListResourcesTool::new(Arc::clone(runtime))
+        .call(key_args(&without))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        empty,
+        serde_json::json!({
+            "source_uuid": SourceUuid::builtin().to_string(),
+            "skill_name": NO_RESOURCES_SKILL,
+            "artifacts": [],
+        })
+    );
+}

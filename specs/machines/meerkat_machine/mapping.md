@@ -3692,6 +3692,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `DeferInputBehindBacklogEndedWithRefusedRunStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `StageForRunIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4478,6 +4493,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResetStarterContinuationChainRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResetStarterContinuationChainHoldingReservationIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainHoldingReservationAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainHoldingReservationRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ResetStarterContinuationChainKeptIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4502,22 +4526,22 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ReserveStarterJobEndedTurnWithheldRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ReleaseStarterJobEndedTurnReleasedIdle`
+- `SettleStarterJobEndedTurnReservationKeptIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ReleaseStarterJobEndedTurnReleasedAttached`
+- `SettleStarterJobEndedTurnReservationKeptAttached`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ReleaseStarterJobEndedTurnReleasedRunning`
+- `SettleStarterJobEndedTurnReservationKeptRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ReleaseStarterJobEndedTurnKeptIdle`
+- `SettleStarterJobEndedTurnReservationReleasedIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ReleaseStarterJobEndedTurnKeptAttached`
+- `SettleStarterJobEndedTurnReservationReleasedAttached`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ReleaseStarterJobEndedTurnKeptRunning`
+- `SettleStarterJobEndedTurnReservationReleasedRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyOperationDurabilityDiscardIdle`

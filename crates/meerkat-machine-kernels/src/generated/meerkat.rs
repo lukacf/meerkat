@@ -14715,6 +14715,8 @@ pub struct State {
         std::collections::BTreeMap<String, RecoveredPeerResponseTerminalApplyIntent>,
     pub input_is_prompt: std::collections::BTreeMap<String, bool>,
     pub starter_continuation_chain: u64,
+    pub starter_turn_reservation_open: bool,
+    pub starter_turn_reservation_serial: u64,
     pub input_lane: std::collections::BTreeMap<String, InputLane>,
     pub input_recovery_lanes: std::collections::BTreeMap<String, InputLane>,
     pub admission_authorized_lanes: std::collections::BTreeMap<String, InputLane>,
@@ -15093,6 +15095,8 @@ pub struct State {
     pub peer_projection_epoch: u64,
     pub mob_overlay_epoch: u64,
     pub compaction_requested: bool,
+    pub staged_rollback_ended_run: Option<RunId>,
+    pub staged_rollback_ended_inputs: std::collections::BTreeSet<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -15573,6 +15577,14 @@ impl std::fmt::Debug for State {
             .field(
                 "starter_continuation_chain",
                 &self.starter_continuation_chain,
+            )
+            .field(
+                "starter_turn_reservation_open",
+                &self.starter_turn_reservation_open,
+            )
+            .field(
+                "starter_turn_reservation_serial",
+                &self.starter_turn_reservation_serial,
             )
             .field("input_lane", &self.input_lane)
             .field("input_recovery_lanes", &self.input_recovery_lanes)
@@ -16698,6 +16710,11 @@ impl std::fmt::Debug for State {
             .field("peer_projection_epoch", &self.peer_projection_epoch)
             .field("mob_overlay_epoch", &self.mob_overlay_epoch)
             .field("compaction_requested", &self.compaction_requested)
+            .field("staged_rollback_ended_run", &self.staged_rollback_ended_run)
+            .field(
+                "staged_rollback_ended_inputs",
+                &self.staged_rollback_ended_inputs,
+            )
             .finish()
     }
 }
@@ -19656,7 +19673,10 @@ pub mod inputs {
         pub runtime_running: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct ReleaseStarterJobEndedTurn {}
+    pub struct SettleStarterJobEndedTurnReservation {
+        pub reservation: u64,
+        pub committed: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20108,7 +20128,7 @@ pub enum Input {
     ClassifyOperationStarterOutstanding(inputs::ClassifyOperationStarterOutstanding),
     ClassifyOperationStarterResume(inputs::ClassifyOperationStarterResume),
     ReserveStarterJobEndedTurn(inputs::ReserveStarterJobEndedTurn),
-    ReleaseStarterJobEndedTurn(inputs::ReleaseStarterJobEndedTurn),
+    SettleStarterJobEndedTurnReservation(inputs::SettleStarterJobEndedTurnReservation),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20730,7 +20750,9 @@ impl Input {
             }
             Self::ClassifyOperationStarterResume(_) => InputKind::ClassifyOperationStarterResume,
             Self::ReserveStarterJobEndedTurn(_) => InputKind::ReserveStarterJobEndedTurn,
-            Self::ReleaseStarterJobEndedTurn(_) => InputKind::ReleaseStarterJobEndedTurn,
+            Self::SettleStarterJobEndedTurnReservation(_) => {
+                InputKind::SettleStarterJobEndedTurnReservation
+            }
         }
     }
 }
@@ -21171,7 +21193,7 @@ pub enum InputKind {
     ClassifyOperationStarterOutstanding,
     ClassifyOperationStarterResume,
     ReserveStarterJobEndedTurn,
-    ReleaseStarterJobEndedTurn,
+    SettleStarterJobEndedTurnReservation,
 }
 
 pub mod signals {
@@ -22995,6 +23017,7 @@ pub mod effects {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct StarterJobEndedTurnReservation {
         pub reserved: bool,
+        pub reservation: u64,
     }
 }
 
@@ -26920,6 +26943,11 @@ pub enum TransitionId {
     RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle,
     RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached,
     RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning,
+    DeferInputBehindBacklogEndedByStagedRollbackIdle,
+    DeferInputBehindBacklogEndedByStagedRollbackAttached,
+    DeferInputBehindBacklogEndedByStagedRollbackRunning,
+    DeferInputBehindBacklogEndedByStagedRollbackRetired,
+    DeferInputBehindBacklogEndedByStagedRollbackStopped,
     ResolveAdmissionPlanStarterJobEndedContinuationIdle,
     ResolveAdmissionPlanStarterJobEndedContinuationAttached,
     ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle,
@@ -26986,12 +27014,15 @@ pub enum TransitionId {
     ReserveStarterJobEndedTurnWithheldIdle,
     ReserveStarterJobEndedTurnWithheldAttached,
     ReserveStarterJobEndedTurnWithheldRunning,
-    ReleaseStarterJobEndedTurnReleasedIdle,
-    ReleaseStarterJobEndedTurnReleasedAttached,
-    ReleaseStarterJobEndedTurnReleasedRunning,
-    ReleaseStarterJobEndedTurnKeptIdle,
-    ReleaseStarterJobEndedTurnKeptAttached,
-    ReleaseStarterJobEndedTurnKeptRunning,
+    ResetStarterContinuationChainHoldingReservationIdle,
+    ResetStarterContinuationChainHoldingReservationAttached,
+    ResetStarterContinuationChainHoldingReservationRunning,
+    SettleStarterJobEndedTurnReservationKeptIdle,
+    SettleStarterJobEndedTurnReservationKeptAttached,
+    SettleStarterJobEndedTurnReservationKeptRunning,
+    SettleStarterJobEndedTurnReservationReleasedIdle,
+    SettleStarterJobEndedTurnReservationReleasedAttached,
+    SettleStarterJobEndedTurnReservationReleasedRunning,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27229,6 +27260,8 @@ pub fn initial_state() -> State {
         input_runtime_peer_response_terminal_apply_intent: Default::default(),
         input_is_prompt: Default::default(),
         starter_continuation_chain: 0,
+        starter_turn_reservation_open: false,
+        starter_turn_reservation_serial: 0,
         input_lane: Default::default(),
         input_recovery_lanes: Default::default(),
         admission_authorized_lanes: Default::default(),
@@ -27552,5 +27585,7 @@ pub fn initial_state() -> State {
         peer_projection_epoch: 0,
         mob_overlay_epoch: 0,
         compaction_requested: false,
+        staged_rollback_ended_run: None,
+        staged_rollback_ended_inputs: Default::default(),
     }
 }

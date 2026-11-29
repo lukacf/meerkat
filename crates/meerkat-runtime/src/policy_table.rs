@@ -585,12 +585,25 @@ mod tests {
     }
 
     /// A job-end turn that the retained-work carrier delivers is reserved
-    /// under the job-end continuation arm's own rules: eight in a row, then
-    /// nothing is handed over; with a run in flight below the bound no arm
-    /// answers, so the wake keeps the completion and asks again. A reserved
-    /// turn counts in the same chain as an admitted job-end continuation.
+    /// and then settled. Reserved and settled as committed it takes one
+    /// place of the chain: eight in a row, then nothing is handed over. With
+    /// a run in flight below the bound no arm answers, so the wake keeps the
+    /// completion and asks again. A reserved turn counts in the same chain
+    /// as an admitted job-end continuation.
+    ///
+    /// The reservation is OPEN until its settle, and a settle names the
+    /// reservation's serial. A settle that did not commit gives back that
+    /// one place and no other. A settle with no open reservation, a
+    /// repeated settle and a late settle of an earlier reservation are
+    /// refused by the machine, so no settle takes back the place of a turn
+    /// that ran. A reservation its wake never settled stays counted, and
+    /// the next reserve counts a new place. A content input's reset keeps
+    /// the place of a reservation that is open. So at every state the chain
+    /// is the job-end turns since the last reset plus the open place, and
+    /// there is no ninth job-end turn before a content reset.
     #[test]
     fn a_job_end_turn_for_the_carrier_is_reserved_under_the_same_bound_and_idle_rule() {
+        // `Some(serial)`: reserved. `None`: withheld at the bound.
         let reserve = |authority: &mut mm_dsl::MeerkatMachineAuthority, runtime_running: bool| {
             mm_dsl::MeerkatMachineMutator::apply(
                 authority,
@@ -603,11 +616,69 @@ mod tests {
                     .find_map(|effect| match effect {
                         mm_dsl::MeerkatMachineEffect::StarterJobEndedTurnReservation {
                             reserved,
-                        } => Some(reserved),
+                            reservation,
+                        } => Some(reserved.then_some(reservation)),
                         _ => None,
                     })
                     .expect("the reservation answers")
             })
+        };
+        let settle =
+            |authority: &mut mm_dsl::MeerkatMachineAuthority, reservation: u64, committed: bool| {
+                mm_dsl::MeerkatMachineMutator::apply(
+                    authority,
+                    mm_dsl::MeerkatMachineInput::SettleStarterJobEndedTurnReservation {
+                        reservation,
+                        committed,
+                    },
+                )
+                .map(|_| ())
+            };
+        fn reserved<E: std::fmt::Debug>(answer: Result<Option<u64>, E>, what: &str) -> u64 {
+            match answer {
+                Ok(Some(reservation)) => reservation,
+                Ok(None) => panic!("{what}: the reservation was withheld"),
+                Err(error) => panic!("{what}: the reservation was refused: {error:?}"),
+            }
+        }
+        // One job-end turn admitted as the continuation: `true` when it is
+        // a turn of its own, `false` when it is withheld at the bound.
+        let continuation_turn = |authority: &mut mm_dsl::MeerkatMachineAuthority, name: &str| {
+            generated_admission_projection_on(
+                authority,
+                name.to_string(),
+                InputKind::Continuation,
+                Some(mm_dsl::InputLane::Queue),
+                mm_dsl::AdmissionContinuationKind::StarterJobEnded,
+                mm_dsl::AdmissionTurnAppendShape::Untyped,
+                true,
+            )
+            .unwrap_or_else(|error| panic!("{name} was refused: {error}"))
+            .runtime_semantics
+            .execution_kind
+                == meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn
+        };
+        // A prompt of the operator is admitted and restarts the chain.
+        let content_reset = |authority: &mut mm_dsl::MeerkatMachineAuthority, name: &str| {
+            generated_admission_projection_on(
+                authority,
+                name.to_string(),
+                InputKind::Prompt,
+                None,
+                mm_dsl::AdmissionContinuationKind::Ordinary,
+                mm_dsl::AdmissionTurnAppendShape::FollowUpOnly,
+                true,
+            )
+            .unwrap_or_else(|error| panic!("{name} was refused: {error}"));
+            mm_dsl::MeerkatMachineMutator::apply(
+                authority,
+                mm_dsl::MeerkatMachineInput::ResetStarterContinuationChain {
+                    input_id: name.to_string(),
+                    input_kind: mm_dsl::AdmissionInputKind::Prompt,
+                    input_origin: mm_dsl::AdmissionInputOriginKind::Operator,
+                },
+            )
+            .unwrap_or_else(|error| panic!("the reset by {name} was refused: {error:?}"));
         };
 
         let mut authority = projection_authority(true).expect("authority");
@@ -616,76 +687,227 @@ mod tests {
             "a reservation while a run is in flight was answered"
         );
         assert_eq!(authority.state().starter_continuation_chain, 0);
+        assert!(
+            settle(&mut authority, 0, false).is_err() && settle(&mut authority, 0, true).is_err(),
+            "a settle with no open reservation was taken"
+        );
+        // Eight governed turns: each reserved, then settled as committed.
+        // A wake that committed nothing may come anywhere between them: it
+        // takes a place and gives exactly that place back.
         for n in 1..=8 {
-            assert_eq!(
-                reserve(&mut authority, false).ok(),
-                Some(true),
-                "reservation {n} below the bound"
+            let gave_back = reserved(
+                reserve(&mut authority, false),
+                "a wake that commits nothing",
             );
+            assert!(settle(&mut authority, gave_back, false).is_ok());
+            assert_eq!(
+                authority.state().starter_continuation_chain,
+                n - 1,
+                "a wake that committed nothing kept a place"
+            );
+            assert!(
+                settle(&mut authority, gave_back, false).is_err(),
+                "a repeated settle took back the place of a turn that ran"
+            );
+            let kept = reserved(
+                reserve(&mut authority, false),
+                "a reservation below the bound",
+            );
+            assert!(authority.state().starter_turn_reservation_open);
+            assert!(
+                settle(&mut authority, gave_back, false).is_err(),
+                "a late settle of an earlier reservation closed a later one"
+            );
+            assert!(settle(&mut authority, kept, true).is_ok());
+            assert!(!authority.state().starter_turn_reservation_open);
             assert_eq!(authority.state().starter_continuation_chain, n);
+            assert!(
+                settle(&mut authority, kept, false).is_err(),
+                "a repeated settle gave back a kept place"
+            );
         }
         assert_eq!(
             reserve(&mut authority, false).ok(),
-            Some(false),
+            Some(None),
             "the ninth reservation is withheld"
         );
         assert_eq!(
             reserve(&mut authority, true).ok(),
-            Some(false),
+            Some(None),
             "at the bound the answer does not depend on a run in flight"
         );
-        assert_eq!(authority.state().starter_continuation_chain, 8);
-
-        // A wake that committed no new delivery gives its place back: the
-        // chain goes down by one, and a chain already at zero (a prompt
-        // restarted it in between) stays there. A given-back place can be
-        // taken again.
-        let release = |authority: &mut mm_dsl::MeerkatMachineAuthority| {
-            mm_dsl::MeerkatMachineMutator::apply(
-                authority,
-                mm_dsl::MeerkatMachineInput::ReleaseStarterJobEndedTurn,
-            )
-            .map(|_| ())
-        };
-        let mut given_back = projection_authority(true).expect("authority");
-        assert_eq!(reserve(&mut given_back, false).ok(), Some(true));
-        assert_eq!(reserve(&mut given_back, false).ok(), Some(true));
-        assert_eq!(given_back.state().starter_continuation_chain, 2);
-        assert!(release(&mut given_back).is_ok());
-        assert_eq!(given_back.state().starter_continuation_chain, 1);
-        assert!(release(&mut given_back).is_ok());
-        assert!(
-            release(&mut given_back).is_ok(),
-            "a release at zero was refused"
-        );
-        assert_eq!(given_back.state().starter_continuation_chain, 0);
-        for n in 1..=8 {
-            assert_eq!(reserve(&mut given_back, false).ok(), Some(true));
-            assert_eq!(given_back.state().starter_continuation_chain, n);
+        // At the bound nothing is open: no settle, for any serial this
+        // machine ever answered, makes room for a ninth turn.
+        for serial in 0..=authority.state().starter_turn_reservation_serial + 1 {
+            assert!(settle(&mut authority, serial, false).is_err());
+            assert!(settle(&mut authority, serial, true).is_err());
         }
-        assert_eq!(reserve(&mut given_back, false).ok(), Some(false));
-        // At the bound a place given back is one more wake's place.
-        assert!(release(&mut authority).is_ok());
-        assert_eq!(authority.state().starter_continuation_chain, 7);
-        assert_eq!(reserve(&mut authority, false).ok(), Some(true));
         assert_eq!(authority.state().starter_continuation_chain, 8);
-
+        assert_eq!(reserve(&mut authority, false).ok(), Some(None));
         // The chain is one chain: a job-end continuation after eight
         // reservations is withheld too.
-        let withheld = generated_admission_projection_on(
+        assert!(!continuation_turn(
             &mut authority,
-            "starter-after-reservations".to_string(),
-            InputKind::Continuation,
-            Some(mm_dsl::InputLane::Queue),
-            mm_dsl::AdmissionContinuationKind::StarterJobEnded,
-            mm_dsl::AdmissionTurnAppendShape::Untyped,
-            true,
-        )
-        .expect("the continuation is admitted without a turn of its own");
-        assert_eq!(
-            withheld.runtime_semantics.execution_kind,
-            meerkat_core::lifecycle::RuntimeExecutionKind::ResumePending
+            "starter-after-reservations"
+        ));
+
+        // A wake that ended before it settled does not block the next
+        // reservation: the next reserve counts a NEW place, because the
+        // machine cannot know whether that wake committed, and the earlier
+        // reservation can no longer be settled, before or after the later
+        // wake commits. Its place stays counted: it frees nothing.
+        let mut unsettled = projection_authority(true).expect("authority");
+        let died = reserved(
+            reserve(&mut unsettled, false),
+            "the wake that ends unsettled",
         );
+        assert_eq!(unsettled.state().starter_continuation_chain, 1);
+        let later = reserved(reserve(&mut unsettled, false), "the wake after it");
+        assert_ne!(died, later);
+        assert_eq!(
+            unsettled.state().starter_continuation_chain,
+            2,
+            "the unsettled reservation's place is still counted"
+        );
+        assert!(
+            settle(&mut unsettled, died, false).is_err(),
+            "a late settle closed the later wake's open reservation"
+        );
+        assert!(unsettled.state().starter_turn_reservation_open);
+        assert!(settle(&mut unsettled, later, true).is_ok());
+        assert!(
+            settle(&mut unsettled, died, false).is_err(),
+            "a late settle took back a counted place"
+        );
+        assert_eq!(unsettled.state().starter_continuation_chain, 2);
+        // With the eighth place left open by a wake that never settled,
+        // the next reserve is withheld; that wake's own settle still gives
+        // its place back.
+        for _ in 3..=7 {
+            let kept = reserved(reserve(&mut unsettled, false), "below the bound");
+            assert!(settle(&mut unsettled, kept, true).is_ok());
+        }
+        let eighth = reserved(reserve(&mut unsettled, false), "the eighth place");
+        assert_eq!(unsettled.state().starter_continuation_chain, 8);
+        assert_eq!(reserve(&mut unsettled, false).ok(), Some(None));
+        assert!(settle(&mut unsettled, eighth, false).is_ok());
+        assert_eq!(unsettled.state().starter_continuation_chain, 7);
+
+        // Eight reservations in a row that no wake settled withhold the
+        // ninth: each stays counted. A content reset restores the places,
+        // all but the one of the reservation that is still open, which the
+        // reset after that restores once nothing is open.
+        let mut never_settled = projection_authority(true).expect("authority");
+        for n in 1..=8 {
+            reserved(
+                reserve(&mut never_settled, false),
+                "a wake that never settles",
+            );
+            assert_eq!(never_settled.state().starter_continuation_chain, n);
+        }
+        assert_eq!(
+            reserve(&mut never_settled, false).ok(),
+            Some(None),
+            "a ninth reservation after eight unsettled ones"
+        );
+        content_reset(&mut never_settled, "prompt-after-unsettled-wakes");
+        assert_eq!(never_settled.state().starter_continuation_chain, 1);
+        for _ in 2..=8 {
+            let kept = reserved(reserve(&mut never_settled, false), "after the reset");
+            assert!(settle(&mut never_settled, kept, true).is_ok());
+        }
+        assert_eq!(never_settled.state().starter_continuation_chain, 8);
+        assert_eq!(reserve(&mut never_settled, false).ok(), Some(None));
+        content_reset(&mut never_settled, "prompt-with-nothing-open");
+        assert_eq!(never_settled.state().starter_continuation_chain, 0);
+
+        // A content reset while a reservation is open keeps that place:
+        // the chain restarts at one. Then a turn that runs after the reset
+        // is not freed by the open reservation's not-committed settle, and
+        // eight job-end turns after the reset are the bound.
+        let mut reset_then_released = projection_authority(true).expect("authority");
+        let open = reserved(
+            reserve(&mut reset_then_released, false),
+            "open across a reset",
+        );
+        content_reset(&mut reset_then_released, "prompt-while-open");
+        assert_eq!(
+            reset_then_released.state().starter_continuation_chain,
+            1,
+            "the reset dropped the open reservation's place"
+        );
+        assert!(continuation_turn(
+            &mut reset_then_released,
+            "turn-after-the-reset"
+        ));
+        assert_eq!(reset_then_released.state().starter_continuation_chain, 2);
+        assert!(settle(&mut reset_then_released, open, false).is_ok());
+        assert_eq!(
+            reset_then_released.state().starter_continuation_chain,
+            1,
+            "the settle took back more than the open place"
+        );
+        for n in 2..=8 {
+            assert!(
+                continuation_turn(
+                    &mut reset_then_released,
+                    &format!("turn-{n}-after-the-reset")
+                ),
+                "job-end turn {n} after the reset was withheld"
+            );
+        }
+        assert!(
+            !continuation_turn(&mut reset_then_released, "ninth-after-the-reset"),
+            "a ninth job-end turn ran with no content reset before it"
+        );
+
+        // Reserve, content reset, settle not committed, with no turn in
+        // between: the chain is back at zero, and eight job-end turns fit.
+        let mut reset_then_given_back = projection_authority(true).expect("authority");
+        let open = reserved(
+            reserve(&mut reset_then_given_back, false),
+            "open across a reset",
+        );
+        content_reset(&mut reset_then_given_back, "prompt-while-open");
+        assert_eq!(reset_then_given_back.state().starter_continuation_chain, 1);
+        assert!(settle(&mut reset_then_given_back, open, false).is_ok());
+        assert_eq!(reset_then_given_back.state().starter_continuation_chain, 0);
+        assert!(!reset_then_given_back.state().starter_turn_reservation_open);
+        for n in 1..=8 {
+            assert!(
+                continuation_turn(
+                    &mut reset_then_given_back,
+                    &format!("turn-{n}-after-the-reset")
+                ),
+                "job-end turn {n} after the reset was withheld"
+            );
+        }
+        assert!(!continuation_turn(
+            &mut reset_then_given_back,
+            "ninth-after-the-reset"
+        ));
+
+        // The same with the open reservation settled as committed: its
+        // turn is the first job-end turn after the reset, and seven more
+        // fit.
+        let mut reset_then_kept = projection_authority(true).expect("authority");
+        let open = reserved(reserve(&mut reset_then_kept, false), "open across a reset");
+        content_reset(&mut reset_then_kept, "prompt-while-open");
+        assert!(settle(&mut reset_then_kept, open, true).is_ok());
+        assert_eq!(reset_then_kept.state().starter_continuation_chain, 1);
+        for n in 2..=8 {
+            assert!(
+                continuation_turn(&mut reset_then_kept, &format!("turn-{n}-after-the-reset")),
+                "job-end turn {n} after the reset was withheld"
+            );
+        }
+        assert!(
+            !continuation_turn(&mut reset_then_kept, "ninth-after-the-reset"),
+            "a ninth job-end turn ran with no content reset before it"
+        );
+        // With nothing open the reset restarts the chain at zero.
+        content_reset(&mut reset_then_kept, "prompt-with-nothing-open");
+        assert_eq!(reset_then_kept.state().starter_continuation_chain, 0);
     }
 
     /// The job-end turn is a turn of its own only while no turn is active.

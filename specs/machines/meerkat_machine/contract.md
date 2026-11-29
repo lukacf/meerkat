@@ -171,6 +171,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `input_runtime_peer_response_terminal_apply_intent`: `Map<String, RecoveredPeerResponseTerminalApplyIntent>`
 - `input_is_prompt`: `Map<String, Bool>`
 - `starter_continuation_chain`: `u64`
+- `starter_turn_reservation_open`: `Bool`
+- `starter_turn_reservation_serial`: `u64`
 - `input_lane`: `Map<String, InputLane>`
 - `input_recovery_lanes`: `Map<String, InputLane>`
 - `admission_authorized_lanes`: `Map<String, InputLane>`
@@ -494,6 +496,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `peer_projection_epoch`: `u64`
 - `mob_overlay_epoch`: `u64`
 - `compaction_requested`: `Bool`
+- `staged_rollback_ended_run`: `Option<RunId>`
+- `staged_rollback_ended_inputs`: `Set<String>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -944,7 +948,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyOperationStarterOutstanding`(operation_id: String)
 - `ClassifyOperationStarterResume`(operation_id: String)
 - `ReserveStarterJobEndedTurn`(runtime_running: Bool)
-- `ReleaseStarterJobEndedTurn`
+- `SettleStarterJobEndedTurnReservation`(reservation: u64, committed: Bool)
 
 ## Signals
 - `Initialize`
@@ -1228,7 +1232,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `OperationStarterContinuationClassified`(operation_id: String, continues: Bool)
 - `OperationStarterOutstandingClassified`(operation_id: String, outstanding: Bool)
 - `OperationStarterResumeClassified`(operation_id: String, admissible: Bool)
-- `StarterJobEndedTurnReservation`(reserved: Bool)
+- `StarterJobEndedTurnReservation`(reserved: Bool, reservation: u64)
 
 ## Helpers
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
@@ -13496,6 +13500,61 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `input_not_live`
 - To: `Stopped`
 
+### `DeferInputBehindBacklogEndedByStagedRollbackIdle`
+- From: `Idle`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Idle`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackAttached`
+- From: `Attached`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Attached`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackRunning`
+- From: `Running`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Running`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackRetired`
+- From: `Retired`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Retired`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackStopped`
+- From: `Stopped`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Stopped`
+
 ### `StageForRunIdle`
 - From: `Idle`
 - On: `StageForRun`(input_id, run_id)
@@ -16198,6 +16257,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `input_admitted`
   - `content_kind`
   - `not_the_systems_own`
+  - `no_reservation_open`
 - To: `Idle`
 
 ### `ResetStarterContinuationChainAttached`
@@ -16207,6 +16267,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `input_admitted`
   - `content_kind`
   - `not_the_systems_own`
+  - `no_reservation_open`
 - To: `Attached`
 
 ### `ResetStarterContinuationChainRunning`
@@ -16216,6 +16277,37 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `input_admitted`
   - `content_kind`
   - `not_the_systems_own`
+  - `no_reservation_open`
+- To: `Running`
+
+### `ResetStarterContinuationChainHoldingReservationIdle`
+- From: `Idle`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `one_reservation_open`
+- To: `Idle`
+
+### `ResetStarterContinuationChainHoldingReservationAttached`
+- From: `Attached`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `one_reservation_open`
+- To: `Attached`
+
+### `ResetStarterContinuationChainHoldingReservationRunning`
+- From: `Running`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `input_admitted`
+  - `content_kind`
+  - `not_the_systems_own`
+  - `one_reservation_open`
 - To: `Running`
 
 ### `ResetStarterContinuationChainKeptIdle`
@@ -16284,46 +16376,61 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `StarterJobEndedTurnReservation`
 - To: `Running`
 
-### `ReleaseStarterJobEndedTurnReleasedIdle`
+### `SettleStarterJobEndedTurnReservationKeptIdle`
 - From: `Idle`
-- On: `ReleaseStarterJobEndedTurn`()
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
 - Guards:
-  - `holds_a_place`
+  - `one_open`
+  - `its_own`
+  - `committed`
 - To: `Idle`
 
-### `ReleaseStarterJobEndedTurnReleasedAttached`
+### `SettleStarterJobEndedTurnReservationKeptAttached`
 - From: `Attached`
-- On: `ReleaseStarterJobEndedTurn`()
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
 - Guards:
-  - `holds_a_place`
+  - `one_open`
+  - `its_own`
+  - `committed`
 - To: `Attached`
 
-### `ReleaseStarterJobEndedTurnReleasedRunning`
+### `SettleStarterJobEndedTurnReservationKeptRunning`
 - From: `Running`
-- On: `ReleaseStarterJobEndedTurn`()
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
 - Guards:
-  - `holds_a_place`
+  - `one_open`
+  - `its_own`
+  - `committed`
 - To: `Running`
 
-### `ReleaseStarterJobEndedTurnKeptIdle`
+### `SettleStarterJobEndedTurnReservationReleasedIdle`
 - From: `Idle`
-- On: `ReleaseStarterJobEndedTurn`()
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
 - Guards:
-  - `chain_restarted`
+  - `one_open`
+  - `its_own`
+  - `not_committed`
+  - `holds_a_place`
 - To: `Idle`
 
-### `ReleaseStarterJobEndedTurnKeptAttached`
+### `SettleStarterJobEndedTurnReservationReleasedAttached`
 - From: `Attached`
-- On: `ReleaseStarterJobEndedTurn`()
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
 - Guards:
-  - `chain_restarted`
+  - `one_open`
+  - `its_own`
+  - `not_committed`
+  - `holds_a_place`
 - To: `Attached`
 
-### `ReleaseStarterJobEndedTurnKeptRunning`
+### `SettleStarterJobEndedTurnReservationReleasedRunning`
 - From: `Running`
-- On: `ReleaseStarterJobEndedTurn`()
+- On: `SettleStarterJobEndedTurnReservation`(reservation, committed)
 - Guards:
-  - `chain_restarted`
+  - `one_open`
+  - `its_own`
+  - `not_committed`
+  - `holds_a_place`
 - To: `Running`
 
 ### `ClassifyOperationDurabilityDiscardIdle`

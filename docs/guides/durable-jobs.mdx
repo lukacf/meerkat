@@ -82,12 +82,12 @@ starts no turn of its own:
 - A job whose worker was lost, and a job that a rebuilt session or a
   restarted host finds again. Only an end that the job's own running attempt
   observed wakes the agent, and only in the session that started the job.
-  After a restart the job's end is reported by the ordinary notice once the
-  restarted session's shell is used again: a restarted session finds its
-  jobs at the first use of its shell, so an agent that does not use the
-  shell again is not told, and `shell_job_status` still answers the job by
-  its id. That notice names the job by its operation id, not by the job id
-  of the start receipt.
+  After a restart the job's end is reported by the ordinary notice, at the
+  latest once the restarted session's shell is used again: a restarted
+  session finds its jobs at the first use of its shell at the latest, so an
+  agent that does not use the shell again may not be told, and
+  `shell_job_status` still answers the job by its id. That notice names the
+  job by its operation id, not by the job id of the start receipt.
 - A cancellation that is only requested, and the cancellation of a job that
   was not running or whose worker was lost. A running job's committed
   cancellation is the end that wakes the agent.
@@ -100,7 +100,10 @@ detached job's completion, does not restart it. In a governed realm one
 job-end wake starts one governed turn: its first request holds the durable
 record of the first of the agent's jobs that ended, and the ordinary notice
 of any other job that ended by then. If no turn comes of the first (its
-starter is no longer permitted), the next job that ended is handed over.
+starter is no longer permitted), the next job that ended is handed over. If
+a wake is cut off between reserving such a turn and settling it, that place
+stays counted: the agent then has one job-end turn fewer until a later
+content input, and the limit is never exceeded.
 
 One ended job starts at most one job-end turn. In a governed realm that is
 kept by the host's delivery inbox: the job's end is one continuation, under
@@ -110,9 +113,9 @@ starter's work may still be resumed; it does not itself record that an end
 was already handed over.
 
 An end that a turn reports only by the ordinary notice has two limits. If
-the host is killed in that turn, the end is reported again after the restart
-once the session's shell is used, and that notice names the job by its
-operation id. If the turn ends in failure on a living host before any model
+the host is killed in that turn, the end is reported again after the restart,
+at the latest once the session's shell is used, and that notice names the job
+by its operation id. If the turn ends in failure on a living host before any model
 request succeeded, the end is not reported again; `shell_job_status` still
 answers the job. The durable record of a handed-over end has neither limit:
 it is kept in the transcript.

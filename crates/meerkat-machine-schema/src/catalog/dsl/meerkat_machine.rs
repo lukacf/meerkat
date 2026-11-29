@@ -4240,6 +4240,15 @@ macro_rules! meerkat_catalog_machine_dsl {
             // Consecutive job-end turns admitted since the last
             // `ResetStarterContinuationChain` (the chain bound).
             starter_continuation_chain: u64,
+            // A job-end turn's place is reserved and not settled yet
+            // (`ReserveStarterJobEndedTurn`, then
+            // `SettleStarterJobEndedTurnReservation`): the place the chain
+            // counts for it is kept or given back by that settle alone.
+            starter_turn_reservation_open: bool,
+            // The serial of the last reservation asked (reserved or reused):
+            // a settle names the serial it settles, and only the current one
+            // is taken.
+            starter_turn_reservation_serial: u64,
             // Unified work-lane membership for admitted inputs. Mutual
             // exclusion between Queue and Steer is structural: an input
             // maps to exactly one `InputLane` value by construction.
@@ -4925,6 +4934,26 @@ macro_rules! meerkat_catalog_machine_dsl {
             // it. A re-registration of the same session keeps it, as it keeps
             // the session's run-start holds; a new session binding clears it.
             compaction_requested: bool,
+
+            // The inputs the machine's own staged rollback resolution ended
+            // instead of returning to a lane, for the run whose failed batch
+            // was resolved last (`staged_rollback_ended_run`):
+            // `ResolveStagedRollbackMaxAttemptsExhausted` and
+            // `ResolveStagedRollbackRunStopped` write them. A
+            // persistent driver archives such an input with its receipt
+            // before the runtime puts the failed batch behind the queued
+            // work, and `ArchiveTerminalInput` removes every per-input
+            // member, so this is the one record that the input ended there:
+            // `DeferInputBehindBacklogEndedByStagedRollback` reads it, for
+            // that run only. The set starts over when a resolution names
+            // another run and is cleared when an input is staged again
+            // (`StageForRun`), so it holds one failed batch at most and does
+            // not outlive the sweep it is for. An input without a run
+            // association is never recorded. A fact of this process: never
+            // persisted, and empty after a restart, when no sweep of an
+            // earlier batch can come.
+            staged_rollback_ended_run: Option<RunId>,
+            staged_rollback_ended_inputs: Set<String>,
         }
 
         init(Initializing) {
@@ -5096,6 +5125,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_runtime_peer_response_terminal_apply_intent = EmptyMap,
             input_is_prompt = EmptyMap,
             starter_continuation_chain = 0,
+            starter_turn_reservation_open = false,
+            starter_turn_reservation_serial = 0,
             input_lane = EmptyMap,
             input_recovery_lanes = EmptyMap,
             admission_authorized_lanes = EmptyMap,
@@ -5425,6 +5456,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             peer_projection_epoch = 0,
             mob_overlay_epoch = 0,
             compaction_requested = false,
+            staged_rollback_ended_run = None,
+            staged_rollback_ended_inputs = EmptySet,
         }
 
         terminal [Destroyed]
@@ -7708,11 +7741,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             // wake's place is reserved under the continuation arm's bound,
             // and with the raw fact `runtime_running` its resolution is given.
             ReserveStarterJobEndedTurn { runtime_running: bool },
-            // The wake that reserved a job-end turn committed no new
-            // delivery (its hand-over failed, or every end it held was
-            // committed by an earlier attempt): the place it took in the
-            // chain is given back.
-            ReleaseStarterJobEndedTurn,
+            // The wake that reserved a job-end turn settles its open
+            // reservation with one raw fact: whether it committed a new
+            // delivery (one governed turn comes of it, the place is kept) or
+            // not (its hand-over failed, an earlier attempt had committed
+            // the end, or an earlier delivery is pending: the place is given
+            // back). `reservation` is the serial the reserve answered: only
+            // the reservation that is open now is settled.
+            SettleStarterJobEndedTurnReservation { reservation: u64, committed: bool },
         }
 
         surface_only [
@@ -9122,7 +9158,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             // The answer to `ClassifyOperationStarterResume`.
             OperationStarterResumeClassified { operation_id: String, admissible: bool },
             // The answer to `ReserveStarterJobEndedTurn`.
-            StarterJobEndedTurnReservation { reserved: bool },
+            // `reservation` is the serial the settle must name.
+            StarterJobEndedTurnReservation { reserved: bool, reservation: u64 },
         }
 
         // =====================================================================
@@ -27464,6 +27501,48 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
+        // The machine's own staged rollback resolution can end a member of
+        // the failed batch instead of returning it to a lane (the attempt
+        // cap, or a stop of the run the member was staged for), and a
+        // persistent driver archives that input with its receipt
+        // before the defer sweep of the failed run. The archive removes every
+        // per-input member, so the sweep is answered from the record the
+        // resolution wrote: an input named in `staged_rollback_ended_inputs`
+        // and absent from every live input index is a no-op, for a sweep
+        // that is not a cancellation's, while the run that record is for is
+        // the run whose terminal the machine holds (the failed run the
+        // sweep follows; a sweep that is not a cancellation's names no run).
+        // Nothing is re-queued, started again
+        // or returned to tracking, and nothing is said about the ended run.
+        // An untracked input the record does not name stays a rejection.
+        // The last guard keeps this arm apart from the refused-run arm
+        // above, which answers the sweep of a refused request.
+        transition DeferInputBehindBacklogEndedByStagedRollback {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input DeferInputBehindBacklog { input_id, cancelled_run_id }
+            guard "sweep_is_not_a_cancellations" { cancelled_run_id == None }
+            guard "input_ended_by_staged_rollback" {
+                self.staged_rollback_ended_inputs.contains(input_id)
+            }
+            guard "ended_in_the_run_whose_terminal_is_held" {
+                self.staged_rollback_ended_run != None
+                && self.turn_terminal_run_id == self.staged_rollback_ended_run
+            }
+            guard "input_not_live" {
+                !self.input_phases.contains_key(input_id)
+                && !self.input_lane.contains_key(input_id)
+                && !self.input_recovery_lanes.contains_key(input_id)
+                && !self.input_run_associations.contains_key(input_id)
+            }
+            guard "not_the_refused_run_sweep" {
+                self.terminal_outcome != Some(TurnTerminalOutcome::Failed)
+                || self.terminal_cause_kind != Some(TurnTerminalCauseKind::RuntimeApplyFailure)
+                || self.last_runtime_apply_failure_cause != Some(RuntimeApplyFailureCause::RequestRefused)
+            }
+            update {}
+            to Idle
+        }
+
         // StageForRun: stage a queued input for a run. Removes the input
         // from its work lane - staged inputs are no longer "currently
         // queuable". `input_lane` is the singular ordered-membership authority.
@@ -27558,6 +27637,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_lane.remove(input_id);
                 self.input_attempt_counts.increment(input_id, 1);
                 self.input_live_boundary_delivery.remove(input_id);
+                // The defer sweep of a failed batch comes before anything is
+                // staged again, so the record of the inputs that batch's
+                // staged rollback ended is over here.
+                self.staged_rollback_ended_run = None;
+                self.staged_rollback_ended_inputs = EmptySet;
             }
             to Idle
             emit RecordRunAssociation
@@ -27691,6 +27775,19 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_attempt_counts.get(input_id).get("value") >= self.max_stage_attempts
             }
             update {
+                // Record that this resolution ended the input, for the defer
+                // sweep that follows the failed batch: the record outlives
+                // the input's archive. A resolution for another run starts
+                // the record over. An input with no run association is not
+                // recorded: the record is one run's, and the sweep's arm
+                // matches that run.
+                if self.input_run_associations.contains_key(input_id) {
+                    if self.staged_rollback_ended_run != self.input_run_associations.get_cloned(input_id) {
+                        self.staged_rollback_ended_run = self.input_run_associations.get_cloned(input_id);
+                        self.staged_rollback_ended_inputs = EmptySet;
+                    }
+                    self.staged_rollback_ended_inputs.insert(input_id);
+                }
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27738,6 +27835,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.input_run_associations.get_cloned(input_id) == self.run_stop_requested
             }
             update {
+                // As at the attempt cap: this resolution ended the input, and
+                // the record tells the defer sweep of the failed batch so
+                // after the input's archive.
+                if self.input_run_associations.contains_key(input_id) {
+                    if self.staged_rollback_ended_run != self.input_run_associations.get_cloned(input_id) {
+                        self.staged_rollback_ended_run = self.input_run_associations.get_cloned(input_id);
+                        self.staged_rollback_ended_inputs = EmptySet;
+                    }
+                    self.staged_rollback_ended_inputs.insert(input_id);
+                }
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -29729,8 +29836,35 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || input_kind == AdmissionInputKind::FlowStep
             }
             guard "not_the_systems_own" { input_origin != AdmissionInputOriginKind::System }
+            guard "no_reservation_open" { self.starter_turn_reservation_open == false }
             update {
                 self.starter_continuation_chain = 0;
+            }
+            to Idle
+        }
+
+        // The same restart while a job-end turn's reservation is open: the
+        // open reservation keeps its place across the restart, so the chain
+        // restarts at one. The turn that reservation stands for, if its wake
+        // commits, is a job-end turn after this reset, and a settle that did
+        // not commit takes back that place and no other. So at every state
+        // the chain is the job-end turns since the last restart plus the
+        // open place.
+        transition ResetStarterContinuationChainHoldingReservation {
+            per_phase [Idle, Attached, Running]
+            on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
+            guard "content_kind" {
+                input_kind == AdmissionInputKind::Prompt
+                || input_kind == AdmissionInputKind::PeerMessage
+                || input_kind == AdmissionInputKind::PeerRequest
+                || input_kind == AdmissionInputKind::ExternalEvent
+                || input_kind == AdmissionInputKind::FlowStep
+            }
+            guard "not_the_systems_own" { input_origin != AdmissionInputOriginKind::System }
+            guard "one_reservation_open" { self.starter_turn_reservation_open == true }
+            update {
+                self.starter_continuation_chain = 1;
             }
             to Idle
         }
@@ -29765,6 +29899,18 @@ macro_rules! meerkat_catalog_machine_dsl {
         // available, which the continuation arm also requires: the only
         // caller is the feed wake, which asks under the driver's lock and
         // only for a driver it found quiescent (no active turn boundary).
+        // The reserved place stays OPEN until the wake settles it, so the
+        // chain never gives back the place of a turn that ran: a settle
+        // takes back only the open place, and with nothing open no arm
+        // answers it. Every reserve takes the next serial and answers it; a
+        // settle names its serial and is taken only for the current one, so
+        // a repeated settle and a late settle of an earlier reservation find
+        // no arm. A reserve while a reservation is still open (its wake
+        // ended before it settled) counts a NEW place: the machine cannot
+        // know whether that wake committed, so the earlier place stays
+        // counted and the earlier reservation can no longer be settled. The
+        // count can run high by such a wake and never low. An open
+        // reservation therefore always holds a counted place.
         transition ReserveStarterJobEndedTurnReserved {
             per_phase [Idle, Attached]
             on input ReserveStarterJobEndedTurn { runtime_running }
@@ -29772,9 +29918,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "no_active_turn" { runtime_running == false }
             update {
                 self.starter_continuation_chain = self.starter_continuation_chain + 1;
+                self.starter_turn_reservation_open = true;
+                self.starter_turn_reservation_serial = self.starter_turn_reservation_serial + 1;
             }
             to Idle
-            emit StarterJobEndedTurnReservation { reserved: true }
+            emit StarterJobEndedTurnReservation {
+                reserved: true,
+                reservation: self.starter_turn_reservation_serial
+            }
         }
 
         transition ReserveStarterJobEndedTurnWithheld {
@@ -29783,30 +29934,42 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "chain_at_bound" { self.starter_continuation_chain >= 8 }
             update {}
             to Idle
-            emit StarterJobEndedTurnReservation { reserved: false }
+            emit StarterJobEndedTurnReservation {
+                reserved: false,
+                reservation: self.starter_turn_reservation_serial
+            }
         }
 
-        // A reserved place counts a wake that handed a job's end over. A
-        // wake that committed no new delivery gives its place back, so the
-        // attempt that follows a failed hand-over takes the same place and
-        // not a second one. A chain a prompt restarted in between has no
-        // place to give back and stays at zero. Two arms, so the answer is
-        // which arm is enabled.
-        transition ReleaseStarterJobEndedTurnReleased {
+        // The settle of the open reservation, by the serial its reserve
+        // answered. Committed: one governed turn comes of the wake, and the
+        // place stays counted. Not committed: no turn comes of it, and the
+        // place is given back, so the attempt after a failed hand-over takes
+        // the same place and not a second one. Two arms, so the answer is
+        // which arm is enabled; with nothing open, or for another serial,
+        // none is.
+        transition SettleStarterJobEndedTurnReservationKept {
             per_phase [Idle, Attached, Running]
-            on input ReleaseStarterJobEndedTurn
-            guard "holds_a_place" { self.starter_continuation_chain > 0 }
+            on input SettleStarterJobEndedTurnReservation { reservation, committed }
+            guard "one_open" { self.starter_turn_reservation_open == true }
+            guard "its_own" { reservation == self.starter_turn_reservation_serial }
+            guard "committed" { committed == true }
             update {
-                self.starter_continuation_chain = self.starter_continuation_chain - 1;
+                self.starter_turn_reservation_open = false;
             }
             to Idle
         }
 
-        transition ReleaseStarterJobEndedTurnKept {
+        transition SettleStarterJobEndedTurnReservationReleased {
             per_phase [Idle, Attached, Running]
-            on input ReleaseStarterJobEndedTurn
-            guard "chain_restarted" { self.starter_continuation_chain == 0 }
-            update {}
+            on input SettleStarterJobEndedTurnReservation { reservation, committed }
+            guard "one_open" { self.starter_turn_reservation_open == true }
+            guard "its_own" { reservation == self.starter_turn_reservation_serial }
+            guard "not_committed" { committed == false }
+            guard "holds_a_place" { self.starter_continuation_chain > 0 }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain - 1;
+                self.starter_turn_reservation_open = false;
+            }
             to Idle
         }
 

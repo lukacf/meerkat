@@ -371,12 +371,30 @@ export const UNIT_SOLO_PACKAGES = ["xtask"];
 // unit-test modules into parts built apart (UNIT_SPLIT_PACKAGES), which
 // lowers each row's build; another hash partition does not.
 export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitions: 2, budgetMinutes: 24 }];
-// Packages whose unit tests never build in one row: a packed row holding
-// both gives `apart` a row of its own; the other rows stay as packed.
+// Packages whose unit tests never build in one row with a crate that builds
+// `builds`: a packed row holding `keep` gives every other member whose own
+// unit build compiles `builds` (read from cargo's graph: the member's build
+// closure) a row of its own; the other rows stay as packed. The rule is on
+// the graph and not on a list of names, because the packing regroups as
+// line counts move: a merge that changed no planner file turned the
+// pull-request row core+5 into core+3 on 2026-11-28.
 // meerkat-comms' tests need meerkat-runtime, which compiled beside
 // meerkat-core's unit test in the core+8 row: 14.4 GiB in two rustc
 // processes; hosted runners (15 GiB) dropped that row on the 0.9.16 tree.
-export const UNIT_ROWS_APART = [{ keep: "meerkat-core", apart: "meerkat-comms" }];
+// meerkat-gemini's tests need it too. Measured on 2026-11-29 with four build
+// jobs, each rustc under /usr/bin/time and the row's compilers summed every
+// five seconds: the row core+3 (core, gemini, jobs, llm-core) held 13.88 GiB
+// at once while meerkat_core's lib test (10.77 GiB) and meerkat_runtime's
+// library (6.66 GiB) compiled together, on a runner of 15.61 GiB that adds
+// no swap for it. Its first hosted run (pull request run 46267426034) was
+// cancelled at the job's time limit, leaving no log; locally it passed in
+// six minutes. With gemini in a row of its own, core's lib test compiles
+// alone: 10.21 GiB in that phase. What stays in both rows is
+// meerkat_machine_schema's library (9.2-9.4 GiB), which core's own tests
+// need and which its row built before the regrouping too: 12.46 GiB at once
+// in core's row and 12.95 GiB in gemini's while it compiles beside smaller
+// crates.
+export const UNIT_ROWS_APART = [{ keep: "meerkat-core", builds: "meerkat-runtime" }];
 // Packages whose library test binary compiles in parts. A crate's lib test
 // is one rustc of the whole crate with every unit test, and its memory
 // follows the source it compiles. meerkat-meta (978,000 lines, 53% of them
@@ -2157,14 +2175,29 @@ function packShards(pkgs, weights, maxShards, model = null) {
     .sort((a, b) => b.estimated_cost - a.estimated_cost || a.name.localeCompare(b.name));
 }
 
-// The packed unit rows with each UNIT_ROWS_APART pair apart: a row holding
-// both becomes the row without `apart` and a row of `apart` alone.
+// The members of a UNIT_ROWS_APART rule: every package other than `keep`
+// whose unit lane's build closure holds `builds`.
+function unitRowsApartMembers(rule, names, closures) {
+  return names.filter((name) => name !== rule.keep && closures.get(name)?.has(rule.builds));
+}
+
+// The packed unit rows with each UNIT_ROWS_APART rule applied: a row holding
+// `keep` and members that build `builds` becomes the row without them and
+// the members' own row (one row while it models under the packing cap: they
+// all build `builds`, once together).
 function unitRowsApart(shards, weights, model) {
   return shards.flatMap((shard) => {
-    const rule = UNIT_ROWS_APART.find(({ keep, apart }) => shard.packages.includes(keep) && shard.packages.includes(apart));
-    if (!rule) return [shard];
-    const rest = shard.packages.filter((name) => name !== rule.apart);
-    return [...unitRowsApart(packShards(rest, weights, 1, model), weights, model), ...packShards([rule.apart], weights, 1, model)];
+    for (const rule of UNIT_ROWS_APART) {
+      if (!shard.packages.includes(rule.keep)) continue;
+      const apart = unitRowsApartMembers(rule, shard.packages, model.closures);
+      if (apart.length === 0) continue;
+      const rest = shard.packages.filter((name) => !apart.includes(name));
+      return [
+        ...unitRowsApart(packShards(rest, weights, 1, model), weights, model),
+        ...packWithinBudget(apart, weights, 1, model),
+      ];
+    }
+    return [shard];
   });
 }
 
@@ -2902,6 +2935,14 @@ function plan(args) {
     }]),
   );
   result.pr_unit_budget_minutes = PR_UNIT_BUDGET_MINUTES;
+  // Each UNIT_ROWS_APART rule with the packages it keeps out of `keep`'s
+  // row, from this workspace's graph.
+  for (const rule of UNIT_ROWS_APART) {
+    for (const name of [rule.keep, rule.builds]) {
+      if (!byName.has(name)) throw new Error(`UNIT_ROWS_APART names unknown package ${name}`);
+    }
+  }
+  result.unit_rows_apart = UNIT_ROWS_APART.map((rule) => ({ ...rule, apart: unitRowsApartMembers(rule, allNames, closures).sort() }));
   checkUnitSplitPackages(byName, packages);
   // A split package's suites are rows of its parts (UNIT_SPLIT_PACKAGES).
   const featureSuites = unitRowsSplit(FEATURE_UNIT_SUITES.map((suite) => {

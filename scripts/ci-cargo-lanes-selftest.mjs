@@ -932,11 +932,44 @@ function assertArchivedLanes(plan, label) {
     const lanes = unitOf(plan).shards.filter((shard) => shard.packages.includes(name));
     assert.deepEqual(lanes.map((shard) => shard.packages), [[name]], `${name} runs its unit tests in a lane of its own`);
   }
-  // A UNIT_ROWS_APART pair builds its unit tests in two rows, each once.
-  for (const { keep, apart } of UNIT_ROWS_APART) {
-    const pair = (shard) => shard.packages.filter((name) => name === keep || name === apart);
-    const rows = unitOf(plan).shards.map(pair).filter((names) => names.length > 0);
-    assert.deepEqual(rows.sort(), [[apart], [keep]], `${keep} and ${apart} run in different unit rows`);
+  // A UNIT_ROWS_APART rule keeps every package whose unit build compiles
+  // `builds` out of `keep`'s row: in the pull request's rows and in the
+  // push's main unit rows. The members come from the workspace's graph
+  // (the plan names them), so a regrouping cannot bring one back.
+  assert.deepEqual(
+    plan.unit_rows_apart.map(({ keep, builds }) => ({ keep, builds })),
+    UNIT_ROWS_APART,
+    "the plan names each rule's members",
+  );
+  for (const { keep, builds, apart } of plan.unit_rows_apart) {
+    assert.ok(!apart.includes(keep), `${keep}'s own unit build does not compile ${builds}`);
+    for (const name of ["meerkat-comms", "meerkat-gemini"]) {
+      assert.ok(apart.includes(name), `${name}'s unit build compiles ${builds}: it stays out of ${keep}'s row`);
+    }
+    for (const rows of [plan.unit_shards, plan.main_unit_shards]) {
+      for (const shard of rows.filter((row) => row.packages.includes(keep))) {
+        assert.deepEqual(
+          shard.packages.filter((name) => apart.includes(name)),
+          [],
+          `${shard.name}: no member compiles ${builds} beside ${keep}'s unit test`,
+        );
+      }
+    }
+  }
+  // The packing that ran once as "core+3" (pull request run 46267426034:
+  // meerkat-gemini, whose tests need meerkat-runtime, in meerkat-core's
+  // row) is refused: with one row allowed for exactly its four packages,
+  // gemini still gets a row of its own.
+  {
+    const once = ["meerkat-core", "meerkat-gemini", "meerkat-jobs", "meerkat-llm-core"];
+    const four = planFor(once.map((name) => `crates/${name}/src/lib.rs`), ["--event", "pull_request", "--max-shards", "1"]);
+    assert.deepEqual([...four.packages].sort(), once, "the four packages of that row changed");
+    assert.deepEqual(
+      four.unit_shards.map((shard) => [...shard.packages].sort()).sort(),
+      [["meerkat-core", "meerkat-jobs", "meerkat-llm-core"], ["meerkat-gemini"]],
+      "meerkat-gemini does not build in meerkat-core's row",
+    );
+    assertLanes(four, "the core+3 packing");
   }
   // The nested-Cargo canaries' binary (the downstream-cargo-canary test
   // group) runs as count partitions of its own, one per canary, and in no

@@ -838,6 +838,13 @@ AuditFirstRecordOffActiveIsUnresolved ==
     [][(weighing_record = "NoRecord" /\ weighing_record' # "NoRecord" /\ phase # "Active") =>
          weighing_record' = "Unresolved"]_<<vars, auditVars>>
 
+\* A mark never brings a record into being: no step of the mark starts from
+\* "no record". The step is named by the mark's own arms, not by the state
+\* it reaches: an unclaimed mark on a missing record would land where the
+\* first record of a creation that owes its turn lands.
+AuditMarkNeverBringsARecordIntoBeing ==
+    [][AuditMark => weighing_record # "NoRecord"]_<<vars, auditVars>>
+
 AuditUnresolvedLeavesOnlyByAReconciliation ==
     [][weighing_record = "Unresolved" =>
          \/ UNCHANGED recordVars

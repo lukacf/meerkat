@@ -189,6 +189,71 @@ pub enum AttentionReconciliationGrant {
     HostOperator,
 }
 
+/// What the machine answers when asked whether one attempt (a binding and
+/// the count its start brought the record to) is still the binding's
+/// outstanding start and may be handed over again.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionAttemptVerdict {
+    /// The record is not started at this attempt's count, or the binding is
+    /// not Active, the host has not opted in, continuity is not carried or
+    /// the ledger's evidence does not carry the record: nothing is handed
+    /// over.
+    #[default]
+    NotThisAttempt,
+    /// The attempt is the outstanding start, and the hand-over target that
+    /// is offered now is not the one the start was recorded for: nothing is
+    /// handed over and the record waits for its reconciliation.
+    AnotherTarget,
+    /// The attempt is the outstanding start for the same target, and the
+    /// caller states no de-duplication: whether the first hand-over arrived
+    /// is not known, so it is not handed over again.
+    DoNotResubmit,
+    /// The attempt is the outstanding start for the same target and the
+    /// caller states a de-duplication that holds for that target: the same
+    /// attempt may be handed over again. No start is recorded.
+    HandOverAgain,
+}
+
+/// The de-duplication a caller states it relies on when it asks whether an
+/// attempt may be handed over again. The store hands it to the machine as
+/// it was given; what backs the statement is the caller's to show.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionHandoverDeduplication {
+    /// Nothing is stated: an attempt is never handed over again.
+    #[default]
+    NotStated,
+    /// The hand-over target takes one input per attempt, durably, across a
+    /// restart: a second hand-over of the same attempt to the same target
+    /// runs nothing.
+    DurableForTheTarget,
+}
+
 machine! {
     machine WorkAttentionLifecycleMachine {
         version: 2,
@@ -422,6 +487,30 @@ machine! {
                 ledger_epoch: u64,
                 record_names_binding: bool,
             },
+            // The ask whether one attempt is still the binding's outstanding
+            // start and may be handed over again. It changes nothing.
+            // `attempt_starts` is the count the attempt's start brought the
+            // record to. `handover_target_is_recorded` is a raw observation
+            // of the store's: the target that is offered now is the one the
+            // ledger recorded with that start. `deduplication` is what the
+            // caller states it relies on. The other values are the ones a
+            // classification takes.
+            ClassifyAttentionAttempt {
+                attempt_starts: u64,
+                handover_target_is_recorded: bool,
+                deduplication: Enum<AttentionHandoverDeduplication>,
+                item_revision: u64,
+                turn_starts_enabled: bool,
+                witness_names_ledger: bool,
+                witness_epoch: u64,
+                witness_starts: u64,
+                ledger_starts: u64,
+                witness_resolutions: u64,
+                ledger_resolutions: u64,
+                record_epoch: u64,
+                ledger_epoch: u64,
+                record_names_binding: bool,
+            },
         }
 
         effect WorkAttentionLifecycleEffect {
@@ -448,6 +537,7 @@ machine! {
             AttentionWeighingRecorded { record: Enum<AttentionWeighingRecord>, item_revision: u64 },
             AttentionClaimBound { claimed_at_utc_ms: u64 },
             AttentionWeighingReconciled { item_revision: u64, starts: u64 },
+            AttentionAttemptClassified { verdict: Enum<AttentionAttemptVerdict> },
         }
 
         // Adversarial stances must never gain closure authority over the item
@@ -676,6 +766,7 @@ machine! {
         disposition AttentionWeighingRecorded => local seam NoOwnerRealization,
         disposition AttentionClaimBound => local seam NoOwnerRealization,
         disposition AttentionWeighingReconciled => local seam NoOwnerRealization,
+        disposition AttentionAttemptClassified => local seam SurfaceResultAlignment,
 
         transition PauseActive {
             on input Pause { expected_revision, until_utc_ms }
@@ -1375,6 +1466,259 @@ machine! {
             update {}
             to Paused
             emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::NotActive }
+        }
+
+        // The attempt classification: whether one attempt is still the
+        // binding's outstanding start, and whether it may be handed over
+        // again. It writes nothing and records no start. Exactly one of the
+        // eight arms below is enabled in every state for every argument, in
+        // this order: a binding that is not Active, a host that has not
+        // opted in, a ledger the witness does not carry, a record the
+        // ledger's evidence does not carry, and a record that is not started
+        // at the attempt's count all answer "not this attempt". Then the
+        // attempt stands. A start that was recorded may have been handed
+        // over already, and nothing in the record says whether it arrived:
+        // the same attempt is handed over again only to the target the
+        // start was recorded for, and only when the caller states a
+        // de-duplication that holds for that target. Without the statement
+        // the answer is "do not resubmit"; for another target it is
+        // "another target"; either way the record stays started and waits
+        // for its end or its reconciliation.
+        transition ClassifyAttemptOptedOut {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
+                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_not_enabled" { turn_starts_enabled == false }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::NotThisAttempt
+            }
+        }
+
+        transition ClassifyAttemptContinuityNotCarried {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
+                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_not_carried" {
+                attention_continuity_carried(
+                    witness_names_ledger,
+                    witness_epoch,
+                    ledger_epoch,
+                    witness_starts,
+                    ledger_starts,
+                    witness_resolutions,
+                    ledger_resolutions
+                ) == false
+            }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::NotThisAttempt
+            }
+        }
+
+        transition ClassifyAttemptUntrusted {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
+                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" {
+                attention_continuity_carried(
+                    witness_names_ledger,
+                    witness_epoch,
+                    ledger_epoch,
+                    witness_starts,
+                    ledger_starts,
+                    witness_resolutions,
+                    ledger_resolutions
+                )
+            }
+            guard "record_not_trusted" {
+                record_epoch != ledger_epoch
+                    || record_names_binding == false
+                    || item_revision < self.weighed_item_revision
+            }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::NotThisAttempt
+            }
+        }
+
+        transition ClassifyAttemptNotTheStandingStart {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
+                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" {
+                attention_continuity_carried(
+                    witness_names_ledger,
+                    witness_epoch,
+                    ledger_epoch,
+                    witness_starts,
+                    ledger_starts,
+                    witness_resolutions,
+                    ledger_resolutions
+                )
+            }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "not_started_at_the_attempts_count" {
+                self.weighing_record != AttentionWeighingRecord::Started
+                    || self.weighing_starts != attempt_starts
+            }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::NotThisAttempt
+            }
+        }
+
+        transition ClassifyAttemptAnotherTarget {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
+                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" {
+                attention_continuity_carried(
+                    witness_names_ledger,
+                    witness_epoch,
+                    ledger_epoch,
+                    witness_starts,
+                    ledger_starts,
+                    witness_resolutions,
+                    ledger_resolutions
+                )
+            }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
+            guard "another_target" { handover_target_is_recorded == false }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::AnotherTarget
+            }
+        }
+
+        transition ClassifyAttemptDoNotResubmit {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
+                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" {
+                attention_continuity_carried(
+                    witness_names_ledger,
+                    witness_epoch,
+                    ledger_epoch,
+                    witness_starts,
+                    ledger_starts,
+                    witness_resolutions,
+                    ledger_resolutions
+                )
+            }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
+            guard "the_recorded_target" { handover_target_is_recorded == true }
+            guard "no_deduplication_stated" {
+                deduplication == AttentionHandoverDeduplication::NotStated
+            }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::DoNotResubmit
+            }
+        }
+
+        transition ClassifyAttemptHandOverAgain {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
+                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" {
+                attention_continuity_carried(
+                    witness_names_ledger,
+                    witness_epoch,
+                    ledger_epoch,
+                    witness_starts,
+                    ledger_starts,
+                    witness_resolutions,
+                    ledger_resolutions
+                )
+            }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
+            guard "the_recorded_target" { handover_target_is_recorded == true }
+            guard "deduplication_stated" {
+                deduplication == AttentionHandoverDeduplication::DurableForTheTarget
+            }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::HandOverAgain
+            }
+        }
+
+        transition ClassifyAttemptNotActive {
+            per_phase [Paused, Superseded, Stopped]
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
+                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            update {}
+            to Paused
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::NotThisAttempt
+            }
         }
 
         // The first record. It is written from "no record" only, so a binding

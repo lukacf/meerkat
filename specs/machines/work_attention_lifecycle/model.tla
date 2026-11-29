@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for WorkAttentionLifecycleMachine.
 
-CONSTANTS AttentionDelegatedAuthorityValues, AttentionReconciliationGrantValues, AttentionWeighingOriginValues, AttentionWeighingRecordValues, AttentionWeighingVerdictValues, BooleanValues, NatValues, WorkAttentionBindingKeyValues, WorkAttentionModeValues
+CONSTANTS AttentionAttemptVerdictValues, AttentionDelegatedAuthorityValues, AttentionHandoverDeduplicationValues, AttentionReconciliationGrantValues, AttentionWeighingOriginValues, AttentionWeighingRecordValues, AttentionWeighingVerdictValues, BooleanValues, NatValues, WorkAttentionBindingKeyValues, WorkAttentionModeValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -398,6 +398,114 @@ ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires
     /\ UnchangedFrame_c3601c1e495200b8
 
 
+ClassifyAttemptOptedOut(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Active"
+    /\ (turn_starts_enabled = FALSE)
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyAttemptContinuityNotCarried(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Active"
+    /\ (turn_starts_enabled = TRUE)
+    /\ (attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) = FALSE)
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyAttemptUntrusted(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Active"
+    /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ (IF (record_epoch # ledger_epoch) THEN TRUE ELSE (IF (record_names_binding = FALSE) THEN TRUE ELSE (item_revision < weighed_item_revision)))
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyAttemptNotTheStandingStart(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Active"
+    /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= item_revision)
+    /\ (IF (weighing_record # "Started") THEN TRUE ELSE (weighing_starts # attempt_starts))
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyAttemptAnotherTarget(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Active"
+    /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighing_starts = attempt_starts)
+    /\ (handover_target_is_recorded = FALSE)
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyAttemptDoNotResubmit(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Active"
+    /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighing_starts = attempt_starts)
+    /\ (handover_target_is_recorded = TRUE)
+    /\ (deduplication = "NotStated")
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyAttemptHandOverAgain(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Active"
+    /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighing_starts = attempt_starts)
+    /\ (handover_target_is_recorded = TRUE)
+    /\ (deduplication = "DurableForTheTarget")
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyAttemptNotActivePaused(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Paused"
+    /\ phase' = "Paused"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyAttemptNotActiveSuperseded(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Superseded"
+    /\ phase' = "Superseded"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyAttemptNotActiveStopped(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Stopped"
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
 InitializeWeighingAtCreation(origin, item_revision) ==
     /\ phase = "Active"
     /\ (weighing_record = "NoRecord")
@@ -745,6 +853,16 @@ Next ==
     \/ (phase = "Paused") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActivePaused(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Superseded") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActiveSuperseded(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Stopped") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptOptedOut(attempt_starts, handover_target_is_recorded, deduplication, item_revision, FALSE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptContinuityNotCarried(attempt_starts, handover_target_is_recorded, deduplication, item_revision, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptUntrusted(attempt_starts, handover_target_is_recorded, deduplication, item_revision, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyAttemptNotTheStandingStart(attempt_starts, handover_target_is_recorded, deduplication, item_revision, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyAttemptAnotherTarget(attempt_starts, FALSE, deduplication, item_revision, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyAttemptDoNotResubmit(attempt_starts, TRUE, deduplication, item_revision, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E attempt_starts \in 0..2 : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyAttemptHandOverAgain(attempt_starts, TRUE, deduplication, item_revision, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Paused") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E turn_starts_enabled \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptNotActivePaused(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Superseded") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E turn_starts_enabled \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptNotActiveSuperseded(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Stopped") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E turn_starts_enabled \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptNotActiveStopped(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Active") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingAtCreation(origin, item_revision)
     \/ (phase = "Active") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingUnresolved(origin, item_revision)
     \/ (phase = "Paused") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingUnresolvedNotActivePaused(origin, item_revision)

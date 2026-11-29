@@ -3761,12 +3761,23 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ReconcileWeighingPaused",
                             "ReconcileWeighingSuperseded",
                             "ReconcileWeighingStopped",
+                            "ClassifyAttemptOptedOut",
+                            "ClassifyAttemptContinuityNotCarried",
+                            "ClassifyAttemptUntrusted",
+                            "ClassifyAttemptNotTheStandingStart",
+                            "ClassifyAttemptAnotherTarget",
+                            "ClassifyAttemptDoNotResubmit",
+                            "ClassifyAttemptHandOverAgain",
+                            "ClassifyAttemptNotActivePaused",
+                            "ClassifyAttemptNotActiveSuperseded",
+                            "ClassifyAttemptNotActiveStopped",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",
                             "AttentionWeighingRecorded",
                             "AttentionClaimBound",
                             "AttentionWeighingReconciled",
+                            "AttentionAttemptClassified",
                         ])
                         .invariants(&[
                             "unrecorded_carries_no_revision",
@@ -3842,12 +3853,23 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ReconcileWeighingPaused",
                             "ReconcileWeighingSuperseded",
                             "ReconcileWeighingStopped",
+                            "ClassifyAttemptOptedOut",
+                            "ClassifyAttemptContinuityNotCarried",
+                            "ClassifyAttemptUntrusted",
+                            "ClassifyAttemptNotTheStandingStart",
+                            "ClassifyAttemptAnotherTarget",
+                            "ClassifyAttemptDoNotResubmit",
+                            "ClassifyAttemptHandOverAgain",
+                            "ClassifyAttemptNotActivePaused",
+                            "ClassifyAttemptNotActiveSuperseded",
+                            "ClassifyAttemptNotActiveStopped",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",
                             "AttentionWeighingRecorded",
                             "AttentionClaimBound",
                             "AttentionWeighingReconciled",
+                            "AttentionAttemptClassified",
                         ])
                         .invariants(&[
                             "unrecorded_carries_no_revision",

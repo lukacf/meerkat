@@ -60,7 +60,18 @@
 \*     committed resolutions as the ledger does; a start commits only while
 \*     it is carried, and an Active binding whose host has opted in answers
 \*     "continuity not carried" otherwise, whatever its record says; marks,
-\*     completions, withdrawals and reconciliations do not ask it.
+\*     completions, withdrawals and reconciliations do not ask it;
+\*   - asked whether one attempt may be handed over again, the machine
+\*     answers "hand over again" only when the binding is Active, the host
+\*     has opted in, continuity is carried, the record is trusted and
+\*     started at that attempt's count, the target offered is the one the
+\*     start was recorded for, and the caller states a de-duplication; the
+\*     ask writes nothing.
+\*
+\* Which origin a first record is given (baselined or unresolved) is
+\* derived by the store, from the item's rows, the ledger's boundary and
+\* whether the goal is a re-creation. The audit draws the origin freely
+\* and does not cover that derivation; the meerkat-workgraph rows do.
 \*
 \* The generated model can say none of this about where the observations
 \* come from: it draws each of them freely. This audit keeps the generated
@@ -757,6 +768,68 @@ AuditSomeStartEnabledWith(continuity) ==
                              audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch,
                              audit_row_names_binding)
 
+\* The attempt classification. The audit hands its arms an attempt count, the
+\* store's observation whether the target offered is the recorded one, the
+\* de-duplication the caller states, and one reading of the witness.
+AuditDeduplications == {"NotStated", "DurableForTheTarget"}
+AuditAttemptCounts == {weighing_starts, weighing_starts + 1}
+
+AuditAttemptReadsHandOverAgain(attempt, recorded, deduplication, continuity) ==
+    ENABLED ClassifyAttemptHandOverAgain(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+AuditAttemptReadsDoNotResubmit(attempt, recorded, deduplication, continuity) ==
+    ENABLED ClassifyAttemptDoNotResubmit(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+AuditAttemptReadsAnotherTarget(attempt, recorded, deduplication, continuity) ==
+    ENABLED ClassifyAttemptAnotherTarget(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+AuditAttemptReadsNotThisAttempt(attempt, recorded, deduplication, continuity) ==
+    \/ ENABLED ClassifyAttemptOptedOut(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyAttemptContinuityNotCarried(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyAttemptUntrusted(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyAttemptNotTheStandingStart(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyAttemptNotActivePaused(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyAttemptNotActiveSuperseded(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyAttemptNotActiveStopped(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+AuditEnabledAttemptClassifications(attempt, recorded, deduplication, continuity) ==
+    (IF ENABLED ClassifyAttemptHandOverAgain(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptDoNotResubmit(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptAnotherTarget(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptOptedOut(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptContinuityNotCarried(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptUntrusted(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptNotTheStandingStart(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptNotActivePaused(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptNotActiveSuperseded(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptNotActiveStopped(attempt, recorded, deduplication, audit_item_revision, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+
+\* Exactly one attempt verdict holds for every ask: the record's count and
+\* the next, either observation of the target, either statement, and a
+\* witness that carries the ledger or names nothing.
+AuditAttemptVerdictExactlyOne ==
+    \A attempt \in AuditAttemptCounts :
+      \A recorded \in BOOLEAN :
+        \A deduplication \in AuditDeduplications :
+          \A continuity \in {"carried", "names_nothing"} :
+            AuditEnabledAttemptClassifications(attempt, recorded, deduplication, continuity) = 1
+
+\* "Hand over again" is answered only for the standing attempt: an Active
+\* binding whose host has opted in, continuity carried, a trusted record
+\* started at that very count, the recorded target, a stated
+\* de-duplication.
+AuditHandOverAgainOnlyForTheStandingAttempt ==
+    \A attempt \in AuditAttemptCounts :
+      \A recorded \in BOOLEAN :
+        \A deduplication \in AuditDeduplications :
+          \A continuity \in AuditContinuities :
+            AuditAttemptReadsHandOverAgain(attempt, recorded, deduplication, continuity) =>
+              /\ phase = "Active"
+              /\ audit_enabled
+              /\ continuity = "carried"
+              /\ weighing_record = "Started"
+              /\ weighing_starts = attempt
+              /\ AuditRecordTrusted
+              /\ recorded
+              /\ deduplication = "DurableForTheTarget"
+
 \* A start at the item's revision under `offered` is enabled now.
 AuditStartEnabledUnder(offered) ==
     ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
@@ -876,6 +949,31 @@ AuditWitnessOptedOutIsAnsweredBeforeContinuity ==
     /\ \A continuity \in AuditContinuities :
          /\ AuditReadsOptedOutUnder(continuity)
          /\ ~AuditReadsContinuityNotCarriedUnder(continuity)
+\* A started attempt and its four answers. For the standing attempt the
+\* machine answers "hand over again" for the recorded target on a stated
+\* de-duplication, "do not resubmit" when none is stated, "another target"
+\* for another target, and "not this attempt" when the witness names
+\* nothing and for the next count.
+AuditWitnessStartedAttemptAndItsFourAnswers ==
+    /\ phase = "Active"
+    /\ audit_enabled
+    /\ weighing_record = "Started"
+    /\ AuditRecordTrusted
+    /\ AuditAttemptReadsHandOverAgain(weighing_starts, TRUE, "DurableForTheTarget", "carried")
+    /\ AuditAttemptReadsDoNotResubmit(weighing_starts, TRUE, "NotStated", "carried")
+    /\ AuditAttemptReadsAnotherTarget(weighing_starts, FALSE, "DurableForTheTarget", "carried")
+    /\ AuditAttemptReadsNotThisAttempt(weighing_starts, TRUE, "DurableForTheTarget",
+                                       "names_nothing")
+    /\ AuditAttemptReadsNotThisAttempt(weighing_starts + 1, TRUE, "DurableForTheTarget",
+                                       "carried")
+\* The binding is paused while its turn is outstanding: the attempt is not
+\* handed over again, whatever is offered and stated.
+AuditWitnessPausedAttemptIsNotHandedOverAgain ==
+    /\ phase = "Paused"
+    /\ weighing_record = "Started"
+    /\ AuditRecordTrusted
+    /\ AuditAttemptReadsNotThisAttempt(weighing_starts, TRUE, "DurableForTheTarget", "carried")
+    /\ ~AuditAttemptReadsHandOverAgain(weighing_starts, TRUE, "DurableForTheTarget", "carried")
 \* The switch is turned off while a turn is outstanding: the turn's own
 \* completion is still enabled.
 AuditWitnessCompletionWhileOptedOut ==
@@ -1130,4 +1228,7 @@ NotAuditWitnessContinuityNotCarriedStartsNothing ==
     ~AuditWitnessContinuityNotCarriedStartsNothing
 NotAuditWitnessOptedOutIsAnsweredBeforeContinuity ==
     ~AuditWitnessOptedOutIsAnsweredBeforeContinuity
+NotAuditWitnessStartedAttemptAndItsFourAnswers == ~AuditWitnessStartedAttemptAndItsFourAnswers
+NotAuditWitnessPausedAttemptIsNotHandedOverAgain ==
+    ~AuditWitnessPausedAttemptIsNotHandedOverAgain
 ====

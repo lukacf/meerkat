@@ -6392,6 +6392,19 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                 "AttentionReconciliationGrant",
                 &["NotGranted", "HostOperator"],
             ),
+            NamedTypeBinding::string_enum(
+                "AttentionAttemptVerdict",
+                &[
+                    "NotThisAttempt",
+                    "AnotherTarget",
+                    "DoNotResubmit",
+                    "HandOverAgain",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionHandoverDeduplication",
+                &["NotStated", "DurableForTheTarget"],
+            ),
         ],
         vec![],
     )

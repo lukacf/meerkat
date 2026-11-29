@@ -14,7 +14,10 @@
 # and the count of the attempt it names; nothing is written on a record
 # that is not trusted; a mark reopens nothing at an unchanged revision;
 # exactly one classification verdict holds for every observation under
-# every reading of the witness; a completion never moves the count.
+# every reading of the witness; a completion never moves the count; asked
+# whether an attempt may be handed over again, exactly one verdict holds,
+# and "hand over again" only for the standing attempt, its recorded target
+# and a stated de-duplication.
 #
 # usage: attention_turn_start_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
@@ -106,6 +109,12 @@ arms = [
     "TurnCompletedStopped", "WithdrawTurnStartActive", "WithdrawTurnStartPaused",
     "WithdrawTurnStartSuperseded", "WithdrawTurnStartStopped",
     "PauseActive", "ResumePaused", "SupersedeActive",
+    "ClassifyAttemptOptedOut", "ClassifyAttemptContinuityNotCarried",
+    "ClassifyAttemptUntrusted", "ClassifyAttemptNotTheStandingStart",
+    "ClassifyAttemptAnotherTarget",
+    "ClassifyAttemptDoNotResubmit", "ClassifyAttemptHandOverAgain",
+    "ClassifyAttemptNotActivePaused", "ClassifyAttemptNotActiveSuperseded",
+    "ClassifyAttemptNotActiveStopped",
 ]
 for arm in arms:
     count = text.count("\n" + arm + "(")
@@ -135,6 +144,8 @@ replace_exact_line() {
 
 audit_invariants=(
   AuditVerdictExactlyOne
+  AuditAttemptVerdictExactlyOne
+  AuditHandOverAgainOnlyForTheStandingAttempt
 )
 audit_action_properties=(
   AuditStartOnlyWhileTheClaimStands
@@ -292,7 +303,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   ReconciledAttemptStartsNothing \
   StartAfterAReconciliationUnderTheNextCount \
   ReconciledUnresolvedRecordStartsOnceTheItemMoved SupersededRecordReconciled \
-  ContinuityNotCarriedStartsNothing OptedOutIsAnsweredBeforeContinuity; do
+  ContinuityNotCarriedStartsNothing OptedOutIsAnsweredBeforeContinuity \
+  StartedAttemptAndItsFourAnswers PausedAttemptIsNotHandedOverAgain; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -637,6 +649,54 @@ replace_arm_line(
     MARK_FOLLOWS_THE_ITEM,
     MARK_FOLLOWS_THE_ITEM.replace(BEHIND, AT_OR_BEHIND),
     whole_line=True,
+)
+PY
+
+  # The attempt classification. "Hand over again" for another target, and
+  # with no de-duplication stated.
+  mutate hand_over_again_to_another_target AuditHandOverAgainOnlyForTheStandingAttempt \
+    "Invariant AuditHandOverAgainOnlyForTheStandingAttempt" <<'PY'
+replace_arm_line("ClassifyAttemptHandOverAgain", "handover_target_is_recorded = TRUE", "    /\\ TRUE")
+PY
+  mutate hand_over_again_with_no_deduplication_stated AuditHandOverAgainOnlyForTheStandingAttempt \
+    "Invariant AuditHandOverAgainOnlyForTheStandingAttempt" <<'PY'
+replace_arm_line("ClassifyAttemptHandOverAgain", 'deduplication = "DurableForTheTarget"', "    /\\ TRUE")
+PY
+
+  # Every other conjunct of "hand over again", one defect each: answered
+  # off Active, while the host has not opted in, while continuity is not
+  # carried, on a record of another epoch, on another binding's row, on a
+  # record ahead of its item, on a record that is not started, and at
+  # another count.
+  # usage: hand_over_defect <name> <the conjunct's generated line>
+  hand_over_defect() {
+    local name="$1"
+    export AUDIT_DEFECT_LINE="$2"
+    mutate "${name}" AuditHandOverAgainOnlyForTheStandingAttempt \
+      "Invariant AuditHandOverAgainOnlyForTheStandingAttempt" <<'PY'
+replace_arm_line(
+    "ClassifyAttemptHandOverAgain", os.environ["AUDIT_DEFECT_LINE"], "    /\\ TRUE", whole_line=True
+)
+PY
+  }
+  hand_over_defect hand_over_again_off_active '    /\ phase = "Active"'
+  hand_over_defect hand_over_again_while_opted_out '    /\ (turn_starts_enabled = TRUE)'
+  hand_over_defect hand_over_again_without_continuity "${CONTINUITY_GUARD}"
+  hand_over_defect hand_over_again_across_epochs "${epoch_line}"
+  hand_over_defect hand_over_again_on_another_bindings_row "${names_line}"
+  hand_over_defect hand_over_again_ahead_of_its_item "${ahead_line}"
+  hand_over_defect hand_over_again_on_a_record_not_started \
+    '    /\ (weighing_record = "Started")'
+  hand_over_defect hand_over_again_at_another_count \
+    '    /\ (weighing_starts = attempt_starts)'
+
+  # An attempt classification that answers "not this attempt" for an
+  # opted-out host whatever the host's switch says: two verdicts hold at
+  # once.
+  mutate attempt_always_not_this_attempt AuditAttemptVerdictExactlyOne \
+    "Invariant AuditAttemptVerdictExactlyOne" <<'PY'
+replace_arm_line(
+    "ClassifyAttemptOptedOut", "    /\\ (turn_starts_enabled = FALSE)", "    /\\ TRUE", whole_line=True
 )
 PY
 

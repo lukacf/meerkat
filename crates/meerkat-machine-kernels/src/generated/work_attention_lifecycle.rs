@@ -27,6 +27,64 @@ pub fn schema() -> meerkat_machine_schema::MachineSchema {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum AttentionAttemptVerdict {
+    #[default]
+    #[serde(rename = "NotThisAttempt")]
+    NotThisAttempt,
+    #[serde(rename = "AnotherTarget")]
+    AnotherTarget,
+    #[serde(rename = "DoNotResubmit")]
+    DoNotResubmit,
+    #[serde(rename = "HandOverAgain")]
+    HandOverAgain,
+}
+impl AttentionAttemptVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotThisAttempt => "NotThisAttempt",
+            Self::AnotherTarget => "AnotherTarget",
+            Self::DoNotResubmit => "DoNotResubmit",
+            Self::HandOverAgain => "HandOverAgain",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionAttemptVerdict {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotThisAttempt" => Ok(Self::NotThisAttempt),
+            "AnotherTarget" => Ok(Self::AnotherTarget),
+            "DoNotResubmit" => Ok(Self::DoNotResubmit),
+            "HandOverAgain" => Ok(Self::HandOverAgain),
+            other => Err(format!("invalid AttentionAttemptVerdict value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionAttemptVerdict {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionAttemptVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum AttentionDelegatedAuthority {
     #[default]
     #[serde(rename = "AddEvidence")]
@@ -69,6 +127,58 @@ impl std::convert::TryFrom<String> for AttentionDelegatedAuthority {
     }
 }
 impl std::fmt::Display for AttentionDelegatedAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionHandoverDeduplication {
+    #[default]
+    #[serde(rename = "NotStated")]
+    NotStated,
+    #[serde(rename = "DurableForTheTarget")]
+    DurableForTheTarget,
+}
+impl AttentionHandoverDeduplication {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStated => "NotStated",
+            Self::DurableForTheTarget => "DurableForTheTarget",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionHandoverDeduplication {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotStated" => Ok(Self::NotStated),
+            "DurableForTheTarget" => Ok(Self::DurableForTheTarget),
+            other => Err(format!(
+                "invalid AttentionHandoverDeduplication value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionHandoverDeduplication {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionHandoverDeduplication {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -580,6 +690,23 @@ pub mod inputs {
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyAttentionAttempt {
+        pub attempt_starts: u64,
+        pub handover_target_is_recorded: bool,
+        pub deduplication: AttentionHandoverDeduplication,
+        pub item_revision: u64,
+        pub turn_starts_enabled: bool,
+        pub witness_names_ledger: bool,
+        pub witness_epoch: u64,
+        pub witness_starts: u64,
+        pub ledger_starts: u64,
+        pub witness_resolutions: u64,
+        pub ledger_resolutions: u64,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -598,6 +725,7 @@ pub enum Input {
     InitializeAttentionWeighing(inputs::InitializeAttentionWeighing),
     WithdrawAttentionTurnStart(inputs::WithdrawAttentionTurnStart),
     ReconcileAttentionWeighing(inputs::ReconcileAttentionWeighing),
+    ClassifyAttentionAttempt(inputs::ClassifyAttentionAttempt),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -616,6 +744,7 @@ impl Input {
             Self::InitializeAttentionWeighing(_) => InputKind::InitializeAttentionWeighing,
             Self::WithdrawAttentionTurnStart(_) => InputKind::WithdrawAttentionTurnStart,
             Self::ReconcileAttentionWeighing(_) => InputKind::ReconcileAttentionWeighing,
+            Self::ClassifyAttentionAttempt(_) => InputKind::ClassifyAttentionAttempt,
         }
     }
 }
@@ -635,6 +764,7 @@ pub enum InputKind {
     InitializeAttentionWeighing,
     WithdrawAttentionTurnStart,
     ReconcileAttentionWeighing,
+    ClassifyAttentionAttempt,
 }
 
 pub mod effects {
@@ -693,6 +823,10 @@ pub mod effects {
         pub item_revision: u64,
         pub starts: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionAttemptClassified {
+        pub verdict: AttentionAttemptVerdict,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -707,6 +841,7 @@ pub enum Effect {
     AttentionWeighingRecorded(effects::AttentionWeighingRecorded),
     AttentionClaimBound(effects::AttentionClaimBound),
     AttentionWeighingReconciled(effects::AttentionWeighingReconciled),
+    AttentionAttemptClassified(effects::AttentionAttemptClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -720,6 +855,7 @@ pub enum EffectKind {
     AttentionWeighingRecorded,
     AttentionClaimBound,
     AttentionWeighingReconciled,
+    AttentionAttemptClassified,
 }
 
 #[allow(non_camel_case_types)]
@@ -756,6 +892,16 @@ pub enum TransitionId {
     ClassifyWeighingNotActivePaused,
     ClassifyWeighingNotActiveSuperseded,
     ClassifyWeighingNotActiveStopped,
+    ClassifyAttemptOptedOut,
+    ClassifyAttemptContinuityNotCarried,
+    ClassifyAttemptUntrusted,
+    ClassifyAttemptNotTheStandingStart,
+    ClassifyAttemptAnotherTarget,
+    ClassifyAttemptDoNotResubmit,
+    ClassifyAttemptHandOverAgain,
+    ClassifyAttemptNotActivePaused,
+    ClassifyAttemptNotActiveSuperseded,
+    ClassifyAttemptNotActiveStopped,
     InitializeWeighingAtCreation,
     InitializeWeighingUnresolved,
     InitializeWeighingUnresolvedNotActivePaused,

@@ -109,6 +109,36 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ClassifyWeighingNotActiveStopped`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptOptedOut`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptContinuityNotCarried`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptUntrusted`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptNotTheStandingStart`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptAnotherTarget`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptDoNotResubmit`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptHandOverAgain`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptNotActivePaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptNotActiveSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptNotActiveStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 - `InitializeWeighingAtCreation`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
@@ -202,6 +232,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 - `AttentionWeighingReconciled`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionAttemptClassified`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 

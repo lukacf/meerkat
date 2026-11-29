@@ -256,16 +256,16 @@ pub trait WorkGraphStore: Send + Sync {
     /// weighing ledger, the new binding's first record is unresolved
     /// whatever the item's rows say: a re-creation never clears an attempt
     /// nobody accounted for. A store with no ledger creates the goal as
-    /// `insert_goal` does.
+    /// `insert_goal` does. A store that does not provide it refuses: a
+    /// re-creation is never made as an ordinary creation.
     async fn insert_goal_recreated(
         &self,
-        item: WorkItem,
-        item_event: WorkGraphEvent,
-        attention: WorkAttentionBinding,
-        attention_event: WorkGraphEvent,
+        _item: WorkItem,
+        _item_event: WorkGraphEvent,
+        _attention: WorkAttentionBinding,
+        _attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        self.insert_goal(item, item_event, attention, attention_event)
-            .await
+        Err(unsupported(self.kind()))
     }
 
     /// Insert attention for an existing item after proving its revision and
@@ -820,6 +820,13 @@ struct MemoryWorkGraphState {
     // The ledger's store-wide count of committed resolutions: every
     // completion, withdrawal and reconciliation raises it.
     attention_ledger_committed_resolutions: u64,
+    // Whether a continuity witness was enrolled for the ledger, at its
+    // creation or by a declared restore.
+    attention_ledger_enrolled: bool,
+    // The hand-over target recorded with each start: (binding, the count
+    // the start brought the record to) -> the target.
+    attention_handover_targets:
+        BTreeMap<((String, WorkNamespace, WorkAttentionBindingId), u64), String>,
     // The host's continuity witness of this store's ledger, when the host
     // gave this store one.
     attention_continuity_witness: Option<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
@@ -944,6 +951,11 @@ impl MemoryWorkGraphStore {
         // The binding's first weighing record is written with the binding,
         // and only here.
         let first_row = guard.first_attention_ledger_row(&attention, &item, recreated);
+        if recreated && guard.attention_ledger_epoch.is_some() {
+            // A re-created item is behind the boundary whatever becomes of
+            // its first row.
+            guard.attention_older_items.insert(item_key.clone());
+        }
         guard.items.insert(item_key, item.clone());
         guard
             .attention
@@ -2021,7 +2033,15 @@ impl WorkGraphStore for MemoryWorkGraphStore {
     ) -> Result<u64, WorkGraphError> {
         let mut guard = self.inner.write().await;
         let before = guard.attention.len();
-        guard.attention.retain(|_, binding| {
+        let state = &mut *guard;
+        let (weighing, ledger_epoch) = (&state.attention_weighing, state.attention_ledger_epoch);
+        state.attention.retain(|key, binding| {
+            // A binding whose weighing record still needs it is left.
+            let kept_for_its_record = ledger_epoch.is_some_and(|ledger_epoch| {
+                weighing
+                    .get(key)
+                    .is_some_and(|row| attention_weighing::row_keeps_its_binding(row, ledger_epoch))
+            });
             let in_scope = filter
                 .realm_id
                 .as_ref()
@@ -2033,7 +2053,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 && filter
                     .updated_before
                     .is_none_or(|updated_before| binding.updated_at < updated_before);
-            !(in_scope && binding.status.is_terminal())
+            !(in_scope && binding.status.is_terminal() && !kept_for_its_record)
         });
         Ok((before - guard.attention.len()) as u64)
     }
@@ -4115,7 +4135,17 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                         && filter
                             .updated_before
                             .is_none_or(|updated_before| binding.updated_at < updated_before);
-                    if in_scope && binding.status.is_terminal() {
+                    // A binding whose weighing record still needs it is
+                    // left.
+                    if in_scope
+                        && binding.status.is_terminal()
+                        && !attention_weighing::prune_must_leave(
+                            &tx,
+                            &realm_id,
+                            &namespace,
+                            &binding_id,
+                        )
+                    {
                         candidates.push((realm_id, namespace, binding_id));
                     }
                 }

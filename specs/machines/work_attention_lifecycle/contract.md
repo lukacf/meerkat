@@ -32,6 +32,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `InitializeAttentionWeighing`(origin: AttentionWeighingOrigin, item_revision: u64)
 - `WithdrawAttentionTurnStart`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `ClassifyAttentionAttempt`(attempt_starts: u64, handover_target_is_recorded: Bool, deduplication: AttentionHandoverDeduplication, item_revision: u64, turn_starts_enabled: Bool, witness_names_ledger: Bool, witness_epoch: u64, witness_starts: u64, ledger_starts: u64, witness_resolutions: u64, ledger_resolutions: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 
 ## Signals
 
@@ -46,6 +47,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AttentionWeighingRecorded`(record: AttentionWeighingRecord, item_revision: u64)
 - `AttentionClaimBound`(claimed_at_utc_ms: u64)
 - `AttentionWeighingReconciled`(item_revision: u64, starts: u64)
+- `AttentionAttemptClassified`(verdict: AttentionAttemptVerdict)
 
 ## Helpers
 - `attention_is_adversarial`(mode: WorkAttentionMode) -> `Bool`
@@ -366,6 +368,111 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Stopped`
 - On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
 - Emits: `AttentionWeighingClassified`
+- To: `Stopped`
+
+### `ClassifyAttemptOptedOut`
+- From: `Active`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_not_enabled`
+- Emits: `AttentionAttemptClassified`
+- To: `Active`
+
+### `ClassifyAttemptContinuityNotCarried`
+- From: `Active`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_not_carried`
+- Emits: `AttentionAttemptClassified`
+- To: `Active`
+
+### `ClassifyAttemptUntrusted`
+- From: `Active`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_carried`
+  - `record_not_trusted`
+- Emits: `AttentionAttemptClassified`
+- To: `Active`
+
+### `ClassifyAttemptNotTheStandingStart`
+- From: `Active`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `not_started_at_the_attempts_count`
+- Emits: `AttentionAttemptClassified`
+- To: `Active`
+
+### `ClassifyAttemptAnotherTarget`
+- From: `Active`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `at_the_attempts_count`
+  - `another_target`
+- Emits: `AttentionAttemptClassified`
+- To: `Active`
+
+### `ClassifyAttemptDoNotResubmit`
+- From: `Active`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `at_the_attempts_count`
+  - `the_recorded_target`
+  - `no_deduplication_stated`
+- Emits: `AttentionAttemptClassified`
+- To: `Active`
+
+### `ClassifyAttemptHandOverAgain`
+- From: `Active`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `at_the_attempts_count`
+  - `the_recorded_target`
+  - `deduplication_stated`
+- Emits: `AttentionAttemptClassified`
+- To: `Active`
+
+### `ClassifyAttemptNotActivePaused`
+- From: `Paused`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Emits: `AttentionAttemptClassified`
+- To: `Paused`
+
+### `ClassifyAttemptNotActiveSuperseded`
+- From: `Superseded`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Emits: `AttentionAttemptClassified`
+- To: `Superseded`
+
+### `ClassifyAttemptNotActiveStopped`
+- From: `Stopped`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+- Emits: `AttentionAttemptClassified`
 - To: `Stopped`
 
 ### `InitializeWeighingAtCreation`

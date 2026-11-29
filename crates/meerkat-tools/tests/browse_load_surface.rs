@@ -1358,3 +1358,146 @@ async fn assert_embedded_skills_answer_as_registered(runtime: &Arc<SkillRuntime>
         })
     );
 }
+
+/// The fixture source with `skills` named by the host for resources.
+fn opted_in_filesystem_source(
+    root: &std::path::Path,
+    skills: &[&str],
+) -> meerkat_skills::FilesystemSkillSource {
+    let names = skills.iter().map(|skill| SkillName::parse(skill).unwrap());
+    filesystem_source(root).with_skill_resources(names)
+}
+
+/// Authorized scope: for the skill the host named, both tools serve the
+/// Markdown of its own `references` directory; a path that is not a listed
+/// one is refused; the installed skill beside it that the host did not name
+/// answers as a source without resources does; the embedded skills are
+/// unchanged.
+#[tokio::test]
+async fn resource_tools_serve_the_authorized_filesystem_skills_own_markdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_filesystem_skill(tmp.path(), "alpha");
+    write_filesystem_reference(tmp.path(), "alpha", "guide.md", FILESYSTEM_GUIDE);
+    write_filesystem_skill(tmp.path(), "beta");
+    write_filesystem_reference(tmp.path(), "beta", "secret.md", "# Secret\n");
+    let runtime =
+        embedded_then_filesystem_runtime(opted_in_filesystem_source(tmp.path(), &["alpha"]));
+    let key = filesystem_key("alpha");
+
+    let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
+        .call(key_args(&key))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        listing,
+        serde_json::json!({
+            "source_uuid": FILESYSTEM_SOURCE,
+            "skill_name": "alpha",
+            "artifacts": [{
+                "path": "references/guide.md",
+                "mime_type": "text/markdown",
+                "byte_length": FILESYSTEM_GUIDE.len(),
+            }],
+        })
+    );
+    let read = SkillReadResourceTool::new(Arc::clone(&runtime))
+        .call(read_args(&key, "references/guide.md"))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        read,
+        serde_json::json!({
+            "source_uuid": FILESYSTEM_SOURCE,
+            "skill_name": "alpha",
+            "artifact": {
+                "path": "references/guide.md",
+                "mime_type": "text/markdown",
+                "content": FILESYSTEM_GUIDE,
+            },
+        })
+    );
+
+    // Another skill's file is not reachable through the named skill.
+    let outside = "../beta/references/secret.md";
+    let refused = SkillReadResourceTool::new(Arc::clone(&runtime))
+        .call(read_args(&key, outside))
+        .await;
+    assert_eq!(
+        execution_failure(refused),
+        SkillError::Load(format!("skill {key} has no resource '{outside}'").into()).to_string()
+    );
+
+    // The installed skill the host did not name: as without the opt-in.
+    let unnamed = filesystem_key("beta");
+    let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
+        .call(key_args(&unnamed))
+        .await;
+    assert_eq!(execution_failure(listing), listed_without_listing(&unnamed));
+    let read = SkillReadResourceTool::new(Arc::clone(&runtime))
+        .call(read_args(&unnamed, "references/secret.md"))
+        .await;
+    assert_eq!(
+        execution_failure(read),
+        SkillError::NotFound { key: unnamed }.to_string()
+    );
+
+    assert_embedded_skills_answer_as_registered(&runtime).await;
+}
+
+/// Empty versus absent: a named skill without Markdown answers a successful
+/// empty listing; an installed skill with no resource listing answers the
+/// listed-skill error; a skill that is not installed answers not found,
+/// named by the host or not.
+#[tokio::test]
+async fn resource_tools_keep_empty_and_absent_apart_for_filesystem_skills() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_filesystem_skill(tmp.path(), "empty");
+    write_filesystem_skill(tmp.path(), "unnamed");
+    write_filesystem_reference(tmp.path(), "unnamed", "guide.md", FILESYSTEM_GUIDE);
+    let runtime = embedded_then_filesystem_runtime(opted_in_filesystem_source(
+        tmp.path(),
+        &["empty", "ghost"],
+    ));
+
+    // Named, installed, no Markdown: an empty listing, a success.
+    let empty = filesystem_key("empty");
+    let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
+        .call(key_args(&empty))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        listing,
+        serde_json::json!({
+            "source_uuid": FILESYSTEM_SOURCE,
+            "skill_name": "empty",
+            "artifacts": [],
+        })
+    );
+
+    // Installed, no resource listing: listed, and an error that is not an
+    // empty listing.
+    let unnamed = filesystem_key("unnamed");
+    let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
+        .call(key_args(&unnamed))
+        .await;
+    assert_eq!(execution_failure(listing), listed_without_listing(&unnamed));
+
+    // Not installed: not found, whether the host named it or not.
+    for skill in ["ghost", "nowhere"] {
+        let missing = filesystem_key(skill);
+        let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
+            .call(key_args(&missing))
+            .await;
+        assert_eq!(
+            execution_failure(listing),
+            SkillError::NotFound { key: missing }.to_string(),
+            "listing of {skill}"
+        );
+    }
+}

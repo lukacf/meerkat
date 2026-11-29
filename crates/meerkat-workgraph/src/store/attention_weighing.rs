@@ -171,11 +171,41 @@ pub(crate) enum AttentionLedgerCreation {
     /// none, the witness refused (its reason is kept), or the file already
     /// held ledger rows. It starts nothing until a declared restore.
     CreatedClosed { witness_refusal: Option<String> },
-    /// No ledger was created. Only the creation for a host that opted in
-    /// answers it: a first creation would have been closed, because the
-    /// store holds no witness (no reason) or the witness refused the
-    /// enrollment (its reason), and that creation makes no closed ledger.
-    NotCreated { witness_refusal: Option<String> },
+}
+
+/// What `ensure_attention_weighing_ledger_enrolled` answers when the store
+/// has a ledger a continuity witness is enrolled for. Enrolled is not
+/// carried: whether the witness carries the ledger now is the settling
+/// reading's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttentionEnrolledLedger {
+    /// The ledger was created and the witness the store holds was enrolled
+    /// for it in the same act.
+    Created,
+    /// The ledger existed and a witness is enrolled for it.
+    Existed,
+}
+
+/// Why a host that opted in has no ledger a continuity witness is enrolled
+/// for. Each is a state of its own: none is a storage failure but the last.
+#[derive(Debug)]
+pub(crate) enum AttentionLedgerNotEnrolled {
+    /// The store holds no continuity witness. No ledger was created.
+    NoWitnessHeld,
+    /// The witness refused the enrollment. No ledger was created.
+    WitnessRefused { reason: String },
+    /// The ledger exists and no witness is enrolled for it: it starts
+    /// nothing until a declared restore.
+    ExistsClosed,
+    /// The file held rows of an earlier ledger whose head was lost. The
+    /// head was created closed, and committed: the declared restore opens
+    /// it. The next start finds a ledger that exists closed.
+    CreatedClosedOverEarlierRows,
+    /// The file's ledger is of a version this binary does not know. This
+    /// binary neither reads nor writes it.
+    UnknownVersion { version: i64 },
+    /// The store failed.
+    Store(Box<WorkGraphError>),
 }
 
 /// Why the ledger answered nothing. These are the store's refusals, a type
@@ -3858,28 +3888,33 @@ impl SqliteWorkGraphStore {
         })
     }
 
-    /// The same for a host that opted in to starting attention turns: a
-    /// FIRST creation is committed only with the witness enrolled. When it
-    /// would be closed (this store holds no witness, or the witness refuses
-    /// the enrollment), no ledger is created and the answer is
-    /// `NotCreated` with the reason, so a refused start leaves no closed
-    /// ledger behind and the next start meets the same answer, where a
-    /// ledger created closed would let it pass and wait for a declared
-    /// restore that nothing calls for. "No ledger" is what it means: the
-    /// ledger's empty tables and its schema domain are in the file from
-    /// then on, and every read of the head answers that there is no
-    /// ledger. An existing ledger is left as it is. A file that holds rows
-    /// of an earlier ledger whose head was lost still gets its closed
-    /// head: that state is the declared restore's to open.
+    /// The creation for a host that opted in to starting attention turns.
+    /// It answers `Ok` only for a ledger a continuity witness is enrolled
+    /// for, and a typed refusal otherwise, so a host can never read "fine"
+    /// from a ledger that is closed.
     ///
-    /// The answer says what was found or done, never that the ledger is
-    /// open: `Existed` is given for a closed ledger too, and
-    /// `CreatedClosed` is the lost head's. Whether the witness carries the
-    /// ledger is `settle_attention_continuity`'s answer, which a host
-    /// reads at the same start.
+    /// A FIRST creation is committed only with the witness enrolled. When
+    /// it would be closed (this store holds no witness, or the witness
+    /// refuses the enrollment), no ledger is created: a refused start
+    /// leaves no closed ledger behind and the next start meets the same
+    /// refusal, where a ledger created closed would let it pass and wait
+    /// for a declared restore that nothing calls for. "No ledger" is what
+    /// it means: the ledger's empty tables and its schema domain are in
+    /// the file from then on, and every read of the head answers that
+    /// there is no ledger.
+    ///
+    /// An existing ledger is left as it is, and is refused as closed when
+    /// no witness is enrolled for it. A file that holds rows of an earlier
+    /// ledger whose head was lost still gets its closed head, committed,
+    /// and that is a refusal too: the declared restore opens such a ledger.
+    ///
+    /// Enrolled is not carried: a ledger that was put back is enrolled and
+    /// closed. Whether the witness carries the ledger now is
+    /// `settle_attention_continuity`'s answer, which a host reads at the
+    /// same start.
     pub(crate) fn ensure_attention_weighing_ledger_enrolled(
         &self,
-    ) -> Result<AttentionLedgerCreation, WorkGraphError> {
+    ) -> Result<AttentionEnrolledLedger, AttentionLedgerNotEnrolled> {
         let witness = self.attention_continuity_witness();
         self.with_connection(|conn| {
             meerkat_sqlite::apply_domain_migrations(conn, &ATTENTION_WEIGHING_DOMAIN)
@@ -3894,18 +3929,39 @@ impl SqliteWorkGraphStore {
                     |row| row.get(0),
                 )
                 .map_err(ledger_store_error)?;
-            let creation = create_ledger_in_transaction(&tx, witness)?;
-            if let AttentionLedgerCreation::CreatedClosed { witness_refusal } = &creation
-                && !holds_earlier_rows
-            {
-                // The transaction is let go: no ledger is created.
-                return Ok(AttentionLedgerCreation::NotCreated {
-                    witness_refusal: witness_refusal.clone(),
-                });
-            }
-            tx.commit().map_err(ledger_store_error)?;
-            Ok(creation)
+            Ok(match create_ledger_in_transaction(&tx, witness)? {
+                AttentionLedgerCreation::Existed => match ledger_head_facts(&tx) {
+                    Ok(head) if head.enrolled => Ok(AttentionEnrolledLedger::Existed),
+                    Ok(_) => Err(AttentionLedgerNotEnrolled::ExistsClosed),
+                    Err(AttentionLedgerError::UnknownLedgerVersion { version }) => {
+                        Err(AttentionLedgerNotEnrolled::UnknownVersion { version })
+                    }
+                    Err(AttentionLedgerError::Store(error)) => return Err(*error),
+                    Err(other) => {
+                        return Err(WorkGraphError::Store(format!(
+                            "the attention weighing ledger's head cannot be read: {other:?}"
+                        )));
+                    }
+                },
+                AttentionLedgerCreation::CreatedEnrolled => {
+                    tx.commit().map_err(ledger_store_error)?;
+                    Ok(AttentionEnrolledLedger::Created)
+                }
+                AttentionLedgerCreation::CreatedClosed { .. } if holds_earlier_rows => {
+                    tx.commit().map_err(ledger_store_error)?;
+                    Err(AttentionLedgerNotEnrolled::CreatedClosedOverEarlierRows)
+                }
+                // A first creation that would be closed: the transaction is
+                // let go and no ledger is created.
+                AttentionLedgerCreation::CreatedClosed {
+                    witness_refusal: Some(reason),
+                } => Err(AttentionLedgerNotEnrolled::WitnessRefused { reason }),
+                AttentionLedgerCreation::CreatedClosed {
+                    witness_refusal: None,
+                } => Err(AttentionLedgerNotEnrolled::NoWitnessHeld),
+            })
         })
+        .map_err(|error| AttentionLedgerNotEnrolled::Store(Box::new(error)))?
     }
 
     /// Give this store the host's continuity witness of its file's ledger.
@@ -4376,8 +4432,9 @@ pub(super) mod tests {
 
     use super::{
         AttentionAttemptAsk, AttentionAttemptId, AttentionContinuityReading,
-        AttentionContinuityWitness, AttentionLedgerCreation, AttentionLedgerError,
-        AttentionLedgerHeadFacts, AttentionLedgerRow, AttentionLedgerView, AttentionReconciliation,
+        AttentionContinuityWitness, AttentionEnrolledLedger, AttentionLedgerCreation,
+        AttentionLedgerError, AttentionLedgerHeadFacts, AttentionLedgerNotEnrolled,
+        AttentionLedgerRow, AttentionLedgerView, AttentionReconciliation,
         AttentionReconciliationReceipt, AttentionTurnStartDecision, AttentionTurnStartOffer,
         AttentionWeighing, ContinuityObservation, WeighingRefusal, attention_dsl,
     };
@@ -11736,44 +11793,40 @@ pub(super) mod tests {
             .expect("the listing answers");
     }
 
-    /// A HOST THAT OPTED IN GETS ITS LEDGER ENROLLED OR NOT AT ALL. The
-    /// first creation for such a host is committed only with the witness
-    /// enrolled. When the witness refuses the enrollment, or the store
-    /// holds none, no ledger is created and the typed answer says so with
-    /// the reason: a refused start leaves no closed ledger behind, the
-    /// next start meets the same answer, and once the witness takes the
-    /// enrollment the
-    /// ledger is created open. An existing ledger is left as it is, and
-    /// the plain creation still makes a closed ledger for a caller that
-    /// asks for one.
+    /// A HOST THAT OPTED IN GETS A LEDGER A WITNESS IS ENROLLED FOR, OR A
+    /// TYPED REFUSAL. The first creation for such a host is committed only
+    /// with the witness enrolled. When the witness refuses the enrollment,
+    /// or the store holds none, no ledger is created and the refusal says
+    /// which: a refused start leaves no closed ledger behind, the next
+    /// start meets the same refusal, and once the witness takes the
+    /// enrollment the ledger is created. An existing ledger a witness is
+    /// enrolled for is found. The plain creation still makes a closed
+    /// ledger for a caller that asks for one, and the entry for an opted-in
+    /// host then refuses that ledger as one that exists closed.
     #[test]
-    fn attention_ledger_for_an_opted_in_host_is_created_enrolled_or_not_at_all() {
+    fn attention_ledger_for_an_opted_in_host_is_enrolled_or_refused_typed() {
         let scene = Durable::new(false);
         for start in 0..2 {
             scene.witness.refuse_next("enroll");
-            let refused = scene
-                .store
-                .ensure_attention_weighing_ledger_enrolled()
-                .expect("the store answers");
-            assert_eq!(
-                refused,
-                AttentionLedgerCreation::NotCreated {
-                    witness_refusal: Some("the row made enroll fail".to_string())
-                },
-                "start {start}"
+            let refused = scene.store.ensure_attention_weighing_ledger_enrolled();
+            assert!(
+                matches!(
+                    &refused,
+                    Err(AttentionLedgerNotEnrolled::WitnessRefused { reason })
+                        if reason == "the row made enroll fail"
+                ),
+                "start {start}: {refused:?}"
             );
             let head = scene.store.attention_ledger_head();
             assert!(
                 matches!(head, Err(AttentionLedgerError::NoLedger)),
-                "start {start}: nothing was created: {head:?}"
+                "start {start}: no ledger was created: {head:?}"
             );
         }
-        assert_eq!(
-            scene
-                .store
-                .ensure_attention_weighing_ledger_enrolled()
-                .expect("the creation"),
-            AttentionLedgerCreation::CreatedEnrolled
+        let created = scene.store.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(created, Ok(AttentionEnrolledLedger::Created)),
+            "{created:?}"
         );
         assert!(
             scene
@@ -11782,29 +11835,27 @@ pub(super) mod tests {
                 .expect("the head")
                 .enrolled
         );
-        assert_eq!(
-            scene
-                .store
-                .ensure_attention_weighing_ledger_enrolled()
-                .expect("an existing ledger"),
-            AttentionLedgerCreation::Existed
+        let found = scene.store.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(found, Ok(AttentionEnrolledLedger::Existed)),
+            "{found:?}"
         );
 
         // A handle that holds no witness.
         let dir = tempfile::tempdir().expect("temporary directory");
         let bare = SqliteWorkGraphStore::open(Durable::path(&dir)).expect("open");
-        assert_eq!(
-            bare.ensure_attention_weighing_ledger_enrolled()
-                .expect("the store answers"),
-            AttentionLedgerCreation::NotCreated {
-                witness_refusal: None
-            }
+        let refused = bare.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(refused, Err(AttentionLedgerNotEnrolled::NoWitnessHeld)),
+            "{refused:?}"
         );
         let head = bare.attention_ledger_head();
         assert!(
             matches!(head, Err(AttentionLedgerError::NoLedger)),
-            "nothing was created: {head:?}"
+            "no ledger was created: {head:?}"
         );
+        // The plain creation makes it closed; an opted-in host is then
+        // told that the ledger exists closed.
         assert_eq!(
             bare.ensure_attention_weighing_ledger()
                 .expect("the plain creation"),
@@ -11812,18 +11863,22 @@ pub(super) mod tests {
                 witness_refusal: None
             }
         );
+        let closed = bare.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(closed, Err(AttentionLedgerNotEnrolled::ExistsClosed)),
+            "{closed:?}"
+        );
     }
 
-    /// A LEDGER THAT EXISTS CLOSED, AT A HOST'S START. The creation for a
-    /// host that opted in answers what it found or did, not whether the
-    /// ledger is open. A file that holds rows of an earlier ledger whose
-    /// head was lost gets its closed head at the first start, and the next
-    /// start finds a ledger: neither answer says "open". The settling
-    /// reading says it: the witness does not carry such a ledger, at the
-    /// first start and at the second, and nothing starts until a declared
-    /// restore.
+    /// A LEDGER THAT IS CLOSED IS NEVER ANSWERED AS FINE. A file that holds
+    /// rows of an earlier ledger whose head was lost gets its closed head
+    /// at the first start of a host that opted in, and that start is
+    /// refused with that reason; the next start finds the ledger and is
+    /// refused because it exists closed. The settling reading agrees both
+    /// times: the witness does not carry it, and nothing starts until a
+    /// declared restore.
     #[tokio::test]
-    async fn attention_ledger_that_exists_closed_is_told_by_the_settling_reading() {
+    async fn attention_ledger_that_is_closed_is_refused_typed_at_each_start() {
         let scene = Durable::new(true);
         let (item, binding) = scene.goal("its head lost").await;
         let item = scene.start_a_turn(&binding, &item).await;
@@ -11834,19 +11889,16 @@ pub(super) mod tests {
 
         // The first start.
         let scene = scene.reopen();
-        let first = scene
-            .store
-            .ensure_attention_weighing_ledger_enrolled()
-            .expect("the creation");
+        let first = scene.store.ensure_attention_weighing_ledger_enrolled();
         assert!(
             matches!(
                 first,
-                AttentionLedgerCreation::CreatedClosed {
-                    witness_refusal: Some(_)
-                }
+                Err(AttentionLedgerNotEnrolled::CreatedClosedOverEarlierRows)
             ),
             "{first:?}"
         );
+        let head = scene.store.attention_ledger_head().expect("the head");
+        assert_eq!((head.epoch, head.enrolled), (2, false));
         assert!(
             !scene
                 .store
@@ -11857,12 +11909,10 @@ pub(super) mod tests {
 
         // The next start.
         let scene = scene.reopen();
-        assert_eq!(
-            scene
-                .store
-                .ensure_attention_weighing_ledger_enrolled()
-                .expect("an existing ledger"),
-            AttentionLedgerCreation::Existed
+        let second = scene.store.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(second, Err(AttentionLedgerNotEnrolled::ExistsClosed)),
+            "{second:?}"
         );
         assert!(
             !scene

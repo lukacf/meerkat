@@ -172,6 +172,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `InitializeWeighingOwed`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `InitializeWeighingOwedByTheReplaced`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 - `InitializeWeighingUnresolved`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`

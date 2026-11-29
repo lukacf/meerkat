@@ -1460,6 +1460,19 @@ pub(super) fn row_keeps_its_binding(row: &AttentionLedgerRow, ledger_epoch: u64)
         )
 }
 
+/// The record of the binding a new one replaces, read from the item's
+/// ledger rows by the replaced binding's id: a raw observation, handed to
+/// the machine with the replacement's first record.
+fn replaced_record_among(
+    rows: &[(String, Option<AttentionLedgerRow>)],
+    replaces: Option<&WorkAttentionBindingId>,
+) -> Option<AttentionWeighing> {
+    let replaces = replaces?;
+    rows.iter()
+        .find(|(binding_id, _)| binding_id.as_str() == replaces.as_str())
+        .and_then(|(_, row)| row.as_ref().map(|row| row.weighing))
+}
+
 /// The first record of a binding, as the machine writes it. Its members are
 /// private to this module: only `mint_first_record` and
 /// `mint_first_record_created_by` make one, and
@@ -1471,6 +1484,7 @@ pub(crate) struct AttentionFirstRecord {
     origin: attention_dsl::AttentionWeighingOrigin,
     item_revision: u64,
     creator: AttentionBindingCreator,
+    replaced: Option<AttentionWeighing>,
 }
 
 /// The first record of a binding whose creating act did not say who made
@@ -1487,17 +1501,23 @@ fn mint_first_record(
         item_revision,
         origin,
         AttentionBindingCreator::NotStated,
+        None,
     )
 }
 
 /// The first record of a binding, with who made it as the creating act
 /// said. The creator and the binding's mode go to the machine as they are:
-/// whether the creation owes a turn is the machine's to say.
+/// whether the creation owes a turn is the machine's to say. `replaced` is
+/// the record of the binding this one replaces, as its ledger row holds it
+/// in the same transaction, and `None` when nothing is replaced or the
+/// replaced binding has no row: a turn it was owed and never started passes
+/// to the replacement, by the machine.
 fn mint_first_record_created_by(
     binding: &WorkAttentionBinding,
     item_revision: u64,
     origin: attention_dsl::AttentionWeighingOrigin,
     creator: AttentionBindingCreator,
+    replaced: Option<AttentionWeighing>,
 ) -> Result<AttentionFirstRecord, WorkGraphError> {
     let (weighing, _) = apply_weighing(
         binding,
@@ -1522,6 +1542,10 @@ fn mint_first_record_created_by(
                 WorkAttentionMode::Judge => attention_dsl::WorkAttentionMode::Judge,
                 WorkAttentionMode::Observe => attention_dsl::WorkAttentionMode::Observe,
             },
+            replaced_record: replaced.map(|record| record.record).unwrap_or_default(),
+            replaced_weighed_item_revision: replaced
+                .map(|record| record.weighed_item_revision)
+                .unwrap_or(0),
         },
     )
     .map_err(|refusal| refused(binding, "its first weighing record", &refusal))?;
@@ -1530,6 +1554,7 @@ fn mint_first_record_created_by(
         origin,
         item_revision,
         creator,
+        replaced,
     })
 }
 
@@ -1538,8 +1563,13 @@ fn first_ledger_row(
     first: AttentionFirstRecord,
     ledger_epoch: u64,
 ) -> Result<AttentionLedgerRow, WorkGraphError> {
-    let derived =
-        mint_first_record_created_by(binding, first.item_revision, first.origin, first.creator)?;
+    let derived = mint_first_record_created_by(
+        binding,
+        first.item_revision,
+        first.origin,
+        first.creator,
+        first.replaced,
+    )?;
     if derived != first {
         return Err(WorkGraphError::Store(format!(
             "the first weighing record of attention binding {} is not the machine's initialization",
@@ -1719,6 +1749,7 @@ impl MemoryWorkGraphState {
         item: &WorkItem,
         recreated: bool,
         creator: AttentionBindingCreator,
+        replaces: Option<&WorkAttentionBindingId>,
     ) -> Option<AttentionLedgerRow> {
         let ledger_epoch = self.attention_ledger_epoch?;
         let creation = BindingCreation {
@@ -1751,7 +1782,8 @@ impl MemoryWorkGraphState {
             .cloned()
             .collect::<Vec<_>>();
         let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings, creation);
-        match mint_first_record_created_by(attention, item.revision, origin, creator)
+        let replaced = replaced_record_among(&rows, replaces);
+        match mint_first_record_created_by(attention, item.revision, origin, creator, replaced)
             .and_then(|first| first_ledger_row(attention, first, ledger_epoch))
         {
             Ok(row) => Some(row),
@@ -3010,6 +3042,7 @@ pub(super) fn initialize_in_creating_transaction(
     item: Option<&WorkItem>,
     recreated: bool,
     creator: AttentionBindingCreator,
+    replaces: Option<&WorkAttentionBindingId>,
 ) {
     let ledger_epoch = match ledger_head(conn) {
         LedgerHead::Absent | LedgerHead::UnknownVersion { .. } => return,
@@ -3043,7 +3076,15 @@ pub(super) fn initialize_in_creating_transaction(
             "the re-created item was not recorded behind the ledger's boundary"
         );
     }
-    if let Err(error) = write_first_row(conn, attention, item, ledger_epoch, recreated, creator) {
+    if let Err(error) = write_first_row(
+        conn,
+        attention,
+        item,
+        ledger_epoch,
+        recreated,
+        creator,
+        replaces,
+    ) {
         tracing::warn!(
             binding_id = %attention.binding_id,
             %error,
@@ -3060,6 +3101,7 @@ fn write_first_row(
     ledger_epoch: u64,
     recreated: bool,
     creator: AttentionBindingCreator,
+    replaces: Option<&WorkAttentionBindingId>,
 ) -> Result<(), WorkGraphError> {
     let work_ref = &attention.work_ref;
     let read;
@@ -3106,7 +3148,8 @@ fn write_first_row(
         item_older_than_ledger,
     };
     let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings.readable, creation);
-    let first = mint_first_record_created_by(attention, item.revision, origin, creator)?;
+    let replaced = replaced_record_among(&rows, replaces);
+    let first = mint_first_record_created_by(attention, item.revision, origin, creator, replaced)?;
     let row = first_ledger_row(attention, first, ledger_epoch)?;
     write_ledger_row(
         conn,
@@ -3713,6 +3756,7 @@ impl SqliteWorkGraphStore {
         &self,
         witness: Arc<dyn AttentionContinuityWitness>,
     ) -> Result<(), WorkGraphError> {
+        let witness = std::panic::AssertUnwindSafe(witness);
         self.attention_continuity_witness.set(witness).map_err(|_| {
             WorkGraphError::Store(
                 "this store already holds a continuity witness of its attention weighing ledger"
@@ -3723,7 +3767,9 @@ impl SqliteWorkGraphStore {
 
     /// The witness this store holds.
     fn attention_continuity_witness(&self) -> Option<&dyn AttentionContinuityWitness> {
-        self.attention_continuity_witness.get().map(Arc::as_ref)
+        self.attention_continuity_witness
+            .get()
+            .map(|witness| witness.0.as_ref())
     }
 
     /// The declared restore, for a host's restore procedure: tell the ledger
@@ -5861,6 +5907,8 @@ pub(super) mod tests {
                 item_revision: item.revision,
                 creator: attention_dsl::AttentionBindingCreator::NotStated,
                 mode: attention_dsl::WorkAttentionMode::Pursue,
+                replaced_record: attention_dsl::AttentionWeighingRecord::NoRecord,
+                replaced_weighed_item_revision: 0,
             },
         )
         .map(|(weighing, _)| weighing);
@@ -6281,13 +6329,23 @@ pub(super) mod tests {
     /// The break-glass reassign of the scene's binding: the replaced binding
     /// and its replacement.
     async fn memory_reassign(scene: &Scene) -> (WorkAttentionBinding, WorkAttentionBinding) {
+        memory_reassign_of(scene, &scene.binding, scene.binding_revision()).await
+    }
+
+    /// The break-glass reassign of one binding of the scene's item, at the
+    /// revision the binding stands at.
+    async fn memory_reassign_of(
+        scene: &Scene,
+        binding: &WorkAttentionBinding,
+        expected_revision: u64,
+    ) -> (WorkAttentionBinding, WorkAttentionBinding) {
         let reassigned = scene
             .service
             .break_glass_reassign_attention(BreakGlassAttentionReassignRequest {
-                binding_id: scene.binding.binding_id.clone(),
+                binding_id: binding.binding_id.clone(),
                 realm_id: None,
                 namespace: None,
-                expected_revision: scene.binding_revision(),
+                expected_revision,
                 target: session_target(),
                 principal: "operator".to_string(),
                 reason: "the row replaces the binding".to_string(),
@@ -6311,8 +6369,10 @@ pub(super) mod tests {
 
     /// THE MEMORY STORE'S OTHER TWO CREATING SITES. Binding an item once
     /// more and reassigning write the new binding's first row under the one
-    /// rule there too: baselined with nothing unresolved, unresolved beside
-    /// a started row, and the replaced binding's row untouched.
+    /// rule there too: baselined with nothing unresolved and nothing owed
+    /// to the replaced binding, never weighed where the replaced binding
+    /// was owed a turn, unresolved beside a started row, and the replaced
+    /// binding's row untouched.
     #[tokio::test]
     async fn attention_memory_store_initializes_bind_and_reassign_under_the_one_rule() {
         let scene = Scene::new("memory, nothing unresolved").await;
@@ -6321,10 +6381,25 @@ pub(super) mod tests {
             memory_row(&scene, &bound).await.weighing.record,
             attention_dsl::AttentionWeighingRecord::Baselined
         );
-        let (_, replacement) = memory_reassign(&scene).await;
+        // The binding made just now stands at the item's revision: it was
+        // owed nothing, and its replacement is baselined.
+        let (_, replacement) =
+            memory_reassign_of(&scene, &bound, bound.machine_state.revision).await;
         assert_eq!(
             memory_row(&scene, &replacement).await.weighing.record,
             attention_dsl::AttentionWeighingRecord::Baselined
+        );
+        // The scene's own binding stands behind its item (the scene wrote
+        // the item once): the turn it was owed passes to its replacement.
+        let (replaced, replacement) = memory_reassign(&scene).await;
+        assert_eq!(
+            memory_row(&scene, &replaced).await.weighing.record,
+            attention_dsl::AttentionWeighingRecord::Baselined,
+            "the replaced binding's row is untouched"
+        );
+        assert_eq!(
+            memory_row(&scene, &replacement).await.weighing.record,
+            attention_dsl::AttentionWeighingRecord::NeverWeighed
         );
 
         let scene = Scene::new("memory, beside a started row").await;
@@ -10472,6 +10547,7 @@ pub(super) mod tests {
             1,
             attention_dsl::AttentionWeighingOrigin::EarlierStartUnresolved,
             Creator::AnotherThanTheTarget,
+            None,
         )
         .expect("the adopted binding's first record");
         assert_eq!(adopted_first.weighing.record, Record::Unresolved);
@@ -10576,5 +10652,74 @@ pub(super) mod tests {
             .await
             .expect("the decision");
         assert_eq!(decision, AttentionTurnStartDecision::Started { starts: 1 });
+    }
+
+    /// A REPLACEMENT INHERITS THE TURN ITS PREDECESSOR WAS OWED. A binding
+    /// that is replaced while a turn is owed to it and not started (it was
+    /// marked, or its item had moved past the revision it stood at) must
+    /// not take that turn with it: the replacement begins never weighed,
+    /// whoever made it, and the turn starts once. The replaced row stays
+    /// as it was and starts nothing. A predecessor that stands at the
+    /// item's revision was owed nothing, and its replacement is baselined
+    /// when its own creation owes nothing either.
+    #[tokio::test]
+    async fn attention_replacement_inherits_the_turn_its_predecessor_was_owed() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        let scene = Durable::new(true);
+
+        // Marked, not started, then replaced.
+        let (item, first) = scene.goal("owed and marked, then replaced").await;
+        let item = scene.move_item(&item).await;
+        scene.mark(&first).expect("mark");
+        assert_eq!(record_of(&scene, &first), Some(Record::NeverWeighed));
+        let (replaced, second) = scene.reassign(&first, session_target()).await;
+        assert_eq!(
+            record_of(&scene, &replaced),
+            Some(Record::NeverWeighed),
+            "the replaced row stays as it was"
+        );
+        assert_eq!(record_of(&scene, &second), Some(Record::NeverWeighed));
+        assert_eq!(
+            scene.decide(&second, &item, 0),
+            AttentionTurnStartDecision::Started { starts: 1 },
+            "the owed turn passes to the replacement"
+        );
+        scene
+            .complete(&second, item.revision, 0)
+            .expect("the completion");
+        assert_eq!(
+            scene.decide(&second, &item, 1),
+            AttentionTurnStartDecision::UpToDate,
+            "it is owed once"
+        );
+
+        // The item moved past a baselined record and nobody marked it.
+        let (item, first) = scene.goal("moved, never marked, then replaced").await;
+        let item = scene.move_item(&item).await;
+        assert_eq!(record_of(&scene, &first), Some(Record::Baselined));
+        let (_, second) = scene.reassign(&first, session_target()).await;
+        assert_eq!(record_of(&scene, &second), Some(Record::NeverWeighed));
+        assert_eq!(
+            scene.decide(&second, &item, 0),
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+
+        // A predecessor at the item's revision was owed nothing.
+        let (item, first) = scene.goal("weighed, then replaced").await;
+        let (_, second) = scene.reassign(&first, session_target()).await;
+        assert_eq!(record_of(&scene, &second), Some(Record::Baselined));
+        assert_eq!(
+            scene.decide(&second, &item, 0),
+            AttentionTurnStartDecision::UpToDate
+        );
+    }
+
+    /// The durable store stays unwind safe with the continuity witness it
+    /// holds, as it was before it held one: a host may keep the store
+    /// across a caught panic.
+    #[test]
+    fn attention_durable_store_stays_unwind_safe() {
+        fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        unwind_safe::<crate::SqliteWorkGraphStore>();
     }
 }

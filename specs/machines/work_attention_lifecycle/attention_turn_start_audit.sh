@@ -99,7 +99,8 @@ arms = [
     "ClassifyWeighingStartedCurrent", "ClassifyWeighingBehind", "ClassifyWeighingCurrent",
     "ClassifyWeighingNotActivePaused", "ClassifyWeighingNotActiveSuperseded",
     "ClassifyWeighingNotActiveStopped",
-    "InitializeWeighingAtCreation", "InitializeWeighingOwed", "InitializeWeighingUnresolved",
+    "InitializeWeighingAtCreation", "InitializeWeighingOwed",
+    "InitializeWeighingOwedByTheReplaced", "InitializeWeighingUnresolved",
     "InitializeWeighingUnresolvedNotActivePaused",
     "InitializeWeighingUnresolvedNotActiveSuperseded",
     "InitializeWeighingUnresolvedNotActiveStopped",
@@ -158,6 +159,7 @@ audit_invariants=(
   AuditBoundaryReconciliationNeverTakesAStandingStart
   AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit
   AuditCreationBaselinesOnlyWhenItOwesNothing
+  AuditReplacementInheritsOnlyAnOwedTurn
 )
 audit_action_properties=(
   AuditStartOnlyWhileTheClaimStands
@@ -330,7 +332,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   StartOfAnotherEpochIsBehindTheBoundary BindOnlyUnderTheCarriedReading \
   CompletionWeighsThroughTheTurnsOwnWrite \
   PursuerWriteMovesOneRevisionAtATime StartedRecordTakesNoPursuerWrite \
-  CreationByAnotherStartsWithNoSecondWrite; do
+  CreationByAnotherStartsWithNoSecondWrite \
+  ReplacementOfABindingBehindItsItemBeginsOwed; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -860,6 +863,27 @@ PY
     "Invariant AuditCreationBaselinesOnlyWhenItOwesNothing" initial <<'PY'
 replace_arm_line(
     "InitializeWeighingAtCreation", '(IF (creator # "AnotherThanTheTarget")', "    /\\ TRUE"
+)
+PY
+
+  # A replacement that inherits a turn its predecessor was not owed, one
+  # that is baselined although its predecessor was owed a turn (both show
+  # in the initial state), and an inherited first record for a binding
+  # that is not Active.
+  mutate replacement_inherits_a_turn_nobody_owed AuditReplacementInheritsOnlyAnOwedTurn \
+    "Invariant AuditReplacementInheritsOnlyAnOwedTurn" initial <<'PY'
+replace_arm_line(
+    "InitializeWeighingOwedByTheReplaced", "attention_replaced_turn_owed(", "    /\\ TRUE"
+)
+PY
+  mutate replacement_is_baselined_over_an_owed_turn AuditCreationBaselinesOnlyWhenItOwesNothing \
+    "Invariant AuditCreationBaselinesOnlyWhenItOwesNothing" initial <<'PY'
+replace_arm_line("InitializeWeighingAtCreation", "attention_replaced_turn_owed(", "    /\\ TRUE")
+PY
+  mutate inherited_first_record_off_active AuditFirstRecordOffActiveIsUnresolved \
+    "Action property AuditFirstRecordOffActiveIsUnresolved" <<'PY'
+replace_arm_line(
+    "InitializeWeighingOwedByTheReplaced", '    /\\ phase = "Active"', "    /\\ TRUE", whole_line=True
 )
 PY
 

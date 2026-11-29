@@ -30,7 +30,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnCompleted`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, weighed_through_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
-- `InitializeAttentionWeighing`(origin: AttentionWeighingOrigin, item_revision: u64, creator: AttentionBindingCreator, mode: WorkAttentionMode)
+- `InitializeAttentionWeighing`(origin: AttentionWeighingOrigin, item_revision: u64, creator: AttentionBindingCreator, mode: WorkAttentionMode, replaced_record: AttentionWeighingRecord, replaced_weighed_item_revision: u64)
 - `WithdrawAttentionTurnStart`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, scope: AttentionReconciliationScope, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `ClassifyAttentionAttempt`(attempt_starts: u64, handover_target_is_recorded: Bool, deduplication: AttentionHandoverDeduplication, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
@@ -70,6 +70,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `attention_continuity_carried`(witness_names_ledger: Bool, witness_epoch: u64, ledger_epoch: u64, witness_starts: u64, ledger_starts: u64, witness_resolutions: u64, ledger_resolutions: u64) -> `Bool`
 - `attention_claim_not_lost`(bound_at_utc_ms: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool) -> `Bool`
 - `attention_claim_stands`(bound_at_utc_ms: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool) -> `Bool`
+- `attention_replaced_turn_owed`(replaced_record: AttentionWeighingRecord, replaced_weighed_item_revision: u64, item_revision: u64) -> `Bool`
 
 ## Invariants
 - `live_has_no_terminal_time`
@@ -562,18 +563,19 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `InitializeWeighingAtCreation`
 - From: `Active`
-- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode)
+- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
 - Guards:
   - `no_record`
   - `nothing_unresolved_before_it`
   - `baselines_a_real_revision`
   - `the_creation_owes_nothing`
+  - `the_replaced_binding_was_owed_nothing`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 
 ### `InitializeWeighingOwed`
 - From: `Active`
-- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode)
+- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
 - Guards:
   - `no_record`
   - `nothing_unresolved_before_it`
@@ -583,9 +585,21 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 
+### `InitializeWeighingOwedByTheReplaced`
+- From: `Active`
+- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
+- Guards:
+  - `no_record`
+  - `nothing_unresolved_before_it`
+  - `owes_at_a_real_revision`
+  - `the_creation_itself_owes_nothing`
+  - `the_replaced_binding_was_owed_a_turn`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
 ### `InitializeWeighingUnresolved`
 - From: `Active`
-- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode)
+- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
 - Guards:
   - `no_record`
   - `an_earlier_start_is_unresolved`
@@ -595,7 +609,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `InitializeWeighingUnresolvedNotActivePaused`
 - From: `Paused`
-- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode)
+- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
 - Guards:
   - `no_record`
   - `an_earlier_start_is_unresolved`
@@ -605,7 +619,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `InitializeWeighingUnresolvedNotActiveSuperseded`
 - From: `Superseded`
-- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode)
+- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
 - Guards:
   - `no_record`
   - `an_earlier_start_is_unresolved`
@@ -615,7 +629,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `InitializeWeighingUnresolvedNotActiveStopped`
 - From: `Stopped`
-- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode)
+- On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
 - Guards:
   - `no_record`
   - `an_earlier_start_is_unresolved`

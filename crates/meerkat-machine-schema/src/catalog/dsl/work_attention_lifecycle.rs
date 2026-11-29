@@ -548,6 +548,12 @@ machine! {
                 item_revision: u64,
                 creator: Enum<AttentionBindingCreator>,
                 mode: Enum<WorkAttentionMode>,
+                // The record of the binding this one replaces, as its ledger
+                // row holds it in the same transaction ("no record" and zero
+                // when nothing is replaced): a turn the replaced binding was
+                // owed and never started passes to its replacement.
+                replaced_record: Enum<AttentionWeighingRecord>,
+                replaced_weighed_item_revision: u64,
             },
             // The reconciliation of an attempt nobody can account for: a
             // record at "started" whose completion never comes, or an
@@ -847,6 +853,26 @@ machine! {
                         now_utc_ms
                     )
                     && bound_at_utc_ms == claimed_at_utc_ms)
+        }
+
+        // Whether the record of a binding that is being replaced owed a turn
+        // nobody started: it was marked, or it stands at a revision the item
+        // has moved past. Nothing is replaced when the record is "no
+        // record". A replaced record that is started or unresolved is not
+        // this helper's: the store's origin makes such a replacement begin
+        // unresolved.
+        helper attention_replaced_turn_owed(
+            replaced_record: AttentionWeighingRecord,
+            replaced_weighed_item_revision: u64,
+            item_revision: u64
+        ) -> bool {
+            if replaced_record == AttentionWeighingRecord::NeverWeighed {
+                true
+            } else {
+                (replaced_record == AttentionWeighingRecord::Baselined
+                    || replaced_record == AttentionWeighingRecord::Weighed)
+                    && replaced_weighed_item_revision < item_revision
+            }
         }
 
         invariant live_has_no_terminal_time {
@@ -1786,7 +1812,14 @@ machine! {
         // record is baselined at the item's revision: being bound owes no
         // turn; a turn is owed once the item moves and is marked.
         transition InitializeWeighingAtCreation {
-            on input InitializeAttentionWeighing { origin, item_revision, creator, mode }
+            on input InitializeAttentionWeighing {
+                origin,
+                item_revision,
+                creator,
+                mode,
+                replaced_record,
+                replaced_weighed_item_revision
+            }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
             guard "nothing_unresolved_before_it" {
@@ -1796,6 +1829,13 @@ machine! {
             guard "the_creation_owes_nothing" {
                 creator != AttentionBindingCreator::AnotherThanTheTarget
                     || mode != WorkAttentionMode::Pursue
+            }
+            guard "the_replaced_binding_was_owed_nothing" {
+                attention_replaced_turn_owed(
+                    replaced_record,
+                    replaced_weighed_item_revision,
+                    item_revision
+                ) == false
             }
             update {
                 self.weighing_record = AttentionWeighingRecord::Baselined;
@@ -1820,7 +1860,14 @@ machine! {
         // the start's own question (the host's switch, continuity, the
         // claim).
         transition InitializeWeighingOwed {
-            on input InitializeAttentionWeighing { origin, item_revision, creator, mode }
+            on input InitializeAttentionWeighing {
+                origin,
+                item_revision,
+                creator,
+                mode,
+                replaced_record,
+                replaced_weighed_item_revision
+            }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
             guard "nothing_unresolved_before_it" {
@@ -1841,12 +1888,61 @@ machine! {
             }
         }
 
+        // The first record of a replacement whose predecessor was owed a
+        // turn nobody started (it was marked, or its item had moved past the
+        // revision it stood at): never weighed, whoever made the
+        // replacement and in whatever mode, so the owed turn is not lost
+        // with the binding it was owed to. A replacement that owes its
+        // first turn by its own creation is taken by the arm above.
+        transition InitializeWeighingOwedByTheReplaced {
+            on input InitializeAttentionWeighing {
+                origin,
+                item_revision,
+                creator,
+                mode,
+                replaced_record,
+                replaced_weighed_item_revision
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
+            guard "nothing_unresolved_before_it" {
+                origin == AttentionWeighingOrigin::BindingCreated
+            }
+            guard "owes_at_a_real_revision" { item_revision > 0 }
+            guard "the_creation_itself_owes_nothing" {
+                creator != AttentionBindingCreator::AnotherThanTheTarget
+                    || mode != WorkAttentionMode::Pursue
+            }
+            guard "the_replaced_binding_was_owed_a_turn" {
+                attention_replaced_turn_owed(
+                    replaced_record,
+                    replaced_weighed_item_revision,
+                    item_revision
+                )
+            }
+            update {
+                self.weighing_record = AttentionWeighingRecord::NeverWeighed;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::NeverWeighed,
+                item_revision: 0
+            }
+        }
+
         // The first record of a binding created while an earlier binding it
         // concerns stands at a start with no completion, has no record or has
         // a record the store does not trust: unresolved. It carries no
         // revision, is bound to no claim and counts no start.
         transition InitializeWeighingUnresolved {
-            on input InitializeAttentionWeighing { origin, item_revision, creator, mode }
+            on input InitializeAttentionWeighing {
+                origin,
+                item_revision,
+                creator,
+                mode,
+                replaced_record,
+                replaced_weighed_item_revision
+            }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
             guard "an_earlier_start_is_unresolved" {
@@ -1870,7 +1966,14 @@ machine! {
         // created with the ledger is Active when its record is written.
         transition InitializeWeighingUnresolvedNotActive {
             per_phase [Paused, Superseded, Stopped]
-            on input InitializeAttentionWeighing { origin, item_revision, creator, mode }
+            on input InitializeAttentionWeighing {
+                origin,
+                item_revision,
+                creator,
+                mode,
+                replaced_record,
+                replaced_weighed_item_revision
+            }
             guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
             guard "an_earlier_start_is_unresolved" {
                 origin == AttentionWeighingOrigin::EarlierStartUnresolved

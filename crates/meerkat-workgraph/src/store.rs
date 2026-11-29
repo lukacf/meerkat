@@ -1088,7 +1088,8 @@ impl MemoryWorkGraphStore {
         )?;
         // The binding's first weighing record is written with the binding,
         // and only here.
-        let first_row = guard.first_attention_ledger_row(&attention, &item, recreated, creator);
+        let first_row =
+            guard.first_attention_ledger_row(&attention, &item, recreated, creator, None);
         if recreated && guard.attention_ledger_epoch.is_some() {
             // A re-created item is behind the boundary whatever becomes of
             // its first row.
@@ -1934,7 +1935,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         }
         // The binding's first weighing record is written with the binding,
         // and only here.
-        let first_row = guard.first_attention_ledger_row(&attention, item, false, creator);
+        let first_row = guard.first_attention_ledger_row(&attention, item, false, creator, None);
         guard.attention.insert(key.clone(), attention.clone());
         if let Some(first_row) = first_row {
             guard.attention_weighing.insert(key, first_row);
@@ -2061,7 +2062,13 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                     &work_ref.item_id,
                 ))
                 .and_then(|item| {
-                    guard.first_attention_ledger_row(&replacement, item, false, creator)
+                    guard.first_attention_ledger_row(
+                        &replacement,
+                        item,
+                        false,
+                        creator,
+                        Some(&previous.binding_id),
+                    )
                 })
         };
         guard.attention.insert(previous_key, previous.clone());
@@ -2879,8 +2886,12 @@ pub struct SqliteWorkGraphStore {
     path: PathBuf,
     // The host's continuity witness of this file's attention weighing
     // ledger, when the host gave this store one. Set at most once.
-    attention_continuity_witness:
-        std::sync::OnceLock<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
+    // The store stays unwind safe with it: the witness guards its own
+    // state, and a panic inside it leaves the ledger's file as its last
+    // committed transaction left it.
+    attention_continuity_witness: std::sync::OnceLock<
+        std::panic::AssertUnwindSafe<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
+    >,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3250,6 +3261,7 @@ impl SqliteWorkGraphStore {
                 Some(&item),
                 recreated,
                 creator,
+                None,
             );
             insert_event_tx(&tx, &item_event)?;
             insert_event_tx(&tx, &attention_event)?;
@@ -4117,6 +4129,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 Some(&item),
                 false,
                 creator,
+                None,
             );
             insert_event_tx(&tx, &event)?;
             tx.commit()
@@ -4238,6 +4251,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 None,
                 false,
                 creator,
+                Some(&previous.binding_id),
             );
             insert_event_tx(&tx, &previous_event)?;
             insert_event_tx(&tx, &replacement_event)?;

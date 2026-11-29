@@ -787,6 +787,8 @@ pub mod inputs {
         pub item_revision: u64,
         pub creator: AttentionBindingCreator,
         pub mode: WorkAttentionMode,
+        pub replaced_record: AttentionWeighingRecord,
+        pub replaced_weighed_item_revision: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct WithdrawAttentionTurnStart {
@@ -1055,6 +1057,7 @@ pub enum TransitionId {
     ClassifyAttemptNotActiveStopped,
     InitializeWeighingAtCreation,
     InitializeWeighingOwed,
+    InitializeWeighingOwedByTheReplaced,
     InitializeWeighingUnresolved,
     InitializeWeighingUnresolvedNotActivePaused,
     InitializeWeighingUnresolvedNotActiveSuperseded,

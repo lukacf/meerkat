@@ -20,7 +20,11 @@
 \*     pursues its item and was made by another than its target: its first
 \*     turn is owed for the item as it stands), or unresolved; nothing
 \*     else leaves "no record"; who made the binding is the creating act's
-\*     word;
+\*     word; a binding that replaces one whose record owed a turn nobody
+\*     started (it was marked, or its item had moved past the revision it
+\*     stood at) also begins never weighed, whoever made it, so that turn
+\*     is not lost with the binding it was owed to; the replaced record is
+\*     a raw fact the store reads from its row;
 \*   - the claim is live when it is in the target's key and its lease has not
 \*     ended by the clock;
 \*   - the record's claim stands when the record was never bound and nobody
@@ -293,6 +297,15 @@ AuditScopes == {"NamedRecord", "RecordsBehindTheBoundary"}
 \* does not.
 AuditCreators == {"NotStated", "Target", "AnotherThanTheTarget"}
 AuditModes == {"Pursue", "Review"}
+\* The record of a binding that is being replaced, as its row holds it ("no
+\* record" when nothing is replaced), and whether it owed a turn nobody
+\* started, in this module's own words.
+AuditReplacedRecords ==
+    {"NoRecord", "NeverWeighed", "Baselined", "Weighed", "Started", "Unresolved"}
+AuditReplacedRevisions == 0..3
+AuditReplacedOwes(rrec, rrev) ==
+    \/ rrec = "NeverWeighed"
+    \/ (rrec \in {"Baselined", "Weighed"} /\ rrev < audit_item_revision)
 AuditClockMax == 6
 AuditLeaseEnd == 4
 AuditMaxClaims == 2
@@ -468,12 +481,14 @@ AuditLedgerStep ==
 \* binding.
 AuditInitialize ==
     /\ \E origin \in AuditOrigins : \E creator \in AuditCreators : \E mode \in AuditModes :
-         \/ InitializeWeighingAtCreation(origin, audit_item_revision, creator, mode)
-         \/ InitializeWeighingOwed(origin, audit_item_revision, creator, mode)
-         \/ InitializeWeighingUnresolved(origin, audit_item_revision, creator, mode)
-         \/ InitializeWeighingUnresolvedNotActivePaused(origin, audit_item_revision, creator, mode)
-         \/ InitializeWeighingUnresolvedNotActiveSuperseded(origin, audit_item_revision, creator, mode)
-         \/ InitializeWeighingUnresolvedNotActiveStopped(origin, audit_item_revision, creator, mode)
+       \E rrec \in AuditReplacedRecords : \E rrev \in AuditReplacedRevisions :
+         \/ InitializeWeighingAtCreation(origin, audit_item_revision, creator, mode, rrec, rrev)
+         \/ InitializeWeighingOwed(origin, audit_item_revision, creator, mode, rrec, rrev)
+         \/ InitializeWeighingOwedByTheReplaced(origin, audit_item_revision, creator, mode, rrec, rrev)
+         \/ InitializeWeighingUnresolved(origin, audit_item_revision, creator, mode, rrec, rrev)
+         \/ InitializeWeighingUnresolvedNotActivePaused(origin, audit_item_revision, creator, mode, rrec, rrev)
+         \/ InitializeWeighingUnresolvedNotActiveSuperseded(origin, audit_item_revision, creator, mode, rrec, rrev)
+         \/ InitializeWeighingUnresolvedNotActiveStopped(origin, audit_item_revision, creator, mode, rrec, rrev)
     /\ audit_row_epoch' = audit_ledger_epoch
     /\ audit_row_names_binding' = TRUE
     /\ UNCHANGED audit_ledger_epoch
@@ -495,16 +510,28 @@ AuditMark ==
 \* binding is AuditFirstRecordOffActiveIsUnresolved's to say.
 AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit ==
     \A origin \in AuditOrigins : \A creator \in AuditCreators : \A mode \in AuditModes :
-      ENABLED InitializeWeighingOwed(origin, audit_item_revision, creator, mode) =>
+    \A rrec \in AuditReplacedRecords : \A rrev \in AuditReplacedRevisions :
+      ENABLED InitializeWeighingOwed(origin, audit_item_revision, creator, mode, rrec, rrev) =>
         /\ origin = "BindingCreated"
         /\ creator = "AnotherThanTheTarget"
         /\ mode = "Pursue"
 \* And the baselined first record is never enabled where the owed one is.
 AuditCreationBaselinesOnlyWhenItOwesNothing ==
     \A origin \in AuditOrigins : \A creator \in AuditCreators : \A mode \in AuditModes :
-      ENABLED InitializeWeighingAtCreation(origin, audit_item_revision, creator, mode) =>
+    \A rrec \in AuditReplacedRecords : \A rrev \in AuditReplacedRevisions :
+      ENABLED InitializeWeighingAtCreation(origin, audit_item_revision, creator, mode, rrec, rrev) =>
         /\ origin = "BindingCreated"
         /\ ~(creator = "AnotherThanTheTarget" /\ mode = "Pursue")
+        /\ ~AuditReplacedOwes(rrec, rrev)
+\* The first record a replacement inherits is enabled only for a new binding
+\* whose own creation owes nothing and whose replaced binding owed a turn.
+AuditReplacementInheritsOnlyAnOwedTurn ==
+    \A origin \in AuditOrigins : \A creator \in AuditCreators : \A mode \in AuditModes :
+    \A rrec \in AuditReplacedRecords : \A rrev \in AuditReplacedRevisions :
+      ENABLED InitializeWeighingOwedByTheReplaced(origin, audit_item_revision, creator, mode, rrec, rrev) =>
+        /\ origin = "BindingCreated"
+        /\ ~(creator = "AnotherThanTheTarget" /\ mode = "Pursue")
+        /\ AuditReplacedOwes(rrec, rrev)
 
 \* The claim binding.
 AuditBind ==
@@ -1467,6 +1494,19 @@ AuditWitnessCreationByAnotherStartsWithNoSecondWrite ==
 
 NotAuditWitnessCreationByAnotherStartsWithNoSecondWrite ==
     ~AuditWitnessCreationByAnotherStartsWithNoSecondWrite
+\* The item has moved once. A binding its own target makes to replace one
+\* that stood baselined at the first revision takes the inherited first
+\* record and not the baselined one.
+AuditWitnessReplacementOfABindingBehindItsItemBeginsOwed ==
+    /\ phase = "Active"
+    /\ weighing_record = "NoRecord"
+    /\ audit_item_revision = 2
+    /\ ENABLED InitializeWeighingOwedByTheReplaced("BindingCreated", audit_item_revision, "Target", "Pursue", "Baselined", 1)
+    /\ ~ENABLED InitializeWeighingAtCreation("BindingCreated", audit_item_revision, "Target", "Pursue", "Baselined", 1)
+    /\ ENABLED InitializeWeighingAtCreation("BindingCreated", audit_item_revision, "Target", "Pursue", "Baselined", 2)
+
+NotAuditWitnessReplacementOfABindingBehindItsItemBeginsOwed ==
+    ~AuditWitnessReplacementOfABindingBehindItsItemBeginsOwed
 NotAuditWitnessStartUnderALiveClaim == ~AuditWitnessStartUnderALiveClaim
 NotAuditWitnessLapsedLeaseReadAsClaimLost == ~AuditWitnessLapsedLeaseReadAsClaimLost
 NotAuditWitnessReleasedClaimReadAsClaimLost == ~AuditWitnessReleasedClaimReadAsClaimLost

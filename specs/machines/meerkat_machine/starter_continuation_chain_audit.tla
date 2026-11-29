@@ -101,8 +101,10 @@
 \* appears.
 \*
 \* Not covered here: that the driver applies the reset after every admission
-\* and hands it the admitted input's own kind and origin. That is the
-\* driver's code.
+\* and hands it the admitted input's own kind and origin, and that the shell
+\* takes the reservation before it starts a governed starter's turn and
+\* states truly whether a run is in flight. That is the driver's and the
+\* shell's code.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* starter_continuation_chain_audit.sh.

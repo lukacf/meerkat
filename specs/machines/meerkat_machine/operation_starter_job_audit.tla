@@ -125,7 +125,9 @@
 \*     outstanding classifier for each and hands the empty-resume verdict
 \*     one boolean: it is shell code (the empty-resume residency audit
 \*     covers the verdict that takes the boolean), as is the shell's choice
-\*     of when to declare, and the end kind and the applier it states.
+\*     of when to declare, the work kind it declares, the end kind and the
+\*     applier it states, and what it does with the resume classifier's
+\*     answer.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* operation_starter_job_audit.sh.

@@ -277,6 +277,8 @@ pub enum AttentionWeighingVerdict {
     Unresolved,
     #[serde(rename = "OptedOut")]
     OptedOut,
+    #[serde(rename = "ContinuityNotCarried")]
+    ContinuityNotCarried,
 }
 impl AttentionWeighingVerdict {
     pub fn as_str(&self) -> &'static str {
@@ -291,6 +293,7 @@ impl AttentionWeighingVerdict {
             Self::Untrusted => "Untrusted",
             Self::Unresolved => "Unresolved",
             Self::OptedOut => "OptedOut",
+            Self::ContinuityNotCarried => "ContinuityNotCarried",
         }
     }
 }
@@ -308,6 +311,7 @@ impl std::convert::TryFrom<&str> for AttentionWeighingVerdict {
             "Untrusted" => Ok(Self::Untrusted),
             "Unresolved" => Ok(Self::Unresolved),
             "OptedOut" => Ok(Self::OptedOut),
+            "ContinuityNotCarried" => Ok(Self::ContinuityNotCarried),
             other => Err(format!("invalid AttentionWeighingVerdict value `{other}`")),
         }
     }
@@ -490,6 +494,12 @@ pub mod inputs {
         pub now_utc_ms: u64,
         pub claim_held_elsewhere: bool,
         pub turn_starts_enabled: bool,
+        pub witness_names_ledger: bool,
+        pub witness_epoch: u64,
+        pub witness_starts: u64,
+        pub ledger_starts: u64,
+        pub witness_resolutions: u64,
+        pub ledger_resolutions: u64,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -526,6 +536,12 @@ pub mod inputs {
         pub now_utc_ms: u64,
         pub claim_held_elsewhere: bool,
         pub turn_starts_enabled: bool,
+        pub witness_names_ledger: bool,
+        pub witness_epoch: u64,
+        pub witness_starts: u64,
+        pub ledger_starts: u64,
+        pub witness_resolutions: u64,
+        pub ledger_resolutions: u64,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -726,6 +742,7 @@ pub enum TransitionId {
     ClassifyAuthoritySuperseded,
     ClassifyAuthorityStopped,
     ClassifyWeighingOptedOut,
+    ClassifyWeighingContinuityNotCarried,
     ClassifyWeighingNoRecord,
     ClassifyWeighingUntrusted,
     ClassifyWeighingUnresolved,

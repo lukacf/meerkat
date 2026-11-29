@@ -67,6 +67,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ClassifyWeighingOptedOut`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingContinuityNotCarried`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 - `ClassifyWeighingNoRecord`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`

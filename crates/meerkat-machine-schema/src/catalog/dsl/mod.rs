@@ -6381,6 +6381,7 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "Untrusted",
                     "Unresolved",
                     "OptedOut",
+                    "ContinuityNotCarried",
                 ],
             ),
             NamedTypeBinding::string_enum(

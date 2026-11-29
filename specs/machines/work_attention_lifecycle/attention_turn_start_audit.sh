@@ -2,7 +2,8 @@
 # Bounded TLC audit of the decision whether an owed attention turn may start,
 # over the generated WorkAttentionLifecycleMachine model: a record begins by
 # one input only, baselined (an Active binding only) or unresolved; a start
-# commits only while the host has opted in, only on a trusted record, only
+# commits only while the host has opted in, only while the host's
+# continuity witness carries the ledger, only on a trusted record, only
 # while the record's claim stands (never beside another owner's claim), only
 # once per offered count, only from Active, only when a turn is owed and
 # only for the item's current revision, and keeps the claim it was made
@@ -12,8 +13,8 @@
 # reconciliation needs the host's grant, the item's revision as its fence
 # and the count of the attempt it names; nothing is written on a record
 # that is not trusted; a mark reopens nothing at an unchanged revision;
-# exactly one classification verdict holds for every observation; a
-# completion never moves the count.
+# exactly one classification verdict holds for every observation under
+# every reading of the witness; a completion never moves the count.
 #
 # usage: attention_turn_start_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
@@ -87,7 +88,7 @@ MODEL="${spec_dir}/model.tla" python3 - <<'PY'
 import os
 text = open(os.environ["MODEL"]).read()
 arms = [
-    "ClassifyWeighingOptedOut",
+    "ClassifyWeighingOptedOut", "ClassifyWeighingContinuityNotCarried",
     "ClassifyWeighingNoRecord", "ClassifyWeighingUntrusted", "ClassifyWeighingUnresolved",
     "ClassifyWeighingClaimLost", "ClassifyWeighingClaimChanged",
     "ClassifyWeighingNeverWeighed", "ClassifyWeighingStartedBehind",
@@ -139,6 +140,7 @@ audit_action_properties=(
   AuditStartOnlyWhileTheClaimStands
   AuditNoStartBesideAnotherOwnersClaim
   AuditNoStartWhileOptedOut
+  AuditStartOnlyWhileContinuityIsCarried
   AuditOneStartPerOfferedCount
   AuditNoStartWhenNotActive
   AuditCompletionNeverMovesTheCount
@@ -289,7 +291,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   UncarriedRecordReconciled RowOfAnotherBindingTakesNoReconciliation \
   ReconciledAttemptStartsNothing \
   StartAfterAReconciliationUnderTheNextCount \
-  ReconciledUnresolvedRecordStartsOnceTheItemMoved SupersededRecordReconciled; do
+  ReconciledUnresolvedRecordStartsOnceTheItemMoved SupersededRecordReconciled \
+  ContinuityNotCarriedStartsNothing OptedOutIsAnsweredBeforeContinuity; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -501,6 +504,44 @@ PY
     "Action property AuditNoStartWhileOptedOut" <<'PY'
 replace_arm_line(
     "TurnStartFirst", "    /\\ (turn_starts_enabled = TRUE)", "    /\\ TRUE", whole_line=True
+)
+PY
+
+  # A start that does not ask whether continuity is carried.
+  CONTINUITY_GUARD='    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)'
+  export CONTINUITY_GUARD
+  mutate start_without_continuity AuditStartOnlyWhileContinuityIsCarried \
+    "Action property AuditStartOnlyWhileContinuityIsCarried" <<'PY'
+replace_arm_line("TurnStartFirst", os.environ["CONTINUITY_GUARD"], "    /\\ TRUE", whole_line=True)
+PY
+
+  # Every conjunct of the comparison, one defect each: continuity called
+  # carried by a witness that names no ledger, is of another epoch, or
+  # differs in one of the two counts.
+  # usage: continuity_defect <name> <the comparison without one conjunct>
+  continuity_defect() {
+    local name="$1"
+    export AUDIT_DEFECT_DEFINITION="$2"
+    mutate "${name}" AuditStartOnlyWhileContinuityIsCarried \
+      "Action property AuditStartOnlyWhileContinuityIsCarried" <<'PY'
+replace_definition("attention_continuity_carried", os.environ["AUDIT_DEFECT_DEFINITION"])
+PY
+  }
+  continuity_defect continuity_of_a_witness_that_names_nothing \
+    '((witness_epoch = ledger_epoch) /\ (witness_starts = ledger_starts) /\ (witness_resolutions = ledger_resolutions))'
+  continuity_defect continuity_across_epochs \
+    '(IF (witness_names_ledger = TRUE) THEN ((witness_starts = ledger_starts) /\ (witness_resolutions = ledger_resolutions)) ELSE FALSE)'
+  continuity_defect continuity_with_starts_apart \
+    '(IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_resolutions = ledger_resolutions)) ELSE FALSE)'
+  continuity_defect continuity_with_resolutions_apart \
+    '(IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_starts = ledger_starts)) ELSE FALSE)'
+
+  # A classification that answers from the record while continuity is not
+  # carried: two verdicts hold at once.
+  mutate classification_without_continuity AuditVerdictExactlyOne \
+    "Invariant AuditVerdictExactlyOne" <<'PY'
+replace_arm_line(
+    "ClassifyWeighingNeverWeighed", os.environ["CONTINUITY_GUARD"], "    /\\ TRUE", whole_line=True
 )
 PY
 

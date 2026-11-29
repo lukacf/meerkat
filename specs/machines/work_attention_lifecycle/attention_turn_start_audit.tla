@@ -54,7 +54,13 @@
 \*     only for its own start (the count is its offer's plus one), never
 \*     moves the count, and is taken in every phase of the binding; marks,
 \*     completions, withdrawals and reconciliations do not ask the host's
-\*     switch.
+\*     switch;
+\*   - continuity is carried when the host's witness names the ledger, is of
+\*     the ledger's epoch and counts as many committed starts and as many
+\*     committed resolutions as the ledger does; a start commits only while
+\*     it is carried, and an Active binding whose host has opted in answers
+\*     "continuity not carried" otherwise, whatever its record says; marks,
+\*     completions, withdrawals and reconciliations do not ask it.
 \*
 \* The generated model can say none of this about where the observations
 \* come from: it draws each of them freely. This audit keeps the generated
@@ -213,7 +219,8 @@ VARIABLES
     audit_reconciled_from,   \* the record's value before the last reconciliation
     audit_withdrawn,         \* how many withdrawals were taken
     audit_withdrawn_revision, \* the revision the last withdrawal named
-    audit_withdrawal_offered \* the count the last withdrawal named
+    audit_withdrawal_offered, \* the count the last withdrawal named
+    audit_start_continuity   \* "none", or the continuity the last start was taken under
 
 itemVars == <<audit_item_revision, audit_item_claim, audit_claimed_at, audit_lease,
               audit_clock, audit_claims_made>>
@@ -224,7 +231,8 @@ turnVars == <<audit_offered, audit_completed, audit_completion_offered, audit_st
 reconcileVars == <<audit_reconciled, audit_reconcile_grant, audit_reconcile_fence,
                    audit_reconcile_offered, audit_reconciled_from>>
 withdrawVars == <<audit_withdrawn, audit_withdrawn_revision, audit_withdrawal_offered>>
-historyVars == <<turnVars, reconcileVars, withdrawVars>>
+continuityVars == <<audit_start_continuity>>
+historyVars == <<turnVars, reconcileVars, withdrawVars, continuityVars>>
 auditVars == <<itemVars, hostVars, ledgerVars, historyVars>>
 
 \* The five members of the weighing record.
@@ -239,6 +247,19 @@ AuditClockMax == 6
 AuditLeaseEnd == 4
 AuditMaxClaims == 2
 AuditMaxEpoch == 2
+
+\* What the host's continuity witness can say of the ledger. The audit does
+\* not model the witness or the ledger's counts: with every classification
+\* and every start it hands the machine the six raw values of one of these
+\* five readings, and the machine owns the comparison. The ledger's own two
+\* counts are 0 throughout; a reading that differs in a count says 1.
+AuditContinuities ==
+    {"carried", "names_nothing", "other_epoch", "starts_differ", "resolutions_differ"}
+ObsWitnessNames(continuity) == continuity # "names_nothing"
+ObsWitnessEpoch(continuity) ==
+    IF continuity = "other_epoch" THEN audit_ledger_epoch + 1 ELSE audit_ledger_epoch
+ObsWitnessStarts(continuity) == IF continuity = "starts_differ" THEN 1 ELSE 0
+ObsWitnessResolutions(continuity) == IF continuity = "resolutions_differ" THEN 1 ELSE 0
 
 \* The observations a store hands the machine, read from the item.
 ObsClaimedAt == IF audit_item_claim = "target" THEN audit_claimed_at ELSE 0
@@ -398,12 +419,17 @@ AuditBind ==
 AuditStart ==
     /\ \E offered \in AuditOfferedCounts :
          \E projected \in {audit_item_revision, audit_item_revision - 1} :
-           /\ TurnStartFirst(revision, projected, audit_item_revision, offered,
-                             ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
-                             audit_enabled, audit_row_epoch, audit_ledger_epoch,
-                             audit_row_names_binding)
-           /\ audit_offered' = offered
-           /\ audit_projected' = projected
+           \E continuity \in AuditContinuities :
+             /\ TurnStartFirst(revision, projected, audit_item_revision, offered,
+                               ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
+                               audit_enabled, ObsWitnessNames(continuity),
+                               ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0,
+                               ObsWitnessResolutions(continuity), 0,
+                               audit_row_epoch, audit_ledger_epoch,
+                               audit_row_names_binding)
+             /\ audit_offered' = offered
+             /\ audit_projected' = projected
+             /\ audit_start_continuity' = continuity
     /\ audit_started_under' = IF AuditClaimLive THEN "live" ELSE "unclaimed"
     /\ audit_started_revisions' = audit_started_revisions \cup {audit_item_revision}
     /\ UNCHANGED <<audit_completed, audit_completion_offered>>
@@ -487,15 +513,17 @@ AuditLifecycle ==
 AuditMachineStep ==
     /\ UNCHANGED itemVars
     /\ UNCHANGED hostVars
-    /\ \/ AuditInitialize
-       \/ AuditReconcile
+    /\ \/ /\ UNCHANGED continuityVars
+          /\ \/ AuditInitialize
+             \/ AuditReconcile
+             \/ /\ UNCHANGED ledgerVars
+                /\ \/ AuditMark
+                   \/ AuditBind
+                   \/ AuditComplete
+                   \/ AuditWithdraw
+                   \/ AuditLifecycle
        \/ /\ UNCHANGED ledgerVars
-          /\ \/ AuditMark
-             \/ AuditBind
-             \/ AuditStart
-             \/ AuditComplete
-             \/ AuditWithdraw
-             \/ AuditLifecycle
+          /\ AuditStart
 
 AuditNext ==
     \/ AuditItemStep
@@ -529,6 +557,7 @@ AuditInit ==
     /\ audit_withdrawn = 0
     /\ audit_withdrawn_revision = 0
     /\ audit_withdrawal_offered = 0
+    /\ audit_start_continuity = "none"
 
 AuditSpec == AuditInit /\ [][AuditNext]_<<vars, auditVars>>
 
@@ -556,6 +585,11 @@ AuditNoStartBesideAnotherOwnersClaim ==
 
 AuditNoStartWhileOptedOut ==
     [][AuditStartStep => audit_enabled]_<<vars, auditVars>>
+
+\* A start is taken only under the reading in which the witness names the
+\* ledger, is of its epoch and both counts are level.
+AuditStartOnlyWhileContinuityIsCarried ==
+    [][AuditStartStep => audit_start_continuity' = "carried"]_<<vars, auditVars>>
 
 AuditOneStartPerOfferedCount ==
     [][AuditStartStep =>
@@ -657,58 +691,77 @@ AuditReconciliationOnlyOfTheNamedAttempt ==
          /\ audit_reconcile_offered' = weighing_starts
          /\ weighing_starts' = weighing_starts]_<<vars, auditVars>>
 
-\* How many classification arms are enabled for the current observation.
-AuditEnabledClassifications ==
-    (IF ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+\* How many classification arms are enabled for the current observation
+\* under one reading of the witness.
+AuditEnabledClassifications(continuity) ==
+    (IF ENABLED ClassifyWeighingContinuityNotCarried(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
        THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNoRecord(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNoRecord(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingClaimChanged(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNeverWeighed(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingClaimChanged(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNeverWeighed(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNotActivePaused(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNotActiveSuperseded(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNotActivePaused(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNotActiveStopped(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNotActiveSuperseded(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+         THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyWeighingNotActiveStopped(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
 
-AuditVerdictExactlyOne == AuditEnabledClassifications = 1
+AuditVerdictExactlyOne ==
+    \A continuity \in AuditContinuities : AuditEnabledClassifications(continuity) = 1
 
 \* The verdict for the current observation is OptedOut, ClaimLost, Untrusted,
 \* Unresolved, or Started.
 AuditReadsOptedOut ==
-    ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_ledger_epoch, 0, 0, 0, 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditReadsClaimLost ==
-    ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_ledger_epoch, 0, 0, 0, 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditReadsUntrusted ==
-    ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_ledger_epoch, 0, 0, 0, 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditReadsUnresolved ==
-    ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_ledger_epoch, 0, 0, 0, 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditReadsStarted ==
-    \/ ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-    \/ ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_ledger_epoch, 0, 0, 0, 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_ledger_epoch, 0, 0, 0, 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+\* The verdict under `continuity` is ContinuityNotCarried, or OptedOut.
+AuditReadsContinuityNotCarriedUnder(continuity) ==
+    ENABLED ClassifyWeighingContinuityNotCarried(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+AuditReadsOptedOutUnder(continuity) ==
+    ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+\* A start at the item's revision is enabled now under some offered count
+\* and the reading `continuity`.
+AuditSomeStartEnabledWith(continuity) ==
+    \E offered \in AuditOfferedCounts :
+      ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
+                             ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
+                             audit_enabled, ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0, audit_row_epoch, audit_ledger_epoch,
+                             audit_row_names_binding)
 
 \* A start at the item's revision under `offered` is enabled now.
 AuditStartEnabledUnder(offered) ==
     ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
                            ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
-                           audit_enabled, audit_row_epoch, audit_ledger_epoch,
+                           audit_enabled, TRUE, audit_ledger_epoch, 0, 0, 0, 0, audit_row_epoch, audit_ledger_epoch,
                            audit_row_names_binding)
 AuditNoStartEnabled == \A offered \in AuditOfferedCounts : ~AuditStartEnabledUnder(offered)
 
@@ -797,6 +850,32 @@ AuditWitnessOptedOutStartsNothing ==
     /\ AuditReadsOptedOut
     /\ AuditNoStartEnabled
     /\ AuditMarkEnabled
+\* Continuity alone withholds a start. The host has opted in, the binding is
+\* Active, a turn is owed on a trusted record whose claim stands, and a
+\* start is enabled while the witness carries the ledger. Under each of the
+\* four other readings the verdict is ContinuityNotCarried and no start is
+\* enabled under any offered count; a mark still is.
+AuditWitnessContinuityNotCarriedStartsNothing ==
+    /\ audit_enabled
+    /\ phase = "Active"
+    /\ AuditOwed
+    /\ AuditClaimStands
+    /\ AuditRecordTrusted
+    /\ AuditSomeStartEnabledWith("carried")
+    /\ ~AuditReadsContinuityNotCarriedUnder("carried")
+    /\ \A continuity \in AuditContinuities \ {"carried"} :
+         /\ AuditReadsContinuityNotCarriedUnder(continuity)
+         /\ ~AuditSomeStartEnabledWith(continuity)
+    /\ AuditMarkEnabled
+\* With the switch off an Active binding answers OptedOut under every
+\* reading of the witness: continuity is not asked.
+AuditWitnessOptedOutIsAnsweredBeforeContinuity ==
+    /\ ~audit_enabled
+    /\ phase = "Active"
+    /\ AuditOwed
+    /\ \A continuity \in AuditContinuities :
+         /\ AuditReadsOptedOutUnder(continuity)
+         /\ ~AuditReadsContinuityNotCarriedUnder(continuity)
 \* The switch is turned off while a turn is outstanding: the turn's own
 \* completion is still enabled.
 AuditWitnessCompletionWhileOptedOut ==
@@ -1047,4 +1126,8 @@ NotAuditWitnessStartAfterAReconciliationUnderTheNextCount ==
 NotAuditWitnessReconciledUnresolvedRecordStartsOnceTheItemMoved ==
     ~AuditWitnessReconciledUnresolvedRecordStartsOnceTheItemMoved
 NotAuditWitnessSupersededRecordReconciled == ~AuditWitnessSupersededRecordReconciled
+NotAuditWitnessContinuityNotCarriedStartsNothing ==
+    ~AuditWitnessContinuityNotCarriedStartsNothing
+NotAuditWitnessOptedOutIsAnsweredBeforeContinuity ==
+    ~AuditWitnessOptedOutIsAnsweredBeforeContinuity
 ====

@@ -28,6 +28,7 @@ VARIABLES phase, model_step_count, revision, paused_until_utc_ms, superseded_by_
 
 vars == << phase, model_step_count, revision, paused_until_utc_ms, superseded_by_binding_key, terminal_at_utc_ms, weighing_record, weighed_item_revision, bound_claimed_at_utc_ms, weighing_starts, started_claimed_at_utc_ms >>
 
+attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) == (IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_starts = ledger_starts) /\ (witness_resolutions = ledger_resolutions)) ELSE FALSE)
 attention_claim_live(claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms) == (IF (claimed_at_utc_ms > 0) THEN (IF (lease_expires_at_utc_ms = 0) THEN TRUE ELSE (lease_expires_at_utc_ms > now_utc_ms)) ELSE FALSE)
 attention_can_close_own_review_item(mode, delegated_authority) == ((IF (mode = "Review") THEN TRUE ELSE (mode = "Falsify")) /\ (delegated_authority = "CloseOwnReviewItem"))
 attention_can_link(mode) == (mode = "Coordinate")
@@ -215,7 +216,7 @@ ClassifyAuthorityStopped(mode, delegated_authority) ==
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingOptedOut(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingOptedOut(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = FALSE)
     /\ phase' = "Active"
@@ -223,18 +224,29 @@ ClassifyWeighingOptedOut(item_revision, claimed_at_utc_ms, lease_expires_at_utc_
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingNoRecord(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingContinuityNotCarried(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ (attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) = FALSE)
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_c3601c1e495200b8
+
+
+ClassifyWeighingNoRecord(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Active"
+    /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (weighing_record = "NoRecord")
     /\ phase' = "Active"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingUntrusted(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingUntrusted(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (weighing_record # "NoRecord")
     /\ (IF (record_epoch # ledger_epoch) THEN TRUE ELSE (IF (record_names_binding = FALSE) THEN TRUE ELSE (item_revision < weighed_item_revision)))
     /\ phase' = "Active"
@@ -242,9 +254,10 @@ ClassifyWeighingUntrusted(item_revision, claimed_at_utc_ms, lease_expires_at_utc
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingUnresolved(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingUnresolved(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= item_revision)
@@ -254,9 +267,10 @@ ClassifyWeighingUnresolved(item_revision, claimed_at_utc_ms, lease_expires_at_ut
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingClaimLost(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingClaimLost(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= item_revision)
@@ -268,9 +282,10 @@ ClassifyWeighingClaimLost(item_revision, claimed_at_utc_ms, lease_expires_at_utc
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingClaimChanged(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingClaimChanged(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= item_revision)
@@ -285,9 +300,10 @@ ClassifyWeighingClaimChanged(item_revision, claimed_at_utc_ms, lease_expires_at_
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingNeverWeighed(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingNeverWeighed(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= item_revision)
@@ -299,9 +315,10 @@ ClassifyWeighingNeverWeighed(item_revision, claimed_at_utc_ms, lease_expires_at_
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingStartedBehind(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingStartedBehind(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= item_revision)
@@ -313,9 +330,10 @@ ClassifyWeighingStartedBehind(item_revision, claimed_at_utc_ms, lease_expires_at
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingStartedCurrent(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingStartedCurrent(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= item_revision)
@@ -327,9 +345,10 @@ ClassifyWeighingStartedCurrent(item_revision, claimed_at_utc_ms, lease_expires_a
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingBehind(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingBehind(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= item_revision)
@@ -342,9 +361,10 @@ ClassifyWeighingBehind(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingCurrent(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingCurrent(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= item_revision)
@@ -357,21 +377,21 @@ ClassifyWeighingCurrent(item_revision, claimed_at_utc_ms, lease_expires_at_utc_m
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingNotActivePaused(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingNotActivePaused(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Paused"
     /\ phase' = "Paused"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingNotActiveSuperseded(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingNotActiveSuperseded(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Superseded"
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Stopped"
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
@@ -487,9 +507,10 @@ BindClaimActive(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_u
     /\ UnchangedFrame_80e03ccc76e432ca
 
 
-TurnStartFirst(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding) ==
+TurnStartFirst(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (turn_starts_enabled = TRUE)
+    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= item_revision)
@@ -709,20 +730,21 @@ Next ==
     \/ (phase = "Paused") /\ \E mode \in WorkAttentionModeValues : \E delegated_authority \in AttentionDelegatedAuthorityValues : ClassifyAuthorityPaused(mode, delegated_authority)
     \/ (phase = "Superseded") /\ \E mode \in WorkAttentionModeValues : \E delegated_authority \in AttentionDelegatedAuthorityValues : ClassifyAuthoritySuperseded(mode, delegated_authority)
     \/ (phase = "Stopped") /\ \E mode \in WorkAttentionModeValues : \E delegated_authority \in AttentionDelegatedAuthorityValues : ClassifyAuthorityStopped(mode, delegated_authority)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingOptedOut(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, FALSE, record_epoch, ledger_epoch, record_names_binding)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNoRecord(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, record_names_binding)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingUntrusted(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, record_names_binding)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingUnresolved(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingClaimLost(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingClaimChanged(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingNeverWeighed(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingStartedBehind(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingStartedCurrent(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingBehind(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingCurrent(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Paused") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActivePaused(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
-    \/ (phase = "Superseded") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActiveSuperseded(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
-    \/ (phase = "Stopped") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingOptedOut(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, FALSE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingContinuityNotCarried(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNoRecord(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingUntrusted(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingUnresolved(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingClaimLost(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingClaimChanged(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingNeverWeighed(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingStartedBehind(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingStartedCurrent(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingBehind(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ClassifyWeighingCurrent(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Paused") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActivePaused(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Superseded") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActiveSuperseded(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
+    \/ (phase = "Stopped") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyWeighingNotActiveStopped(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Active") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingAtCreation(origin, item_revision)
     \/ (phase = "Active") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingUnresolved(origin, item_revision)
     \/ (phase = "Paused") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingUnresolvedNotActivePaused(origin, item_revision)
@@ -731,7 +753,7 @@ Next ==
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : MarkUnweighedClaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : MarkUnweighedUnclaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : BindClaimActive(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E projected_item_revision \in 0..2 : \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnStartFirst(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E projected_item_revision \in 0..2 : \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E witness_names_ledger \in BOOLEAN : \E witness_epoch \in 0..2 : \E witness_starts \in 0..2 : \E ledger_starts \in 0..2 : \E witness_resolutions \in 0..2 : \E ledger_resolutions \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnStartFirst(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, witness_names_ledger, witness_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedActive(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Paused") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedPaused(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Superseded") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedSuperseded(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)

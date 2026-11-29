@@ -817,6 +817,12 @@ struct MemoryWorkGraphState {
     // store-wide count of committed starts.
     attention_ledger_identity: String,
     attention_ledger_committed_starts: u64,
+    // The ledger's store-wide count of committed resolutions: every
+    // completion, withdrawal and reconciliation raises it.
+    attention_ledger_committed_resolutions: u64,
+    // The host's continuity witness of this store's ledger, when the host
+    // gave this store one.
+    attention_continuity_witness: Option<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
     // The items that existed when the ledger was created: a binding
     // created on one of them that has no ledger row begins unresolved.
     attention_older_items: std::collections::BTreeSet<(String, WorkNamespace, WorkItemId)>,
@@ -2649,12 +2655,19 @@ fn is_internal_execution_event(kind: WorkGraphEventKind) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SqliteWorkGraphStore {
     path: PathBuf,
+    // The host's continuity witness of this file's attention weighing
+    // ledger, when the host gave this store one. Set at most once.
+    attention_continuity_witness:
+        std::sync::OnceLock<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SqliteWorkGraphStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, WorkGraphError> {
-        let store = Self { path: path.into() };
+        let store = Self {
+            path: path.into(),
+            attention_continuity_witness: std::sync::OnceLock::new(),
+        };
         let legacy_tables = pre_namespace_tables_with_rows(&store.path)?;
         if !legacy_tables.is_empty() {
             return Err(WorkGraphError::NamespaceAssignmentRequired {

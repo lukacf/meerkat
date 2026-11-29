@@ -3726,6 +3726,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     CoverageClaims::none()
                         .transitions(&[
                             "ClassifyWeighingOptedOut",
+                            "ClassifyWeighingContinuityNotCarried",
                             "ClassifyWeighingNoRecord",
                             "ClassifyWeighingUntrusted",
                             "ClassifyWeighingUnresolved",
@@ -3806,6 +3807,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     CoverageClaims::none()
                         .transitions(&[
                             "ClassifyWeighingOptedOut",
+                            "ClassifyWeighingContinuityNotCarried",
                             "ClassifyWeighingNoRecord",
                             "ClassifyWeighingUntrusted",
                             "ClassifyWeighingUnresolved",

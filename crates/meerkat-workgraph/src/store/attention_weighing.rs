@@ -385,6 +385,15 @@ pub(crate) struct AttentionContinuityReading {
 }
 
 impl AttentionContinuityReading {
+    /// Whether this reading says "not settled yet" for a ledger at
+    /// `ledger_epoch`: the witness's word that an announcement is
+    /// outstanding, taken only at the ledger's own epoch. Every read of
+    /// the ledger asks it here, so the comparison is made in one place; in
+    /// another epoch the machine's answer for the reading stands.
+    pub(crate) const fn not_settled_yet_at(&self, ledger_epoch: u64) -> bool {
+        self.announcement_outstanding && self.epoch == ledger_epoch
+    }
+
     /// The reading of a store with no witness: it names no ledger, so
     /// nothing starts.
     pub(crate) const fn names_nothing() -> Self {
@@ -1987,7 +1996,7 @@ impl MemoryWorkGraphState {
             ledger_starts: self.attention_ledger_committed_starts,
             ledger_resolutions: self.attention_ledger_committed_resolutions,
         };
-        if continuity.reading.announcement_outstanding && continuity.reading.epoch == ledger_epoch {
+        if continuity.reading.not_settled_yet_at(ledger_epoch) {
             return Err(AttentionLedgerError::AnnouncementOutstanding);
         }
         if !ledger_continuity_carried(continuity, ledger_epoch)? {
@@ -3417,7 +3426,7 @@ fn carried_continuity_for_a_read_in(
         ledger_starts: head.committed_starts,
         ledger_resolutions: head.committed_resolutions,
     };
-    if continuity.reading.announcement_outstanding && continuity.reading.epoch == ledger_epoch {
+    if continuity.reading.not_settled_yet_at(ledger_epoch) {
         return Err(AttentionLedgerError::AnnouncementOutstanding);
     }
     if !ledger_continuity_carried(continuity, ledger_epoch)? {

@@ -1830,12 +1830,13 @@ machine! {
                 creator != AttentionBindingCreator::AnotherThanTheTarget
                     || mode != WorkAttentionMode::Pursue
             }
-            guard "the_replaced_binding_was_owed_nothing" {
-                attention_replaced_turn_owed(
-                    replaced_record,
-                    replaced_weighed_item_revision,
-                    item_revision
-                ) == false
+            guard "an_unstated_creation_replaces_no_owed_work" {
+                creator != AttentionBindingCreator::NotStated
+                    || attention_replaced_turn_owed(
+                        replaced_record,
+                        replaced_weighed_item_revision,
+                        item_revision
+                    ) == false
             }
             update {
                 self.weighing_record = AttentionWeighingRecord::Baselined;
@@ -1853,9 +1854,10 @@ machine! {
         // goal): never weighed, so a turn is owed for the item as it stands
         // and starts with no second write. It is taken only where the
         // baselined record would be: an Active binding with no record and
-        // nothing unresolved before it. A binding its own target makes, a
-        // binding in another mode and a creation that did not say who made
-        // it are baselined above. The record carries no revision, is bound
+        // nothing unresolved before it. A binding its own target makes and
+        // a binding in another mode are baselined above; so is a creation
+        // that did not say who made it, unless it replaces owed work (the
+        // arm below). The record carries no revision, is bound
         // to no claim and counts no start; whether the turn then starts is
         // the start's own question (the host's switch, continuity, the
         // claim).
@@ -1888,22 +1890,23 @@ machine! {
             }
         }
 
-        // The first record of a replacement whose predecessor was owed a
-        // turn nobody started (it was marked, or its item had moved past the
-        // revision it stood at): never weighed, whoever made the
-        // replacement and in whatever mode, so the owed turn is not lost
-        // with the binding it was owed to. A replacement that owes its
-        // first turn by its own creation is taken by the arm above.
-        // The replacement's own target is not excepted: a turn owed for a
-        // write the new target did not make is not settled by its taking
-        // the binding over, as a pursuer's own write never covers
-        // another's (WeighPursuerWrite). The arm asks no mode because no
-        // start does: which bindings a host starts turns for is the host's
-        // pursuit to say, and the record of a binding no host pursues is
-        // never asked for a start. The arm above names the pursuing mode
-        // because a creation makes a new obligation; this arm passes on one
-        // that stood.
-        transition InitializeWeighingOwedByTheReplaced {
+        // The first record of a replacement made by an act that does not
+        // say who made it, in place of a binding that was positively owed a
+        // turn nobody started (its record was marked, or stood behind the
+        // item's revision): unresolved. Preserving a predecessor's owed
+        // work is consistent only with an authenticated creation and all
+        // normal start gates: a pursuing replacement made by another than
+        // its target owes its first turn by the arm above, whatever was
+        // replaced. A replacement its own target makes is baselined: the
+        // target acts in its own turn on the item as it stands and owes
+        // itself no further start. A replacement nobody can authenticate
+        // neither starts the owed work nor clears it: its record is closed
+        // and on record, and only a reconciliation opens it. That a turn
+        // was owed is read from the replaced binding's own trusted row and
+        // never inferred from a missing one: a replaced binding with no
+        // row, an untrusted row or a start outstanding makes the store's
+        // origin say so, and the arm below answers.
+        transition InitializeWeighingUnresolvedOverOwedWork {
             on input InitializeAttentionWeighing {
                 origin,
                 item_revision,
@@ -1917,12 +1920,11 @@ machine! {
             guard "nothing_unresolved_before_it" {
                 origin == AttentionWeighingOrigin::BindingCreated
             }
-            guard "owes_at_a_real_revision" { item_revision > 0 }
-            guard "the_creation_itself_owes_nothing" {
-                creator != AttentionBindingCreator::AnotherThanTheTarget
-                    || mode != WorkAttentionMode::Pursue
+            guard "names_a_real_revision" { item_revision > 0 }
+            guard "the_creating_act_does_not_say_who_made_it" {
+                creator == AttentionBindingCreator::NotStated
             }
-            guard "the_replaced_binding_was_owed_a_turn" {
+            guard "it_replaces_owed_work" {
                 attention_replaced_turn_owed(
                     replaced_record,
                     replaced_weighed_item_revision,
@@ -1930,11 +1932,11 @@ machine! {
                 )
             }
             update {
-                self.weighing_record = AttentionWeighingRecord::NeverWeighed;
+                self.weighing_record = AttentionWeighingRecord::Unresolved;
             }
             to Active
             emit AttentionWeighingRecorded {
-                record: AttentionWeighingRecord::NeverWeighed,
+                record: AttentionWeighingRecord::Unresolved,
                 item_revision: 0
             }
         }

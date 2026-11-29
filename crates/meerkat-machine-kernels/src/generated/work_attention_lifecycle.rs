@@ -1057,7 +1057,7 @@ pub enum TransitionId {
     ClassifyAttemptNotActiveStopped,
     InitializeWeighingAtCreation,
     InitializeWeighingOwed,
-    InitializeWeighingOwedByTheReplaced,
+    InitializeWeighingUnresolvedOverOwedWork,
     InitializeWeighingUnresolved,
     InitializeWeighingUnresolvedNotActivePaused,
     InitializeWeighingUnresolvedNotActiveSuperseded,

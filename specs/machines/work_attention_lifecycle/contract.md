@@ -569,7 +569,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `nothing_unresolved_before_it`
   - `baselines_a_real_revision`
   - `the_creation_owes_nothing`
-  - `the_replaced_binding_was_owed_nothing`
+  - `an_unstated_creation_replaces_no_owed_work`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 
@@ -585,15 +585,15 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 
-### `InitializeWeighingOwedByTheReplaced`
+### `InitializeWeighingUnresolvedOverOwedWork`
 - From: `Active`
 - On: `InitializeAttentionWeighing`(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
 - Guards:
   - `no_record`
   - `nothing_unresolved_before_it`
-  - `owes_at_a_real_revision`
-  - `the_creation_itself_owes_nothing`
-  - `the_replaced_binding_was_owed_a_turn`
+  - `names_a_real_revision`
+  - `the_creating_act_does_not_say_who_made_it`
+  - `it_replaces_owed_work`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 

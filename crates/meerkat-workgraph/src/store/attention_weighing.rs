@@ -1968,7 +1968,7 @@ impl MemoryWorkGraphState {
         {
             tracing::warn!(
                 %detail,
-                "the continuity witness did not take a committed resolution; it takes the ledger's count at its next reading"
+                "the continuity witness did not take a committed resolution: a count it could not write is found at its next reading, a count it never heard announced unseats it"
             );
         }
     }
@@ -3564,7 +3564,7 @@ fn tell_witness<T>(
     {
         tracing::warn!(
             %detail,
-            "the continuity witness did not take a committed resolution; it takes the ledger's count at its next reading"
+            "the continuity witness did not take a committed resolution: a count it could not write is found at its next reading, a count it never heard announced unseats it"
         );
     }
     answer
@@ -4227,7 +4227,8 @@ pub(super) mod tests {
     /// `AttentionContinuityWitness`: one pending intent of a start, settled
     /// at a reading from the ledger's own row; the count of resolutions it
     /// was told to expect; the ledger's count taken when the ledger holds
-    /// at least that many; unseated for good once the ledger holds fewer. A
+    /// exactly that many; unseated for good once the ledger holds fewer or
+    /// more, or commits a count that was never announced. A
     /// row can make its next call of one kind fail (for a call with no
     /// answer: be lost, as when the process dies before it), and reads
     /// every call the ledger made.
@@ -6397,9 +6398,10 @@ pub(super) mod tests {
     /// THE MEMORY STORE'S OTHER TWO CREATING SITES. Binding an item once
     /// more and reassigning write the new binding's first row under the one
     /// rule there too: baselined with nothing unresolved and nothing owed
-    /// to the replaced binding, never weighed where the replaced binding
-    /// was owed a turn, unresolved beside a started row, and the replaced
-    /// binding's row untouched.
+    /// to the replaced binding; over a replaced binding that was owed a
+    /// turn, by who made the replacement (owed, baselined, unresolved);
+    /// unresolved beside a started row; and the replaced binding's row
+    /// untouched.
     #[tokio::test]
     async fn attention_memory_store_initializes_bind_and_reassign_under_the_one_rule() {
         let scene = Scene::new("memory, nothing unresolved").await;
@@ -6417,17 +6419,37 @@ pub(super) mod tests {
             attention_dsl::AttentionWeighingRecord::Baselined
         );
         // The scene's own binding stands behind its item (the scene wrote
-        // the item once): the turn it was owed passes to its replacement.
-        let (replaced, replacement) = memory_reassign(&scene).await;
-        assert_eq!(
-            memory_row(&scene, &replaced).await.weighing.record,
-            attention_dsl::AttentionWeighingRecord::Baselined,
-            "the replaced binding's row is untouched"
-        );
-        assert_eq!(
-            memory_row(&scene, &replacement).await.weighing.record,
-            attention_dsl::AttentionWeighingRecord::NeverWeighed
-        );
+        // the item once). Its replacement begins by who made it: owed when
+        // another than its target made it, baselined when its target did,
+        // unresolved when the creating act does not say.
+        for (creator, expected) in [
+            (
+                crate::store::AttentionBindingCreator::AnotherThanTheTarget,
+                attention_dsl::AttentionWeighingRecord::NeverWeighed,
+            ),
+            (
+                crate::store::AttentionBindingCreator::Target,
+                attention_dsl::AttentionWeighingRecord::Baselined,
+            ),
+            (
+                crate::store::AttentionBindingCreator::NotStated,
+                attention_dsl::AttentionWeighingRecord::Unresolved,
+            ),
+        ] {
+            let scene = Scene::new("memory, replaced behind its item").await;
+            let (replaced, replacement) =
+                reassign_made_by(scene.store.as_ref(), &scene.item, &scene.binding, creator).await;
+            assert_eq!(
+                memory_row(&scene, &replaced).await.weighing.record,
+                attention_dsl::AttentionWeighingRecord::Baselined,
+                "the replaced binding's row is untouched"
+            );
+            assert_eq!(
+                memory_row(&scene, &replacement).await.weighing.record,
+                expected,
+                "{creator:?}"
+            );
+        }
 
         let scene = Scene::new("memory, beside a started row").await;
         let now = Utc::now();
@@ -10682,66 +10704,6 @@ pub(super) mod tests {
         assert_eq!(decision, AttentionTurnStartDecision::Started { starts: 1 });
     }
 
-    /// A REPLACEMENT INHERITS THE TURN ITS PREDECESSOR WAS OWED. A binding
-    /// that is replaced while a turn is owed to it and not started (it was
-    /// marked, or its item had moved past the revision it stood at) must
-    /// not take that turn with it: the replacement begins never weighed,
-    /// whoever made it, and the turn starts once. The replaced row stays
-    /// as it was and starts nothing. A predecessor that stands at the
-    /// item's revision was owed nothing, and its replacement is baselined
-    /// when its own creation owes nothing either.
-    #[tokio::test]
-    async fn attention_replacement_inherits_the_turn_its_predecessor_was_owed() {
-        use attention_dsl::AttentionWeighingRecord as Record;
-        let scene = Durable::new(true);
-
-        // Marked, not started, then replaced.
-        let (item, first) = scene.goal("owed and marked, then replaced").await;
-        let item = scene.move_item(&item).await;
-        scene.mark(&first).expect("mark");
-        assert_eq!(record_of(&scene, &first), Some(Record::NeverWeighed));
-        let (replaced, second) = scene.reassign(&first, session_target()).await;
-        assert_eq!(
-            record_of(&scene, &replaced),
-            Some(Record::NeverWeighed),
-            "the replaced row stays as it was"
-        );
-        assert_eq!(record_of(&scene, &second), Some(Record::NeverWeighed));
-        assert_eq!(
-            scene.decide(&second, &item, 0),
-            AttentionTurnStartDecision::Started { starts: 1 },
-            "the owed turn passes to the replacement"
-        );
-        scene
-            .complete(&second, item.revision, 0)
-            .expect("the completion");
-        assert_eq!(
-            scene.decide(&second, &item, 1),
-            AttentionTurnStartDecision::UpToDate,
-            "it is owed once"
-        );
-
-        // The item moved past a baselined record and nobody marked it.
-        let (item, first) = scene.goal("moved, never marked, then replaced").await;
-        let item = scene.move_item(&item).await;
-        assert_eq!(record_of(&scene, &first), Some(Record::Baselined));
-        let (_, second) = scene.reassign(&first, session_target()).await;
-        assert_eq!(record_of(&scene, &second), Some(Record::NeverWeighed));
-        assert_eq!(
-            scene.decide(&second, &item, 0),
-            AttentionTurnStartDecision::Started { starts: 1 }
-        );
-
-        // A predecessor at the item's revision was owed nothing.
-        let (item, first) = scene.goal("weighed, then replaced").await;
-        let (_, second) = scene.reassign(&first, session_target()).await;
-        assert_eq!(record_of(&scene, &second), Some(Record::Baselined));
-        assert_eq!(
-            scene.decide(&second, &item, 0),
-            AttentionTurnStartDecision::UpToDate
-        );
-    }
-
     /// The durable store stays unwind safe with the continuity witness it
     /// holds, as it was before it held one: a host may keep the store
     /// across a caught panic.
@@ -10841,19 +10803,170 @@ pub(super) mod tests {
         );
     }
 
-    /// AN OWED TURN THROUGH TWO REPLACEMENTS. A binding that stands behind
-    /// its item is replaced, and its replacement is replaced before any
-    /// turn started: the owed turn passes on each time and starts once, on
-    /// the last binding. The replaced rows stay as they were and count no
-    /// start.
+    /// A reassignment made at the store with who made the replacement said,
+    /// as a service that knows hands it over: the replaced binding and its
+    /// replacement, a binding in the same mode for a session of its own.
+    /// `binding` is the stored binding as it stands.
+    async fn reassign_made_by<S: crate::store::WorkGraphStore + ?Sized>(
+        store: &S,
+        item: &WorkItem,
+        binding: &WorkAttentionBinding,
+        creator: crate::store::AttentionBindingCreator,
+    ) -> (WorkAttentionBinding, WorkAttentionBinding) {
+        let now = Utc::now();
+        let (replacement, replacement_event) = binding_parts(item, binding.mode);
+        let expected_revision = binding.machine_state.revision;
+        let previous = crate::machine::WorkAttentionMachine::supersede(
+            binding.clone(),
+            expected_revision,
+            &replacement.binding_id,
+            now,
+        )
+        .expect("the replaced binding is superseded");
+        let previous_event = crate::types::WorkGraphEvent::graph(
+            previous.work_ref.realm_id.clone(),
+            previous.work_ref.namespace.clone(),
+            crate::types::WorkGraphEventKind::AttentionUpdated,
+            now,
+            serde_json::json!({ "attention": previous }),
+        );
+        store
+            .reassign_attention_cas_created_by(
+                previous,
+                expected_revision,
+                previous_event,
+                replacement,
+                replacement_event,
+                creator,
+            )
+            .await
+            .expect("the reassignment")
+    }
+
+    /// A REPLACEMENT OVER OWED WORK BEGINS BY WHO MADE IT. A binding is
+    /// replaced while a turn is owed to it and not started: it was marked,
+    /// or its item moved past the revision it stood at. Made by another
+    /// than its target, the pursuing replacement owes its first turn as any
+    /// such creation does, and the turn starts once. Made by its own
+    /// target, it is baselined: the target acts in its own turn on the item
+    /// as it stands and owes itself no further start. Made by an act that
+    /// does not say who made it, it begins unresolved: what cannot be
+    /// authenticated neither starts the work nor clears it, and only a
+    /// reconciliation opens the record. The replaced row stays as it was
+    /// and starts nothing. Over a binding that stood at the item's revision
+    /// nothing was owed, and a replacement not made by another is baselined.
     #[tokio::test]
-    async fn attention_owed_turn_passes_through_two_replacements_and_starts_once() {
+    async fn attention_replacement_over_owed_work_begins_by_who_made_it() {
+        use crate::store::AttentionBindingCreator as Creator;
         use attention_dsl::AttentionWeighingRecord as Record;
         let scene = Durable::new(true);
+        let store = scene.store.as_ref();
+
+        for marked in [true, false] {
+            // Made by another than its target: owed, started once.
+            let (item, first) = scene.goal("owed, replaced by another").await;
+            let item = scene.move_item(&item).await;
+            if marked {
+                scene.mark(&first).expect("mark");
+            }
+            let owed = scene.row(&first);
+            let (replaced, second) =
+                reassign_made_by(store, &item, &first, Creator::AnotherThanTheTarget).await;
+            assert_eq!(
+                scene.row(&replaced),
+                owed,
+                "the replaced row stays as it was"
+            );
+            assert_eq!(record_of(&scene, &second), Some(Record::NeverWeighed));
+            assert_eq!(
+                scene.decide(&second, &item, 0),
+                AttentionTurnStartDecision::Started { starts: 1 }
+            );
+            scene
+                .complete(&second, item.revision, 0)
+                .expect("the completion");
+            assert_eq!(
+                scene.decide(&second, &item, 1),
+                AttentionTurnStartDecision::UpToDate,
+                "it is owed once"
+            );
+
+            // Made by its own target: baselined at the item as it stands.
+            let (item, first) = scene.goal("owed, taken over by its new target").await;
+            let item = scene.move_item(&item).await;
+            if marked {
+                scene.mark(&first).expect("mark");
+            }
+            let (_, second) = reassign_made_by(store, &item, &first, Creator::Target).await;
+            assert_eq!(
+                scene.row(&second).map(|row| row.weighing),
+                Some(baselined_at(item.revision))
+            );
+            assert_eq!(
+                scene.decide(&second, &item, 0),
+                AttentionTurnStartDecision::UpToDate,
+                "a target that takes a binding over owes itself no start"
+            );
+
+            // Made by an act that does not say who made it: unresolved,
+            // opened only by a reconciliation.
+            let (item, first) = scene.goal("owed, replaced with no word on who did").await;
+            let item = scene.move_item(&item).await;
+            if marked {
+                scene.mark(&first).expect("mark");
+            }
+            let owed = scene.row(&first);
+            let (replaced, second) =
+                reassign_made_by(store, &item, &first, Creator::NotStated).await;
+            assert_eq!(
+                scene.row(&replaced),
+                owed,
+                "the replaced row stays as it was"
+            );
+            assert_closed_unresolved(&scene, &second, &item);
+            reconcile(&scene, &second, &reconciliation(&second, &item, 0))
+                .expect("the reconciliation opens the record");
+            assert_eq!(
+                scene.row(&second).map(|row| row.weighing),
+                Some(baselined_at(item.revision))
+            );
+        }
+
+        // A binding at the item's revision was owed nothing.
+        for creator in [Creator::Target, Creator::NotStated] {
+            let (item, first) = scene.goal("weighed, then replaced").await;
+            let (_, second) = reassign_made_by(store, &item, &first, creator).await;
+            assert_eq!(
+                scene.row(&second).map(|row| row.weighing),
+                Some(baselined_at(item.revision)),
+                "{creator:?}"
+            );
+            assert_eq!(
+                scene.decide(&second, &item, 0),
+                AttentionTurnStartDecision::UpToDate
+            );
+        }
+        assert_eq!(head_counts(&scene), (2, 4));
+    }
+
+    /// TWO REPLACEMENTS IN A ROW. A binding that stands behind its item is
+    /// replaced by another than its target, and that replacement is
+    /// replaced the same way before any turn started: one turn starts, on
+    /// the last binding, and the replaced rows count no start. An
+    /// unresolved replacement is not opened by replacing it: its
+    /// replacement begins unresolved whoever makes it.
+    #[tokio::test]
+    async fn attention_owed_turn_through_two_replacements_starts_once_and_unresolved_stays() {
+        use crate::store::AttentionBindingCreator as Creator;
+        use attention_dsl::AttentionWeighingRecord as Record;
+        let scene = Durable::new(true);
+        let store = scene.store.as_ref();
         let (item, first) = scene.goal("owed, replaced twice").await;
         let item = scene.move_item(&item).await;
-        let (first, second) = scene.reassign(&first, session_target()).await;
-        let (second, third) = scene.reassign(&second, session_target()).await;
+        let (first, second) =
+            reassign_made_by(store, &item, &first, Creator::AnotherThanTheTarget).await;
+        let (second, third) =
+            reassign_made_by(store, &item, &second, Creator::AnotherThanTheTarget).await;
         assert_eq!(record_of(&scene, &first), Some(Record::Baselined));
         assert_eq!(record_of(&scene, &second), Some(Record::NeverWeighed));
         assert_eq!(record_of(&scene, &third), Some(Record::NeverWeighed));
@@ -10884,15 +10997,32 @@ pub(super) mod tests {
             }),
             "the replaced row in between counts no start"
         );
+
+        // Unresolved passes on.
+        let (item, first) = scene.goal("owed, replaced with no word, then again").await;
+        let item = scene.move_item(&item).await;
+        let (_, second) = reassign_made_by(store, &item, &first, Creator::NotStated).await;
+        assert_closed_unresolved(&scene, &second, &item);
+        for creator in [Creator::AnotherThanTheTarget, Creator::Target] {
+            let (item, first) = scene
+                .goal("owed, replaced with no word, then by a known maker")
+                .await;
+            let item = scene.move_item(&item).await;
+            let (_, second) = reassign_made_by(store, &item, &first, Creator::NotStated).await;
+            let (_, third) = reassign_made_by(store, &item, &second, creator).await;
+            assert_closed_unresolved(&scene, &third, &item);
+        }
     }
 
-    /// AN INHERITED TURN WAITS FOR THE ITEM'S CLAIM. The binding is replaced
-    /// to another target while the previous target still holds the item's
-    /// claim: the turn is owed to the replacement, it is not started while
-    /// another owner's claim stands, nothing is written by the refused
-    /// decision, and it starts once after the claim is released.
+    /// AN OWED FIRST TURN WAITS FOR THE ITEM'S CLAIM. The binding is
+    /// replaced by another than its target, to another target, while the
+    /// previous target still holds the item's claim: the turn is owed to
+    /// the replacement, it is not started while another owner's claim
+    /// stands, nothing is written by the refused decision, and it starts
+    /// once after the claim is released.
     #[tokio::test]
-    async fn attention_inherited_turn_waits_while_the_previous_target_holds_the_claim() {
+    async fn attention_owed_first_turn_waits_while_the_previous_target_holds_the_claim() {
+        use crate::store::AttentionBindingCreator as Creator;
         use attention_dsl::AttentionWeighingRecord as Record;
         let scene = Durable::new(true);
         let (item, first) = scene
@@ -10900,8 +11030,14 @@ pub(super) mod tests {
             .await;
         let item = scene.move_item(&item).await;
         let holder = WorkOwner::new(first.target.owner_key().expect("target key"));
-        scene.claim(&item, holder).await;
-        let (_, second) = scene.reassign(&first, session_target()).await;
+        let item = scene.claim(&item, holder).await;
+        let (_, second) = reassign_made_by(
+            scene.store.as_ref(),
+            &item,
+            &first,
+            Creator::AnotherThanTheTarget,
+        )
+        .await;
         let item = scene.item(&item).await;
         assert!(
             item.claim.is_some(),
@@ -10930,19 +11066,18 @@ pub(super) mod tests {
         assert_eq!(head_counts(&scene), (1, 0));
     }
 
-    /// WHO MADE THE REPLACEMENT, AND IN WHAT MODE. The inherited first
-    /// record asks neither. Whoever made the replacement, its own target
-    /// included, and in the pursuing mode or another, it begins never
-    /// weighed when the replaced record was marked or stood behind the
-    /// item: a turn owed for a write the new target did not make is not
-    /// settled by taking the binding over. With nothing owed to the
-    /// replaced binding the creation's own rule decides: never weighed for
-    /// a pursuing binding made by another than its target, baselined
-    /// otherwise. The machine holds no mode for a start: which bindings a
-    /// host starts turns for is its pursuit's to say, so the record of a
-    /// binding no host pursues is never asked, inherited or not.
+    /// THE FIRST RECORD BY CREATOR, MODE AND WHAT WAS REPLACED, as the
+    /// machine answers it with nothing unresolved before the binding. A
+    /// pursuing binding made by another than its target is never weighed,
+    /// whatever was replaced. A binding whose maker is not stated, in any
+    /// mode, is unresolved over a replaced record that was owed a turn
+    /// nobody started. Every other first record is baselined: a binding
+    /// its own target made, a binding in another mode made by another, and
+    /// one whose maker is not stated over nothing owed. Through the store,
+    /// a reviewing binding behind its item that a host replaces is
+    /// baselined.
     #[tokio::test]
-    async fn attention_inherited_first_record_asks_neither_creator_nor_mode() {
+    async fn attention_first_record_by_creator_mode_and_what_was_replaced() {
         use crate::store::AttentionBindingCreator as Creator;
         use attention_dsl::AttentionWeighingOrigin as Origin;
         use attention_dsl::AttentionWeighingRecord as Record;
@@ -10975,56 +11110,73 @@ pub(super) mod tests {
             .weighing
             .record
         };
-        for creator in [
-            Creator::NotStated,
-            Creator::Target,
-            Creator::AnotherThanTheTarget,
-        ] {
-            for binding in [&pursuing, &reviewing] {
-                for owed in [
-                    replaced(Record::NeverWeighed, 0),
-                    replaced(Record::Baselined, at - 1),
-                    replaced(Record::Weighed, at - 1),
-                ] {
-                    assert_eq!(
-                        first(binding, creator, owed),
-                        Record::NeverWeighed,
-                        "{creator:?}, {:?}, over {owed:?}",
-                        binding.mode
-                    );
-                }
-                let by_its_own_creation = creator == Creator::AnotherThanTheTarget
-                    && binding.mode == WorkAttentionMode::Pursue;
-                for owed_nothing in [
-                    None,
-                    replaced(Record::NoRecord, 0),
-                    replaced(Record::Baselined, at),
-                    replaced(Record::Weighed, at),
-                ] {
-                    assert_eq!(
-                        first(binding, creator, owed_nothing),
-                        if by_its_own_creation {
-                            Record::NeverWeighed
-                        } else {
-                            Record::Baselined
-                        },
-                        "{creator:?}, {:?}, over {owed_nothing:?}",
-                        binding.mode
-                    );
-                }
+        let owed = [
+            replaced(Record::NeverWeighed, 0),
+            replaced(Record::Baselined, at - 1),
+            replaced(Record::Weighed, at - 1),
+        ];
+        let owed_nothing = [
+            None,
+            replaced(Record::NoRecord, 0),
+            replaced(Record::Baselined, at),
+            replaced(Record::Weighed, at),
+        ];
+        for binding in [&pursuing, &reviewing] {
+            let pursues = binding.mode == WorkAttentionMode::Pursue;
+            for over in owed.into_iter().chain(owed_nothing) {
+                assert_eq!(
+                    first(binding, Creator::AnotherThanTheTarget, over),
+                    if pursues {
+                        Record::NeverWeighed
+                    } else {
+                        Record::Baselined
+                    },
+                    "another than the target, {:?}, over {over:?}",
+                    binding.mode
+                );
+                assert_eq!(
+                    first(binding, Creator::Target, over),
+                    Record::Baselined,
+                    "its own target, {:?}, over {over:?}",
+                    binding.mode
+                );
+            }
+            for over in owed {
+                assert_eq!(
+                    first(binding, Creator::NotStated, over),
+                    Record::Unresolved,
+                    "not stated, {:?}, over {over:?}",
+                    binding.mode
+                );
+            }
+            for over in owed_nothing {
+                assert_eq!(
+                    first(binding, Creator::NotStated, over),
+                    Record::Baselined,
+                    "not stated, {:?}, over {over:?}",
+                    binding.mode
+                );
             }
         }
 
-        // Through the store, in a mode other than the pursuing one: the
-        // replacement of a reviewing binding behind its item inherits all
-        // the same.
-        scene.move_item(&reviewed).await;
-        let (replaced_binding, replacement) = scene.reassign(&reviewing, session_target()).await;
+        // Through the store: a host replaces a reviewing binding that
+        // stands behind its item.
+        let reviewed = scene.move_item(&reviewed).await;
+        let (replaced_binding, replacement) = reassign_made_by(
+            scene.store.as_ref(),
+            &reviewed,
+            &reviewing,
+            Creator::AnotherThanTheTarget,
+        )
+        .await;
         assert_eq!(replacement.mode, WorkAttentionMode::Review);
         assert_eq!(
             record_of(&scene, &replaced_binding),
             Some(Record::Baselined)
         );
-        assert_eq!(record_of(&scene, &replacement), Some(Record::NeverWeighed));
+        assert_eq!(
+            scene.row(&replacement).map(|row| row.weighing),
+            Some(baselined_at(reviewed.revision))
+        );
     }
 }

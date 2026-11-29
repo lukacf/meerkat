@@ -119,7 +119,9 @@ pub struct AttentionWitnessPlace {
 /// first turn at once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AttentionBindingCreator {
-    /// The creating act did not say. Nothing is owed by the creation.
+    /// The creating act did not say. Nothing is owed by the creation. A
+    /// replacement made so, in place of a binding that was owed a turn
+    /// nobody started, begins unresolved.
     #[default]
     NotStated,
     /// The binding's own target made it.
@@ -366,13 +368,15 @@ pub trait WorkGraphStore: Send + Sync {
     /// `insert_goal_created_by`. A reassignment is a new instruction: made
     /// by another than its target, a pursuing replacement owes its first
     /// turn whatever the replaced binding's record weighed, also for the
-    /// same target on an unchanged item. Whoever made it and in whatever
-    /// mode, a replacement also owes the turn the replaced binding was
-    /// owed and nobody started (its record was marked, or stood behind the
-    /// item's revision): that turn passes to the replacement. Otherwise the
-    /// replacement is baselined at the item's revision. A replaced record
-    /// that leaves a start unresolved makes the replacement begin
-    /// unresolved instead, whoever made it.
+    /// same target on an unchanged item. Made by its own target, or by
+    /// another in a mode that does not pursue, it is baselined at the
+    /// item's revision. When the creating act does not say who made it and
+    /// the replaced binding was owed a turn nobody started (its record was
+    /// marked, or stood behind the item's revision), the replacement
+    /// begins unresolved: it neither starts that work nor clears it, and
+    /// only a reconciliation opens its record; over nothing owed it is
+    /// baselined. A replaced record that leaves a start unresolved makes
+    /// the replacement begin unresolved, whoever made it.
     async fn reassign_attention_cas_created_by(
         &self,
         previous: WorkAttentionBinding,

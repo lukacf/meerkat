@@ -8598,7 +8598,7 @@ attention_InitializeWeighingAtCreation(arg_origin, arg_item_revision, arg_creato
        /\ (packet.payload.origin = "BindingCreated")
        /\ (packet.payload.item_revision > 0)
        /\ (IF (packet.payload.creator # "AnotherThanTheTarget") THEN TRUE ELSE (packet.payload.mode # "Pursue"))
-       /\ (attention__attention_replaced_turn_owed(packet.payload.replaced_record, packet.payload.replaced_weighed_item_revision, packet.payload.item_revision) = FALSE)
+       /\ (IF (packet.payload.creator # "NotStated") THEN TRUE ELSE (attention__attention_replaced_turn_owed(packet.payload.replaced_record, packet.payload.replaced_weighed_item_revision, packet.payload.item_revision) = FALSE))
        /\ attention_phase' = "Active"
        /\ attention_weighing_record' = "Baselined"
        /\ attention_weighed_item_revision' = packet.payload.item_revision
@@ -8641,7 +8641,7 @@ attention_InitializeWeighingOwed(arg_origin, arg_item_revision, arg_creator, arg
        /\ model_step_count' = model_step_count + 1
 
 
-attention_InitializeWeighingOwedByTheReplaced(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision) ==
+attention_InitializeWeighingUnresolvedOverOwedWork(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "InitializeAttentionWeighing"
@@ -8656,17 +8656,17 @@ attention_InitializeWeighingOwedByTheReplaced(arg_origin, arg_item_revision, arg
        /\ (attention_weighing_record = "NoRecord")
        /\ (packet.payload.origin = "BindingCreated")
        /\ (packet.payload.item_revision > 0)
-       /\ (IF (packet.payload.creator # "AnotherThanTheTarget") THEN TRUE ELSE (packet.payload.mode # "Pursue"))
+       /\ (packet.payload.creator = "NotStated")
        /\ attention__attention_replaced_turn_owed(packet.payload.replaced_record, packet.payload.replaced_weighed_item_revision, packet.payload.item_revision)
        /\ attention_phase' = "Active"
-       /\ attention_weighing_record' = "NeverWeighed"
+       /\ attention_weighing_record' = "Unresolved"
        /\ UnchangedFrame_fb8cd64da985bb4c
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> 0, record |-> "NeverWeighed"], effect_id |-> (model_step_count + 1), source_transition |-> "InitializeWeighingOwedByTheReplaced"] }
-       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "InitializeWeighingOwedByTheReplaced", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> 0, record |-> "Unresolved"], effect_id |-> (model_step_count + 1), source_transition |-> "InitializeWeighingUnresolvedOverOwedWork"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "InitializeWeighingUnresolvedOverOwedWork", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
 
@@ -10120,9 +10120,9 @@ EntryPacketAdmissible_attention(packet) ==
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Paused")
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Superseded")
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Stopped")
-    \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Active") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "BindingCreated")) /\ ((packet.payload.item_revision > 0)) /\ ((IF (packet.payload.creator # "AnotherThanTheTarget") THEN TRUE ELSE (packet.payload.mode # "Pursue"))) /\ ((attention__entry_packet__attention_replaced_turn_owed(packet.payload.replaced_record, packet.payload.replaced_weighed_item_revision, packet.payload.item_revision) = FALSE))
+    \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Active") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "BindingCreated")) /\ ((packet.payload.item_revision > 0)) /\ ((IF (packet.payload.creator # "AnotherThanTheTarget") THEN TRUE ELSE (packet.payload.mode # "Pursue"))) /\ ((IF (packet.payload.creator # "NotStated") THEN TRUE ELSE (attention__entry_packet__attention_replaced_turn_owed(packet.payload.replaced_record, packet.payload.replaced_weighed_item_revision, packet.payload.item_revision) = FALSE)))
     \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Active") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "BindingCreated")) /\ ((packet.payload.item_revision > 0)) /\ ((packet.payload.creator = "AnotherThanTheTarget")) /\ ((packet.payload.mode = "Pursue"))
-    \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Active") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "BindingCreated")) /\ ((packet.payload.item_revision > 0)) /\ ((IF (packet.payload.creator # "AnotherThanTheTarget") THEN TRUE ELSE (packet.payload.mode # "Pursue"))) /\ (attention__entry_packet__attention_replaced_turn_owed(packet.payload.replaced_record, packet.payload.replaced_weighed_item_revision, packet.payload.item_revision))
+    \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Active") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "BindingCreated")) /\ ((packet.payload.item_revision > 0)) /\ ((packet.payload.creator = "NotStated")) /\ (attention__entry_packet__attention_replaced_turn_owed(packet.payload.replaced_record, packet.payload.replaced_weighed_item_revision, packet.payload.item_revision))
     \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Active") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "EarlierStartUnresolved")) /\ ((packet.payload.item_revision > 0))
     \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Paused") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "EarlierStartUnresolved")) /\ ((packet.payload.item_revision > 0))
     \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Superseded") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "EarlierStartUnresolved")) /\ ((packet.payload.item_revision > 0))
@@ -10793,7 +10793,7 @@ CoreNext ==
     \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptNotActiveStopped(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingAtCreation(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingOwed(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)
-    \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingOwedByTheReplaced(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)
+    \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingUnresolvedOverOwedWork(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingUnresolved(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingUnresolvedNotActivePaused(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingUnresolvedNotActiveSuperseded(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)

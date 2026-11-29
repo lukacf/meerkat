@@ -84,7 +84,7 @@ them.
     `ClassifyAttemptHandOverAgain`, `ClassifyAttemptNotActivePaused`,
     `ClassifyAttemptNotActiveSuperseded`, `ClassifyAttemptNotActiveStopped`,
     `InitializeWeighingAtCreation`, `InitializeWeighingOwed`,
-    `InitializeWeighingOwedByTheReplaced`, `InitializeWeighingUnresolved`,
+    `InitializeWeighingUnresolvedOverOwedWork`, `InitializeWeighingUnresolved`,
     `InitializeWeighingUnresolvedNotActivePaused`,
     `InitializeWeighingUnresolvedNotActiveSuperseded`,
     `InitializeWeighingUnresolvedNotActiveStopped`, `MarkUnweighedClaimed`,

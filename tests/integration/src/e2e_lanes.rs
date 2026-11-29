@@ -5814,6 +5814,75 @@ fn suite_spec(name: &str) -> Option<&'static Spec> {
                 all_features: false,
             },
         }),
+        "rpc-host-monitor-end-leaves-own-job-end-its-turn" => Some(&Spec {
+            id: None,
+            lane: Lane::System,
+            title: "RPC process: a host monitor's end leaves the agent's own job end its turn (record, notification, event)",
+            timeout_secs: 600,
+            required_env: &[],
+            required_bins: &["cargo"],
+            cwd: ".",
+            env: &[(
+                "RKAT_TEST_BIN_RKAT_RPC",
+                "{cargo_target_dir}/e2e-bins/system-rpc-host-monitor-then-own-job/rkat-rpc",
+            )],
+            cargo_bin_env: &[],
+            pre_commands: &[
+                &["cargo", "build", "-p", "meerkat-rpc", "--bin", "rkat-rpc"],
+                &[
+                    "mkdir",
+                    "-p",
+                    "{cargo_target_dir}/e2e-bins/system-rpc-host-monitor-then-own-job",
+                ],
+                &[
+                    "cp",
+                    "{cargo_target_dir}/debug/rkat-rpc",
+                    "{cargo_target_dir}/e2e-bins/system-rpc-host-monitor-then-own-job/rkat-rpc",
+                ],
+            ],
+            command: CommandSpec::CargoTest {
+                package: "meerkat-rpc",
+                test_target: "job_end_wakes_starter_process",
+                // The three deliveries: one row each, selected by this prefix.
+                test_name: "integration_real_rpc_a_host_monitor_end_leaves_the_agents_own_job_end_its_turn",
+                features: &[],
+                all_features: false,
+            },
+        }),
+        "rpc-client-turn-leaves-own-job-end-its-turn" => Some(&Spec {
+            id: None,
+            lane: Lane::System,
+            title: "RPC process: a client turn leaves the agent's own job end its turn",
+            timeout_secs: 600,
+            required_env: &[],
+            required_bins: &["cargo"],
+            cwd: ".",
+            env: &[(
+                "RKAT_TEST_BIN_RKAT_RPC",
+                "{cargo_target_dir}/e2e-bins/system-rpc-client-turn-then-own-job/rkat-rpc",
+            )],
+            cargo_bin_env: &[],
+            pre_commands: &[
+                &["cargo", "build", "-p", "meerkat-rpc", "--bin", "rkat-rpc"],
+                &[
+                    "mkdir",
+                    "-p",
+                    "{cargo_target_dir}/e2e-bins/system-rpc-client-turn-then-own-job",
+                ],
+                &[
+                    "cp",
+                    "{cargo_target_dir}/debug/rkat-rpc",
+                    "{cargo_target_dir}/e2e-bins/system-rpc-client-turn-then-own-job/rkat-rpc",
+                ],
+            ],
+            command: CommandSpec::CargoTest {
+                package: "meerkat-rpc",
+                test_target: "job_end_wakes_starter_process",
+                test_name: "integration_real_rpc_a_client_turn_leaves_the_agents_own_job_end_its_turn",
+                features: &[],
+                all_features: false,
+            },
+        }),
         "rest-resume-metadata" => Some(&Spec {
             id: None,
             lane: Lane::System,

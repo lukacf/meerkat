@@ -20,11 +20,12 @@
 //! kind of session (`monitors/start`, the one host route of this server that
 //! starts a detached job on a session) ends, and no run starts.
 //!
-//! What the rows do not cover: an agent's own job whose end comes after a
-//! host monitor ended on the same session. In a probe run this server took
-//! the session's runtime registration down after the monitor's end (the
-//! twin's printed server log shows it), and the agent's own job, ending
-//! later, started no run. No row here pins either behaviour.
+//! The other rows hold the agent's own job while something else happens on
+//! the session, and then release it: a host monitor ends first (one row per
+//! delivery: record, notification, queued event), or a plain client turn
+//! runs first. In each the registration keeps serving and the own job's
+//! end starts exactly one run with its record. The twin's printed server
+//! log is where a registration the server took down would show.
 //!
 //! The binary is the one `RKAT_TEST_BIN_RKAT_RPC` names (the e2e-system lane
 //! stages a plain `cargo build -p meerkat-rpc --bin rkat-rpc` there), else
@@ -204,25 +205,34 @@ fn sse(value: &Value) -> String {
 
 /// Keeps `body` and answers it: a queued call, else a `shell_job_status`
 /// call for a job a user-role message of the new part names and the
-/// stand-in has not acted on, else plain text.
+/// stand-in has not acted on (one call per such job: the first now, the
+/// others queued for the requests that follow), else plain text.
 fn chat_reply(script: &Mutex<Script>, body: Value, at_ms: u128) -> String {
     let mut script = script.lock().expect("script");
     let index = script.requests.len();
     let mut next = script.queue.pop_front();
     if next.is_none() {
-        let named = user_role_texts(new_part(messages_of(&body)))
+        let mut named: Vec<String> = Vec::new();
+        for job_id in user_role_texts(new_part(messages_of(&body)))
             .iter()
             .filter_map(|text| job_id_in(text))
-            .find(|job_id| script.acted.iter().all(|done| &done.job_id != job_id));
-        if let Some(job_id) = named {
+        {
+            if script.acted.iter().all(|done| done.job_id != job_id) && !named.contains(&job_id) {
+                named.push(job_id);
+            }
+        }
+        for job_id in named {
             let call_id = format!("stand_in_act_{}", script.acted.len());
             script.acted.push(Acted {
                 request: index,
                 job_id: job_id.clone(),
                 call_id: call_id.clone(),
             });
-            next = Some((call_id, "shell_job_status", json!({ "job_id": job_id })));
+            script
+                .queue
+                .push_back((call_id, "shell_job_status", json!({ "job_id": job_id })));
         }
+        next = script.queue.pop_front();
     }
     script.requests.push((at_ms, body));
     let mut reply = String::new();
@@ -704,6 +714,262 @@ impl Row {
         }
     }
 
+    /// Starts a detached job by the host's own route on this server:
+    /// `monitors/start` starts a shell job on the session's own operation
+    /// registry, by the host and not by the session's tool call. The job
+    /// sleeps a second, prints a token and writes `finished`. Its id.
+    async fn start_host_job(
+        &mut self,
+        session: &str,
+        key: &str,
+        delivery: Value,
+        finished: &Path,
+    ) -> String {
+        let started = self
+            .host
+            .ok(
+                "monitors/start",
+                json!({
+                    "session_id": session,
+                    "submission_key": key,
+                    "command": format!(
+                        "sleep 1; printf {HOST_JOB_TOKEN}; echo done > '{}'",
+                        finished.display()
+                    ),
+                    "timeout_secs": 30,
+                    "protocol": "lines",
+                    "restart_class": "non_resumable",
+                    "delivery": delivery,
+                }),
+            )
+            .await;
+        let job_id = job_id_in(&started.to_string()).expect("monitors/start names no job id");
+        println!(
+            "OBS {} the host started {job_id} for the session at +{} ms: {}",
+            self.row,
+            self.now(),
+            clip(&started.to_string())
+        );
+        job_id
+    }
+
+    /// The host job's end: when its marker file appeared, and the phase of
+    /// the durable record by the server's own read once it is terminal.
+    async fn host_job_end(&mut self, job_id: &str, finished: &Path) -> (Option<u128>, String) {
+        let finished_at = self.wait_for_file(finished, JOB_END_BOUND).await;
+        let deadline = Instant::now() + JOB_END_BOUND;
+        loop {
+            let job = self.host.ok("jobs/get", json!({ "job_id": job_id })).await;
+            let phase = job["job"]["phase"].as_str().unwrap_or_default().to_owned();
+            if matches!(phase.as_str(), "succeeded" | "failed" | "cancelled")
+                || Instant::now() >= deadline
+            {
+                println!(
+                    "OBS {} the host's job at +{} ms: {}",
+                    self.row,
+                    self.now(),
+                    clip(&job.to_string())
+                );
+                return (finished_at, phase);
+            }
+            sleep(SAMPLE).await;
+        }
+    }
+
+    /// The agent's own held job starts in the session/create turn; the
+    /// session and the job id of the start answer.
+    async fn start_own_held_job(&mut self, call_id: &str, release: &Path) -> (String, String) {
+        self.stand_in.push(
+            call_id,
+            "shell",
+            json!({ "command": held_job(release, RESULT_TOKEN), "background": true }),
+        );
+        let session = self.create_session(START_PROMPT).await;
+        let start_answer = self
+            .stand_in
+            .answer(call_id)
+            .expect("the start call was not answered");
+        let job_id = job_id_in(&start_answer).expect("the start call's answer names no job id");
+        println!(
+            "OBS {} the agent's own shell call {call_id} started {job_id}: {}",
+            self.row,
+            clip(&start_answer)
+        );
+        (session, job_id)
+    }
+
+    /// Releases the agent's own held job and watches two quiet windows
+    /// without sending the server anything.
+    async fn release_and_watch(&mut self, session: &str, release: &Path) -> OwnJobEnd {
+        let name = self.row;
+        self.host.drain();
+        let since = self.host.notifications.len();
+        let first_request = self.stand_in.chat_requests();
+        let calls_before = self.host.calls;
+        let released_at = self.now();
+        std::fs::write(release, b"go").expect("release the job");
+        let woke = self.model_request_after(first_request, JOB_END_BOUND).await;
+        sleep(QUIET_WINDOW).await;
+        self.host.drain();
+        let events = self.host.session_events(session, since);
+        let new_requests = self.stand_in.chat_requests() - first_request;
+        self.host.print_events(session, since);
+        self.print_stderr_tail();
+        sleep(QUIET_WINDOW).await;
+        self.host.drain();
+        let later_events = self.host.session_events(session, since);
+        let end = OwnJobEnd {
+            woke,
+            calls_made: self.host.calls - calls_before,
+            first_request,
+            new_requests,
+            later_requests: self.stand_in.chat_requests() - first_request,
+            runs_started: named(&events, "run_started"),
+            runs_completed: named(&events, "run_completed"),
+            later_runs_started: named(&later_events, "run_started"),
+            first_messages: self
+                .stand_in
+                .request(first_request)
+                .map(|(_, body)| messages_of(&body).to_vec())
+                .unwrap_or_default(),
+        };
+        println!(
+            "OBS {name} after the release (+{released_at} ms): woke={}; new model requests {}; runs started {}, completed {}; a window later: new model requests {}, runs started {}; requests this client sent since the release: {}",
+            end.woke,
+            end.new_requests,
+            end.runs_started,
+            end.runs_completed,
+            end.later_requests,
+            end.later_runs_started,
+            end.calls_made
+        );
+        println!(
+            "OBS {name} the new part of the first new model request: {}",
+            clip(&Value::Array(new_part(&end.first_messages).to_vec()).to_string())
+        );
+        println!(
+            "OBS {name} the stand-in's acts: {:?}",
+            self.stand_in.acted()
+        );
+        end
+    }
+
+    /// The end of the agent's own job started exactly one run, with no
+    /// request from the row, whose first model request carries the job's
+    /// record, and the stand-in's call built from it reached the result.
+    fn expect_one_run_with_the_record(&self, end: &OwnJobEnd, job_id: &str) {
+        assert!(end.woke, "the job's end started no model request");
+        assert_eq!(
+            end.calls_made, 0,
+            "the row itself sent the server a request"
+        );
+        assert_eq!(end.runs_started, 1, "the end did not start exactly one run");
+        assert_eq!(end.runs_completed, 1, "the new run did not complete");
+        assert_eq!(
+            end.later_runs_started, 1,
+            "a further run started after the first quiet window"
+        );
+        assert_eq!(
+            end.later_requests, end.new_requests,
+            "the model was asked again after the first quiet window"
+        );
+        // The new part is runtime notices only. On this wire a notice is a
+        // user-role message, and a monitor's notification a system-role
+        // one; each names the job it is about. A message a person typed
+        // would name none (the committed history is read for that too).
+        let first_new = new_part(&end.first_messages);
+        let new_texts: Vec<String> = first_new
+            .iter()
+            .filter(|message| message["role"] == "user" || message["role"] == "system")
+            .map(|message| text_of(&message["content"]))
+            .collect();
+        assert!(
+            !first_new.is_empty() && new_texts.len() == first_new.len(),
+            "the new part of the run's first request holds a message that is not a notice"
+        );
+        assert!(
+            new_texts.iter().all(|text| job_id_in(text).is_some()),
+            "a message newer than the agent's last answer names no job"
+        );
+        let finished = format!("job {job_id} finished (completed)");
+        let records: Vec<&String> = new_texts
+            .iter()
+            .filter(|text| text.contains(&finished))
+            .collect();
+        assert_eq!(
+            records.len(),
+            1,
+            "the run's first request does not hold exactly one record that says the job completed"
+        );
+        assert!(
+            records[0].contains(RESULT_TOKEN),
+            "the record does not carry the job's result: {}",
+            records[0]
+        );
+        let acts: Vec<Acted> = self
+            .stand_in
+            .acted()
+            .into_iter()
+            .filter(|act| act.job_id == job_id)
+            .collect();
+        assert_eq!(
+            acts.len(),
+            1,
+            "the stand-in did not act exactly once on the job"
+        );
+        assert_eq!(
+            acts[0].request, end.first_request,
+            "the stand-in acted on the job in another request than the run's first"
+        );
+        let status_answer = self
+            .stand_in
+            .answer(&acts[0].call_id)
+            .expect("the call built from the record was not answered");
+        println!(
+            "OBS {} the answer to the call built from the record: {}",
+            self.row,
+            clip(&status_answer)
+        );
+        assert!(
+            status_answer.contains(RESULT_TOKEN),
+            "the agent's next action did not reach the job's result"
+        );
+    }
+
+    /// The server's own reads after the run: the session is idle and its
+    /// committed history holds the job's record as one persisted block that
+    /// says completed and carries the result. The history.
+    async fn expect_committed_record(&mut self, session: &str, job_id: &str) -> Vec<Value> {
+        let active_after = self.host.is_active(session).await;
+        let history = self.host.history(session).await;
+        let blocks = job_record_blocks(&history, job_id);
+        println!(
+            "OBS {} after the run: session/read says is_active={active_after:?}; session/history holds {} messages; job blocks naming {job_id}: {}; user messages: {:?}",
+            self.row,
+            history.len(),
+            clip(&Value::Array(blocks.clone()).to_string()),
+            history_user_texts(&history)
+        );
+        assert_eq!(active_after, Some(false), "the session is not idle again");
+        let persisted: Vec<&Value> = blocks
+            .iter()
+            .filter(|block| block["persisted"] == true)
+            .collect();
+        assert_eq!(
+            persisted.len(),
+            1,
+            "the committed history does not hold exactly one durable job record"
+        );
+        assert_eq!(persisted[0]["status"], "completed");
+        assert!(
+            persisted[0]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains(RESULT_TOKEN)),
+            "the committed record does not carry the job's result"
+        );
+        history
+    }
+
     /// The end of what the server wrote to its standard error.
     fn print_stderr_tail(&self) {
         let text = std::fs::read_to_string(self.roots.stderr_path()).unwrap_or_default();
@@ -718,6 +984,24 @@ impl Row {
             text.len()
         );
     }
+}
+
+/// What the end of the agent's own job did, read after two quiet windows
+/// in which the row sent the server nothing.
+struct OwnJobEnd {
+    /// Whether a model request followed the release within the bound.
+    woke: bool,
+    /// How many requests the row sent the server since the release.
+    calls_made: usize,
+    /// The index of the first model request after the release.
+    first_request: usize,
+    new_requests: usize,
+    later_requests: usize,
+    runs_started: usize,
+    runs_completed: usize,
+    later_runs_started: usize,
+    /// The messages of the first model request after the release.
+    first_messages: Vec<Value>,
 }
 
 fn named(events: &[(u128, String)], name: &str) -> usize {
@@ -998,50 +1282,18 @@ async fn integration_real_rpc_a_job_the_host_started_starts_no_run_when_it_ends(
     // detached shell job on the session's own operation registry, by the
     // host and not by the session's tool call. Its delivery is the record
     // only, so nothing but the job's end could ask for a run.
-    let started = row
-        .host
-        .ok(
-            "monitors/start",
-            json!({
-                "session_id": session,
-                "submission_key": "p2-host-start",
-                "command": format!(
-                    "sleep 1; printf {HOST_JOB_TOKEN}; echo done > '{}'",
-                    finished.display()
-                ),
-                "timeout_secs": 30,
-                "protocol": "lines",
-                "restart_class": "non_resumable",
-                "delivery": { "kind": "record" },
-            }),
+    let job_id = row
+        .start_host_job(
+            &session,
+            "p2-host-start",
+            json!({ "kind": "record" }),
+            &finished,
         )
         .await;
-    let job_id = job_id_in(&started.to_string()).expect("monitors/start names no job id");
-    println!(
-        "OBS {name} the host started {job_id} for the session at +{} ms: {}",
-        row.now(),
-        clip(&started.to_string())
-    );
 
     // The job's end, by its own marker file and then by the server's read
     // of the durable record.
-    let finished_at = row.wait_for_file(&finished, JOB_END_BOUND).await;
-    let deadline = Instant::now() + JOB_END_BOUND;
-    let terminal = loop {
-        let job = row.host.ok("jobs/get", json!({ "job_id": job_id })).await;
-        let phase = job["job"]["phase"].as_str().unwrap_or_default().to_owned();
-        if matches!(phase.as_str(), "succeeded" | "failed" | "cancelled")
-            || Instant::now() >= deadline
-        {
-            println!(
-                "OBS {name} the host's job at +{} ms: {}",
-                row.now(),
-                clip(&job.to_string())
-            );
-            break phase;
-        }
-        sleep(SAMPLE).await;
-    };
+    let (finished_at, terminal) = row.host_job_end(&job_id, &finished).await;
 
     // A window after the durable end, with no request from the row.
     sleep(QUIET_WINDOW).await;
@@ -1068,6 +1320,143 @@ async fn integration_real_rpc_a_job_the_host_started_starts_no_run_when_it_ends(
     );
     assert_eq!(unasked, 0, "the host's job asked the model");
     assert_eq!(active_after, Some(false), "the session is not idle");
+
+    row.host.shutdown().await;
+}
+
+/// A host monitor of `delivery` ends on the session while the agent's own
+/// background job is still held. The registration keeps serving: the own
+/// job's end, later, starts exactly one run with its record. With
+/// `monitor_asks_nothing` the monitor's end itself must start no run and
+/// ask the model nothing (delivery `record`); for the other deliveries the
+/// monitor's declared delivery governs what its signals start, and the row
+/// prints it.
+async fn a_host_monitor_end_leaves_the_own_job_end_its_turn(
+    row_name: &'static str,
+    delivery: Value,
+    monitor_asks_nothing: bool,
+) {
+    let mut row = Row::open(row_name).await;
+    let name = row.row;
+    let release = row.roots.temp.path().join("RELEASE");
+    let finished = row.roots.temp.path().join("FINISHED");
+
+    let (session, job_id) = row.start_own_held_job("own_start", &release).await;
+    row.host.drain();
+    let since = row.host.notifications.len();
+    let chat_idle = row.stand_in.chat_requests();
+
+    // The host's monitor starts and ends while the agent's own job is held.
+    let monitor_id = row
+        .start_host_job(&session, "host-monitor", delivery, &finished)
+        .await;
+    let (finished_at, terminal) = row.host_job_end(&monitor_id, &finished).await;
+    sleep(QUIET_WINDOW).await;
+    row.host.drain();
+    let monitor_events = row.host.session_events(&session, since);
+    let monitor_runs = named(&monitor_events, "run_started");
+    let monitor_requests = row.stand_in.chat_requests() - chat_idle;
+    row.host.print_events(&session, since);
+    let active_between = row.host.is_active(&session).await;
+    println!(
+        "OBS {name} the host's monitor {monitor_id}: marker file at {finished_at:?} ms; durable phase {terminal:?}; a window later: runs started {monitor_runs}, model requests {monitor_requests}; session/read says is_active={active_between:?}"
+    );
+    assert!(
+        finished_at.is_some(),
+        "the host's monitor did not run to its end"
+    );
+    assert_eq!(terminal, "succeeded", "the host's monitor did not end");
+    assert_eq!(active_between, Some(false), "the agent was not idle");
+    if monitor_asks_nothing {
+        assert_eq!(monitor_runs, 0, "the host's monitor started a run");
+        assert_eq!(monitor_requests, 0, "the host's monitor asked the model");
+    }
+
+    // The agent's own job ends now, with nothing else happening.
+    let end = row.release_and_watch(&session, &release).await;
+    row.expect_one_run_with_the_record(&end, &job_id);
+    let history = row.expect_committed_record(&session, &job_id).await;
+    assert_eq!(
+        history_user_texts(&history),
+        [START_PROMPT],
+        "the committed history holds a user message other than the start prompt"
+    );
+
+    row.host.shutdown().await;
+}
+
+/// A host monitor whose delivery is the record only ends first: it starts
+/// no run, and the agent's own job end still gets its turn.
+#[tokio::test]
+#[ignore = "lane:e2e-system"]
+async fn integration_real_rpc_a_host_monitor_end_leaves_the_agents_own_job_end_its_turn_delivery_record()
+ {
+    a_host_monitor_end_leaves_the_own_job_end_its_turn("P3", json!({ "kind": "record" }), true)
+        .await;
+}
+
+/// The same with a monitor whose delivery is a notification.
+#[tokio::test]
+#[ignore = "lane:e2e-system"]
+async fn integration_real_rpc_a_host_monitor_end_leaves_the_agents_own_job_end_its_turn_delivery_notification()
+ {
+    a_host_monitor_end_leaves_the_own_job_end_its_turn(
+        "P5",
+        json!({ "kind": "notification" }),
+        false,
+    )
+    .await;
+}
+
+/// The same with a monitor whose delivery is a queued event.
+#[tokio::test]
+#[ignore = "lane:e2e-system"]
+async fn integration_real_rpc_a_host_monitor_end_leaves_the_agents_own_job_end_its_turn_delivery_event()
+ {
+    a_host_monitor_end_leaves_the_own_job_end_its_turn(
+        "P6",
+        json!({ "kind": "event", "handling_mode": "queue" }),
+        false,
+    )
+    .await;
+}
+
+/// A plain client turn runs while the agent's own job is held: the own
+/// job's end, later, still starts exactly one run with its record.
+#[tokio::test]
+#[ignore = "lane:e2e-system"]
+async fn integration_real_rpc_a_client_turn_leaves_the_agents_own_job_end_its_turn() {
+    let mut row = Row::open("P4").await;
+    let name = row.row;
+    let release = row.roots.temp.path().join("RELEASE");
+
+    let (session, job_id) = row.start_own_held_job("own_start", &release).await;
+    let turn = row
+        .host
+        .ok(
+            "turn/start",
+            json!({ "session_id": session, "prompt": "say ok" }),
+        )
+        .await;
+    println!(
+        "OBS {name} the client's turn returned at +{} ms: text {:?}; model requests so far {}",
+        row.now(),
+        turn["text"],
+        row.stand_in.chat_requests()
+    );
+    assert_eq!(turn["text"], "ok", "the client's turn did not complete");
+    let active_between = row.host.is_active(&session).await;
+    assert_eq!(active_between, Some(false), "the agent was not idle");
+    sleep(HELD_WINDOW).await;
+
+    let end = row.release_and_watch(&session, &release).await;
+    row.expect_one_run_with_the_record(&end, &job_id);
+    let history = row.expect_committed_record(&session, &job_id).await;
+    assert_eq!(
+        history_user_texts(&history),
+        [START_PROMPT, "say ok"],
+        "the committed history holds a user message other than the two prompts"
+    );
 
     row.host.shutdown().await;
 }

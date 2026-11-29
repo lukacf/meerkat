@@ -11073,7 +11073,8 @@ pub(super) mod tests {
     /// mode, is unresolved over a replaced record that was owed a turn
     /// nobody started. Every other first record is baselined: a binding
     /// its own target made, a binding in another mode made by another, and
-    /// one whose maker is not stated over nothing owed. Through the store,
+    /// one whose maker is not stated over nothing owed. With an earlier
+    /// start unresolved, every first record is unresolved. Through the store,
     /// a reviewing binding behind its item that a host replaces is
     /// baselined.
     #[tokio::test]
@@ -11156,6 +11157,35 @@ pub(super) mod tests {
                     "not stated, {:?}, over {over:?}",
                     binding.mode
                 );
+            }
+        }
+
+        // An earlier start is unresolved: whoever made the binding, in
+        // either mode and over whatever was replaced, it begins unresolved.
+        for binding in [&pursuing, &reviewing] {
+            for creator in [
+                Creator::NotStated,
+                Creator::Target,
+                Creator::AnotherThanTheTarget,
+            ] {
+                for over in owed.into_iter().chain(owed_nothing) {
+                    let record = super::mint_first_record_created_by(
+                        binding,
+                        at,
+                        Origin::EarlierStartUnresolved,
+                        creator,
+                        over,
+                    )
+                    .expect("a first record")
+                    .weighing
+                    .record;
+                    assert_eq!(
+                        record,
+                        Record::Unresolved,
+                        "{creator:?}, {:?}, over {over:?}",
+                        binding.mode
+                    );
+                }
             }
         }
 

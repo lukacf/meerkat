@@ -3427,6 +3427,7 @@ runtime_internal_inputs!(
         DeclareOperationStarterJob,
         WithdrawOperationStarterJob,
         ResetStarterContinuationChain,
+        ClassifyOperationStarterOutstanding,
         ClassifyOperationDurability,
         ClassifyRecoveredInputDurability,
         ClassifyStopInputDisposition,

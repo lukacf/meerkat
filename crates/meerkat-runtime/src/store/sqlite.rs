@@ -21906,6 +21906,7 @@ ORDER BY runtime_id";
                     request_id: None,
                     turn_tool_overlay: None,
                     turn_append: None,
+                    additional_turn_appends: Vec::new(),
                 });
             let steer_semantics = crate::ingress_types::RuntimeInputSemantics {
                 boundary: RunApplyBoundary::RunCheckpoint,
@@ -21945,6 +21946,7 @@ ORDER BY runtime_id";
                     request_id: None,
                     turn_tool_overlay: None,
                     turn_append: None,
+                    additional_turn_appends: Vec::new(),
                 });
             let instruction_semantics = crate::ingress_types::RuntimeInputSemantics {
                 boundary: RunApplyBoundary::RunStart,

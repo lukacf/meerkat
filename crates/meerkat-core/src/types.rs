@@ -3692,7 +3692,24 @@ impl SystemNoticeMessage {
         if let Some(body) = self.body.as_deref().filter(|body| !body.trim().is_empty()) {
             parts.push(body.to_string());
         }
+        let has_body = !parts.is_empty();
         for block in &self.blocks {
+            // A refresh notice of a background job states its whole text in
+            // its body, the outcome detail included; its block carries the
+            // same facts typed, not more text. Only a persisted completion
+            // record keeps its result in the block alone, after a body that
+            // is the header.
+            if has_body
+                && matches!(
+                    block,
+                    SystemNoticeBlock::BackgroundJob {
+                        persisted: false,
+                        ..
+                    }
+                )
+            {
+                continue;
+            }
             let projection = project(block);
             if !projection.trim().is_empty() {
                 parts.push(projection);

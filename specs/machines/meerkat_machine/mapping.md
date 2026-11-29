@@ -4319,19 +4319,64 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ClassifyOperationCompletionWakeIgnoreIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ClassifyOperationStarterContinuationIdle`
+- `ClassifyOperationStarterContinuationContinuesIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ClassifyOperationStarterContinuationAttached`
+- `ClassifyOperationStarterContinuationContinuesAttached`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ClassifyOperationStarterContinuationRunning`
+- `ClassifyOperationStarterContinuationContinuesRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ClassifyOperationStarterContinuationRetired`
+- `ClassifyOperationStarterContinuationContinuesRetired`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ClassifyOperationStarterContinuationStopped`
+- `ClassifyOperationStarterContinuationContinuesStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `DeclareOperationStarterJobIdle`
@@ -4371,6 +4416,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ResetStarterContinuationChainRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainKeptIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainKeptAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainKeptRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyOperationDurabilityDiscardIdle`
@@ -9563,6 +9617,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `OperationStarterContinuationClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OperationStarterOutstandingClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

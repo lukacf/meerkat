@@ -74,6 +74,43 @@ fn persisted_background_job_record_is_durable_and_sent_once() {
     assert!(refresh.is_synthetic_refresh_projection());
 }
 
+/// A refresh notice of a background job states its detail in its body; the
+/// block carries the same detail typed. The model reads it once. A notice
+/// without a body still reads its block's detail.
+#[test]
+fn a_refresh_job_notice_is_read_with_its_detail_once() {
+    let block = SystemNoticeBlock::BackgroundJob {
+        job_id: "job-7".to_string(),
+        display_name: Some("shell".to_string()),
+        status: crate::event::BackgroundJobTerminalStatus::Completed,
+        detail: Some("exit code 0 (0.4s)\nRESULT-ONCE".to_string()),
+        persisted: false,
+    };
+    let body = "Background job `shell` (id=job-7) completed: exit code 0 (0.4s)\nRESULT-ONCE\n\
+                Use shell_job_status to get the full output.";
+    let refresh = SystemNoticeMessage::with_block(
+        SystemNoticeKind::BackgroundJob,
+        Some(body.to_string()),
+        block.clone(),
+    );
+    assert_eq!(refresh.model_projection_text(), body);
+    assert_eq!(refresh.model_projection_lead_text(), body);
+    assert_eq!(
+        serde_json::to_string(&refresh)
+            .unwrap()
+            .matches("RESULT-ONCE")
+            .count(),
+        2,
+        "the stored notice keeps the typed detail beside its text"
+    );
+
+    let bare = SystemNoticeMessage::with_block(SystemNoticeKind::BackgroundJob, None, block);
+    assert_eq!(
+        bare.model_projection_text(),
+        "exit code 0 (0.4s)\nRESULT-ONCE"
+    );
+}
+
 #[test]
 fn test_session_id_encoding() {
     // UUID v7 format test

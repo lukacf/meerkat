@@ -75,6 +75,16 @@ pub(crate) struct AttentionLedgerRow {
     pub(crate) row_revision: u64,
 }
 
+/// The ledger's head: the identity minted when the ledger was created and
+/// kept by a declared restore, the epoch, and the store-wide count of
+/// committed starts, which only a start raises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttentionLedgerHeadFacts {
+    pub(crate) store_identity: String,
+    pub(crate) epoch: u64,
+    pub(crate) committed_starts: u64,
+}
+
 /// Why the ledger answered nothing. These are the store's refusals, a type
 /// apart from the machine's verdicts.
 #[derive(Debug)]
@@ -97,6 +107,13 @@ pub(crate) enum AttentionLedgerError {
     /// The row was written by another writer since it was read.
     StaleRow {
         binding_id: String,
+    },
+    /// The machine refused the act: the record, the item or the ledger's
+    /// evidence does not allow it. Nothing was written. `act` says which
+    /// act; `refusal` is the machine's own answer.
+    Refused {
+        act: &'static str,
+        refusal: WeighingRefusal,
     },
     Store(Box<WorkGraphError>),
 }
@@ -297,6 +314,12 @@ fn apply_weighing(
     ))
 }
 
+/// The machine's refusal of a mark, a completion, a withdrawal or a
+/// reconciliation, as the ledger's own typed error.
+fn machine_refused(act: &'static str, refusal: WeighingRefusal) -> AttentionLedgerError {
+    AttentionLedgerError::Refused { act, refusal }
+}
+
 fn refused(
     binding: &WorkAttentionBinding,
     what: &str,
@@ -375,12 +398,10 @@ fn start_input(
 
 fn completion_input(
     scene: &WeighingScene,
-    expected_binding_revision: u64,
     item_revision: u64,
     offered_starts: u64,
 ) -> attention_dsl::WorkAttentionLifecycleInput {
     attention_dsl::WorkAttentionLifecycleInput::RecordAttentionTurnCompleted {
-        expected_revision: expected_binding_revision,
         item_revision,
         offered_starts,
         observed_item_revision: scene.item_revision,
@@ -433,14 +454,14 @@ fn classify_weighing(
 fn mark_in(
     scene: &WeighingScene,
     expected_binding_revision: u64,
-) -> Result<AttentionWeighing, WorkGraphError> {
+) -> Result<AttentionWeighing, AttentionLedgerError> {
     apply_weighing(
         &scene.binding,
         scene.weighing,
         mark_input(scene, expected_binding_revision),
     )
     .map(|(marked, _)| marked)
-    .map_err(|refusal| refused(&scene.binding, "the unweighed mark", &refusal))
+    .map_err(|refusal| machine_refused("the unweighed mark", refusal))
 }
 
 /// The decision, and the only writer of a start. The observation, the
@@ -520,28 +541,61 @@ fn decide_in(
     Ok((decision, written))
 }
 
-/// The completion of a started turn. It takes no claim observation and
-/// reaches only the completion arm, so it cannot record a start and never
-/// moves the count. It completes only its own start: the count must be the
-/// offer's plus one.
+/// The completion of a started turn. It takes no claim observation and no
+/// binding revision, and reaches only the completion arms, so it cannot
+/// record a start and never moves the count. It completes only its own
+/// start: the count must be the offer's plus one. It is accepted in every
+/// phase of the binding: a turn that ran did end, whatever was done to its
+/// binding meanwhile.
 fn complete_in(
     scene: &WeighingScene,
-    expected_binding_revision: u64,
     item_revision: u64,
     offered_starts: u64,
-) -> Result<AttentionWeighing, WorkGraphError> {
+) -> Result<AttentionWeighing, AttentionLedgerError> {
     apply_weighing(
         &scene.binding,
         scene.weighing,
-        completion_input(
-            scene,
-            expected_binding_revision,
-            item_revision,
-            offered_starts,
-        ),
+        completion_input(scene, item_revision, offered_starts),
     )
     .map(|(weighed, _)| weighed)
-    .map_err(|refusal| refused(&scene.binding, "the turn completion", &refusal))
+    .map_err(|refusal| machine_refused("the turn completion", refusal))
+}
+
+fn withdrawal_input(
+    scene: &WeighingScene,
+    item_revision: u64,
+    offered_starts: u64,
+) -> attention_dsl::WorkAttentionLifecycleInput {
+    attention_dsl::WorkAttentionLifecycleInput::WithdrawAttentionTurnStart {
+        item_revision,
+        offered_starts,
+        observed_item_revision: scene.item_revision,
+        record_epoch: scene.evidence.record_epoch,
+        ledger_epoch: scene.evidence.ledger_epoch,
+        record_names_binding: scene.evidence.record_names_binding,
+    }
+}
+
+/// The withdrawal of a start whose hand-over was refused: the admission
+/// that was to take the turn answered, in the same call, that it did not
+/// take it, so the attempt started nothing. The record goes back to never
+/// weighed: the turn is owed again and a later start is made under the next
+/// count. Only that very start is withdrawn (the revision it was decided at
+/// and the count it was offered under). A caller sends it for a typed
+/// refusal only: an error, a timeout or a cut says nothing of the kind, and
+/// the record then stays "started".
+fn withdraw_in(
+    scene: &WeighingScene,
+    item_revision: u64,
+    offered_starts: u64,
+) -> Result<AttentionWeighing, AttentionLedgerError> {
+    apply_weighing(
+        &scene.binding,
+        scene.weighing,
+        withdrawal_input(scene, item_revision, offered_starts),
+    )
+    .map(|(withdrawn, _)| withdrawn)
+    .map_err(|refusal| machine_refused("the withdrawal of a start", refusal))
 }
 
 /// A reconciliation as its actor gives it: the binding revision and the item
@@ -612,16 +666,18 @@ fn reconcile_input(
 fn reconcile_in(
     scene: &WeighingScene,
     reconciliation: &AttentionReconciliation,
-) -> Result<(AttentionWeighing, AttentionReconciliationReceipt), WorkGraphError> {
+) -> Result<(AttentionWeighing, AttentionReconciliationReceipt), AttentionLedgerError> {
     if reconciliation.principal.trim().is_empty() {
         return Err(WorkGraphError::InvalidInput(
             "an attention reconciliation requires a non-empty principal".to_string(),
-        ));
+        )
+        .into());
     }
     if reconciliation.reason.trim().is_empty() {
         return Err(WorkGraphError::InvalidInput(
             "an attention reconciliation requires a non-empty reason".to_string(),
-        ));
+        )
+        .into());
     }
     let binding = &scene.binding;
     let (reconciled, _) = apply_weighing(
@@ -629,7 +685,7 @@ fn reconcile_in(
         scene.weighing,
         reconcile_input(scene, reconciliation),
     )
-    .map_err(|refusal| refused(binding, "the reconciliation", &refusal))?;
+    .map_err(|refusal| machine_refused("the reconciliation", refusal))?;
     Ok((
         reconciled,
         AttentionReconciliationReceipt {
@@ -717,6 +773,15 @@ fn first_ledger_row(
     Ok(next_row(binding, None, first.weighing, ledger_epoch))
 }
 
+/// What the creating act says of itself, beside the rows: whether it
+/// re-creates an earlier goal, and whether the item existed before the
+/// ledger did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BindingCreation {
+    recreated: bool,
+    item_older_than_ledger: bool,
+}
+
 /// Which fact the store holds when a binding of `item` is created: whether
 /// any ledger row of the item, or any other binding of it, leaves a start
 /// unresolved. `rows` are the item's ledger rows by binding id, whatever
@@ -724,13 +789,22 @@ fn first_ledger_row(
 /// row that cannot be read is `None`. `bindings` are the item's other
 /// bindings. A row at "started" or "unresolved", a row of another epoch, a
 /// row ahead of the item, a row whose target is not its binding's, a row
-/// that cannot be read and a binding with no row each leave one.
+/// that cannot be read and a binding with no row each leave one. So does a
+/// re-creation, whatever the rows say, and an item that is older than the
+/// ledger and has no row at all.
 fn origin_for_new_binding(
     item: &WorkItem,
     ledger_epoch: u64,
     rows: &[(String, Option<AttentionLedgerRow>)],
     bindings: &[WorkAttentionBinding],
+    creation: BindingCreation,
 ) -> attention_dsl::AttentionWeighingOrigin {
+    // A re-creation never clears an attempt nobody accounted for, and an
+    // item older than the ledger with no row has a history the ledger never
+    // saw: missing rows are not proof that nothing was started.
+    if creation.recreated || (creation.item_older_than_ledger && rows.is_empty()) {
+        return attention_dsl::AttentionWeighingOrigin::EarlierStartUnresolved;
+    }
     let row_unresolved = rows.iter().any(|(binding_id, row)| match row {
         None => true,
         Some(row) => {
@@ -820,8 +894,17 @@ impl MemoryWorkGraphState {
         &self,
         attention: &WorkAttentionBinding,
         item: &WorkItem,
+        recreated: bool,
     ) -> Option<AttentionLedgerRow> {
         let ledger_epoch = self.attention_ledger_epoch?;
+        let creation = BindingCreation {
+            recreated,
+            item_older_than_ledger: self.attention_older_items.contains(&item_key(
+                &item.realm_id,
+                &item.namespace,
+                &item.id,
+            )),
+        };
         let rows = self
             .attention_weighing
             .iter()
@@ -843,7 +926,7 @@ impl MemoryWorkGraphState {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings);
+        let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings, creation);
         match mint_first_record(attention, item.revision, origin)
             .and_then(|first| first_ledger_row(attention, first, ledger_epoch))
         {
@@ -897,6 +980,9 @@ impl MemoryWorkGraphState {
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
         let (decision, written) = decide_in(&scene, offer)?;
         if let Some(weighing) = written {
+            if weighing.starts > scene.weighing.starts {
+                self.attention_ledger_committed_starts += 1;
+            }
             self.attention_weighing.insert(
                 key,
                 next_row(&scene.binding, row.as_ref(), weighing, ledger_epoch),
@@ -910,7 +996,6 @@ impl MemoryWorkGraphState {
         realm_id: &str,
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
-        expected_binding_revision: u64,
         item_revision: u64,
         offered_starts: u64,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
@@ -923,17 +1008,36 @@ impl MemoryWorkGraphState {
             row,
             ledger_epoch,
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
-        let weighed = complete_in(
-            &scene,
-            expected_binding_revision,
-            item_revision,
-            offered_starts,
-        )?;
+        let weighed = complete_in(&scene, item_revision, offered_starts)?;
         self.attention_weighing.insert(
             key,
             next_row(&scene.binding, row.as_ref(), weighed, ledger_epoch),
         );
         Ok(weighed)
+    }
+
+    fn withdraw_attention_turn_start(
+        &mut self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        item_revision: u64,
+        offered_starts: u64,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        // The withdrawal asks no claim either.
+        let now = Utc::now();
+        let WeighingReading {
+            key,
+            scene,
+            row,
+            ledger_epoch,
+        } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
+        let withdrawn = withdraw_in(&scene, item_revision, offered_starts)?;
+        self.attention_weighing.insert(
+            key,
+            next_row(&scene.binding, row.as_ref(), withdrawn, ledger_epoch),
+        );
+        Ok(withdrawn)
     }
 
     fn reconcile_attention_weighing(
@@ -968,7 +1072,24 @@ impl MemoryWorkGraphStore {
         let mut guard = self.inner.write().await;
         if guard.attention_ledger_epoch.is_none() {
             guard.attention_ledger_epoch = Some(1);
+            guard.attention_ledger_identity = uuid::Uuid::new_v4().simple().to_string();
+            // The boundary: every item that exists now is older than the
+            // ledger.
+            guard.attention_older_items = guard.items.keys().cloned().collect();
         }
+    }
+
+    /// The ledger's head: its identity, its epoch and its store-wide count of
+    /// committed starts; `None` while this store has no ledger.
+    pub(crate) async fn attention_ledger_head(&self) -> Option<AttentionLedgerHeadFacts> {
+        let guard = self.inner.read().await;
+        guard
+            .attention_ledger_epoch
+            .map(|epoch| AttentionLedgerHeadFacts {
+                store_identity: guard.attention_ledger_identity.clone(),
+                epoch,
+                committed_starts: guard.attention_ledger_committed_starts,
+            })
     }
 
     /// Tell the ledger that this store was put back from an older copy:
@@ -1021,7 +1142,6 @@ impl MemoryWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
-        expected_binding_revision: u64,
         item_revision: u64,
         offered_starts: u64,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
@@ -1030,7 +1150,25 @@ impl MemoryWorkGraphStore {
             realm_id,
             namespace,
             binding_id,
-            expected_binding_revision,
+            item_revision,
+            offered_starts,
+        )
+    }
+
+    /// Withdraw a start whose hand-over was refused: see `withdraw_in`.
+    pub(crate) async fn withdraw_attention_turn_start(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        item_revision: u64,
+        offered_starts: u64,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        let mut guard = self.inner.write().await;
+        guard.withdraw_attention_turn_start(
+            realm_id,
+            namespace,
+            binding_id,
             item_revision,
             offered_starts,
         )
@@ -1117,12 +1255,21 @@ pub(crate) const ATTENTION_WEIGHING_DOMAIN: meerkat_sqlite::SchemaDomain =
                 kind: meerkat_sqlite::SchemaObjectKind::Table,
                 name: "workgraph_attention_weighing_reconciliation",
             },
+            meerkat_sqlite::SchemaObject {
+                kind: meerkat_sqlite::SchemaObjectKind::Table,
+                name: "workgraph_attention_weighing_older_items",
+            },
         ],
         retired_objects: &[],
     };
 
-/// One row per attention binding, keyed by plain columns, the ledger's
-/// one-row head with its epoch, and one row per reconciliation.
+/// One row per attention binding, keyed by plain columns; the ledger's
+/// one-row head with its identity, its epoch and its count of committed
+/// starts; one row per reconciliation; and the boundary: the id of every
+/// item that exists when the ledger is created. A binding created later on
+/// one of those items that has no ledger row begins unresolved. The ledger's
+/// creation writes the boundary in its own transaction, so no creating act
+/// can fall between the two.
 #[cfg(not(target_arch = "wasm32"))]
 fn migration_0001_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     tx.execute_batch(
@@ -1143,9 +1290,19 @@ fn migration_0001_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), 
             ON workgraph_attention_weighing (realm_id, namespace, item_id);
         CREATE TABLE IF NOT EXISTS workgraph_attention_weighing_head (
             id INTEGER NOT NULL PRIMARY KEY,
-            epoch INTEGER NOT NULL
+            epoch INTEGER NOT NULL,
+            store_identity TEXT NOT NULL,
+            committed_starts INTEGER NOT NULL
         );
-        INSERT OR IGNORE INTO workgraph_attention_weighing_head (id, epoch) VALUES (1, 1);
+        INSERT OR IGNORE INTO workgraph_attention_weighing_head
+            (id, epoch, store_identity, committed_starts)
+            VALUES (1, 1, lower(hex(randomblob(16))), 0);
+        CREATE TABLE IF NOT EXISTS workgraph_attention_weighing_older_items (
+            realm_id TEXT NOT NULL,
+            namespace TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            PRIMARY KEY (realm_id, namespace, item_id)
+        );
         CREATE TABLE IF NOT EXISTS workgraph_attention_weighing_reconciliation (
             realm_id TEXT NOT NULL,
             namespace TEXT NOT NULL,
@@ -1161,7 +1318,24 @@ fn migration_0001_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), 
             PRIMARY KEY (realm_id, namespace, binding_id, row_revision)
         );
         ",
-    )
+    )?;
+    // The boundary. A file whose WorkGraph tables do not exist yet has no
+    // item to record.
+    let items_exist: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                         WHERE type = 'table' AND name = 'workgraph_items')",
+        [],
+        |row| row.get(0),
+    )?;
+    if items_exist {
+        tx.execute(
+            "INSERT OR IGNORE INTO workgraph_attention_weighing_older_items
+                (realm_id, namespace, item_id)
+             SELECT realm_id, namespace, item_id FROM workgraph_items",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1536,6 +1710,7 @@ pub(super) fn initialize_in_creating_transaction(
     conn: &Connection,
     attention: &WorkAttentionBinding,
     item: Option<&WorkItem>,
+    recreated: bool,
 ) {
     let ledger_epoch = match ledger_head(conn) {
         LedgerHead::Absent | LedgerHead::UnknownVersion { .. } => return,
@@ -1549,7 +1724,7 @@ pub(super) fn initialize_in_creating_transaction(
             return;
         }
     };
-    if let Err(error) = write_first_row(conn, attention, item, ledger_epoch) {
+    if let Err(error) = write_first_row(conn, attention, item, ledger_epoch, recreated) {
         tracing::warn!(
             binding_id = %attention.binding_id,
             %error,
@@ -1564,6 +1739,7 @@ fn write_first_row(
     attention: &WorkAttentionBinding,
     item: Option<&WorkItem>,
     ledger_epoch: u64,
+    recreated: bool,
 ) -> Result<(), WorkGraphError> {
     let work_ref = &attention.work_ref;
     let read;
@@ -1595,7 +1771,21 @@ fn write_first_row(
             .into_iter()
             .map(|binding_id| (binding_id, None)),
     );
-    let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings.readable);
+    let item_older_than_ledger = conn
+        .query_row(
+            "SELECT 1 FROM workgraph_attention_weighing_older_items
+              WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3",
+            params![item.realm_id, item.namespace.as_str(), item.id.as_str()],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(ledger_store_error)?
+        .is_some();
+    let creation = BindingCreation {
+        recreated,
+        item_older_than_ledger,
+    };
+    let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings.readable, creation);
     let first = mint_first_record(attention, item.revision, origin)?;
     let row = first_ledger_row(attention, first, ledger_epoch)?;
     write_ledger_row(
@@ -1682,7 +1872,7 @@ fn weigh_in_transaction<T>(
     namespace: &WorkNamespace,
     binding_id: &WorkAttentionBindingId,
     now: DateTime<Utc>,
-    weigh: impl FnOnce(&WeighingScene) -> Result<(T, Option<AttentionWeighing>), WorkGraphError>,
+    weigh: impl FnOnce(&WeighingScene) -> Result<(T, Option<AttentionWeighing>), AttentionLedgerError>,
 ) -> Result<T, AttentionLedgerError> {
     let ledger_epoch = require_ledger_epoch(conn)?;
     let binding = select_attention(conn, realm_id, namespace, binding_id)?.ok_or_else(|| {
@@ -1718,6 +1908,16 @@ fn weigh_in_transaction<T>(
             row.as_ref().map(|row| row.row_revision),
             now,
         )?;
+        // Only a start raises a record's count: the ledger's own count of
+        // committed starts rises with it, in this transaction.
+        if weighing.starts > scene.weighing.starts {
+            conn.execute(
+                "UPDATE workgraph_attention_weighing_head
+                    SET committed_starts = committed_starts + 1 WHERE id = 1",
+                [],
+            )
+            .map_err(ledger_store_error)?;
+        }
     }
     Ok(answer)
 }
@@ -1783,7 +1983,9 @@ impl SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
         now: DateTime<Utc>,
-        weigh: impl FnOnce(&WeighingScene) -> Result<(T, Option<AttentionWeighing>), WorkGraphError>,
+        weigh: impl FnOnce(
+            &WeighingScene,
+        ) -> Result<(T, Option<AttentionWeighing>), AttentionLedgerError>,
     ) -> Result<T, AttentionLedgerError> {
         self.with_connection(|conn| {
             let tx = conn
@@ -1820,7 +2022,7 @@ impl SqliteWorkGraphStore {
         now: DateTime<Utc>,
     ) -> Result<AttentionTurnStartDecision, AttentionLedgerError> {
         self.weigh(realm_id, namespace, binding_id, now, |scene| {
-            decide_in(scene, offer)
+            decide_in(scene, offer).map_err(AttentionLedgerError::from)
         })
     }
 
@@ -1829,20 +2031,29 @@ impl SqliteWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
-        expected_binding_revision: u64,
         item_revision: u64,
         offered_starts: u64,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         // The completion asks no claim, so the clock it is read at decides
         // nothing.
         self.weigh(realm_id, namespace, binding_id, Utc::now(), |scene| {
-            let weighed = complete_in(
-                scene,
-                expected_binding_revision,
-                item_revision,
-                offered_starts,
-            )?;
+            let weighed = complete_in(scene, item_revision, offered_starts)?;
             Ok((weighed, Some(weighed)))
+        })
+    }
+
+    /// Withdraw a start whose hand-over was refused: see `withdraw_in`.
+    pub(crate) fn withdraw_attention_turn_start(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        item_revision: u64,
+        offered_starts: u64,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        self.weigh(realm_id, namespace, binding_id, Utc::now(), |scene| {
+            let withdrawn = withdraw_in(scene, item_revision, offered_starts)?;
+            Ok((withdrawn, Some(withdrawn)))
         })
     }
 
@@ -1925,6 +2136,32 @@ impl SqliteWorkGraphStore {
                 });
             }
             Ok(Ok(receipts))
+        })?
+    }
+
+    /// The ledger's head: its identity, its epoch and its store-wide count of
+    /// committed starts.
+    pub(crate) fn attention_ledger_head(
+        &self,
+    ) -> Result<AttentionLedgerHeadFacts, AttentionLedgerError> {
+        self.with_connection(|conn| {
+            let epoch = match require_ledger_epoch(conn) {
+                Ok(epoch) => epoch,
+                Err(error) => return Ok(Err(error)),
+            };
+            let (store_identity, committed_starts) = conn
+                .query_row(
+                    "SELECT store_identity, committed_starts
+                       FROM workgraph_attention_weighing_head WHERE id = 1",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .map_err(ledger_store_error)?;
+            Ok(Ok(AttentionLedgerHeadFacts {
+                store_identity,
+                epoch,
+                committed_starts: u64::try_from(committed_starts).map_err(ledger_store_error)?,
+            }))
         })?
     }
 
@@ -2181,7 +2418,6 @@ mod tests {
                     &self.item.realm_id,
                     &self.item.namespace,
                     &self.binding.binding_id,
-                    self.binding_revision(),
                     item_revision,
                     offered_starts,
                 )
@@ -2280,11 +2516,7 @@ mod tests {
 
     /// The store answered with the machine's refusal of the input.
     fn machine_refused_through_the_store(error: &AttentionLedgerError) -> bool {
-        matches!(
-            error,
-            AttentionLedgerError::Store(inner)
-                if matches!(**inner, WorkGraphError::InvalidTransition(_))
-        )
+        matches!(error, AttentionLedgerError::Refused { .. })
     }
 
     fn assert_refused(decision: &AttentionTurnStartDecision) {
@@ -3172,7 +3404,6 @@ mod tests {
                 &binding.work_ref.realm_id,
                 &binding.work_ref.namespace,
                 &binding.binding_id,
-                binding.machine_state.revision,
                 item_revision,
                 offered_starts,
             )
@@ -4528,6 +4759,288 @@ mod tests {
                 .as_ref()
                 .is_err_and(machine_refused_through_the_store),
             "a row that names another target is never reconciled"
+        );
+    }
+
+    /// The machine refused the named act, typed.
+    fn refused_act(
+        answer: &Result<AttentionWeighing, AttentionLedgerError>,
+        act: &'static str,
+    ) -> bool {
+        matches!(answer, Err(AttentionLedgerError::Refused { act: refused, .. }) if *refused == act)
+    }
+
+    /// A TURN THAT RAN DID END. The completion asks no binding revision and
+    /// is accepted in every phase: a turn whose binding was paused while it
+    /// ran, and one whose binding was replaced, complete all the same, each
+    /// only for its own start. A refused completion is the machine's typed
+    /// refusal, not a string.
+    #[tokio::test]
+    async fn attention_completion_is_accepted_whatever_was_done_to_the_binding() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("paused while its turn ran").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let paused = scene
+            .service
+            .pause_attention(AttentionPauseRequest {
+                binding_id: binding.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: binding.machine_state.revision,
+                until: None,
+            })
+            .await
+            .expect("pause")
+            .attention;
+        assert!(
+            refused_act(
+                &scene.complete(&paused, item.revision, 1),
+                "the turn completion"
+            ),
+            "a completion of a start that was never made is refused, typed"
+        );
+        let weighed = scene
+            .complete(&paused, item.revision, 0)
+            .expect("the completion of a turn whose binding was paused");
+        assert_eq!(
+            weighed.record,
+            attention_dsl::AttentionWeighingRecord::Weighed
+        );
+
+        let (item, binding) = scene.goal("replaced while its turn ran").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let (replaced, replacement) = scene.reassign(&binding, session_target()).await;
+        assert_closed_unresolved(&scene, &replacement, &item);
+        let weighed = scene
+            .complete(&replaced, item.revision, 0)
+            .expect("the completion of a turn whose binding was replaced");
+        assert_eq!(
+            weighed.record,
+            attention_dsl::AttentionWeighingRecord::Weighed
+        );
+        // The replacement was created beside an open start: it stays
+        // unresolved until it is reconciled, whatever ended since.
+        assert_closed_unresolved(&scene, &replacement, &item);
+    }
+
+    /// A REFUSED HAND-OVER IS WITHDRAWN, NOTHING ELSE IS. The withdrawal names
+    /// the start exactly: the revision it was decided at and the count it was
+    /// offered under. It leaves the turn owed and the count spent, so the
+    /// next start is made under the next count; the ledger's own count of
+    /// committed starts is never lowered. Another count, another revision, a
+    /// record that is not started and a second withdrawal are refused.
+    #[tokio::test]
+    async fn attention_withdrawal_takes_back_exactly_the_start_whose_hand_over_was_refused() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("handed over to nobody").await;
+        let withdraw = |item_revision: u64, offered_starts: u64| {
+            scene.store.withdraw_attention_turn_start(
+                &binding.work_ref.realm_id,
+                &binding.work_ref.namespace,
+                &binding.binding_id,
+                item_revision,
+                offered_starts,
+            )
+        };
+        assert!(
+            refused_act(&withdraw(item.revision, 0), "the withdrawal of a start"),
+            "a record that is not started has no start to withdraw"
+        );
+        let item = scene.start_a_turn(&binding, &item).await;
+        let started = scene.row(&binding).expect("row");
+        for (what, item_revision, offered) in [
+            ("another count", item.revision, 1),
+            ("another revision", item.revision - 1, 0),
+        ] {
+            assert!(
+                refused_act(
+                    &withdraw(item_revision, offered),
+                    "the withdrawal of a start"
+                ),
+                "a withdrawal with {what} is refused"
+            );
+            assert_eq!(scene.row(&binding), Some(started.clone()), "{what}");
+        }
+
+        let withdrawn = withdraw(item.revision, 0).expect("the withdrawal");
+        assert_eq!(
+            withdrawn,
+            AttentionWeighing {
+                record: attention_dsl::AttentionWeighingRecord::NeverWeighed,
+                weighed_item_revision: 0,
+                ..started.weighing
+            }
+        );
+        assert!(
+            refused_act(&withdraw(item.revision, 0), "the withdrawal of a start"),
+            "a start is withdrawn once"
+        );
+        assert!(
+            scene
+                .complete(&binding, item.revision, 0)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "a withdrawn start takes no completion"
+        );
+        // Owed again: the next start is made under the next count.
+        assert!(
+            matches!(
+                scene.decide(&binding, &item, 0),
+                AttentionTurnStartDecision::Refused { .. }
+            ),
+            "the withdrawn start's count is spent"
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+        let head = scene.store.attention_ledger_head().expect("the head");
+        assert_eq!(
+            head.committed_starts, 2,
+            "a withdrawal does not lower the ledger's count of committed starts"
+        );
+        assert_eq!(head.store_identity.len(), 32);
+    }
+
+    /// A RE-CREATION BEGINS UNRESOLVED. A goal made by the re-creating act
+    /// gets an unresolved first record in both stores, beside nothing at all;
+    /// the same request through the ordinary act is baselined.
+    #[tokio::test]
+    async fn attention_recreated_goal_begins_unresolved() {
+        let scene = Durable::new(true);
+        let recreated = scene
+            .service
+            .recreate_goal(goal_request(
+                "a copy made by a migration",
+                WorkAttentionMode::Pursue,
+                session_target(),
+            ))
+            .await
+            .expect("recreate goal");
+        assert_closed_unresolved(&scene, &recreated.attention, &recreated.item);
+        let (_, created) = scene.goal("made anew").await;
+        assert_eq!(
+            record_of(&scene, &created),
+            Some(attention_dsl::AttentionWeighingRecord::Baselined)
+        );
+
+        let store = Arc::new(MemoryWorkGraphStore::new());
+        store.ensure_attention_weighing_ledger().await;
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+        let recreated = service
+            .recreate_goal(goal_request(
+                "a copy made by a migration, in memory",
+                WorkAttentionMode::Pursue,
+                session_target(),
+            ))
+            .await
+            .expect("recreate goal")
+            .attention;
+        let row = store
+            .attention_ledger_row(
+                &recreated.work_ref.realm_id,
+                &recreated.work_ref.namespace,
+                &recreated.binding_id,
+            )
+            .await
+            .expect("a ledger row");
+        assert_eq!(row.weighing, unresolved());
+    }
+
+    /// AN ITEM OLDER THAN THE LEDGER IS NOT NEW. The ledger's creation records
+    /// every item that exists then. A binding created later on such an item
+    /// that has no ledger row begins unresolved: missing rows are not proof
+    /// that nothing was started. Once that record is reconciled its row
+    /// stands, and the next binding of the item reads the rows. An item
+    /// created after the ledger begins baselined. The ledger's identity is
+    /// kept by a declared restore.
+    #[tokio::test]
+    async fn attention_binding_on_an_item_older_than_the_ledger_begins_unresolved() {
+        let scene = Durable::new(false);
+        let (old_item, old_binding) = scene.goal("made before the ledger").await;
+        scene.prune(&old_binding);
+        scene
+            .store
+            .ensure_attention_weighing_ledger()
+            .expect("the ledger");
+        let identity = scene
+            .store
+            .attention_ledger_head()
+            .expect("the head")
+            .store_identity;
+
+        let first = scene.bind(&old_item, session_target()).await;
+        let old_item = scene.item(&old_item).await;
+        assert_closed_unresolved(&scene, &first, &old_item);
+        reconcile(&scene, &first, &reconciliation(&first, &old_item, 0))
+            .expect("the reconciliation");
+        let second = scene.bind(&old_item, session_target()).await;
+        assert_eq!(
+            record_of(&scene, &second),
+            Some(attention_dsl::AttentionWeighingRecord::Baselined),
+            "the reconciled row stands for the item's history"
+        );
+
+        let (_, new_binding) = scene.goal("made after the ledger").await;
+        assert_eq!(
+            record_of(&scene, &new_binding),
+            Some(attention_dsl::AttentionWeighingRecord::Baselined)
+        );
+
+        scene
+            .store
+            .declare_attention_ledger_restored()
+            .expect("the declared restore");
+        let head = scene.store.attention_ledger_head().expect("the head");
+        assert_eq!(head.store_identity, identity);
+        assert_eq!(head.epoch, 2);
+    }
+
+    /// The memory store records the same boundary when its ledger is made.
+    #[tokio::test]
+    async fn attention_memory_store_records_the_items_older_than_its_ledger() {
+        let store = Arc::new(MemoryWorkGraphStore::new());
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+        let old = service
+            .create_goal(goal_request(
+                "made before the ledger, in memory",
+                WorkAttentionMode::Pursue,
+                session_target(),
+            ))
+            .await
+            .expect("create goal");
+        store.ensure_attention_weighing_ledger().await;
+        let state = store.inner.read().await;
+        assert!(state.attention_older_items.contains(&super::item_key(
+            &old.item.realm_id,
+            &old.item.namespace,
+            &old.item.id,
+        )));
+        let rule = |recreated, item_older_than_ledger| {
+            super::origin_for_new_binding(
+                &old.item,
+                1,
+                &[],
+                &[],
+                super::BindingCreation {
+                    recreated,
+                    item_older_than_ledger,
+                },
+            )
+        };
+        assert_eq!(
+            rule(false, true),
+            attention_dsl::AttentionWeighingOrigin::EarlierStartUnresolved
+        );
+        assert_eq!(
+            rule(true, false),
+            attention_dsl::AttentionWeighingOrigin::EarlierStartUnresolved
+        );
+        assert_eq!(
+            rule(false, false),
+            attention_dsl::AttentionWeighingOrigin::BindingCreated
         );
     }
 

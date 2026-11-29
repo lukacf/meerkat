@@ -101,7 +101,10 @@ arms = [
     "ReconcileWeighingActive", "ReconcileWeighingPaused", "ReconcileWeighingSuperseded",
     "ReconcileWeighingStopped",
     "MarkUnweighedClaimed", "MarkUnweighedUnclaimed", "BindClaimActive", "TurnStartFirst",
-    "TurnCompletedActive", "PauseActive", "ResumePaused", "SupersedeActive",
+    "TurnCompletedActive", "TurnCompletedPaused", "TurnCompletedSuperseded",
+    "TurnCompletedStopped", "WithdrawTurnStartActive", "WithdrawTurnStartPaused",
+    "WithdrawTurnStartSuperseded", "WithdrawTurnStartStopped",
+    "PauseActive", "ResumePaused", "SupersedeActive",
 ]
 for arm in arms:
     count = text.count("\n" + arm + "(")
@@ -143,7 +146,8 @@ audit_action_properties=(
   AuditCompletionOnlyOfItsOwnStart
   AuditStartOnlyWhenOwed
   AuditStartOnlyForTheCurrentProjection
-  AuditStartedLeavesOnlyByItsCompletionOrAReconciliation
+  AuditStartedLeavesOnlyByItsEndOrAReconciliation
+  AuditWithdrawalOnlyOfItsOwnStart
   AuditNoSecondStartAtARevision
   AuditNoMarkAtAnUnchangedRevision
   AuditOnlyAStartWritesItsClaim
@@ -274,6 +278,7 @@ fi
 for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimReadAsClaimLost \
   ClaimUnderAnotherKeyReadAsClaimLost NoStartBesideAnotherOwnersClaim \
   NoStartOnTheTargetsLapsedClaim OptedOutStartsNothing CompletionWhileOptedOut \
+  CompletionWhilePaused WithdrawnStartIsOwedAgain \
   PassedCountStartsNothing UnclaimedStartStandsUnbound \
   SecondStartUnderTheNextCount StartOutstandingStartsNothing \
   StartedUnderANewClaimReadAsStarted MarkAtAnUnchangedRevisionRefused \
@@ -522,7 +527,7 @@ PY
   # record of another epoch or ahead of its item is what it is for.
   for pair in start:TurnStartFirst claimed_mark:MarkUnweighedClaimed \
     unclaimed_mark:MarkUnweighedUnclaimed bind:BindClaimActive \
-    completion:TurnCompletedActive; do
+    completion:TurnCompletedActive withdrawal:WithdrawTurnStartActive; do
     trust_defect "${pair%%:*}_on_a_row_of_another_epoch" "${pair##*:}" "${epoch_line}"
     trust_defect "${pair%%:*}_on_a_row_of_another_binding" "${pair##*:}" "${names_line}"
   done
@@ -530,6 +535,29 @@ PY
   trust_defect bind_on_a_record_ahead_of_its_item BindClaimActive "${ahead_line}"
   trust_defect completion_on_a_record_ahead_of_its_item TurnCompletedActive \
     "${ahead_line_of_the_completion}"
+  trust_defect withdrawal_on_a_record_ahead_of_its_item WithdrawTurnStartActive \
+    "${ahead_line_of_the_completion}"
+
+  # The two withdrawal defects edit the Active arm.
+  mutate withdrawal_of_another_start AuditWithdrawalOnlyOfItsOwnStart \
+    "Action property AuditWithdrawalOnlyOfItsOwnStart" <<'PY'
+replace_arm_line(
+    "WithdrawTurnStartActive",
+    "    /\\ (weighing_starts = (offered_starts + 1))",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate withdrawal_at_another_revision AuditWithdrawalOnlyOfItsOwnStart \
+    "Action property AuditWithdrawalOnlyOfItsOwnStart" <<'PY'
+replace_arm_line(
+    "WithdrawTurnStartActive",
+    "    /\\ (weighed_item_revision = item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
 
   # A start that leaves the claim member of the start as it was.
   mutate start_does_not_keep_its_claim AuditOnlyAStartWritesItsClaim \
@@ -553,8 +581,8 @@ PY
 
   # The four mark defects edit the unclaimed arm, the one enabled in the
   # audit's first states (no claim is live there).
-  mutate mark_on_a_started_record AuditStartedLeavesOnlyByItsCompletionOrAReconciliation \
-    "Action property AuditStartedLeavesOnlyByItsCompletionOrAReconciliation" <<'PY'
+  mutate mark_on_a_started_record AuditStartedLeavesOnlyByItsEndOrAReconciliation \
+    "Action property AuditStartedLeavesOnlyByItsEndOrAReconciliation" <<'PY'
 replace_arm_line(
     "MarkUnweighedUnclaimed", "    /\\ (weighing_record # \"Started\")", "    /\\ TRUE", whole_line=True
 )

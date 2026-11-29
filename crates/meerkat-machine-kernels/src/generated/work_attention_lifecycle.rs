@@ -532,7 +532,6 @@ pub mod inputs {
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordAttentionTurnCompleted {
-        pub expected_revision: u64,
         pub item_revision: u64,
         pub offered_starts: u64,
         pub observed_item_revision: u64,
@@ -544,6 +543,15 @@ pub mod inputs {
     pub struct InitializeAttentionWeighing {
         pub origin: AttentionWeighingOrigin,
         pub item_revision: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct WithdrawAttentionTurnStart {
+        pub item_revision: u64,
+        pub offered_starts: u64,
+        pub observed_item_revision: u64,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ReconcileAttentionWeighing {
@@ -572,6 +580,7 @@ pub enum Input {
     RecordAttentionTurnStart(inputs::RecordAttentionTurnStart),
     RecordAttentionTurnCompleted(inputs::RecordAttentionTurnCompleted),
     InitializeAttentionWeighing(inputs::InitializeAttentionWeighing),
+    WithdrawAttentionTurnStart(inputs::WithdrawAttentionTurnStart),
     ReconcileAttentionWeighing(inputs::ReconcileAttentionWeighing),
 }
 impl Input {
@@ -589,6 +598,7 @@ impl Input {
             Self::RecordAttentionTurnStart(_) => InputKind::RecordAttentionTurnStart,
             Self::RecordAttentionTurnCompleted(_) => InputKind::RecordAttentionTurnCompleted,
             Self::InitializeAttentionWeighing(_) => InputKind::InitializeAttentionWeighing,
+            Self::WithdrawAttentionTurnStart(_) => InputKind::WithdrawAttentionTurnStart,
             Self::ReconcileAttentionWeighing(_) => InputKind::ReconcileAttentionWeighing,
         }
     }
@@ -607,6 +617,7 @@ pub enum InputKind {
     RecordAttentionTurnStart,
     RecordAttentionTurnCompleted,
     InitializeAttentionWeighing,
+    WithdrawAttentionTurnStart,
     ReconcileAttentionWeighing,
 }
 
@@ -738,6 +749,13 @@ pub enum TransitionId {
     BindClaimActive,
     TurnStartFirst,
     TurnCompletedActive,
+    TurnCompletedPaused,
+    TurnCompletedSuperseded,
+    TurnCompletedStopped,
+    WithdrawTurnStartActive,
+    WithdrawTurnStartPaused,
+    WithdrawTurnStartSuperseded,
+    WithdrawTurnStartStopped,
     ReconcileWeighingActive,
     ReconcileWeighingPaused,
     ReconcileWeighingSuperseded,

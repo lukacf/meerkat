@@ -508,12 +508,11 @@ TurnStartFirst(expected_revision, projected_item_revision, item_revision, offere
     /\ UnchangedFrame_44f8481633871454
 
 
-TurnCompletedActive(expected_revision, item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding) ==
+TurnCompletedActive(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
     /\ (record_epoch = ledger_epoch)
     /\ (record_names_binding = TRUE)
     /\ (weighed_item_revision <= observed_item_revision)
-    /\ (revision = expected_revision)
     /\ (weighing_record = "Started")
     /\ (weighed_item_revision = item_revision)
     /\ (weighing_starts = (offered_starts + 1))
@@ -521,6 +520,108 @@ TurnCompletedActive(expected_revision, item_revision, offered_starts, observed_i
     /\ model_step_count' = model_step_count + 1
     /\ weighing_record' = "Weighed"
     /\ UnchangedFrame_f738fe243854d7cc
+
+
+TurnCompletedPaused(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Paused"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= observed_item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighed_item_revision = item_revision)
+    /\ (weighing_starts = (offered_starts + 1))
+    /\ phase' = "Paused"
+    /\ model_step_count' = model_step_count + 1
+    /\ weighing_record' = "Weighed"
+    /\ UnchangedFrame_f738fe243854d7cc
+
+
+TurnCompletedSuperseded(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Superseded"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= observed_item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighed_item_revision = item_revision)
+    /\ (weighing_starts = (offered_starts + 1))
+    /\ phase' = "Superseded"
+    /\ model_step_count' = model_step_count + 1
+    /\ weighing_record' = "Weighed"
+    /\ UnchangedFrame_f738fe243854d7cc
+
+
+TurnCompletedStopped(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Stopped"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= observed_item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighed_item_revision = item_revision)
+    /\ (weighing_starts = (offered_starts + 1))
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ weighing_record' = "Weighed"
+    /\ UnchangedFrame_f738fe243854d7cc
+
+
+WithdrawTurnStartActive(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Active"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= observed_item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighed_item_revision = item_revision)
+    /\ (weighing_starts = (offered_starts + 1))
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ weighing_record' = "NeverWeighed"
+    /\ weighed_item_revision' = 0
+    /\ UnchangedFrame_dc18488faa21fb23
+
+
+WithdrawTurnStartPaused(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Paused"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= observed_item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighed_item_revision = item_revision)
+    /\ (weighing_starts = (offered_starts + 1))
+    /\ phase' = "Paused"
+    /\ model_step_count' = model_step_count + 1
+    /\ weighing_record' = "NeverWeighed"
+    /\ weighed_item_revision' = 0
+    /\ UnchangedFrame_dc18488faa21fb23
+
+
+WithdrawTurnStartSuperseded(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Superseded"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= observed_item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighed_item_revision = item_revision)
+    /\ (weighing_starts = (offered_starts + 1))
+    /\ phase' = "Superseded"
+    /\ model_step_count' = model_step_count + 1
+    /\ weighing_record' = "NeverWeighed"
+    /\ weighed_item_revision' = 0
+    /\ UnchangedFrame_dc18488faa21fb23
+
+
+WithdrawTurnStartStopped(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding) ==
+    /\ phase = "Stopped"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= observed_item_revision)
+    /\ (weighing_record = "Started")
+    /\ (weighed_item_revision = item_revision)
+    /\ (weighing_starts = (offered_starts + 1))
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ weighing_record' = "NeverWeighed"
+    /\ weighed_item_revision' = 0
+    /\ UnchangedFrame_dc18488faa21fb23
 
 
 ReconcileWeighingActive(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, record_epoch, ledger_epoch, record_names_binding) ==
@@ -631,7 +732,14 @@ Next ==
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : MarkUnweighedUnclaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : BindClaimActive(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E projected_item_revision \in 0..2 : \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnStartFirst(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, TRUE, record_epoch, ledger_epoch, TRUE)
-    \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedActive(expected_revision, item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedActive(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Paused") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedPaused(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Superseded") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedSuperseded(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Stopped") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedStopped(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Active") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : WithdrawTurnStartActive(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Paused") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : WithdrawTurnStartPaused(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Superseded") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : WithdrawTurnStartSuperseded(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Stopped") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : WithdrawTurnStartStopped(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E fenced_item_revision \in 0..2 : \E offered_starts \in 0..2 : \E grant \in AttentionReconciliationGrantValues : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ReconcileWeighingActive(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Paused") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E fenced_item_revision \in 0..2 : \E offered_starts \in 0..2 : \E grant \in AttentionReconciliationGrantValues : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ReconcileWeighingPaused(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Superseded") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E fenced_item_revision \in 0..2 : \E offered_starts \in 0..2 : \E grant \in AttentionReconciliationGrantValues : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : ReconcileWeighingSuperseded(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, record_epoch, ledger_epoch, TRUE)

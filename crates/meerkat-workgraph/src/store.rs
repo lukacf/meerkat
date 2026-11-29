@@ -251,6 +251,23 @@ pub trait WorkGraphStore: Send + Sync {
         Err(unsupported(self.kind()))
     }
 
+    /// `insert_goal` for a goal that re-creates an earlier one, such as the
+    /// copy a realm migration makes. Where the store keeps an attention
+    /// weighing ledger, the new binding's first record is unresolved
+    /// whatever the item's rows say: a re-creation never clears an attempt
+    /// nobody accounted for. A store with no ledger creates the goal as
+    /// `insert_goal` does.
+    async fn insert_goal_recreated(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal(item, item_event, attention, attention_event)
+            .await
+    }
+
     /// Insert attention for an existing item after proving its revision and
     /// nonterminal lifecycle in the same transaction.
     async fn insert_attention_for_existing_item(
@@ -796,6 +813,13 @@ struct MemoryWorkGraphState {
     attention_ledger_epoch: Option<u64>,
     // What each reconciliation of a weighing record left behind, in order.
     attention_reconciliations: Vec<attention_weighing::AttentionReconciliationReceipt>,
+    // The ledger's identity, minted when the ledger is created, and its
+    // store-wide count of committed starts.
+    attention_ledger_identity: String,
+    attention_ledger_committed_starts: u64,
+    // The items that existed when the ledger was created: a binding
+    // created on one of them that has no ledger row begins unresolved.
+    attention_older_items: std::collections::BTreeSet<(String, WorkNamespace, WorkItemId)>,
     edges: Vec<WorkEdge>,
     events: Vec<WorkGraphEvent>,
     next_event_seq: i64,
@@ -866,6 +890,64 @@ impl MemoryWorkGraphStore {
             guard.append_event(event);
             Ok(WorkItemAdmissionInsert::Inserted(item))
         })
+    }
+}
+
+impl MemoryWorkGraphStore {
+    /// The goal-creating write. `recreated` says that the goal re-creates
+    /// an earlier one: its binding's first weighing record is then
+    /// unresolved.
+    async fn insert_goal_as(
+        &self,
+        mut item: WorkItem,
+        mut item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        recreated: bool,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        WorkGraphMachine::validate_item_projection(&item)?;
+        let mut guard = self.inner.write().await;
+        let item_key = item_key(&item.realm_id, &item.namespace, &item.id);
+        if guard.items.contains_key(&item_key) {
+            return Err(WorkGraphError::Conflict(format!(
+                "work item {} already exists",
+                item.id
+            )));
+        }
+        let attention_key = attention_key(
+            &attention.work_ref.realm_id,
+            &attention.work_ref.namespace,
+            &attention.binding_id,
+        );
+        if guard.attention.contains_key(&attention_key) {
+            return Err(WorkGraphError::Conflict(format!(
+                "work attention binding {} already exists",
+                attention.binding_id
+            )));
+        }
+        if let Some(occupant) = active_target_occupant_in(guard.attention.values(), &attention) {
+            return Err(active_target_conflict(&attention, &occupant));
+        }
+        enrich_item_transition_facts(
+            None,
+            &mut item,
+            guard.items.values(),
+            guard.edges.iter(),
+            &mut item_event,
+        )?;
+        // The binding's first weighing record is written with the binding,
+        // and only here.
+        let first_row = guard.first_attention_ledger_row(&attention, &item, recreated);
+        guard.items.insert(item_key, item.clone());
+        guard
+            .attention
+            .insert(attention_key.clone(), attention.clone());
+        if let Some(first_row) = first_row {
+            guard.attention_weighing.insert(attention_key, first_row);
+        }
+        guard.append_event(item_event);
+        guard.append_event(attention_event);
+        Ok((item, attention))
     }
 }
 
@@ -1586,54 +1668,24 @@ impl WorkGraphStore for MemoryWorkGraphStore {
 
     async fn insert_goal(
         &self,
-        mut item: WorkItem,
-        mut item_event: WorkGraphEvent,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        WorkGraphMachine::validate_item_projection(&item)?;
-        let mut guard = self.inner.write().await;
-        let item_key = item_key(&item.realm_id, &item.namespace, &item.id);
-        if guard.items.contains_key(&item_key) {
-            return Err(WorkGraphError::Conflict(format!(
-                "work item {} already exists",
-                item.id
-            )));
-        }
-        let attention_key = attention_key(
-            &attention.work_ref.realm_id,
-            &attention.work_ref.namespace,
-            &attention.binding_id,
-        );
-        if guard.attention.contains_key(&attention_key) {
-            return Err(WorkGraphError::Conflict(format!(
-                "work attention binding {} already exists",
-                attention.binding_id
-            )));
-        }
-        if let Some(occupant) = active_target_occupant_in(guard.attention.values(), &attention) {
-            return Err(active_target_conflict(&attention, &occupant));
-        }
-        enrich_item_transition_facts(
-            None,
-            &mut item,
-            guard.items.values(),
-            guard.edges.iter(),
-            &mut item_event,
-        )?;
-        // The binding's first weighing record is written with the binding,
-        // and only here.
-        let first_row = guard.first_attention_ledger_row(&attention, &item);
-        guard.items.insert(item_key, item.clone());
-        guard
-            .attention
-            .insert(attention_key.clone(), attention.clone());
-        if let Some(first_row) = first_row {
-            guard.attention_weighing.insert(attention_key, first_row);
-        }
-        guard.append_event(item_event);
-        guard.append_event(attention_event);
-        Ok((item, attention))
+        self.insert_goal_as(item, item_event, attention, attention_event, false)
+            .await
+    }
+
+    async fn insert_goal_recreated(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(item, item_event, attention, attention_event, true)
+            .await
     }
 
     async fn insert_attention_for_existing_item(
@@ -1684,7 +1736,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         }
         // The binding's first weighing record is written with the binding,
         // and only here.
-        let first_row = guard.first_attention_ledger_row(&attention, item);
+        let first_row = guard.first_attention_ledger_row(&attention, item, false);
         guard.attention.insert(key.clone(), attention.clone());
         if let Some(first_row) = first_row {
             guard.attention_weighing.insert(key, first_row);
@@ -1790,7 +1842,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                     &work_ref.namespace,
                     &work_ref.item_id,
                 ))
-                .and_then(|item| guard.first_attention_ledger_row(&replacement, item))
+                .and_then(|item| guard.first_attention_ledger_row(&replacement, item, false))
         };
         guard.attention.insert(previous_key, previous.clone());
         guard
@@ -2915,6 +2967,63 @@ impl SqliteWorkGraphStore {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl SqliteWorkGraphStore {
+    /// The goal-creating write. `recreated` says that the goal re-creates
+    /// an earlier one: its binding's first weighing record is then
+    /// unresolved.
+    async fn insert_goal_as(
+        &self,
+        mut item: WorkItem,
+        mut item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        recreated: bool,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        WorkGraphMachine::validate_item_projection(&item)?;
+        self.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if let Some(occupant) = active_target_occupant_tx(&tx, &attention)? {
+                return Err(active_target_conflict(&attention, &occupant));
+            }
+            let items = list_sqlite_items(
+                &tx,
+                &WorkItemFilter {
+                    realm_id: Some(item.realm_id.clone()),
+                    namespace: Some(item.namespace.clone()),
+                    include_terminal: true,
+                    ..WorkItemFilter::default()
+                },
+            )?;
+            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
+            enrich_item_transition_facts(
+                None,
+                &mut item,
+                items.iter(),
+                edges.iter(),
+                &mut item_event,
+            )?;
+            insert_item_tx(&tx, &item)?;
+            insert_attention_tx(&tx, &attention)?;
+            // The binding's first weighing record, in this transaction and
+            // only when the file has the ledger.
+            attention_weighing::initialize_in_creating_transaction(
+                &tx,
+                &attention,
+                Some(&item),
+                recreated,
+            );
+            insert_event_tx(&tx, &item_event)?;
+            insert_event_tx(&tx, &attention_event)?;
+            tx.commit()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            Ok((item, attention))
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
 impl WorkGraphStore for SqliteWorkGraphStore {
     fn kind(&self) -> WorkGraphStoreKind {
@@ -3661,47 +3770,24 @@ impl WorkGraphStore for SqliteWorkGraphStore {
 
     async fn insert_goal(
         &self,
-        mut item: WorkItem,
-        mut item_event: WorkGraphEvent,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        WorkGraphMachine::validate_item_projection(&item)?;
-        self.with_connection(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            if let Some(occupant) = active_target_occupant_tx(&tx, &attention)? {
-                return Err(active_target_conflict(&attention, &occupant));
-            }
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(item.realm_id.clone()),
-                    namespace: Some(item.namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
-            enrich_item_transition_facts(
-                None,
-                &mut item,
-                items.iter(),
-                edges.iter(),
-                &mut item_event,
-            )?;
-            insert_item_tx(&tx, &item)?;
-            insert_attention_tx(&tx, &attention)?;
-            // The binding's first weighing record, in this transaction and
-            // only when the file has the ledger.
-            attention_weighing::initialize_in_creating_transaction(&tx, &attention, Some(&item));
-            insert_event_tx(&tx, &item_event)?;
-            insert_event_tx(&tx, &attention_event)?;
-            tx.commit()
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            Ok((item, attention))
-        })
+        self.insert_goal_as(item, item_event, attention, attention_event, false)
+            .await
+    }
+
+    async fn insert_goal_recreated(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(item, item_event, attention, attention_event, true)
+            .await
     }
 
     async fn insert_attention_for_existing_item(
@@ -3746,7 +3832,12 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             insert_attention_tx(&tx, &attention)?;
             // The binding's first weighing record, in this transaction and
             // only when the file has the ledger.
-            attention_weighing::initialize_in_creating_transaction(&tx, &attention, Some(&item));
+            attention_weighing::initialize_in_creating_transaction(
+                &tx,
+                &attention,
+                Some(&item),
+                false,
+            );
             insert_event_tx(&tx, &event)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -3841,7 +3932,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             // The replacement's first weighing record, in this transaction
             // and only when the file has the ledger. The replaced binding's
             // row stays as it is.
-            attention_weighing::initialize_in_creating_transaction(&tx, &replacement, None);
+            attention_weighing::initialize_in_creating_transaction(&tx, &replacement, None, false);
             insert_event_tx(&tx, &previous_event)?;
             insert_event_tx(&tx, &replacement_event)?;
             tx.commit()

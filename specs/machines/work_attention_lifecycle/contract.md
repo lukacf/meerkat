@@ -28,8 +28,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
-- `RecordAttentionTurnCompleted`(expected_revision: u64, item_revision: u64, offered_starts: u64, observed_item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `RecordAttentionTurnCompleted`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `InitializeAttentionWeighing`(origin: AttentionWeighingOrigin, item_revision: u64)
+- `WithdrawAttentionTurnStart`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 
 ## Signals
@@ -463,17 +464,107 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `TurnCompletedActive`
 - From: `Active`
-- On: `RecordAttentionTurnCompleted`(expected_revision, item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
-  - `revision_current`
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
+
+### `TurnCompletedPaused`
+- From: `Paused`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+- Emits: `AttentionWeighingRecorded`
+- To: `Paused`
+
+### `TurnCompletedSuperseded`
+- From: `Superseded`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+- Emits: `AttentionWeighingRecorded`
+- To: `Superseded`
+
+### `TurnCompletedStopped`
+- From: `Stopped`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+- Emits: `AttentionWeighingRecorded`
+- To: `Stopped`
+
+### `WithdrawTurnStartActive`
+- From: `Active`
+- On: `WithdrawAttentionTurnStart`(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `withdraws_the_started_revision`
+  - `withdraws_its_own_start`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `WithdrawTurnStartPaused`
+- From: `Paused`
+- On: `WithdrawAttentionTurnStart`(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `withdraws_the_started_revision`
+  - `withdraws_its_own_start`
+- Emits: `AttentionWeighingRecorded`
+- To: `Paused`
+
+### `WithdrawTurnStartSuperseded`
+- From: `Superseded`
+- On: `WithdrawAttentionTurnStart`(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `withdraws_the_started_revision`
+  - `withdraws_its_own_start`
+- Emits: `AttentionWeighingRecorded`
+- To: `Superseded`
+
+### `WithdrawTurnStartStopped`
+- From: `Stopped`
+- On: `WithdrawAttentionTurnStart`(item_revision, offered_starts, observed_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `withdraws_the_started_revision`
+  - `withdraws_its_own_start`
+- Emits: `AttentionWeighingRecorded`
+- To: `Stopped`
 
 ### `ReconcileWeighingActive`
 - From: `Active`

@@ -136,6 +136,27 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `TurnCompletedActive`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 - `ReconcileWeighingActive`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`

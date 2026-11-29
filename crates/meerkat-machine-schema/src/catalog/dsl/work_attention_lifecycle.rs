@@ -336,9 +336,11 @@ machine! {
             },
             // `item_revision` is the revision the completed turn was started
             // at, as the completion names it; `observed_item_revision` is
-            // the item's revision as the store reads it now.
+            // the item's revision as the store reads it now. It carries no
+            // binding revision: a turn that ran did end, whatever was done
+            // to its binding meanwhile, and its identity is the started
+            // revision and the count.
             RecordAttentionTurnCompleted {
-                expected_revision: u64,
                 item_revision: u64,
                 offered_starts: u64,
                 observed_item_revision: u64,
@@ -371,6 +373,21 @@ machine! {
             // The machine refuses a reconciliation with no grant, one whose
             // fence is not the item's revision and one that names another
             // attempt than the record's.
+            // The withdrawal of a start whose hand-over was refused. The
+            // store sends it only when the admission that was to take the
+            // turn answered, in the same call, that it did not take it: the
+            // attempt then started nothing. It names the start exactly (the
+            // revision it was decided at and the count it was offered
+            // under). An error, a timeout or a cut says nothing of the kind,
+            // and nothing is withdrawn then.
+            WithdrawAttentionTurnStart {
+                item_revision: u64,
+                offered_starts: u64,
+                observed_item_revision: u64,
+                record_epoch: u64,
+                ledger_epoch: u64,
+                record_names_binding: bool,
+            },
             ReconcileAttentionWeighing {
                 expected_revision: u64,
                 item_revision: u64,
@@ -1225,7 +1242,8 @@ machine! {
         // no live claim it writes no claim, so a record already bound keeps
         // the claim it was bound to. It carries no actor and no reason, so it
         // reopens nothing: a record at "started" leaves only by the
-        // completion of that start or by a reconciliation, and a record
+        // completion or the withdrawal of that start or by a
+        // reconciliation, and a record
         // baselined or weighed is
         // marked only once the item has moved past the revision it stands at.
         transition MarkUnweighedClaimed {
@@ -1418,10 +1436,13 @@ machine! {
         // started at, and for exactly the start its offer made: the count is
         // the offer's plus one. A completion of an earlier start, or of a
         // start that was never made, completes nothing. It never moves the
-        // count.
-        transition TurnCompletedActive {
+        // count. It is taken in every phase and asks no binding revision: a
+        // pause governs starts, not whether a turn that ran has weighed its
+        // revision, and a turn whose binding was paused or replaced while
+        // it ran did end.
+        transition TurnCompleted {
+            per_phase [Active, Paused, Superseded, Stopped]
             on input RecordAttentionTurnCompleted {
-                expected_revision,
                 item_revision,
                 offered_starts,
                 observed_item_revision,
@@ -1429,13 +1450,11 @@ machine! {
                 ledger_epoch,
                 record_names_binding
             }
-            guard "active" { self.lifecycle_phase == Phase::Active }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
                 self.weighed_item_revision <= observed_item_revision
             }
-            guard "revision_current" { self.revision == expected_revision }
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "completes_the_started_revision" { self.weighed_item_revision == item_revision }
             guard "completes_its_own_start" { self.weighing_starts == offered_starts + 1 }
@@ -1449,8 +1468,44 @@ machine! {
             }
         }
 
+        // The withdrawal of a start whose hand-over was refused: the record
+        // goes back to never weighed, so the turn is owed again, and a later
+        // start is made under the next count: the withdrawn start's count is
+        // spent. Only that very start is withdrawn: the record must stand at
+        // "started" at the named revision with the count the offer's plus
+        // one. It is taken in every phase, as the completion is.
+        transition WithdrawTurnStart {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input WithdrawAttentionTurnStart {
+                item_revision,
+                offered_starts,
+                observed_item_revision,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= observed_item_revision
+            }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "withdraws_the_started_revision" { self.weighed_item_revision == item_revision }
+            guard "withdraws_its_own_start" { self.weighing_starts == offered_starts + 1 }
+            update {
+                self.weighing_record = AttentionWeighingRecord::NeverWeighed;
+                self.weighed_item_revision = 0;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::NeverWeighed,
+                item_revision: 0
+            }
+        }
+
         // The reconciliation: the only way out of "unresolved" and, beside
-        // the completion of that very start, the only way out of "started".
+        // the completion and the withdrawal of that very start, the only way
+        // out of "started".
         // It is taken in every phase: the record of a binding that was
         // replaced or stopped still stands in the ledger, and the next
         // binding of its item begins unresolved until that record is

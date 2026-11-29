@@ -31,9 +31,13 @@
 \*     revision, only when a turn is owed and only under the count the
 \*     hand-over was offered under, and it keeps the claim it was made under;
 \*   - a record at Started is never owed, takes no claim bind, and leaves
-\*     Started only by the completion of that very start or by a
-\*     reconciliation: an attempt whose completion never comes is started
-\*     again by nothing;
+\*     Started only by the completion of that very start, by its withdrawal
+\*     or by a reconciliation: an attempt whose completion never comes is
+\*     started again by nothing;
+\*   - a withdrawal takes back exactly one start (the revision it was decided
+\*     at and the count it was offered under) and leaves the turn owed with
+\*     its count spent; the machine cannot know that the hand-over was
+\*     refused: that is the sender's word;
 \*   - an unresolved record leaves only by a reconciliation;
 \*   - a reconciliation is taken only on a record at Started or unresolved,
 \*     or on a record of an older ledger epoch or ahead of its item whatever
@@ -47,9 +51,10 @@
 \*     with no record, on an unresolved or started record and on a record
 \*     baselined or weighed at the item's revision;
 \*   - a completion counts only for the revision its turn was started at and
-\*     only for its own start (the count is its offer's plus one), and never
-\*     moves the count; marks, completions and reconciliations do not ask the
-\*     host's switch.
+\*     only for its own start (the count is its offer's plus one), never
+\*     moves the count, and is taken in every phase of the binding; marks,
+\*     completions, withdrawals and reconciliations do not ask the host's
+\*     switch.
 \*
 \* The generated model can say none of this about where the observations
 \* come from: it draws each of them freely. This audit keeps the generated
@@ -79,10 +84,11 @@
 \* ledger's (the epoch raised, the row naming another binding) and the
 \* machine's (the first record under either origin and in any phase, the
 \* unweighed mark, the claim binding, the start under any offered count and
-\* a projection at or one behind the item, the completion for any revision
-\* and offered count, the reconciliation under either grant with any fence
-\* and for any count, a pause, a resume and a supersede). The start, the
-\* completion and the reconciliation are offered in every state, whatever a
+\* a projection at or one behind the item, the completion and the
+\* withdrawal for any revision and offered count in any phase, the
+\* reconciliation under either grant with any fence and for any count, a
+\* pause, a resume and a supersede). The start, the completion, the
+\* withdrawal and the reconciliation are offered in every state, whatever a
 \* shell would have asked first: the properties are the machine's own.
 \*
 \* The fourteen generated classification arms (twelve in the catalog, one of
@@ -111,14 +117,19 @@
 \*     equal to the item's revision.
 \*   AuditNoSecondStartAtARevision: the revision such a step weighs was never
 \*     started before, since the last reconciliation (a reconciliation
-\*     accounts for the starts before it). It is per binding.
+\*     accounts for the starts before it) and but for a start that was
+\*     withdrawn. It is per binding.
 \*   AuditOnlyAStartWritesItsClaim: such a step writes the claim the record is
 \*     bound to into the start's own member, and no other step writes it.
 \*   AuditStartedRecordTakesNoBind: no step changes the claim a started record
 \*     is bound to.
-\*   AuditStartedLeavesOnlyByItsCompletionOrAReconciliation: a step that takes
-\*     the record out of Started takes it to Weighed and leaves its revision,
-\*     or is a reconciliation and takes it to Baselined.
+\*   AuditStartedLeavesOnlyByItsEndOrAReconciliation: a step that takes the
+\*     record out of Started takes it to Weighed and leaves its revision, or
+\*     is a withdrawal and takes it to never weighed, or is a reconciliation
+\*     and takes it to Baselined.
+\*   AuditWithdrawalOnlyOfItsOwnStart: a withdrawal is taken from Started,
+\*     names the started revision and the count one below the record's, and
+\*     leaves the count and the claims.
 \*   AuditCompletionNeverMovesTheCount: a step from Started to Weighed leaves
 \*     the count.
 \*   AuditCompletionOnlyOfTheStartedRevision: such a step carries the revision
@@ -126,9 +137,9 @@
 \*   AuditCompletionOnlyOfItsOwnStart: such a step was offered under the count
 \*     one below the record's.
 \*   AuditNoMarkAtAnUnchangedRevision: a step that takes the record to never
-\*     weighed is taken from a record baselined or weighed behind the item's
-\*     revision. As worded it also refuses a mark with no record and on a
-\*     started or unresolved record.
+\*     weighed is a withdrawal, or is taken from a record baselined or weighed
+\*     behind the item's revision. As worded it also refuses a mark with no
+\*     record and on a started or unresolved record.
 \*   AuditFirstRecordIsBaselinedOrUnresolved: a step that leaves "no record"
 \*     leaves it for baselined or unresolved, unbound and with no start.
 \*   AuditFirstRecordOffActiveIsUnresolved: such a step taken from a binding
@@ -199,7 +210,10 @@ VARIABLES
     audit_reconcile_grant,   \* the grant the last reconciliation carried
     audit_reconcile_fence,   \* the item revision the last reconciliation named
     audit_reconcile_offered, \* the count the last reconciliation named
-    audit_reconciled_from    \* the record's value before the last reconciliation
+    audit_reconciled_from,   \* the record's value before the last reconciliation
+    audit_withdrawn,         \* how many withdrawals were taken
+    audit_withdrawn_revision, \* the revision the last withdrawal named
+    audit_withdrawal_offered \* the count the last withdrawal named
 
 itemVars == <<audit_item_revision, audit_item_claim, audit_claimed_at, audit_lease,
               audit_clock, audit_claims_made>>
@@ -209,7 +223,8 @@ turnVars == <<audit_offered, audit_completed, audit_completion_offered, audit_st
               audit_projected, audit_started_revisions>>
 reconcileVars == <<audit_reconciled, audit_reconcile_grant, audit_reconcile_fence,
                    audit_reconcile_offered, audit_reconciled_from>>
-historyVars == <<turnVars, reconcileVars>>
+withdrawVars == <<audit_withdrawn, audit_withdrawn_revision, audit_withdrawal_offered>>
+historyVars == <<turnVars, reconcileVars, withdrawVars>>
 auditVars == <<itemVars, hostVars, ledgerVars, historyVars>>
 
 \* The five members of the weighing record.
@@ -393,17 +408,40 @@ AuditStart ==
     /\ audit_started_revisions' = audit_started_revisions \cup {audit_item_revision}
     /\ UNCHANGED <<audit_completed, audit_completion_offered>>
     /\ UNCHANGED reconcileVars
+    /\ UNCHANGED withdrawVars
 
-\* The completion, for any revision and offered count.
+\* The completion, for any revision and offered count, in the binding's
+\* phase.
 AuditComplete ==
     /\ \E completed \in AuditItemRevisions :
          \E offered \in AuditOfferedCounts :
-           /\ TurnCompletedActive(revision, completed, offered, audit_item_revision,
-                                  audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+           /\ \/ TurnCompletedActive(completed, offered, audit_item_revision, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+              \/ TurnCompletedPaused(completed, offered, audit_item_revision, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+              \/ TurnCompletedSuperseded(completed, offered, audit_item_revision, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+              \/ TurnCompletedStopped(completed, offered, audit_item_revision, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
            /\ audit_completed' = completed
            /\ audit_completion_offered' = offered
     /\ UNCHANGED <<audit_offered, audit_started_under, audit_projected,
                    audit_started_revisions>>
+    /\ UNCHANGED reconcileVars
+    /\ UNCHANGED withdrawVars
+
+\* The withdrawal, for any revision and offered count, in the binding's
+\* phase. A withdrawn start started nothing: its revision may be started
+\* again.
+AuditWithdraw ==
+    /\ \E withdrawn \in AuditItemRevisions :
+         \E offered \in AuditOfferedCounts :
+           /\ \/ WithdrawTurnStartActive(withdrawn, offered, audit_item_revision, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+              \/ WithdrawTurnStartPaused(withdrawn, offered, audit_item_revision, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+              \/ WithdrawTurnStartSuperseded(withdrawn, offered, audit_item_revision, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+              \/ WithdrawTurnStartStopped(withdrawn, offered, audit_item_revision, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+           /\ audit_withdrawn_revision' = withdrawn
+           /\ audit_withdrawal_offered' = offered
+    /\ audit_withdrawn' = audit_withdrawn + 1
+    /\ audit_started_revisions' = audit_started_revisions \ {weighed_item_revision}
+    /\ UNCHANGED <<audit_offered, audit_completed, audit_completion_offered, audit_started_under,
+                   audit_projected>>
     /\ UNCHANGED reconcileVars
 
 \* The reconciliation, in the binding's phase, under either grant, with any
@@ -437,6 +475,7 @@ AuditReconcile ==
     /\ audit_started_revisions' = {}
     /\ UNCHANGED <<audit_offered, audit_completed, audit_completion_offered, audit_started_under,
                    audit_projected>>
+    /\ UNCHANGED withdrawVars
 
 \* The binding's own lifecycle.
 AuditLifecycle ==
@@ -455,6 +494,7 @@ AuditMachineStep ==
              \/ AuditBind
              \/ AuditStart
              \/ AuditComplete
+             \/ AuditWithdraw
              \/ AuditLifecycle
 
 AuditNext ==
@@ -486,6 +526,9 @@ AuditInit ==
     /\ audit_reconcile_fence = 0
     /\ audit_reconcile_offered = 0
     /\ audit_reconciled_from = "NoRecord"
+    /\ audit_withdrawn = 0
+    /\ audit_withdrawn_revision = 0
+    /\ audit_withdrawal_offered = 0
 
 AuditSpec == AuditInit /\ [][AuditNext]_<<vars, auditVars>>
 
@@ -496,6 +539,7 @@ AuditStateConstraint == model_step_count <= AuditMaxSteps
 AuditStartStep == weighing_starts' # weighing_starts
 AuditCompletionStep == weighing_record = "Started" /\ weighing_record' = "Weighed"
 AuditReconciliationStep == audit_reconciled' # audit_reconciled
+AuditWithdrawalStep == audit_withdrawn' # audit_withdrawn
 
 \* A record stands behind the item, and a turn is owed, in this module's own
 \* words.
@@ -536,19 +580,29 @@ AuditStartOnlyWhenOwed ==
 AuditStartOnlyForTheCurrentProjection ==
     [][AuditStartStep => audit_projected' = audit_item_revision]_<<vars, auditVars>>
 
-AuditStartedLeavesOnlyByItsCompletionOrAReconciliation ==
+AuditStartedLeavesOnlyByItsEndOrAReconciliation ==
     [][(weighing_record = "Started" /\ weighing_record' # "Started") =>
          \/ /\ weighing_record' = "Weighed"
             /\ weighed_item_revision' = weighed_item_revision
+         \/ /\ AuditWithdrawalStep
+            /\ weighing_record' = "NeverWeighed"
          \/ /\ AuditReconciliationStep
             /\ weighing_record' = "Baselined"]_<<vars, auditVars>>
+
+AuditWithdrawalOnlyOfItsOwnStart ==
+    [][AuditWithdrawalStep =>
+         /\ weighing_record = "Started"
+         /\ audit_withdrawn_revision' = weighed_item_revision
+         /\ weighing_starts = audit_withdrawal_offered' + 1
+         /\ weighing_starts' = weighing_starts
+         /\ UNCHANGED <<bound_claimed_at_utc_ms, started_claimed_at_utc_ms>>]_<<vars, auditVars>>
 
 AuditNoSecondStartAtARevision ==
     [][AuditStartStep => audit_item_revision \notin audit_started_revisions]_<<vars, auditVars>>
 
 AuditNoMarkAtAnUnchangedRevision ==
     [][(weighing_record # "NeverWeighed" /\ weighing_record' = "NeverWeighed") =>
-         AuditStandsBehindTheItem]_<<vars, auditVars>>
+         (AuditWithdrawalStep \/ AuditStandsBehindTheItem)]_<<vars, auditVars>>
 
 AuditOnlyAStartWritesItsClaim ==
     [][/\ (AuditStartStep => started_claimed_at_utc_ms' = bound_claimed_at_utc_ms)
@@ -661,7 +715,12 @@ AuditNoStartEnabled == \A offered \in AuditOfferedCounts : ~AuditStartEnabledUnd
 \* A completion of the started revision offered under `offered` is enabled
 \* now.
 AuditCompletionEnabledUnder(offered) ==
-    ENABLED TurnCompletedActive(revision, weighed_item_revision, offered, audit_item_revision,
+    ENABLED TurnCompletedActive(weighed_item_revision, offered, audit_item_revision,
+                                audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+\* The same for a binding that is paused.
+AuditCompletionEnabledWhilePausedUnder(offered) ==
+    ENABLED TurnCompletedPaused(weighed_item_revision, offered, audit_item_revision,
                                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 
 \* A mark is enabled now, by either arm.
@@ -747,6 +806,27 @@ AuditWitnessCompletionWhileOptedOut ==
     /\ weighing_starts = 1
     /\ AuditRecordTrusted
     /\ AuditCompletionEnabledUnder(0)
+\* The binding is paused while its turn is outstanding: the turn's own
+\* completion is enabled, and one offered under another count is not.
+AuditWitnessCompletionWhilePaused ==
+    /\ phase = "Paused"
+    /\ weighing_record = "Started"
+    /\ weighing_starts = 1
+    /\ AuditRecordTrusted
+    /\ AuditCompletionEnabledWhilePausedUnder(0)
+    /\ ~AuditCompletionEnabledWhilePausedUnder(1)
+\* A start was withdrawn: the turn is owed again, its count is spent, and a
+\* start under the next count is enabled.
+AuditWitnessWithdrawnStartIsOwedAgain ==
+    /\ audit_withdrawn >= 1
+    /\ weighing_record = "NeverWeighed"
+    /\ weighing_starts = 1
+    /\ phase = "Active"
+    /\ audit_enabled
+    /\ AuditClaimStands
+    /\ AuditRecordTrusted
+    /\ ~AuditStartEnabledUnder(0)
+    /\ AuditStartEnabledUnder(1)
 \* A record owed again after its completion, the count at 1: an offer under
 \* the passed count starts nothing, the offer under the current count would.
 AuditWitnessPassedCountStartsNothing ==
@@ -786,10 +866,12 @@ AuditWitnessMarkAtAnUnchangedRevisionRefused ==
     /\ AuditRecordTrusted
     /\ ~AuditMarkEnabled
 \* A record marked after the item moved: never weighed with the count kept
-\* (a record with a count of 1 or more is never weighed only by such a mark).
+\* (with no withdrawal, a record with a count of 1 or more is never weighed
+\* only by such a mark).
 AuditWitnessMarkAfterTheItemMovedAccepted ==
     /\ weighing_record = "NeverWeighed"
     /\ weighing_starts >= 1
+    /\ audit_withdrawn = 0
 \* An item never claimed under the target's key: the start commits and the
 \* record stays unbound.
 AuditWitnessUnclaimedStartStandsUnbound ==
@@ -935,6 +1017,8 @@ NotAuditWitnessNoStartBesideAnotherOwnersClaim == ~AuditWitnessNoStartBesideAnot
 NotAuditWitnessNoStartOnTheTargetsLapsedClaim == ~AuditWitnessNoStartOnTheTargetsLapsedClaim
 NotAuditWitnessOptedOutStartsNothing == ~AuditWitnessOptedOutStartsNothing
 NotAuditWitnessCompletionWhileOptedOut == ~AuditWitnessCompletionWhileOptedOut
+NotAuditWitnessCompletionWhilePaused == ~AuditWitnessCompletionWhilePaused
+NotAuditWitnessWithdrawnStartIsOwedAgain == ~AuditWitnessWithdrawnStartIsOwedAgain
 NotAuditWitnessPassedCountStartsNothing == ~AuditWitnessPassedCountStartsNothing
 NotAuditWitnessUnclaimedStartStandsUnbound == ~AuditWitnessUnclaimedStartStandsUnbound
 NotAuditWitnessSecondStartUnderTheNextCount == ~AuditWitnessSecondStartUnderTheNextCount

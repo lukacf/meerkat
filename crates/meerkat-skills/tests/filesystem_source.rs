@@ -396,13 +396,12 @@ async fn resources_opted_in_refuse_paths_outside_the_enumerated_set() {
     );
 }
 
-/// Authorized scope: an entry a link leads out of the skill's own directory
-/// is not a resource of the skill, whether it leads to another skill, out of
-/// the source, or is the `references` directory itself. A link that stays
-/// inside the skill's own directory is the skill's own file.
+/// Authorized scope: an entry that is a link is not a resource of the skill,
+/// wherever the link leads: to another skill's file, out of the source, or
+/// to a file of the skill itself. It is neither listed nor read.
 #[cfg(unix)]
 #[tokio::test]
-async fn resources_opted_in_refuse_links_that_lead_out_of_the_skill_directory() {
+async fn resources_opted_in_do_not_serve_a_resource_that_is_a_link() {
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -415,7 +414,6 @@ async fn resources_opted_in_refuse_links_that_lead_out_of_the_skill_directory() 
     write_skill(tmp.path(), "beta", "body");
     write_reference(tmp.path(), "beta", "secret.md", "# Secret\n");
     let references = tmp.path().join("alpha/references");
-    // To another skill's file, out of the source, and inside the skill.
     symlink(
         "../../beta/references/secret.md",
         references.join("leak.md"),
@@ -427,36 +425,111 @@ async fn resources_opted_in_refuse_links_that_lead_out_of_the_skill_directory() 
     )
     .unwrap();
     symlink("../notes/own.md", references.join("inside.md")).unwrap();
-    // A skill whose `references` directory is itself a link to a shared one.
-    fs::create_dir_all(tmp.path().join("shared")).unwrap();
-    fs::write(tmp.path().join("shared/shared.md"), "# Shared\n").unwrap();
-    write_skill(tmp.path(), "linked", "body");
-    symlink("../shared", tmp.path().join("linked/references")).unwrap();
 
-    let source = opted_in_source(tmp.path(), &["alpha", "linked"]);
+    let source = opted_in_source(tmp.path(), &["alpha"]);
     let key = resource_key("alpha");
 
     assert_eq!(
         source.list_artifacts(&key).await.unwrap(),
-        vec![
-            markdown("references/guide.md", "# Guide\n"),
-            markdown("references/inside.md", "# Own\n"),
-        ]
-    );
-    assert_eq!(
-        source
-            .read_artifact(&key, "references/inside.md")
-            .await
-            .unwrap()
-            .content,
-        "# Own\n"
+        vec![markdown("references/guide.md", "# Guide\n")]
     );
     assert_no_resource(&source, &key, "references/leak.md").await;
     assert_no_resource(&source, &key, "references/outside.md").await;
+    assert_no_resource(&source, &key, "references/inside.md").await;
+}
 
-    let linked = resource_key("linked");
-    assert_eq!(source.list_artifacts(&linked).await.unwrap(), Vec::new());
-    assert_no_resource(&source, &linked, "references/shared.md").await;
+/// A refusal of a named skill's resources as a whole, with its exact text.
+async fn assert_resources_refused(source: &FilesystemSkillSource, key: &SkillKey, refusal: &str) {
+    match source.list_artifacts(key).await {
+        Err(SkillError::Load(message)) => assert_eq!(message.as_ref(), refusal),
+        other => panic!("the listing of {key} must be refused; got {other:?}"),
+    }
+    match source.read_artifact(key, "references/guide.md").await {
+        Err(SkillError::Load(message)) => assert_eq!(message.as_ref(), refusal),
+        other => panic!("a read of {key} must be refused; got {other:?}"),
+    }
+}
+
+/// Authorized scope: a skill whose `references` directory is a link serves no
+/// resources, whether the link leads to a shared directory or to a directory
+/// of the skill itself. It is a refusal, not an empty listing.
+#[cfg(unix)]
+#[tokio::test]
+async fn resources_opted_in_refuse_a_references_directory_that_is_a_link() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("shared")).unwrap();
+    fs::write(tmp.path().join("shared/guide.md"), "# Shared\n").unwrap();
+    write_skill(tmp.path(), "linked-out", "body");
+    symlink("../shared", tmp.path().join("linked-out/references")).unwrap();
+    write_skill(tmp.path(), "linked-in", "body");
+    fs::create_dir_all(tmp.path().join("linked-in/docs")).unwrap();
+    fs::write(tmp.path().join("linked-in/docs/guide.md"), "# Own\n").unwrap();
+    symlink("docs", tmp.path().join("linked-in/references")).unwrap();
+
+    let source = opted_in_source(tmp.path(), &["linked-out", "linked-in"]);
+    for skill in ["linked-out", "linked-in"] {
+        let key = resource_key(skill);
+        let refusal = format!(
+            "the references directory of skill {key} is a link; its resources are not served"
+        );
+        assert_resources_refused(&source, &key, &refusal).await;
+    }
+}
+
+/// Authorized scope: a skill whose own directory is a link serves no
+/// resources, although the source loads the skill through the link.
+#[cfg(unix)]
+#[tokio::test]
+async fn resources_opted_in_refuse_a_skill_directory_that_is_a_link() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("skills");
+    fs::create_dir_all(&root).unwrap();
+    // Out of the source, and into a directory of the source.
+    let outside = tmp.path().join("real");
+    write_skill(&outside, "linked-out", "body");
+    write_reference(&outside, "linked-out", "guide.md", "# Guide\n");
+    symlink("../real/linked-out", root.join("linked-out")).unwrap();
+    write_skill(&root.join("group"), "linked-in", "body");
+    write_reference(&root.join("group"), "linked-in", "guide.md", "# Guide\n");
+    symlink("group/linked-in", root.join("linked-in")).unwrap();
+
+    let source = opted_in_source(&root, &["linked-out", "linked-in"]);
+    for skill in ["linked-out", "linked-in"] {
+        let key = resource_key(skill);
+        // The source loads the skill through the link, as before.
+        assert_eq!(source.load(&key).await.unwrap().descriptor.key, key);
+        let refusal =
+            format!("the directory of skill {key} is a link; its resources are not served");
+        assert_resources_refused(&source, &key, &refusal).await;
+    }
+}
+
+/// Authorized scope: a filesystem source that carries the builtin source id
+/// serves no resources, whatever the host names.
+#[tokio::test]
+async fn resources_opted_in_refuse_a_source_with_the_builtin_source_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_skill(tmp.path(), "alpha", "body");
+    write_reference(tmp.path(), "alpha", "guide.md", "# Guide\n");
+    let source = FilesystemSkillSource::new(tmp.path().to_path_buf(), SkillScope::Project)
+        .with_skill_resources([SkillName::parse("alpha").unwrap()]);
+    let key = SkillKey::builtin(SkillName::parse("alpha").unwrap());
+
+    // The source loads the skill under the builtin id.
+    assert_eq!(source.load(&key).await.unwrap().descriptor.key, key);
+
+    match source.list_artifacts(&key).await {
+        Err(SkillError::NotFound { key: missing }) => assert_eq!(missing, key),
+        other => panic!("a source with the builtin id serves no resources; got {other:?}"),
+    }
+    match source.read_artifact(&key, "references/guide.md").await {
+        Err(SkillError::NotFound { key: missing }) => assert_eq!(missing, key),
+        other => panic!("a source with the builtin id serves no resources; got {other:?}"),
+    }
 }
 
 /// Authorized scope: only Markdown directly inside the skill's own

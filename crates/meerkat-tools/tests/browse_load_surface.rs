@@ -1182,9 +1182,17 @@ fn filesystem_source(root: &std::path::Path) -> meerkat_skills::FilesystemSkillS
 }
 
 /// A runtime over the composite the resolver builds: the embedded source
-/// first, then `filesystem`.
+/// first, then `filesystem`. The engine has no capability.
 fn embedded_then_filesystem_runtime(
     filesystem: meerkat_skills::FilesystemSkillSource,
+) -> Arc<SkillRuntime> {
+    embedded_then_filesystem_runtime_with(filesystem, Vec::new())
+}
+
+/// The same composite, with an engine that has `capabilities`.
+fn embedded_then_filesystem_runtime_with(
+    filesystem: meerkat_skills::FilesystemSkillSource,
+    capabilities: Vec<meerkat_core::skills::CapabilityId>,
 ) -> Arc<SkillRuntime> {
     let record = |source_uuid: SourceUuid, name: &str, transport_kind: SourceTransportKind| {
         SourceIdentityRecord {
@@ -1225,7 +1233,7 @@ fn embedded_then_filesystem_runtime(
         Arc::clone(&registry),
     );
     let engine =
-        DefaultSkillEngine::new(composite, Vec::new()).with_source_identity_registry(registry);
+        DefaultSkillEngine::new(composite, capabilities).with_source_identity_registry(registry);
     Arc::new(SkillRuntime::new(Arc::new(engine)))
 }
 
@@ -1500,4 +1508,85 @@ async fn resource_tools_keep_empty_and_absent_apart_for_filesystem_skills() {
             "listing of {skill}"
         );
     }
+}
+
+/// Writes an installed filesystem skill that requires one capability.
+fn write_filesystem_skill_requiring(root: &std::path::Path, skill: &str, capability: &str) {
+    let dir = root.join(skill);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!(
+            "---\nname: {skill}\ndescription: {skill} description\n\
+             requires_capabilities: [{capability}]\n---\n# {skill}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Authorized scope: resources are served only for a skill the session may
+/// load. A skill the host named and the session may not load answers from
+/// both tools as a skill that is not found, although the source alone would
+/// serve it; with the same files, a session that may load it is served.
+#[tokio::test]
+async fn resource_tools_refuse_a_named_skill_the_session_may_not_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_filesystem_skill_requiring(tmp.path(), "gated", "shell");
+    write_filesystem_reference(tmp.path(), "gated", "guide.md", FILESYSTEM_GUIDE);
+    let key = filesystem_key("gated");
+    let guide = SkillArtifact {
+        path: "references/guide.md".to_string(),
+        mime_type: "text/markdown".to_string(),
+        byte_length: FILESYSTEM_GUIDE.len(),
+    };
+
+    // The source alone holds the skill and, named by the host, its resource.
+    let source = opted_in_filesystem_source(tmp.path(), &["gated"]);
+    assert_eq!(source.load(&key).await.unwrap().descriptor.key, key);
+    assert_eq!(
+        source.list_artifacts(&key).await.unwrap(),
+        vec![guide.clone()]
+    );
+
+    // A session that may not load the skill: its listing does not show it,
+    // and both tools answer that it is not found.
+    let runtime =
+        embedded_then_filesystem_runtime(opted_in_filesystem_source(tmp.path(), &["gated"]));
+    assert!(!browse_shows(&runtime, &key).await);
+    let not_found = SkillError::NotFound { key: key.clone() }.to_string();
+    let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
+        .call(key_args(&key))
+        .await;
+    assert_eq!(execution_failure(listing), not_found);
+    let read = SkillReadResourceTool::new(runtime)
+        .call(read_args(&key, "references/guide.md"))
+        .await;
+    assert_eq!(execution_failure(read), not_found);
+
+    // A session that may load it: listed, and served.
+    let runtime = embedded_then_filesystem_runtime_with(
+        opted_in_filesystem_source(tmp.path(), &["gated"]),
+        vec![meerkat_core::skills::CapabilityId::parse("shell").unwrap()],
+    );
+    assert!(browse_shows(&runtime, &key).await);
+    let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
+        .call(key_args(&key))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        listing["artifacts"],
+        serde_json::to_value(vec![guide]).unwrap()
+    );
+    let read = SkillReadResourceTool::new(runtime)
+        .call(read_args(&key, "references/guide.md"))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        read["artifact"]["content"].as_str().unwrap(),
+        FILESYSTEM_GUIDE
+    );
 }

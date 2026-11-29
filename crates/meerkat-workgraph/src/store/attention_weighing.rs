@@ -12321,7 +12321,10 @@ pub(super) mod tests {
     /// of the witness and nothing is written. That is the settled ledger:
     /// level counts, nothing announced and uncounted, no start pending. A
     /// start of a ledger the witness does not carry, or with a start
-    /// pending, takes the write lock once for its settling reading.
+    /// pending, takes the write lock once for its settling reading. And it
+    /// is the rows' witness, which says whether it holds a pending start:
+    /// a witness that keeps the trait's provided answer is asked its
+    /// settling reading at every start (the row at the end of this module).
     #[tokio::test]
     async fn attention_later_host_start_of_an_enrolled_settled_ledger_only_reads() {
         use crate::store::AttentionLedgerHostStartOutcome as Outcome;
@@ -12612,5 +12615,100 @@ pub(super) mod tests {
             scene.decide(&binding, &item, 0),
             AttentionTurnStartDecision::Started { starts: 1 }
         );
+    }
+
+    /// A witness that cannot say whether it holds a pending start: it hands
+    /// every call to the rows' witness and keeps the trait's provided
+    /// answer to `start_pending`.
+    struct CannotSayWitness(Arc<KeptWitness>);
+
+    impl AttentionContinuityWitness for CannotSayWitness {
+        fn reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading {
+            self.0.reading(ledger)
+        }
+
+        fn observed_reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading {
+            self.0.observed_reading(ledger)
+        }
+
+        fn intend_start(
+            &self,
+            attempt: &AttentionAttemptId,
+            ledger_starts_after: u64,
+        ) -> Result<(), String> {
+            self.0.intend_start(attempt, ledger_starts_after)
+        }
+
+        fn start_committed(
+            &self,
+            attempt: &AttentionAttemptId,
+            ledger_starts_after: u64,
+        ) -> Result<(), String> {
+            self.0.start_committed(attempt, ledger_starts_after)
+        }
+
+        fn start_not_committed(&self, attempt: &AttentionAttemptId) {
+            self.0.start_not_committed(attempt);
+        }
+
+        fn intend_resolution(&self, ledger_resolutions_after: u64) -> Result<(), String> {
+            self.0.intend_resolution(ledger_resolutions_after)
+        }
+
+        fn resolutions_committed(&self, ledger_resolutions_after: u64) -> Result<(), String> {
+            self.0.resolutions_committed(ledger_resolutions_after)
+        }
+
+        fn resolution_not_committed(&self, ledger_resolutions_after: u64) {
+            self.0.resolution_not_committed(ledger_resolutions_after);
+        }
+
+        fn enroll(&self, store_identity: &str) -> Result<(), String> {
+            self.0.enroll(store_identity)
+        }
+
+        fn reseat(&self, head: &AttentionLedgerHeadFacts) -> Result<(), String> {
+            self.0.reseat(head)
+        }
+    }
+
+    /// A WITNESS THAT CANNOT SAY IS ASKED ITS SETTLING READING. The trait's
+    /// provided answer to "is a start pending" is that the witness cannot
+    /// say. Under such a witness the read-first answer is never taken: the
+    /// first start and every later start of a settled ledger ask the
+    /// settling reading, inside a write transaction, and answer what it
+    /// says. "A later start only reads" is true of a witness that answers
+    /// the question, and of no other.
+    #[tokio::test]
+    async fn attention_host_start_with_a_witness_that_cannot_say_asks_the_settling_reading() {
+        use crate::store::AttentionLedgerHostStartOutcome as Outcome;
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let kept = Arc::new(KeptWitness::default());
+        let store = SqliteWorkGraphStore::open(Durable::path(&dir)).expect("open");
+        store
+            .hold_attention_continuity_witness(Arc::new(CannotSayWitness(kept.clone())))
+            .expect("the store takes its witness");
+
+        let first = store.start_attention_ledger_for_an_opted_in_host();
+        assert!(matches!(first, Ok(Outcome::Taken)), "{first:?}");
+        assert_eq!(kept.calls(), "enroll reading");
+        assert_eq!(kept.pending(), None);
+
+        for later_start in 1..=2 {
+            let later = store.start_attention_ledger_for_an_opted_in_host();
+            assert!(
+                matches!(later, Ok(Outcome::Taken)),
+                "later start {later_start}: {later:?}"
+            );
+            assert_eq!(
+                kept.calls(),
+                format!("enroll reading{}", " reading".repeat(later_start)),
+                "later start {later_start}: the settling reading is asked"
+            );
+        }
+        let settled = store.settle_attention_continuity();
+        assert!(matches!(settled, Ok(true)), "{settled:?}");
+        assert_eq!(kept.calls(), "enroll reading reading reading reading");
     }
 }

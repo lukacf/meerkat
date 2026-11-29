@@ -746,11 +746,22 @@ impl Gateway {
     /// `meta/init` nobody waited for, request `id`, with the refusal of its
     /// taken control port. The rest of its stdout is read first; the reader
     /// ends with the pipe.
+    ///
+    /// This read depends on the gateway answering a failed init as an error
+    /// answer under the init's own request id. If the gateway ever reports
+    /// that failure as a notification, the read does not fire and the row
+    /// fails on a taken port ("B died somewhere else"), as it did before
+    /// the row was run again on one. No committed row holds the port at the
+    /// fault restart: the read was shown once by an uncommitted variant of
+    /// this file that held B's port there on the first attempt.
     fn exited_on_a_taken_control_port(
         &mut self,
         id: &str,
         control_listen: &str,
     ) -> Option<PortTaken> {
+        // The loop ends when B's stdout closes with B. The wait for each
+        // further line is EXIT_TIMEOUT only because no process in these
+        // rows outlives B with that pipe open.
         while let Ok(line) = self.lines.recv_timeout(EXIT_TIMEOUT) {
             self.unawaited_line(&line);
         }

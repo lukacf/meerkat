@@ -109,3 +109,104 @@ async fn a_members_record_holds_no_council_source_restriction() {
         "a fork of a member on the role's own profile runs on the plain council deny"
     );
 }
+
+/// A mob's resume rebuilds a member on a profile its host's customizer
+/// hands it. A profile that repeats the role's restriction (a snapshot of
+/// the role's profile does) passes the build, and the member's roster entry
+/// keeps it without the restriction, like every other record of a member.
+#[tokio::test]
+async fn a_resumed_members_record_holds_no_council_source_restriction() {
+    let definition = restricted_definition("council-resume-record");
+    let snapshot = definition
+        .profiles
+        .get(&ProfileName::from("worker"))
+        .and_then(crate::profile::ProfileBinding::as_inline)
+        .expect("the worker profile is inline")
+        .clone();
+    assert_eq!(
+        snapshot.tools.deny,
+        ["shell", RESTRICTION],
+        "the customizer's profile repeats the role's restriction"
+    );
+    let customizer = ResumeAddressabilityCustomizer::new(snapshot);
+    let service = Arc::new(MockSessionService::new());
+    let adapter = service.enable_runtime_adapter();
+    let storage = MobStorage::in_memory();
+    let events = storage.events.clone();
+    let runtime_metadata = storage.runtime_metadata.clone();
+    let handle = MobBuilder::new(definition, storage)
+        .with_session_service(service.clone())
+        .create()
+        .await
+        .expect("the mob is created");
+    let member = AgentIdentity::from("desk-east");
+    handle
+        .spawn_spec(SpawnMemberSpec::new("worker", member.clone()))
+        .await
+        .expect("the member spawns");
+    assert!(
+        handle
+            .roster()
+            .await
+            .get(&member)
+            .expect("the member's roster entry")
+            .effective_profile_override
+            .is_none(),
+        "before the resume the member runs on its role's profile"
+    );
+    let session_id = handle
+        .resolve_bridge_session_id(&member)
+        .await
+        .expect("the member's session");
+    // The order of a real teardown, as in
+    // `test_resume_reconciliation_runs_spawn_customizer_for_missing_session_rebuild`.
+    unregister_runtime_session_until_complete(adapter.as_ref(), &session_id)
+        .await
+        .expect("the session unregisters");
+    MobSessionService::discard_live_session(service.as_ref(), &session_id)
+        .await
+        .expect("the live session is dropped");
+    crash_stop_and_release_routes(handle).await;
+
+    let resumed = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+        events,
+        runtime_metadata,
+    ))
+    .with_session_service(service.clone())
+    .with_spawn_member_customizer(Arc::new(customizer.clone()))
+    .with_member_restore_policy(MemberRestorePolicy::Eager)
+    .resume()
+    .await
+    .expect("the mob resumes");
+    assert!(
+        customizer
+            .calls()
+            .iter()
+            .any(|ctx| ctx.spawn_source == SpawnSource::Resume),
+        "the resume asked the customizer for the member's rebuild"
+    );
+
+    let recorded = resumed
+        .roster()
+        .await
+        .get(&member)
+        .expect("the member's roster entry after the resume")
+        .effective_profile_override
+        .clone()
+        .expect("the customizer's profile is the member's record");
+    assert_eq!(
+        recorded.tools.deny,
+        ["shell"],
+        "the roster entry's profile holds the tool names only"
+    );
+    assert_eq!(
+        resumed
+            .effective_member_profile(&member)
+            .await
+            .expect("the profile a fork would run on")
+            .tools
+            .deny,
+        ["shell", "council"],
+        "a fork of the resumed member runs on the plain council deny"
+    );
+}

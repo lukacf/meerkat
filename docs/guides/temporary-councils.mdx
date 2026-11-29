@@ -424,9 +424,13 @@ releases were not run:
   restricted mob alone is quarantined (`resume_refused`, its content
   retained), and every request for it answers the quarantine.
 
-The store itself stays readable. The entry is a string in a list of strings,
-and only the current definition is validated, so earlier definitions that hold
-a restriction do not keep an older release from the mob.
+The mob's store itself stays readable. The entry is a string in a list of
+strings, and only the current definition is validated, so earlier definitions
+that hold a restriction do not keep an older release from the mob. This is
+about the mob's store (its definitions, members and events) and nothing wider:
+it does not say that the rest of a gateway's state directory, or the identity
+key files a host keeps, are left as they were by an older release that
+started on them.
 
 The refusal ends when the entry is no longer in the mob's current definition.
 How to get there depends on where the mob runs:
@@ -451,8 +455,8 @@ How to get there depends on where the mob runs:
 A host program that holds the mob's storage can also call the storage-level
 update (`MobStorage::update_definition`) on an older release, for a mob that
 is not running: it validates only the incoming definition. Moving forward
-again needs nothing: this release resumes the mob as it was, and the
-restriction can be declared again.
+again needs nothing: this release resumes the mob from the same store, and
+the restriction can be declared again.
 
 ## Errors
 

@@ -14333,7 +14333,12 @@ pub(super) async fn restore_resumed_member(
         overlay: restore_overlay.clone(),
         overlay_origin: restore_overlay_origin,
         dispatch_admission: restore_spec.tool_dispatch_admission.is_some(),
-        profile_override: restore_spec.override_profile.clone(),
+        // The roster entry keeps no copy of a council source restriction,
+        // whoever supplied the profile (see `member_record_of`).
+        profile_override: restore_spec
+            .override_profile
+            .as_ref()
+            .map(crate::council_restriction::member_record_of),
         model_override: restore_spec.model_override.clone(),
     };
     let seated = SeatedMemberRestore {

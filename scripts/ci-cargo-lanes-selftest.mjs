@@ -2206,7 +2206,9 @@ for (const path of [
         const lib = row.packages.some((name) => LIB_KINDS.some((kind) => kinds.get(name).has(kind)));
         const bins = row.packages.some((name) => kinds.get(name).has("bin"));
         assert.equal(flags.includes("--lib"), lib, `${where}: --lib exactly when a package has a library`);
-        assert.equal(flags.includes("--bins"), bins, `${where}: --bins exactly when a package has a binary`);
+        // A split package's parts after the first leave its binaries to the
+        // first part's row (UNIT_SPLIT_PACKAGES).
+        assert.equal(flags.includes("--bins"), bins && !(row.unit_part > 1), `${where}: --bins exactly when a package has a binary`);
         checked += 1;
       }
     }

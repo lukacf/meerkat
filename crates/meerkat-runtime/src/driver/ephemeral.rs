@@ -6613,7 +6613,8 @@ impl EphemeralRuntimeDriver {
 
     /// Reserve a job-end turn that the retained-work carrier delivers
     /// (`ReserveStarterJobEndedTurn`): the machine applies the job-end
-    /// continuation arm's own bound and "no active turn" rule. `true`: the
+    /// continuation arm's bound and refuses while a run is in flight; the
+    /// caller, the feed wake, asks only for a quiescent driver. `true`: the
     /// turn is counted and the end may be handed over. `false`: the chain is
     /// at its bound and nothing is handed over. An error: a turn is active
     /// (no arm answers); the caller keeps the completion and asks again.
@@ -6638,6 +6639,17 @@ impl EphemeralRuntimeDriver {
                         .into(),
                 )
             })
+    }
+
+    /// Give back the place a reserved job-end turn took in the chain
+    /// (`ReleaseStarterJobEndedTurn`): the wake that reserved it committed
+    /// no new delivery. A chain that was restarted in between stays at zero.
+    pub(crate) fn release_starter_job_ended_turn(&mut self) -> Result<(), RuntimeDriverError> {
+        self.dsl_apply_effects(
+            mm_dsl::MeerkatMachineInput::ReleaseStarterJobEndedTurn,
+            "ReleaseStarterJobEndedTurn",
+        )
+        .map(drop)
     }
 
     pub(crate) fn resolve_admission_with_active_turn_boundary(

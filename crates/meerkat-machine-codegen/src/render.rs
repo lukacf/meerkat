@@ -790,6 +790,12 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ReserveStarterJobEndedTurnWithheldIdle",
     "ReserveStarterJobEndedTurnWithheldAttached",
     "ReserveStarterJobEndedTurnWithheldRunning",
+    "ReleaseStarterJobEndedTurnReleasedIdle",
+    "ReleaseStarterJobEndedTurnReleasedAttached",
+    "ReleaseStarterJobEndedTurnReleasedRunning",
+    "ReleaseStarterJobEndedTurnKeptIdle",
+    "ReleaseStarterJobEndedTurnKeptAttached",
+    "ReleaseStarterJobEndedTurnKeptRunning",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

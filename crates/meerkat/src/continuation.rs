@@ -2477,18 +2477,56 @@ pub(crate) async fn admit_continuation_row(
             // a replaced registration, a withdrawn fact, an end already
             // told) is an immutably missing binding.
             if crate::starter_job_end::is_starter_job_end(&row.delivery) {
-                let owed = sink
-                    .starter_job_end(session, &row.delivery.result.producer_id)
+                // A row whose admission is already recorded, or whose input
+                // the session already holds, passed this confirmation at its
+                // first attempt (a crash or a failure before the
+                // acknowledgement left it pending). Its turn may have taken
+                // the end since, so the registration is not asked again: the
+                // admission below finds the same input and the row is
+                // acknowledged as applied, never settled as refused.
+                let admission_key = row.delivery.admission_key(delivery_id);
+                let admitted_before = match inbox
+                    .continuation_admission(address, delivery_id)
                     .await
-                    .map_err(ContinuationAdmitError::Failed)?;
-                if !crate::starter_job_end::confirms_committed_end(
-                    owed.as_ref(),
-                    &identity,
-                    &row.delivery,
-                ) {
-                    return Err(ContinuationAdmitError::Refused(
-                        meerkat_runtime::RuntimeDeliveryRefusalReason::NoAdmissibleWorkBinding,
-                    ));
+                    .map_err(|error| error.to_string())?
+                {
+                    Some(ContinuationAdmission::Applied { .. }) => true,
+                    Some(ContinuationAdmission::Reserved {
+                        session_id: reserved,
+                        ..
+                    }) => exact_admission(
+                        sink,
+                        &reserved,
+                        &row.delivery,
+                        &admission_key,
+                        Some(&identity),
+                    )
+                    .await?
+                    .is_some(),
+                    None => exact_admission(
+                        sink,
+                        session,
+                        &row.delivery,
+                        &admission_key,
+                        Some(&identity),
+                    )
+                    .await?
+                    .is_some(),
+                };
+                if !admitted_before {
+                    let owed = sink
+                        .starter_job_end(session, &row.delivery.result.producer_id)
+                        .await
+                        .map_err(ContinuationAdmitError::Failed)?;
+                    if !crate::starter_job_end::confirms_committed_end(
+                        owed.as_ref(),
+                        &identity,
+                        &row.delivery,
+                    ) {
+                        return Err(ContinuationAdmitError::Refused(
+                            meerkat_runtime::RuntimeDeliveryRefusalReason::NoAdmissibleWorkBinding,
+                        ));
+                    }
                 }
                 let target = AdmissionTarget {
                     inbox,

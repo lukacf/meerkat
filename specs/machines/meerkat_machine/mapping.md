@@ -4502,6 +4502,24 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ReserveStarterJobEndedTurnWithheldRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ReleaseStarterJobEndedTurnReleasedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseStarterJobEndedTurnReleasedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseStarterJobEndedTurnReleasedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseStarterJobEndedTurnKeptIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseStarterJobEndedTurnKeptAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseStarterJobEndedTurnKeptRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ClassifyOperationDurabilityDiscardIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

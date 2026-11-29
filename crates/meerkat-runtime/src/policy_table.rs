@@ -636,6 +636,40 @@ mod tests {
         );
         assert_eq!(authority.state().starter_continuation_chain, 8);
 
+        // A wake that committed no new delivery gives its place back: the
+        // chain goes down by one, and a chain already at zero (a prompt
+        // restarted it in between) stays there. A given-back place can be
+        // taken again.
+        let release = |authority: &mut mm_dsl::MeerkatMachineAuthority| {
+            mm_dsl::MeerkatMachineMutator::apply(
+                authority,
+                mm_dsl::MeerkatMachineInput::ReleaseStarterJobEndedTurn,
+            )
+            .map(|_| ())
+        };
+        let mut given_back = projection_authority(true).expect("authority");
+        assert_eq!(reserve(&mut given_back, false).ok(), Some(true));
+        assert_eq!(reserve(&mut given_back, false).ok(), Some(true));
+        assert_eq!(given_back.state().starter_continuation_chain, 2);
+        assert!(release(&mut given_back).is_ok());
+        assert_eq!(given_back.state().starter_continuation_chain, 1);
+        assert!(release(&mut given_back).is_ok());
+        assert!(
+            release(&mut given_back).is_ok(),
+            "a release at zero was refused"
+        );
+        assert_eq!(given_back.state().starter_continuation_chain, 0);
+        for n in 1..=8 {
+            assert_eq!(reserve(&mut given_back, false).ok(), Some(true));
+            assert_eq!(given_back.state().starter_continuation_chain, n);
+        }
+        assert_eq!(reserve(&mut given_back, false).ok(), Some(false));
+        // At the bound a place given back is one more wake's place.
+        assert!(release(&mut authority).is_ok());
+        assert_eq!(authority.state().starter_continuation_chain, 7);
+        assert_eq!(reserve(&mut authority, false).ok(), Some(true));
+        assert_eq!(authority.state().starter_continuation_chain, 8);
+
         // The chain is one chain: a job-end continuation after eight
         // reservations is withheld too.
         let withheld = generated_admission_projection_on(

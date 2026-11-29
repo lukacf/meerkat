@@ -2959,6 +2959,17 @@ pub enum RuntimeStoreError {
         "Input row version conflict for input '{input_id}': the stored row changed since it was observed"
     )]
     InputRowVersionConflict { input_id: String },
+    /// A recovery delete named an input row the store keeps: a terminal row,
+    /// or a row whose durability is not ephemeral. The predecessor digest
+    /// matched, so this is not a stale write: the delete itself is refused,
+    /// and nothing of its mutation set is written. A row and its idempotency
+    /// key are removed only for unfinished ephemeral work.
+    #[error("recovery delete of input '{input_id}' of runtime '{runtime_id}' refused: {refusal}")]
+    RecoveryInputDeleteRefused {
+        runtime_id: String,
+        input_id: String,
+        refusal: RecoveryInputDeleteRefusal,
+    },
     /// The complete set of nonterminal input rows changed after recovery
     /// classified it. The whole recovery boundary fails stale; nothing is
     /// written.
@@ -3648,6 +3659,62 @@ impl PreparedRecoveryInputSnapshot {
     ) {
         (self.rows, self.input_set_revision, self.exact_set_token)
     }
+}
+
+/// Why the store refuses a recovery delete of an input row
+/// ([`RuntimeStoreError::RecoveryInputDeleteRefused`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecoveryInputDeleteRefusal {
+    /// The row's phase is terminal (consumed, superseded, coalesced or
+    /// abandoned): it is the input's record, and its idempotency key keeps
+    /// answering for it. A cold recovery never names such a row: it draws
+    /// its deletes from the nonterminal set, by the same predicate.
+    TerminalRow,
+    /// The row's durability is not ephemeral: durable, derived, or not
+    /// recorded.
+    NotEphemeral,
+}
+
+impl std::fmt::Display for RecoveryInputDeleteRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::TerminalRow => "the row is terminal",
+            Self::NotEphemeral => "the row's durability is not ephemeral",
+        })
+    }
+}
+
+/// The store's own rule for a recovery delete, applied to the row as it is
+/// stored, after the predecessor digest matched: only an unfinished row of
+/// ephemeral durability is deleted. Every store backend applies it before it
+/// removes a row, so that a durable or terminal row is kept by the store
+/// itself and not only because the one producer of the delete never names
+/// one.
+///
+/// The two tests are the cold recovery's own. "Unfinished" is
+/// [`input_state_is_recovery_nonterminal`], the predicate that selects the
+/// rows a recovery classifies (and its SQL twin for the stored index), and
+/// "ephemeral" is the stored durability the generated classifier reads, which
+/// answers discard for `Ephemeral` only. So a cold start is never refused
+/// for a row its own classification discards: a refusal means a delete was
+/// produced some other way.
+pub fn refuse_recovery_delete_of_a_kept_input_row(
+    runtime_id: &LogicalRuntimeId,
+    current: &StoredInputState,
+) -> Result<(), RuntimeStoreError> {
+    let refusal = if !input_state_is_recovery_nonterminal(current) {
+        RecoveryInputDeleteRefusal::TerminalRow
+    } else if current.state.durability != Some(crate::input::InputDurability::Ephemeral) {
+        RecoveryInputDeleteRefusal::NotEphemeral
+    } else {
+        return Ok(());
+    };
+    Err(RuntimeStoreError::RecoveryInputDeleteRefused {
+        runtime_id: runtime_id.to_string(),
+        input_id: current.state.input_id.to_string(),
+        refusal,
+    })
 }
 
 /// Exact predecessor authority for deleting one recovery-discarded input row.
@@ -11056,6 +11123,12 @@ pub trait RuntimeStore: Send + Sync {
     /// make it stale. Each replacement additionally carries the exact
     /// predecessor-row digest returned in
     /// [`Self::load_input_states_with_versions`].
+    ///
+    /// A delete whose predecessor digest matches MUST still be refused for a
+    /// row the store keeps ([`refuse_recovery_delete_of_a_kept_input_row`]:
+    /// a terminal row, or one whose durability is not ephemeral), with
+    /// [`RuntimeStoreError::RecoveryInputDeleteRefused`] and nothing of the
+    /// mutation set written.
     async fn compare_and_swap_recovery_input_states_atomically(
         &self,
         runtime_id: &LogicalRuntimeId,
@@ -14331,5 +14404,203 @@ pub(crate) mod tool_grant_store_tests {
             reopened.load_tool_grant("g1").await.unwrap(),
             Some(b"one".to_vec())
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_delete_guard_tests {
+    //! The store's own rule for a recovery delete, on each backend: only an
+    //! unfinished row of ephemeral durability is deleted. A durable, derived
+    //! or unset-durability row and a terminal row are kept, with a typed
+    //! refusal and nothing written, so an input's idempotency key keeps
+    //! answering for an input that was ever admitted.
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+    use super::*;
+    use crate::input::InputDurability;
+    use crate::input_state::{InputLifecycleState, InputTerminalOutcome};
+
+    fn row(durability: Option<InputDurability>, terminal: bool) -> StoredInputState {
+        let mut stored = StoredInputState::new_accepted(InputId::new());
+        stored.state.durability = durability;
+        if terminal {
+            stored.seed.phase = InputLifecycleState::Consumed;
+            stored.seed.terminal_outcome = Some(InputTerminalOutcome::Consumed);
+            stored.seed.recovery_lane = None;
+        }
+        stored
+    }
+
+    /// The predecessor digest of a row as the store holds it.
+    async fn digest_of(
+        store: &dyn RuntimeStore,
+        runtime_id: &LogicalRuntimeId,
+        input_id: &InputId,
+    ) -> String {
+        let stored = store
+            .load_input_state(runtime_id, input_id)
+            .await
+            .expect("load the row")
+            .expect("the row is stored");
+        let bytes = serde_json::to_vec(&stored).expect("encode the row");
+        format!("sha256:{:x}", Sha256::digest(&bytes))
+    }
+
+    async fn delete(
+        store: &dyn RuntimeStore,
+        runtime_id: &LogicalRuntimeId,
+        input_ids: &[&InputId],
+    ) -> Result<InputStateBatchCasOutcome, RuntimeStoreError> {
+        let revision = store
+            .load_input_states_with_versions(runtime_id)
+            .await
+            .expect("the recovery snapshot")
+            .input_set_revision();
+        let mut mutations = Vec::new();
+        for input_id in input_ids {
+            let digest = digest_of(store, runtime_id, input_id).await;
+            mutations.push(
+                RecoveryInputStateMutation::delete((*input_id).clone(), digest)
+                    .expect("a recovery delete"),
+            );
+        }
+        store
+            .compare_and_swap_recovery_input_states_atomically(runtime_id, revision, &mutations)
+            .await
+    }
+
+    async fn stored(
+        store: &dyn RuntimeStore,
+        runtime_id: &LogicalRuntimeId,
+        input_id: &InputId,
+    ) -> bool {
+        store
+            .load_input_state(runtime_id, input_id)
+            .await
+            .expect("load the row")
+            .is_some()
+    }
+
+    async fn the_recovery_delete_removes_only_unfinished_ephemeral_rows(
+        store: &dyn RuntimeStore,
+        backend: &str,
+    ) {
+        let runtime_id = LogicalRuntimeId::new(format!("recovery-delete-guard-{backend}"));
+        let durable = row(Some(InputDurability::Durable), false);
+        let derived = row(Some(InputDurability::Derived), false);
+        let unset = row(None, false);
+        let terminal_ephemeral = row(Some(InputDurability::Ephemeral), true);
+        let terminal_durable = row(Some(InputDurability::Durable), true);
+        let ephemeral = row(Some(InputDurability::Ephemeral), false);
+        let ephemeral_beside_a_kept_row = row(Some(InputDurability::Ephemeral), false);
+        let records = [
+            &durable,
+            &derived,
+            &unset,
+            &terminal_ephemeral,
+            &terminal_durable,
+            &ephemeral,
+            &ephemeral_beside_a_kept_row,
+        ]
+        .map(|stored| {
+            InputStatePersistenceRecord::from_machine_snapshot(stored.clone())
+                .expect("a persistable row")
+        });
+        store
+            .persist_input_states_atomically(&runtime_id, &records)
+            .await
+            .expect("persist the rows");
+
+        for (kept, refusal, what) in [
+            (
+                &durable,
+                RecoveryInputDeleteRefusal::NotEphemeral,
+                "a durable unfinished row",
+            ),
+            (
+                &derived,
+                RecoveryInputDeleteRefusal::NotEphemeral,
+                "a derived unfinished row",
+            ),
+            (
+                &unset,
+                RecoveryInputDeleteRefusal::NotEphemeral,
+                "an unfinished row of unset durability",
+            ),
+            (
+                &terminal_ephemeral,
+                RecoveryInputDeleteRefusal::TerminalRow,
+                "a terminal ephemeral row",
+            ),
+            (
+                &terminal_durable,
+                RecoveryInputDeleteRefusal::TerminalRow,
+                "a terminal durable row",
+            ),
+        ] {
+            let input_id = &kept.state.input_id;
+            let answer = delete(store, &runtime_id, &[input_id]).await;
+            assert!(
+                matches!(
+                    &answer,
+                    Err(RuntimeStoreError::RecoveryInputDeleteRefused {
+                        runtime_id: named_runtime,
+                        input_id: named_input,
+                        refusal: named_refusal,
+                    }) if named_runtime == &runtime_id.to_string()
+                        && named_input == &input_id.to_string()
+                        && *named_refusal == refusal
+                ),
+                "{backend}: the delete of {what} is refused as {refusal:?}, got {answer:?}"
+            );
+            assert!(
+                stored(store, &runtime_id, input_id).await,
+                "{backend}: {what} is still stored after its refused delete"
+            );
+        }
+
+        // A mutation set that names a kept row writes nothing: the deletable
+        // row beside it stays.
+        let beside = &ephemeral_beside_a_kept_row.state.input_id;
+        let answer = delete(store, &runtime_id, &[beside, &durable.state.input_id]).await;
+        assert!(
+            matches!(
+                &answer,
+                Err(RuntimeStoreError::RecoveryInputDeleteRefused { .. })
+            ),
+            "{backend}: a set that names a kept row is refused, got {answer:?}"
+        );
+        assert!(
+            stored(store, &runtime_id, beside).await
+                && stored(store, &runtime_id, &durable.state.input_id).await,
+            "{backend}: nothing of a refused set is deleted"
+        );
+
+        // Unfinished ephemeral work is deleted, as before.
+        let input_id = &ephemeral.state.input_id;
+        let answer = delete(store, &runtime_id, &[input_id]).await;
+        assert!(
+            matches!(&answer, Ok(InputStateBatchCasOutcome::Swapped)),
+            "{backend}: the delete of an unfinished ephemeral row is applied, got {answer:?}"
+        );
+        assert!(
+            !stored(store, &runtime_id, input_id).await,
+            "{backend}: the unfinished ephemeral row is gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_in_memory_store_refuses_a_recovery_delete_of_a_kept_input_row() {
+        let store = InMemoryRuntimeStore::new();
+        the_recovery_delete_removes_only_unfinished_ephemeral_rows(&store, "memory").await;
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    #[tokio::test]
+    async fn the_sqlite_store_refuses_a_recovery_delete_of_a_kept_input_row() {
+        let directory = tempfile::TempDir::new().expect("a temporary directory");
+        let store = SqliteRuntimeStore::new(directory.path().join("runtime.sqlite3"))
+            .expect("a runtime database");
+        the_recovery_delete_removes_only_unfinished_ephemeral_rows(&store, "sqlite").await;
     }
 }

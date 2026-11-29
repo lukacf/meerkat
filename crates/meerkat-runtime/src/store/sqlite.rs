@@ -11662,6 +11662,14 @@ ORDER BY runtime_id";
                     }
                 }
                 PreparedRecoveryInputStateMutation::Delete { input_id, .. } => {
+                    let stored: StoredInputState =
+                        serde_json::from_slice(&current).map_err(|error| {
+                            RuntimeStoreError::ReadFailed(format!(
+                                "recovery delete of input {input_id} cannot read the row it \
+                                 names: {error}"
+                            ))
+                        })?;
+                    crate::store::refuse_recovery_delete_of_a_kept_input_row(runtime_id, &stored)?;
                     changed.push(SqliteRecoveryInputMutation::Delete {
                         input_id: input_id.clone(),
                     });

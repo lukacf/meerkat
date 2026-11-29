@@ -7378,10 +7378,18 @@ enum FailedBatchBacklogOutcome {
 /// Canonical post-failure backlog handling for a terminally failed batch.
 ///
 /// The machine's failure realization may have resolved individual batch
-/// members past the queued world (max-attempts abandonment, boundary-applied
-/// members) — the defer sweep is total over those via the machine's
-/// `DeferInputBehindBacklogAlreadyResolved` no-op arm, so a defer error here
-/// is projection corruption, never a machine-owned resolution.
+/// members past the queued world: its staged rollback resolution ends a
+/// member at the attempt cap (`ResolveStagedRollbackMaxAttemptsExhausted`)
+/// or for a stop of the member's run (`ResolveStagedRollbackRunStopped`),
+/// and boundary-applied members sit in no lane. The defer sweep is total
+/// over those through the machine's no-op arms:
+/// `DeferInputBehindBacklogAlreadyResolved` while the member is still
+/// tracked, and `DeferInputBehindBacklogEndedByStagedRollback` once a
+/// persistent driver has archived an ended member with its receipt (the
+/// machine answers from the record that resolution wrote for this run).
+/// The arms for an exactly cancelled run and for a refused request cover
+/// their archived members. So a defer error here is projection corruption,
+/// never a machine-owned resolution.
 ///
 /// Callers must drop any driver-authority guard before invoking this: a stop
 /// hook may re-enter machine control, while required cleanup is handed off

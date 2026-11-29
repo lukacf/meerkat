@@ -155,6 +155,33 @@ async fn whole_blob_row_sha256_off_worker(
     }
 }
 
+/// The failure of a cold recovery's input write, for the start that asked
+/// for it. A store failure is tried again later (the store may be busy or
+/// briefly unavailable), with one exception: a delete the store refuses for
+/// a row it keeps ([`crate::store::RuntimeStoreError::RecoveryInputDeleteRefused`]).
+/// Trying again cannot clear that: the same row is refused every time. The
+/// recovery's own classification never produces such a delete, so it is
+/// durable recovery state that cannot be replayed through the runtime's
+/// authority, and the start fails closed with the row and the reason named.
+fn recovery_input_write_error(
+    context: &str,
+    error: crate::store::RuntimeStoreError,
+) -> RuntimeDriverError {
+    match error {
+        refused @ crate::store::RuntimeStoreError::RecoveryInputDeleteRefused { .. } => {
+            RuntimeDriverError::RecoveryCorruption {
+                reason: format!(
+                    "cold recovery asked the store to delete an input row the store keeps: \
+                     {refused}"
+                ),
+            }
+        }
+        other => RuntimeDriverError::RecoveryBackoff {
+            reason: format!("{context}: {other}"),
+        },
+    }
+}
+
 impl PersistentRuntimeDriver {
     fn prepare_provisional_promotion(
         &self,
@@ -473,8 +500,8 @@ impl PersistentRuntimeDriver {
                 &mutations,
             )
             .await
-            .map_err(|err| RuntimeDriverError::RecoveryBackoff {
-                reason: format!("recovered input exact-batch CAS failed: {err}"),
+            .map_err(|error| {
+                recovery_input_write_error("recovered input exact-batch CAS failed", error)
             })? {
             InputStateBatchCasOutcome::Swapped => Ok(report),
             InputStateBatchCasOutcome::Stale => Err(RuntimeDriverError::RecoveryBackoff {
@@ -485,7 +512,8 @@ impl PersistentRuntimeDriver {
 
     /// Recover durable input work and publish the normalized target image only
     /// while both the original input rows and the caller's external authority
-    /// fence remain current.
+    /// fence remain current. A store failure of that write is classified by
+    /// [`recovery_input_write_error`].
     pub(crate) async fn recover_inputs_after_runtime_authority_with_fence(
         &mut self,
         recovered_unregister_progress: Option<&crate::store::MachineUnregisterProgressSnapshot>,
@@ -506,8 +534,8 @@ impl PersistentRuntimeDriver {
                         &mutations,
                     )
                     .await
-                    .map_err(|error| RuntimeDriverError::RecoveryBackoff {
-                        reason: format!("recovered input exact-batch CAS failed: {error}"),
+                    .map_err(|error| {
+                        recovery_input_write_error("recovered input exact-batch CAS failed", error)
                     })? {
                     InputStateBatchCasOutcome::Swapped => Ok(report),
                     InputStateBatchCasOutcome::Stale => Err(RuntimeDriverError::RecoveryBackoff {
@@ -535,9 +563,10 @@ impl PersistentRuntimeDriver {
                                 ),
                             }
                         }
-                        other => RuntimeDriverError::RecoveryBackoff {
-                            reason: format!("fenced recovered input persistence failed: {other}"),
-                        },
+                        other => recovery_input_write_error(
+                            "fenced recovered input persistence failed",
+                            other,
+                        ),
                     })? {
                     FencedInputStateBatchCasOutcome::Swapped => Ok(report),
                     FencedInputStateBatchCasOutcome::Stale => {

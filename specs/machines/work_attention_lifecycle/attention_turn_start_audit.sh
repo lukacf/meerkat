@@ -275,13 +275,18 @@ record() {
   fi
 }
 
-# usage: expect_violation <name> <"Invariant X" or "Action property X">;
+# usage: expect_violation <name> <"Invariant X" or "Action property X"> [initial];
 # judges the run just made: exactly one whole line names the violation, and
-# TLC's exit status is neither 0 nor the cap's 3
+# TLC's exit status is neither 0 nor the cap's 3. With `initial` the
+# violation is expected in the initial state, for which TLC has a wording of
+# its own.
 expect_violation() {
-  local name="$1" expected="$2"
+  local name="$1" expected="$2" where="${3:-}"
   local log="${work_dir}/${name}.log" line count
   line="Error: ${expected} is violated."
+  if [[ "${where}" == "initial" ]]; then
+    line="Error: ${expected} is violated by the initial state:"
+  fi
   count="$(grep -cxF -- "${line}" "${log}" || true)"
   record "${name}" "${count} line(s) '${line}'" "${tlc_status}"
   if [[ "${count}" != "1" || "${tlc_status}" == "0" || "${tlc_status}" == "3" ]]; then
@@ -396,12 +401,12 @@ BEHIND = "(item_revision > weighed_item_revision)"
 AT_OR_BEHIND = "(item_revision >= weighed_item_revision)"
 '
 
-  # usage: mutate <name> <property> <expected violation>; reads a python
+  # usage: mutate <name> <property> <expected violation> [initial]; reads a python
   # edit on stdin (run after the prelude above) that rewrites the copied
   # generated model in place, then checks the one property and requires TLC
   # to report the expected violation.
   mutate() {
-    local name="$1" property="$2" expected="$3"
+    local name="$1" property="$2" expected="$3" where="${4:-}"
     local dir="${work_dir}/mutant-${name}"
     mkdir -p "${dir}"
     cp "${model_dir}"/*.tla "${dir}/"
@@ -419,7 +424,7 @@ AT_OR_BEHIND = "(item_revision >= weighed_item_revision)"
     # One worker: the violation reported is the shallowest one.
     run_tlc "mutant-${name}" "${cfg}" "${dir}" 1 \
       "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
-    expect_violation "mutant-${name}" "${expected}"
+    expect_violation "mutant-${name}" "${expected}" "${where}"
     echo "mutant ${name} refused: ${expected}"
   }
 
@@ -835,23 +840,24 @@ PY
   # A creation that owes a turn although the binding's own target made
   # it, one that owes a turn in a mode that does not pursue, and one that
   # is baselined although another than the target made a pursuing binding.
+  # Each shows in the initial state: the first record is enabled there.
   mutate creation_by_the_target_owes_a_turn \
     AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit \
-    "Invariant AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit" <<'PY'
+    "Invariant AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit" initial <<'PY'
 replace_arm_line(
     "InitializeWeighingOwed", '    /\\ (creator = "AnotherThanTheTarget")', "    /\\ TRUE", whole_line=True
 )
 PY
   mutate creation_in_another_mode_owes_a_turn \
     AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit \
-    "Invariant AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit" <<'PY'
+    "Invariant AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit" initial <<'PY'
 replace_arm_line(
     "InitializeWeighingOwed", '    /\\ (mode = "Pursue")', "    /\\ TRUE", whole_line=True
 )
 PY
   mutate creation_by_another_is_baselined \
     AuditCreationBaselinesOnlyWhenItOwesNothing \
-    "Invariant AuditCreationBaselinesOnlyWhenItOwesNothing" <<'PY'
+    "Invariant AuditCreationBaselinesOnlyWhenItOwesNothing" initial <<'PY'
 replace_arm_line(
     "InitializeWeighingAtCreation", '(IF (creator # "AnotherThanTheTarget")', "    /\\ TRUE"
 )

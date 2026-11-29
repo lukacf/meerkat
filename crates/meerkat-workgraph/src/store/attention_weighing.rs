@@ -10404,7 +10404,8 @@ pub(super) mod tests {
         }
 
         let scene = Durable::new(true);
-        // The scene's own goal says nothing of who made it: baselined.
+        // Nothing says that another than its target made the scene's own
+        // goal: baselined.
         let (seed, seeded) = scene.goal("made with no word on who made it").await;
         assert_eq!(record_of(&scene, &seeded), Some(Record::Baselined));
 
@@ -10721,5 +10722,95 @@ pub(super) mod tests {
     fn attention_durable_store_stays_unwind_safe() {
         fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
         unwind_safe::<crate::SqliteWorkGraphStore>();
+    }
+
+    /// A LATE END OF A REPLACED BINDING'S TURN. A completion that names the
+    /// very start the replaced binding's record holds settles that start,
+    /// also when the host restarted between the reassignment and the
+    /// turn's end, and it settles nothing else: it is no new start, a
+    /// second one is refused, and the replacement, created beside the open
+    /// start, stays unresolved until it is reconciled, across one more
+    /// restart too. On a ledger the witness does not carry, the same
+    /// completion is refused and writes nothing.
+    #[tokio::test]
+    async fn attention_late_completion_of_a_replaced_start_settles_only_that_start() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("replaced, restarted, then ended").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let (replaced, replacement) = scene.reassign(&binding, session_target()).await;
+        assert_closed_unresolved(&scene, &replacement, &item);
+
+        // The host restarts; the replaced binding's turn ends after it.
+        let scene = scene.reopen();
+        let started = scene.row(&replaced).expect("row");
+        assert_eq!(started.weighing.record, Record::Started);
+        let weighed = scene
+            .complete(&replaced, item.revision, 0)
+            .expect("the late completion of the replaced binding's turn");
+        assert_eq!(
+            weighed,
+            AttentionWeighing {
+                record: Record::Weighed,
+                ..started.weighing
+            },
+            "the start is settled and no new one is counted"
+        );
+        assert_eq!(head_counts(&scene), (1, 1));
+        let settled = scene.row(&replaced);
+        assert!(
+            scene
+                .complete(&replaced, item.revision, 0)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "the same completion a second time completes nothing"
+        );
+        assert_eq!(scene.row(&replaced), settled);
+        assert_closed_unresolved(&scene, &replacement, &item);
+
+        // One more restart: the old record is weighed, the replacement is
+        // still unresolved.
+        let scene = scene.reopen();
+        assert_eq!(scene.row(&replaced), settled);
+        assert_closed_unresolved(&scene, &replacement, &item);
+        assert!(!scene.witness.unseated());
+
+        // The fence. Another turn ends after the store was copied and the
+        // copy is put back: the ledger is behind its witness. The late
+        // completion of the replaced binding's turn is refused, nothing is
+        // written, and the replacement stays as it was.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("replaced, then the state is put back").await;
+        let (other_item, other) = scene.goal("ended after the copy").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let other_item = scene.start_a_turn(&other, &other_item).await;
+        let (replaced, replacement) = scene.reassign(&binding, session_target()).await;
+        let aside = tempfile::tempdir().expect("a place aside");
+        copy_store_files(&scene, aside.path());
+        scene
+            .complete(&other, other_item.revision, 0)
+            .expect("the completion");
+        put_store_files_back(&scene, aside.path());
+        let scene = scene.reopen();
+        let rows = scene.ledger_rows();
+        let late = scene.complete(&replaced, item.revision, 0);
+        assert!(
+            late.as_ref().is_err_and(machine_refused_through_the_store),
+            "{late:?}"
+        );
+        assert_eq!(scene.ledger_rows(), rows, "nothing is written");
+        assert_eq!(head_counts(&scene), (2, 0));
+        assert_eq!(
+            scene.row(&replaced).expect("row").weighing.record,
+            Record::Started
+        );
+        assert_eq!(
+            scene.row(&replacement).map(|row| row.weighing),
+            Some(unresolved())
+        );
+        assert_eq!(
+            scene.decide(&replacement, &item, 0),
+            AttentionTurnStartDecision::ContinuityNotCarried
+        );
     }
 }

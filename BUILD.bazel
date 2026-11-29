@@ -1065,6 +1065,7 @@ test_suite(
         "//crates/meerkat:job_composition_test",
         "//crates/meerkat:job_delivery_projector_test",
         "//crates/meerkat:job_end_wake_authority_test",
+        "//crates/meerkat:job_end_wake_governed_host_rows_test",
         "//crates/meerkat:job_surface_test",
         "//crates/meerkat:live_pipeline_unit_test",
         "//crates/meerkat:live_staleness_under_tail_test",

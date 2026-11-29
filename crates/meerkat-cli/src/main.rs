@@ -11531,28 +11531,15 @@ async fn handle_workgraph_command(
             let completion_policy = work_completion_policy_from_args(completion_policy);
             let target = workgraph_goal_attention_target_for_session(scope, session_id).await?;
             let result = service
-                .create_goal(meerkat::GoalCreateRequest {
-                    failed_child_join_policy: Default::default(),
-                    cancelled_child_join_policy: Default::default(),
-                    priority: Default::default(),
-                    labels: Default::default(),
-                    due_at: None,
-                    finish_by,
-                    not_before: None,
-                    snoozed_until: None,
-                    external_refs: Vec::new(),
-                    evidence_refs: Vec::new(),
-                    status: None,
-                    realm_id: None,
-                    namespace: parse_work_namespace(namespace)?,
+                .create_goal(workgraph_goal_create_request(
                     title,
+                    parse_work_namespace(namespace)?,
                     description,
+                    finish_by,
                     target,
-                    mode: mode.into(),
+                    mode.into(),
                     completion_policy,
-                    delegated_authority: Default::default(),
-                    projection_policy: Default::default(),
-                })
+                ))
                 .await?;
             print_workgraph_goal_result(&result.item, &result.attention, json)
         }
@@ -11704,6 +11691,41 @@ fn scoped_workgraph_service(
     )
 }
 
+/// The request of `rkat workgraph goal-create`: the command's own values, and
+/// every other member as the service defaults it.
+fn workgraph_goal_create_request(
+    title: String,
+    namespace: Option<meerkat::WorkNamespace>,
+    description: Option<String>,
+    finish_by: Option<chrono::DateTime<chrono::Utc>>,
+    target: meerkat::GoalAttentionTarget,
+    mode: meerkat::WorkAttentionMode,
+    completion_policy: meerkat::WorkCompletionPolicy,
+) -> meerkat::GoalCreateRequest {
+    meerkat::GoalCreateRequest {
+        failed_child_join_policy: Default::default(),
+        cancelled_child_join_policy: Default::default(),
+        priority: Default::default(),
+        labels: Default::default(),
+        due_at: None,
+        finish_by,
+        not_before: None,
+        snoozed_until: None,
+        external_refs: Vec::new(),
+        evidence_refs: Vec::new(),
+        status: None,
+        realm_id: None,
+        namespace,
+        title,
+        description,
+        target,
+        mode,
+        completion_policy,
+        delegated_authority: Default::default(),
+        projection_policy: Default::default(),
+    }
+}
+
 fn parse_work_namespace(
     namespace: Option<String>,
 ) -> anyhow::Result<Option<meerkat::WorkNamespace>> {
@@ -11775,51 +11797,61 @@ fn print_workgraph_page_footer(
     }
 }
 
-fn print_workgraph_item(item: &meerkat::WorkItem) {
-    println!("id: {}", item.id);
-    println!("realm_id: {}", item.realm_id);
-    println!("namespace: {}", item.namespace);
-    println!("title: {}", item.title);
+/// The lines `rkat workgraph` prints for one item, in order.
+fn workgraph_item_lines(item: &meerkat::WorkItem) -> Vec<String> {
+    let mut lines = vec![
+        format!("id: {}", item.id),
+        format!("realm_id: {}", item.realm_id),
+        format!("namespace: {}", item.namespace),
+        format!("title: {}", item.title),
+    ];
     if let Some(description) = &item.description {
-        println!("description: {description}");
+        lines.push(format!("description: {description}"));
     }
-    println!("status: {}", work_status_label(item.status));
-    println!("priority: {}", work_priority_label(item.priority));
-    println!("revision: {}", item.revision);
-    println!("created_at: {}", item.created_at);
-    println!("updated_at: {}", item.updated_at);
+    lines.push(format!("status: {}", work_status_label(item.status)));
+    lines.push(format!("priority: {}", work_priority_label(item.priority)));
+    lines.push(format!("revision: {}", item.revision));
+    lines.push(format!("created_at: {}", item.created_at));
+    lines.push(format!("updated_at: {}", item.updated_at));
     if let Some(due_at) = item.due_at {
-        println!("due_at: {due_at}");
+        lines.push(format!("due_at: {due_at}"));
     }
     if let Some(finish_by) = item.finish_by {
-        println!("finish_by: {finish_by}");
+        lines.push(format!("finish_by: {finish_by}"));
     }
     if let Some(not_before) = item.not_before {
-        println!("not_before: {not_before}");
+        lines.push(format!("not_before: {not_before}"));
     }
     if let Some(snoozed_until) = item.snoozed_until {
-        println!("snoozed_until: {snoozed_until}");
+        lines.push(format!("snoozed_until: {snoozed_until}"));
     }
     if let Some(terminal_at) = item.terminal_at {
-        println!("terminal_at: {terminal_at}");
+        lines.push(format!("terminal_at: {terminal_at}"));
     }
     if !item.labels.is_empty() {
-        println!(
+        lines.push(format!(
             "labels: {}",
             item.labels.iter().cloned().collect::<Vec<_>>().join(", ")
-        );
+        ));
     }
     if let Some(claim) = &item.claim {
-        println!("claimed_at: {}", claim.claimed_at);
+        lines.push(format!("claimed_at: {}", claim.claimed_at));
         if let Some(lease_expires_at) = claim.lease_expires_at {
-            println!("lease_expires_at: {lease_expires_at}");
+            lines.push(format!("lease_expires_at: {lease_expires_at}"));
         }
     }
     if !item.external_refs.is_empty() {
-        println!("external_refs: {}", item.external_refs.len());
+        lines.push(format!("external_refs: {}", item.external_refs.len()));
     }
     if !item.evidence_refs.is_empty() {
-        println!("evidence_refs: {}", item.evidence_refs.len());
+        lines.push(format!("evidence_refs: {}", item.evidence_refs.len()));
+    }
+    lines
+}
+
+fn print_workgraph_item(item: &meerkat::WorkItem) {
+    for line in workgraph_item_lines(item) {
+        println!("{line}");
     }
 }
 
@@ -32140,6 +32172,143 @@ default_model = "gemma"
                 .load(std::sync::atomic::Ordering::Acquire),
             "an ungoverned turn carries no work context"
         );
+    }
+
+    /// `rkat workgraph goal-create --finish-by`: the argument parser types the
+    /// flag's value, the create request carries that value, and the created
+    /// item's printed lines show it once. A value that is no timestamp is
+    /// refused by the parser, before a request exists. Without the flag the
+    /// request has no target and the item prints no such line.
+    #[tokio::test]
+    async fn test_workgraph_goal_create_finish_by_flag_reaches_request_and_printed_item() {
+        fn goal_create_parts(
+            args: &[&str],
+        ) -> (
+            String,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            WorkAttentionModeArg,
+            WorkCompletionPolicyArg,
+        ) {
+            let cli = Cli::try_parse_from(args).expect("goal-create arguments parse");
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::WorkGraph {
+                    command:
+                        WorkGraphCommands::GoalCreate {
+                            title,
+                            description,
+                            finish_by,
+                            mode,
+                            completion_policy,
+                            ..
+                        },
+                } => (title, description, finish_by, mode, completion_policy),
+                _ => unreachable!("expected workgraph goal-create command"),
+            }
+        }
+
+        let session_id = SessionId::new();
+        let session = session_id.to_string();
+        let expected: chrono::DateTime<chrono::Utc> = "2030-01-02T03:04:05Z"
+            .parse()
+            .expect("the target as a typed value");
+        let service = meerkat::WorkGraphService::new(std::sync::Arc::new(
+            meerkat::MemoryWorkGraphStore::new(),
+        ));
+
+        // The flag, written with an offset: the parser's value is the instant.
+        let (title, description, finish_by, mode, completion_policy) = goal_create_parts(&[
+            "rkat",
+            "workgraph",
+            "goal-create",
+            &session,
+            "goal with a target",
+            "--finish-by",
+            "2030-01-02T04:04:05+01:00",
+        ]);
+        assert_eq!(finish_by, Some(expected));
+        let request = workgraph_goal_create_request(
+            title,
+            None,
+            description,
+            finish_by,
+            meerkat::GoalAttentionTarget::Session { session_id },
+            mode.into(),
+            work_completion_policy_from_args(completion_policy),
+        );
+        assert_eq!(request.finish_by, Some(expected));
+        let result = service
+            .create_goal(request)
+            .await
+            .expect("create a goal with a target");
+        assert_eq!(result.item.finish_by, Some(expected));
+        let lines = workgraph_item_lines(&result.item);
+        let finish_by_lines: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("finish_by: "))
+            .collect();
+        assert_eq!(
+            finish_by_lines,
+            vec!["finish_by: 2030-01-02 03:04:05 UTC"],
+            "printed lines: {lines:?}"
+        );
+
+        // A value that is no timestamp never becomes a request.
+        for malformed in ["tomorrow", "2030-01-02", "2030-01-02T03:04:05"] {
+            let err = match Cli::try_parse_from([
+                "rkat",
+                "workgraph",
+                "goal-create",
+                session.as_str(),
+                "goal with a malformed target",
+                "--finish-by",
+                malformed,
+            ]) {
+                Ok(_) => panic!("goal-create --finish-by {malformed:?} must be refused"),
+                Err(err) => err,
+            };
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "unexpected parse error for --finish-by {malformed:?}: {err}"
+            );
+            assert!(
+                err.to_string().contains("--finish-by"),
+                "the refusal names the flag: {err}"
+            );
+        }
+
+        // Without the flag: no target in the request, no line for the item.
+        let (title, description, finish_by, mode, completion_policy) = goal_create_parts(&[
+            "rkat",
+            "workgraph",
+            "goal-create",
+            &session,
+            "goal without a target",
+        ]);
+        assert_eq!(finish_by, None);
+        let request = workgraph_goal_create_request(
+            title,
+            None,
+            description,
+            finish_by,
+            meerkat::GoalAttentionTarget::Session {
+                session_id: SessionId::new(),
+            },
+            mode.into(),
+            work_completion_policy_from_args(completion_policy),
+        );
+        assert_eq!(request.finish_by, None);
+        let result = service
+            .create_goal(request)
+            .await
+            .expect("create a goal without a target");
+        let lines = workgraph_item_lines(&result.item);
+        assert!(
+            !lines.iter().any(|line| line.starts_with("finish_by")),
+            "printed lines: {lines:?}"
+        );
+        assert!(lines.contains(&"title: goal without a target".to_string()));
     }
 
     /// Pin (post-#850 fixups): CliRuntimeExecutor::apply is the CLI's canonical

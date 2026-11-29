@@ -954,15 +954,21 @@ pub enum ContinuationKind {
 /// machine counts the chain and applies the reset; this names the inputs that
 /// are someone else's word to the agent rather than the runtime's own.
 pub(crate) fn resets_starter_continuation_chain(input: &Input) -> bool {
+    starter_chain_reset_for(input.kind(), &input.header().source)
+}
+
+/// The rule of [`resets_starter_continuation_chain`] over the two typed facts
+/// it reads: the input's kind and its origin.
+pub(crate) fn starter_chain_reset_for(kind: InputKind, origin: &InputOrigin) -> bool {
     let content_kind = matches!(
-        input.kind(),
-        crate::identifiers::InputKind::Prompt
-            | crate::identifiers::InputKind::PeerMessage
-            | crate::identifiers::InputKind::PeerRequest
-            | crate::identifiers::InputKind::ExternalEvent
-            | crate::identifiers::InputKind::FlowStep
+        kind,
+        InputKind::Prompt
+            | InputKind::PeerMessage
+            | InputKind::PeerRequest
+            | InputKind::ExternalEvent
+            | InputKind::FlowStep
     );
-    content_kind && !matches!(input.header().source, InputOrigin::System)
+    content_kind && !matches!(origin, InputOrigin::System)
 }
 
 /// Explicit continuation request that asks the runtime to keep draining
@@ -990,6 +996,11 @@ pub struct ContinuationInput {
     /// Optional runtime-owned turn append used to force a continuation turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_append: Option<ConversationAppend>,
+    /// Further runtime-owned turn appends, applied after `turn_append` in
+    /// order: the continuation of several ended jobs carries one record per
+    /// job. Empty unless `turn_append` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_turn_appends: Vec<ConversationAppend>,
 }
 
 impl ContinuationInput {
@@ -1023,36 +1034,46 @@ impl ContinuationInput {
             request_id: None,
             turn_tool_overlay: None,
             turn_append: None,
+            additional_turn_appends: Vec::new(),
         }
     }
 
-    /// Build the continuation that gives an idle session a turn for a
-    /// background job its own agent started.
+    /// Build the continuation that gives an idle session a turn for the
+    /// background jobs its own agent started.
     ///
-    /// `record` is the job's durable completion record (a `BackgroundJob`
-    /// notice whose block is `persisted`); it is the turn's content, so the
-    /// model's next request holds the job id, its terminal status and its
-    /// result. Like the ordinary detached wake
-    /// ([`Self::detached_background_op_completed`]) it is `Derived` and never
-    /// replayed after a restart; unlike it, it asks for the queue lane and
-    /// carries the kind [`ContinuationKind::StarterJobEnded`]: admission
-    /// makes it a queued content turn of its own, and past the chain bound
-    /// admits it with the policy and semantics of that ordinary wake.
-    pub fn starter_job_ended(record: meerkat_core::types::SystemNoticeMessage) -> Self {
+    /// `record` and `further_records` are the jobs' durable completion
+    /// records, one per ended job (each a `BackgroundJob` notice whose block
+    /// is `persisted`, as `SystemNoticeMessage::persisted_background_job`
+    /// builds it); they are the turn's content, in order, so the model's next
+    /// request holds each job's id, terminal status and result. Like the
+    /// ordinary detached wake ([`Self::detached_background_op_completed`]) it
+    /// is `Derived` and never replayed after a restart; unlike it, it asks
+    /// for the queue lane and carries the kind
+    /// [`ContinuationKind::StarterJobEnded`]: admission makes it a queued
+    /// content turn of its own, and past the chain bound admits it with the
+    /// policy and semantics of that ordinary wake.
+    pub fn starter_job_ended(
+        record: meerkat_core::types::SystemNoticeMessage,
+        further_records: Vec<meerkat_core::types::SystemNoticeMessage>,
+    ) -> Self {
+        fn append(record: meerkat_core::types::SystemNoticeMessage) -> ConversationAppend {
+            ConversationAppend {
+                runtime_source: None,
+                role: ConversationAppendRole::SystemNotice,
+                content: CoreRenderable::SystemNotice {
+                    kind: record.kind,
+                    body: record.body,
+                    blocks: record.blocks,
+                },
+                identity: None,
+            }
+        }
         let mut continuation = Self::detached_background_op_completed();
         continuation.reason = "starter_job_ended".to_string();
         continuation.continuation_kind = ContinuationKind::StarterJobEnded;
         continuation.handling_mode = HandlingMode::Queue;
-        continuation.turn_append = Some(ConversationAppend {
-            runtime_source: None,
-            role: ConversationAppendRole::SystemNotice,
-            content: CoreRenderable::SystemNotice {
-                kind: record.kind,
-                body: record.body,
-                blocks: record.blocks,
-            },
-            identity: None,
-        });
+        continuation.turn_append = Some(append(record));
+        continuation.additional_turn_appends = further_records.into_iter().map(append).collect();
         continuation
     }
 }
@@ -1622,6 +1643,7 @@ pub(crate) fn runtime_input_projection(
         append: input_to_append(input),
         additional_appends: match input {
             Input::Prompt(prompt) => prompt.typed_turn_appends.clone(),
+            Input::Continuation(continuation) => continuation.additional_turn_appends.clone(),
             _ => Vec::new(),
         },
     }
@@ -2535,6 +2557,7 @@ mod tests {
                 },
                 identity: None,
             }),
+            additional_turn_appends: Vec::new(),
         });
         let projection = runtime_input_projection_for_machine_batch(&input);
         assert_eq!(
@@ -2558,6 +2581,57 @@ mod tests {
                 .and_then(|overlay| overlay.allowed_tools),
             Some(vec!["workgraph_add_evidence".into()])
         );
+    }
+
+    /// The chain of job-end turns is reset by a prompt, a peer message or
+    /// request, an external event or a flow step, each only when its origin
+    /// is not the system; no other kind resets it, whatever its origin.
+    #[test]
+    fn the_job_end_chain_is_reset_by_a_content_kind_whose_origin_is_not_the_system() {
+        let origins = [
+            InputOrigin::Operator,
+            InputOrigin::Peer {
+                peer_id: "peer-a".into(),
+                display_identity: None,
+                runtime_id: None,
+            },
+            InputOrigin::Flow {
+                flow_id: "flow-a".into(),
+                step_index: 0,
+            },
+            InputOrigin::External {
+                source_name: "webhook".into(),
+            },
+            InputOrigin::System,
+        ];
+        for kind in [
+            InputKind::Prompt,
+            InputKind::PeerMessage,
+            InputKind::PeerRequest,
+            InputKind::ExternalEvent,
+            InputKind::FlowStep,
+        ] {
+            for origin in &origins {
+                assert_eq!(
+                    starter_chain_reset_for(kind, origin),
+                    !matches!(origin, InputOrigin::System),
+                    "{kind:?} from {origin:?}"
+                );
+            }
+        }
+        for kind in [
+            InputKind::PeerResponseProgress,
+            InputKind::PeerResponseTerminal,
+            InputKind::Continuation,
+            InputKind::Operation,
+        ] {
+            for origin in &origins {
+                assert!(
+                    !starter_chain_reset_for(kind, origin),
+                    "{kind:?} from {origin:?} reset the chain"
+                );
+            }
+        }
     }
 
     fn steer_peer_input(convention: PeerConvention, body: &str) -> Input {
@@ -3695,6 +3769,7 @@ mod tests {
             request_id: None,
             turn_tool_overlay: None,
             turn_append: None,
+            additional_turn_appends: Vec::new(),
         });
         assert_eq!(continuation.kind(), InputKind::Continuation);
 

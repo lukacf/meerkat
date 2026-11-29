@@ -874,7 +874,8 @@ replace_arm_line(
 PY
 
   # A replacement whose maker is not stated that begins unresolved over
-  # nothing owed, and one that is baselined over owed work (both show in
+  # nothing owed, one that is baselined over owed work, and a replacement
+  # of a known maker that takes the unresolved first record (each shows in
   # the initial state). An unresolved first record off Active is no defect:
   # off Active every first record is unresolved.
   mutate unstated_replacement_unresolved_over_nothing_owed \
@@ -889,6 +890,13 @@ PY
     "Invariant AuditCreationBaselinesOnlyWhenItOwesNothing" initial <<'PY'
 replace_arm_line(
     "InitializeWeighingAtCreation", "attention_replaced_turn_owed(", "    /\\ TRUE"
+)
+PY
+  mutate known_maker_takes_the_unresolved_replacement \
+    AuditUnstatedReplacementOfOwedWorkIsUnresolved \
+    "Invariant AuditUnstatedReplacementOfOwedWorkIsUnresolved" initial <<'PY'
+replace_arm_line(
+    "InitializeWeighingUnresolvedOverOwedWork", '    /\\ (creator = "NotStated")', "    /\\ TRUE", whole_line=True
 )
 PY
 

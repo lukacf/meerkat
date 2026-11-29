@@ -374,9 +374,11 @@ pub trait WorkGraphStore: Send + Sync {
     /// the replaced binding was owed a turn nobody started (its record was
     /// marked, or stood behind the item's revision), the replacement
     /// begins unresolved: it neither starts that work nor clears it, and
-    /// only a reconciliation opens its record; over nothing owed it is
-    /// baselined. A replaced record that leaves a start unresolved makes
-    /// the replacement begin unresolved, whoever made it.
+    /// only a reconciliation opens its record. The reconciliation leaves
+    /// the record baselined at the item's revision: that attributed act
+    /// of an operator is what clears the owed turn. Over nothing owed the
+    /// replacement is baselined. A replaced record that leaves a start
+    /// unresolved makes the replacement begin unresolved, whoever made it.
     async fn reassign_attention_cas_created_by(
         &self,
         previous: WorkAttentionBinding,

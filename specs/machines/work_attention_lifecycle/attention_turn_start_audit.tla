@@ -23,7 +23,8 @@
 \*     word; a binding made by an act that does not say who made it, in
 \*     place of one whose record owed a turn nobody started (it was marked,
 \*     or its item had moved past the revision it stood at), begins
-\*     unresolved: it neither starts that work nor clears it; a pursuing
+\*     unresolved: it neither starts that work nor clears it, and the
+\*     reconciliation that opens it leaves it baselined; a pursuing
 \*     replacement made by another than its target owes its first turn as
 \*     any such creation does, and one its own target made is baselined;
 \*     the replaced record is

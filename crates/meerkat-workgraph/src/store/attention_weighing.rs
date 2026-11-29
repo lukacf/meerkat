@@ -7657,6 +7657,15 @@ pub(super) mod tests {
         scene.move_item(&owed_item).await;
         scene.mark(&owed).expect("mark");
         let (_, replacement) = scene.reassign(&owed, session_target()).await;
+        // The reassignment went through the service, which on this path
+        // does not say who made the replacement: in place of the marked
+        // binding it begins unresolved. A service that says who made it
+        // gives the maker's answer instead: baselined for the target
+        // itself, owed for another.
+        assert_eq!(
+            record_of(&scene, &replacement),
+            Some(attention_dsl::AttentionWeighingRecord::Unresolved)
+        );
         let before = scene.ledger_rows();
         assert_eq!(before.len(), 3);
 

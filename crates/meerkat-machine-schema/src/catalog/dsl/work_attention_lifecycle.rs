@@ -1901,7 +1901,10 @@ machine! {
         // target acts in its own turn on the item as it stands and owes
         // itself no further start. A replacement nobody can authenticate
         // neither starts the owed work nor clears it: its record is closed
-        // and on record, and only a reconciliation opens it. That a turn
+        // and on record, and only a reconciliation opens it. The
+        // reconciliation leaves the record baselined at the item's
+        // revision: that attributed act of an operator, and nothing else,
+        // is what clears the owed turn. That a turn
         // was owed is read from the replaced binding's own trusted row and
         // never inferred from a missing one: a replaced binding with no
         // row, an untrusted row or a start outstanding makes the store's

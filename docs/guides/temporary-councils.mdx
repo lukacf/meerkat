@@ -395,15 +395,22 @@ refused before anything is created.
 - **Only an inline profile of a mob definition holds it.** A realm profile and
   a spawn's own profile are refused with it (a member build refuses a realm
   profile that holds one). A member's recorded profile never carries a copy.
-  Where a profile leaves its mob's definition (a member placed on another
-  host, and the fork of a member that a council seats), the restriction goes
-  with it as the plain `council` deny: that member or fork convenes nothing.
+  Where a profile leaves its mob's definition, the restriction goes with it
+  as the plain `council` deny: the fork of a member that a council seats
+  convenes nothing, and a member can be seated as a participant whatever its
+  own profile restricts. A member placed on another host carries that deny
+  when it is placed after the restriction was declared; one placed before it
+  keeps the profile it was placed with until it is placed again. On the
+  member host this repository ships that changes nothing for councils: a
+  placed member's mob tools there are the operator tools it reaches through
+  the controlling host, and `council` is not one of them.
 
 ### Releases that do not know the restriction
 
 A release before this one reads the entry as a malformed tool name, because it
 holds a space, and refuses the definition that holds it. It does not run the
-mob without the restriction:
+mob without the restriction. This was run against 0.9.18 and 0.9.19; earlier
+releases were not run:
 
 - creating a mob from such a definition, and updating a mob to one, is refused
   with `definition error: malformed_tool_deny: profiles.<name> tools.deny[<i>]
@@ -420,11 +427,16 @@ a restriction do not keep an older release from the mob.
 To run a restricted mob on an older release, remove the restriction first:
 update the definition to one without the entry (or with the plain `council`
 entry, which every release enforces). The older release then resumes the mob.
-The update can be made under this release before stepping back, or under the
-older release where it offers a definition update for a mob that is not
-running (the storage-level update validates only the incoming definition).
-Moving forward again needs nothing: this release resumes the mob, and the
-restriction can be declared again.
+Make the update under this release before stepping back. An older release
+can remove the entry itself only where its host offers a definition update
+for a mob that is not running: the storage-level update
+(`MobStorage::update_definition`) validates only the incoming definition, and
+`rpc_gateway` reaches it for its launch mob with a declared update. Its
+other stock verbs do not help once the mob is refused: a hosted mob that an
+older release refused for the entry is quarantined there, and that release
+can neither redefine nor destroy a quarantined mob. Moving forward again
+needs nothing: this release resumes the mob, and the restriction can be
+declared again.
 
 ## Errors
 

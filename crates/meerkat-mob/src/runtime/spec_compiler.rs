@@ -259,6 +259,15 @@ pub(crate) async fn compile_desired_member_material(
     ) {
         (Some(portable), None) => {
             let mut portable = portable.clone();
+            // A profile override is sealed with no council source
+            // restriction: one that repeats its role's is left out (the
+            // council tool reads the role's definition profile), one the
+            // role does not declare is refused, never dropped.
+            crate::council_restriction::seal_override_deny(
+                definition,
+                &declaration.profile_name,
+                &mut portable.tools.deny,
+            )?;
             if let Some(model) = &declaration.model_override {
                 portable.model.clone_from(model);
             }
@@ -1048,6 +1057,80 @@ mod tests {
         .expect("the material seals");
         material.validate().expect("sealed material round-trips");
         assert_eq!(material.profile.tools.deny, ["shell"]);
+    }
+
+    /// A profile override is sealed without a council source restriction
+    /// too: one that repeats the role's is left out, and one the role does
+    /// not declare is refused, never dropped.
+    #[tokio::test]
+    async fn a_sealed_profile_override_holds_no_council_source_restriction() {
+        let identity = AgentIdentity::from("worker-a");
+        let restriction = "council outside syn-a syn-b".to_string();
+        let mut role = worker_profile();
+        role.tools.deny = vec![restriction.clone()];
+        let mut definition = definition();
+        definition.profiles.insert(
+            ProfileName::from("worker"),
+            crate::ProfileBinding::Inline(Box::new(role)),
+        );
+        let portable = project_portable_profile(
+            &worker_profile(),
+            worker_profile().runtime_mode,
+            &definition.models,
+            identity.as_str(),
+            "worker",
+            Vec::new(),
+        )
+        .expect("the override projects");
+        let seal = |deny: Vec<String>, definition: &MobDefinition| {
+            let mut portable = portable.clone();
+            portable.tools.deny = deny;
+            let declaration = IdentityProfileMemberDeclaration {
+                profile_name: ProfileName::from("worker"),
+                profile_override: Some(portable),
+                model_override: None,
+                external_addressable_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                system_prompt_override: Some(PortableSystemPrompt::Disable),
+                tool_access_policy: None,
+                auth_binding: None,
+                budget_limits: None,
+                runtime_mode: Some(meerkat_contracts::wire::WireMobRuntimeMode::TurnDriven),
+                required_env_keys: Vec::new(),
+                required_local_callback_tools: Vec::new(),
+                execution: DesiredExecution::ControllingSession,
+            };
+            let identity = identity.clone();
+            let definition = definition.clone();
+            async move {
+                compile_desired_member_material(CompileDesiredMemberMaterialParams {
+                    agent_identity: &identity,
+                    declaration: &declaration,
+                    resolved_profile: None,
+                    definition: &definition,
+                    base_prompt: None,
+                    non_portable_disabled: Vec::new(),
+                })
+                .await
+            }
+        };
+
+        let repeated = seal(vec!["shell".to_string(), restriction.clone()], &definition)
+            .await
+            .expect("an override that repeats its role's restriction seals");
+        assert_eq!(repeated.profile.tools.deny, ["shell"]);
+
+        let refused = seal(vec!["council outside syn-c".to_string()], &definition)
+            .await
+            .expect_err("an override with a restriction its role does not declare is refused")
+            .to_string();
+        assert!(
+            refused.contains("the profile override of a member of role 'worker'")
+                && refused.contains("council source restriction"),
+            "{refused}"
+        );
     }
 
     /// An exact MCP access ceiling survives the real desired-material seal

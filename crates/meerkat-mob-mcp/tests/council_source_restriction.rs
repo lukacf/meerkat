@@ -71,7 +71,9 @@ struct MappingRun {
 /// `witness` profile that denies `witness_deny` (`{host}`, `{first}` and
 /// `{second}` stand for the three mob ids of the run). The host creates the
 /// mob from the parsed file and seats one member of each profile; nothing
-/// grants either of them anything.
+/// grants either of them anything. `participant_deny` is the deny list of
+/// the `witness` profile in the two mobs the convener creates, whose
+/// members are the council's participants.
 ///
 /// The convener then does the same thing in every run, from its own model
 /// turn and with what its stock build gives it: it creates two mobs (so it
@@ -83,6 +85,7 @@ async fn mapping_run(
     label: &str,
     convener_deny: &[&str],
     witness_deny: &[&str],
+    participant_deny: &[&str],
     participants: &[MappingParticipant],
 ) -> MappingRun {
     let scope = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
@@ -107,7 +110,7 @@ async fn mapping_run(
             "id": mob_id,
             "profiles": { "witness": {
                 "model": "claude-haiku-4-5-20251001",
-                "tools": { "comms": true },
+                "tools": { "comms": true, "deny": participant_deny },
                 "peer_description": "synthetic witness",
                 "runtime_mode": "turn_driven"
             } }
@@ -383,10 +386,18 @@ fn assert_mapping_refused(what: &str, run: &MappingRun) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_restriction_alone_refuses_what_a_naming_one_admits() {
     let participants = [MappingParticipant::First];
-    let naming = mapping_run("name", &["council outside {first}"], &[], &participants).await;
+    let naming = mapping_run(
+        "name",
+        &["council outside {first}"],
+        &[],
+        &[],
+        &participants,
+    )
+    .await;
     let restrictive = mapping_run(
         "restrict",
         &["council outside {second}"],
+        &[],
         &[],
         &participants,
     )
@@ -422,6 +433,7 @@ async fn a_source_restriction_grants_no_source_authority() {
         "ungranted",
         &["council outside {host} {first}"],
         &[],
+        &[],
         &[MappingParticipant::HostWitness],
     )
     .await;
@@ -439,6 +451,7 @@ async fn a_source_restriction_grants_no_source_authority() {
     let by_restriction = mapping_run(
         "narrowed",
         &["council outside {host}"],
+        &[],
         &[],
         &[MappingParticipant::First],
     )
@@ -463,6 +476,7 @@ async fn a_source_restriction_must_name_every_source_of_the_council() {
         "mixed",
         &["council outside {first}"],
         &[],
+        &[],
         &[MappingParticipant::First, MappingParticipant::Second],
     )
     .await;
@@ -472,6 +486,7 @@ async fn a_source_restriction_must_name_every_source_of_the_council() {
     let both = mapping_run(
         "both",
         &["council outside {second} {first}"],
+        &[],
         &[],
         &[MappingParticipant::First, MappingParticipant::Second],
     )
@@ -486,7 +501,7 @@ async fn a_source_restriction_must_name_every_source_of_the_council() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_without_a_source_restriction_convenes_as_before() {
     let participants = [MappingParticipant::First, MappingParticipant::Second];
-    let plain = mapping_run("plain", &[], &[], &participants).await;
+    let plain = mapping_run("plain", &[], &[], &[], &participants).await;
     assert!(
         plain.effective_deny.is_empty(),
         "the mob's effective definition holds no restriction"
@@ -494,7 +509,14 @@ async fn a_profile_without_a_source_restriction_convenes_as_before() {
     assert_mapping_setup_admitted("no restriction", &plain);
     assert_mapping_admitted("no restriction", &plain, 2);
 
-    let others = mapping_run("others", &[], &["council outside {host}"], &participants).await;
+    let others = mapping_run(
+        "others",
+        &[],
+        &["council outside {host}"],
+        &[],
+        &participants,
+    )
+    .await;
     assert_mapping_setup_admitted("another profile's restriction", &others);
     assert_mapping_admitted("another profile's restriction", &others, 2);
 }
@@ -507,6 +529,7 @@ async fn a_source_restriction_opens_nothing_the_plain_deny_closes() {
     let run = mapping_run(
         "closed",
         &["council", "council outside {first}"],
+        &[],
         &[],
         &[MappingParticipant::First],
     )
@@ -530,6 +553,7 @@ async fn a_fork_of_a_restricted_member_runs_on_the_plain_council_deny() {
         "fork",
         &["mob_wire", "council outside {first}"],
         &[],
+        &[],
         &[MappingParticipant::First],
     )
     .await;
@@ -547,6 +571,24 @@ async fn a_fork_of_a_restricted_member_runs_on_the_plain_council_deny() {
         "the fork's profile holds the plain deny in its place"
     );
     assert_mapping_admitted("the restricted member itself", &run, 1);
+}
+
+/// A member of a profile that holds a restriction can itself be a council's
+/// participant: the profile its fork runs on is the one its source mob
+/// agrees to (the plain `council` deny in the restriction's place), so the
+/// council is admitted and the participant seated, as for any member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_of_a_restricted_profile_is_seated_as_a_participant() {
+    let run = mapping_run(
+        "seated",
+        &[],
+        &[],
+        &["council outside {host}"],
+        &[MappingParticipant::First, MappingParticipant::Second],
+    )
+    .await;
+    assert_mapping_setup_admitted("participants of a restricted profile", &run);
+    assert_mapping_admitted("participants of a restricted profile", &run, 2);
 }
 
 /// A spawn's own profile cannot hold a restriction: the council tool reads

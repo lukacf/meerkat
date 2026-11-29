@@ -1173,9 +1173,13 @@ impl AgentMobToolSurface {
     /// cases: a session that is no member of any mob (no definition speaks
     /// of it), and a member whose tools are served by another state than
     /// the one that manages its mob. The second is a member placed on
-    /// another host, and its profile there carries the plain `council` deny
-    /// in the restriction's place, as does the profile a fork of a
-    /// restricted member runs on in a council: neither convenes at all.
+    /// another host. Placed after the restriction was declared, its profile
+    /// there carries the plain `council` deny in the restriction's place;
+    /// placed before, it keeps the profile it was placed with until it is
+    /// placed again. The member host this repository ships mounts no agent
+    /// mob tools for it either way. The profile a fork of a restricted
+    /// member runs on in a council carries the plain deny too: the fork
+    /// convenes nothing.
     ///
     /// The restriction is read when a council is convened. A council
     /// admitted before the mob's definition changed keeps running, and its

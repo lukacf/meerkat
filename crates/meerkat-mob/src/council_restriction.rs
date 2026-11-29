@@ -11,9 +11,11 @@
 //! The entry is read from one place only: an inline profile of a mob's own
 //! definition, under the role the convener's roster entry holds. Everywhere
 //! else a profile travels (a spawn's own profile, a realm profile, a
-//! profile compiled for another host, the profile a fork of a member runs
-//! on) it is refused, left out, or handed on as the plain `council` deny,
-//! as each site says.
+//! member's record, a profile compiled for another host, the profile a
+//! fork of a member runs on) it is refused, left out, or handed on as the
+//! plain `council` deny, as each site says. One profile keeps what it had:
+//! a member placed on another host before the restriction was declared is
+//! not compiled again by the declaration.
 //!
 //! Why this form. The entry holds whitespace, and a release that does not
 //! know the form reads an entry with whitespace as a malformed tool name
@@ -139,6 +141,33 @@ pub(crate) fn tool_names(tools: &ToolConfig) -> impl Iterator<Item = &String> {
 /// definition update that drops the restriction.
 pub(crate) fn leave_out_of_member_record(profile: &mut Profile) {
     profile.tools.deny.retain(|entry| !is_restriction(entry));
+}
+
+/// Seal the deny list of a profile override into an identity's material:
+/// a council source restriction that repeats one its role declares in the
+/// definition is left out, as [`leave_out_of_member_record`] leaves it out
+/// of a record; one the role does not declare is refused, since dropping it
+/// would drop a restriction its author asked for.
+pub(crate) fn seal_override_deny(
+    definition: &crate::MobDefinition,
+    role: &crate::ProfileName,
+    deny: &mut Vec<String>,
+) -> Result<(), crate::MobError> {
+    let declared = definition
+        .profiles
+        .get(role)
+        .and_then(crate::profile::ProfileBinding::as_inline);
+    let undeclared = deny
+        .iter()
+        .filter(|entry| is_restriction(entry))
+        .any(|entry| !declared.is_some_and(|profile| profile.tools.deny.contains(entry)));
+    if undeclared {
+        return Err(crate::MobError::WiringError(refusal_outside_definition(
+            &format!("the profile override of a member of role '{role}'"),
+        )));
+    }
+    deny.retain(|entry| !is_restriction(entry));
+    Ok(())
 }
 
 /// The profile a member's record keeps: `profile` as

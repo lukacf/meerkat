@@ -23867,7 +23867,12 @@ impl MobActor {
                 failed.push((entry.agent_identity.clone(), error));
                 continue;
             }
-            entry.effective_profile_override = restore_spec.override_profile.clone();
+            // The record keeps no copy of a council source restriction,
+            // whoever supplied the profile (see `member_record_of`).
+            entry.effective_profile_override = restore_spec
+                .override_profile
+                .as_ref()
+                .map(crate::council_restriction::member_record_of);
             entry.effective_model_override = restore_spec.model_override.clone();
             entry.labels = restore_spec
                 .labels
@@ -42669,7 +42674,11 @@ impl MobActor {
             auto_wire_parent: false,
             restore_wiring: None,
             respawn_origin: None,
-            effective_profile_override: override_profile.clone(),
+            // The record keeps no copy of a council source restriction,
+            // whoever supplied the profile (see `member_record_of`).
+            effective_profile_override: override_profile
+                .as_ref()
+                .map(crate::council_restriction::member_record_of),
             effective_model_override: model_override.clone(),
             spawned_by: None,
             creation_origin: crate::member_creation::MemberCreationOrigin::Unproven,
@@ -45086,6 +45095,18 @@ impl MobActor {
             current_profile.image_generation_provider = current_profile
                 .image_generation_provider
                 .or(self.definition.image_generation_provider);
+            // The witness holds the profile as it is handed to a fork
+            // (`MobHandle::effective_member_profile_witness`): a council
+            // source restriction of the member's role goes with it as the
+            // plain `council` deny. The comparison is made on that form, so
+            // a member of a restricted profile can be forked.
+            crate::council_restriction::hand_out_of_role(
+                &mut current_profile,
+                self.definition
+                    .profiles
+                    .get(&entry.role)
+                    .and_then(crate::profile::ProfileBinding::as_inline),
+            );
             if entry.generation != expected.generation || current_profile != expected.profile {
                 return Err(MobError::ForkedParticipantAttachedSpawnSpecRejected {
                     detail: format!(

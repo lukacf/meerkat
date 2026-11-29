@@ -817,7 +817,11 @@ machine! {
             AttentionAttemptClassified { verdict: Enum<AttentionAttemptVerdict> },
             AttentionContinuityObserved { carried: bool },
             AttentionAnothersWriteMarked { item_revision: u64 },
-            AttentionIncompleteEndAcknowledged { starts: u64 },
+            // `kept_marked_item_revision` is the revision of the write by a
+            // named writer that was marked when the acknowledgment was
+            // taken and that it kept owed; 0 when it kept none and left the
+            // record baselined at the item's revision.
+            AttentionIncompleteEndAcknowledged { starts: u64, kept_marked_item_revision: u64 },
             // The acknowledgment was asked while a later start of the
             // binding is outstanding and was not taken: nothing changed.
             // `outstanding_starts` is the count of that start. Its
@@ -3162,7 +3166,10 @@ machine! {
                 item_revision: item_revision,
                 starts: offered_starts
             }
-            emit AttentionIncompleteEndAcknowledged { starts: offered_starts }
+            emit AttentionIncompleteEndAcknowledged {
+                starts: offered_starts,
+                kept_marked_item_revision: self.marked_item_revision
+            }
         }
 
         // The acknowledgment of an incomplete end the record has moved on
@@ -3226,7 +3233,10 @@ machine! {
                 item_revision: item_revision,
                 starts: offered_starts
             }
-            emit AttentionIncompleteEndAcknowledged { starts: offered_starts }
+            emit AttentionIncompleteEndAcknowledged {
+                starts: offered_starts,
+                kept_marked_item_revision: self.marked_item_revision
+            }
         }
 
         // --- While an incomplete end stands unacknowledged ---
@@ -3916,7 +3926,10 @@ machine! {
                 item_revision: self.weighed_item_revision,
                 starts: offered_starts
             }
-            emit AttentionIncompleteEndAcknowledged { starts: offered_starts }
+            emit AttentionIncompleteEndAcknowledged {
+                starts: offered_starts,
+                kept_marked_item_revision: self.marked_item_revision
+            }
         }
 
         // The same on a record that moved on and stands at a revision
@@ -3965,7 +3978,10 @@ machine! {
                 self.incomplete_end_starts = 0;
             }
             to Active
-            emit AttentionIncompleteEndAcknowledged { starts: offered_starts }
+            emit AttentionIncompleteEndAcknowledged {
+                starts: offered_starts,
+                kept_marked_item_revision: self.marked_item_revision
+            }
         }
 
         // The acknowledgment asked while a later start of the binding is

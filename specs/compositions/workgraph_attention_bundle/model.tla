@@ -9938,7 +9938,7 @@ attention_ReconcileAcknowledgingIncompleteEndActive(arg_expected_revision, arg_i
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndActive"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndActive"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndActive"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> 0, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndActive"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ReconcileAcknowledgingIncompleteEndActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -9984,7 +9984,7 @@ attention_ReconcileAcknowledgingIncompleteEndPaused(arg_expected_revision, arg_i
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndPaused"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndPaused"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndPaused"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> 0, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndPaused"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ReconcileAcknowledgingIncompleteEndPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -10030,7 +10030,7 @@ attention_ReconcileAcknowledgingIncompleteEndSuperseded(arg_expected_revision, a
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndSuperseded"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndSuperseded"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndSuperseded"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> 0, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndSuperseded"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ReconcileAcknowledgingIncompleteEndSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -10076,7 +10076,7 @@ attention_ReconcileAcknowledgingIncompleteEndStopped(arg_expected_revision, arg_
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndStopped"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndStopped"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> 0, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ReconcileAcknowledgingIncompleteEndStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -10123,7 +10123,7 @@ attention_AcknowledgeIncompleteEndActive(arg_expected_revision, arg_item_revisio
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndActive"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndActive"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndActive"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> 0, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndActive"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "AcknowledgeIncompleteEndActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -10170,7 +10170,7 @@ attention_AcknowledgeIncompleteEndPaused(arg_expected_revision, arg_item_revisio
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndPaused"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndPaused"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndPaused"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> 0, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndPaused"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "AcknowledgeIncompleteEndPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -10217,7 +10217,7 @@ attention_AcknowledgeIncompleteEndSuperseded(arg_expected_revision, arg_item_rev
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndSuperseded"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndSuperseded"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndSuperseded"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> 0, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndSuperseded"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "AcknowledgeIncompleteEndSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -10264,7 +10264,7 @@ attention_AcknowledgeIncompleteEndStopped(arg_expected_revision, arg_item_revisi
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndStopped"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> packet.payload.item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndStopped"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> 0, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "AcknowledgeIncompleteEndStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -10988,7 +10988,7 @@ attention_ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive(arg_expec
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> attention_weighed_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> attention_weighed_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> attention_marked_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11032,7 +11032,7 @@ attention_ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused(arg_expec
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> attention_weighed_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> attention_weighed_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> attention_marked_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11076,7 +11076,7 @@ attention_ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded(arg_e
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> attention_weighed_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> attention_weighed_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> attention_marked_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11120,7 +11120,7 @@ attention_ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped(arg_expe
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> attention_weighed_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingReconciled", payload |-> [item_revision |-> attention_weighed_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped"], [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> attention_marked_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11164,7 +11164,7 @@ attention_AcknowledgeIncompleteEndKeepingAnothersMarkActive(arg_expected_revisio
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkActive"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> attention_marked_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkActive"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11208,7 +11208,7 @@ attention_AcknowledgeIncompleteEndKeepingAnothersMarkPaused(arg_expected_revisio
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkPaused"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> attention_marked_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkPaused"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11252,7 +11252,7 @@ attention_AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded(arg_expected_rev
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> attention_marked_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11296,7 +11296,7 @@ attention_AcknowledgeIncompleteEndKeepingAnothersMarkStopped(arg_expected_revisi
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionIncompleteEndAcknowledged", payload |-> [kept_marked_item_revision |-> attention_marked_item_revision, starts |-> packet.payload.offered_starts], effect_id |-> (model_step_count + 1), source_transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "AcknowledgeIncompleteEndKeepingAnothersMarkStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
        /\ model_step_count' = model_step_count + 1
 

@@ -396,6 +396,18 @@ pub(crate) enum AttentionLedgerError {
     /// record is listed; the same read may be asked again after one of
     /// those acts.
     AnnouncementOutstanding,
+    /// The commit call of the act's transaction failed. Whether the act was
+    /// committed is NOT known: the call can fail after the write became
+    /// durable as well as before. It is never a store failure that wrote
+    /// nothing, so it has a variant of its own and is never folded into
+    /// `Store`. Nothing was told to the continuity witness: its intents
+    /// stay, and its next reading settles them against what the ledger
+    /// holds. The caller reads the record again before anything else and
+    /// does not repeat the act on this answer. `detail` is the storage
+    /// engine's text, for a log; it decides nothing.
+    CommitNotKnown {
+        detail: String,
+    },
     Store(Box<WorkGraphError>),
 }
 
@@ -1638,6 +1650,15 @@ pub(crate) struct AttentionReconciliationReceipt {
     /// Acknowledged is not safe: the receipt says who saw the end, never
     /// what the run did.
     pub(crate) acknowledged_incomplete_end_starts: u64,
+    /// The revision of the write by a named writer that was marked when
+    /// this act acknowledged an incomplete end and that the act kept owed;
+    /// 0 when it kept none. With a kept mark the record was left behind
+    /// its item, at the revision it stood at, and `item_revision` is the
+    /// fence only; without one an acknowledging act left the record
+    /// baselined at `item_revision`. It is the machine's word, taken from
+    /// its effect, and stays true after the owed turn starts and the row's
+    /// mark is spent.
+    pub(crate) kept_marked_item_revision: u64,
     pub(crate) principal: String,
     pub(crate) reason: String,
     /// When the act was made: the clock reading the store took for it,
@@ -1816,15 +1837,19 @@ fn reconcile_in(
         reconcile_input(scene, reconciliation),
     )
     .map_err(|refusal| machine_refused("the reconciliation", refusal))?;
-    // Whether the act acknowledged an incomplete end, and of which start,
-    // is the machine's word: its effect, never the caller's argument.
+    // Whether the act acknowledged an incomplete end, of which start, and
+    // which marked write it kept owed is the machine's word: its effect,
+    // never the caller's argument and never read back from the record.
     let mut acknowledged_incomplete_end_starts = 0;
+    let mut kept_marked_item_revision = 0;
     for effect in transition.effects() {
         if let attention_dsl::WorkAttentionLifecycleEffect::AttentionIncompleteEndAcknowledged {
             starts,
+            kept_marked_item_revision: kept,
         } = effect
         {
             acknowledged_incomplete_end_starts = *starts;
+            kept_marked_item_revision = *kept;
         }
         // The machine did not take the acknowledgment: a later start is
         // outstanding. Nothing is written and no receipt is left.
@@ -1846,6 +1871,7 @@ fn reconcile_in(
             starts: scene.weighing.starts,
             reconciled_from: scene.weighing.record,
             acknowledged_incomplete_end_starts,
+            kept_marked_item_revision,
             principal: reconciliation.principal.clone(),
             reason: reconciliation.reason.clone(),
             at: now,
@@ -3125,7 +3151,8 @@ fn migration_0001_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), 
 }
 
 /// Version 2 of the ledger: a reconciliation's receipt says which
-/// incomplete end it acknowledged (0 on every receipt written before), and
+/// incomplete end it acknowledged and which marked write that act kept owed
+/// (0 for both on every receipt written before), and
 /// a row names the writer of the write its marked revision stands for. A
 /// binary that knows only version 1 answers a version 2 ledger as a
 /// version it does not know and neither reads nor writes it.
@@ -3137,6 +3164,8 @@ fn migration_0002_acknowledgment_and_mark_writer(
         r"
         ALTER TABLE workgraph_attention_weighing_reconciliation
             ADD COLUMN acknowledged_incomplete_end_starts INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE workgraph_attention_weighing_reconciliation
+            ADD COLUMN kept_marked_item_revision INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE workgraph_attention_weighing
             ADD COLUMN marked_by_json TEXT;
         ",
@@ -3833,8 +3862,9 @@ fn write_reconciliation_receipt(
     conn.execute(
         "INSERT INTO workgraph_attention_weighing_reconciliation
             (realm_id, namespace, binding_id, row_revision, item_id, item_revision, starts,
-             reconciled_from, acknowledged_incomplete_end_starts, principal, reason, at_utc)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             reconciled_from, acknowledged_incomplete_end_starts, kept_marked_item_revision,
+             principal, reason, at_utc)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             realm_id,
             namespace.as_str(),
@@ -3845,6 +3875,7 @@ fn write_reconciliation_receipt(
             ledger_number(receipt.starts)?,
             reconciled_from,
             ledger_number(receipt.acknowledged_incomplete_end_starts)?,
+            ledger_number(receipt.kept_marked_item_revision)?,
             receipt.principal,
             receipt.reason,
             receipt.at.to_rfc3339(),
@@ -4241,11 +4272,57 @@ struct LedgerMovement {
     committed: bool,
 }
 
+/// What a row makes of the next ledger commit call on its thread: the two
+/// ways a commit call fails, which its caller cannot tell apart.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForcedCommitFailure {
+    /// The call fails and nothing was committed.
+    BeforeItCommits,
+    /// The transaction is committed and the call still answers a failure.
+    AfterItCommitted,
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static FORCED_COMMIT_FAILURE: std::cell::Cell<Option<ForcedCommitFailure>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Commit a transaction of the ledger. A failed commit call says nothing
+/// about whether the transaction committed, so its answer is the one
+/// ledger error that says so (`AttentionLedgerError::CommitNotKnown`)
+/// and never the store failure every other storage error maps to.
+#[cfg(not(target_arch = "wasm32"))]
+fn commit_ledger(tx: Transaction<'_>) -> Result<(), AttentionLedgerError> {
+    let not_known = |detail: String| AttentionLedgerError::CommitNotKnown { detail };
+    #[cfg(test)]
+    match FORCED_COMMIT_FAILURE.with(std::cell::Cell::take) {
+        Some(ForcedCommitFailure::BeforeItCommits) => {
+            drop(tx);
+            return Err(not_known(
+                "a row failed the commit call before it committed".to_string(),
+            ));
+        }
+        Some(ForcedCommitFailure::AfterItCommitted) => {
+            tx.commit().map_err(|error| not_known(error.to_string()))?;
+            return Err(not_known(
+                "a row failed the commit call after it committed".to_string(),
+            ));
+        }
+        None => {}
+    }
+    tx.commit().map_err(|error| not_known(error.to_string()))
+}
+
 /// End a weighing call's transaction. An answer that is an error commits
 /// nothing: the witness's intents are withdrawn first, while the
 /// transaction, and with it the store's write serialization, is still
 /// held. Otherwise the transaction is committed. When the commit call
-/// fails, whether it committed is not known: nothing is told to the
+/// fails, whether it committed is not known: the answer is
+/// `CommitNotKnown`, nothing is told to the
 /// witness, its intents stay, and its next reading settles them against
 /// what the ledger holds.
 #[cfg(not(target_arch = "wasm32"))]
@@ -4269,7 +4346,7 @@ fn end_weighing<T>(
             Err(error)
         }
         Ok(answer) => {
-            tx.commit().map_err(ledger_store_error)?;
+            commit_ledger(tx)?;
             movement.committed = true;
             Ok(answer)
         }
@@ -4745,7 +4822,11 @@ impl SqliteWorkGraphStore {
                 Ok(head) => head,
                 Err(error) => return Ok(Err(error)),
             };
-            tx.commit().map_err(ledger_store_error)?;
+            // A failed commit call: whether the epoch was raised is not
+            // known, and the witness is not reseated on this answer.
+            if let Err(error) = commit_ledger(tx) {
+                return Ok(Err(error));
+            }
             Ok(Ok(head))
         })??;
         if let Some(witness) = self.attention_continuity_witness() {
@@ -5053,7 +5134,8 @@ impl SqliteWorkGraphStore {
             let mut statement = conn
                 .prepare(
                     "SELECT binding_id, item_id, item_revision, starts, reconciled_from,
-                            acknowledged_incomplete_end_starts, principal, reason, at_utc
+                            acknowledged_incomplete_end_starts, kept_marked_item_revision,
+                            principal, reason, at_utc
                      FROM workgraph_attention_weighing_reconciliation ORDER BY rowid ASC",
                 )
                 .map_err(ledger_store_error)?;
@@ -5066,9 +5148,10 @@ impl SqliteWorkGraphStore {
                         row.get::<_, i64>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, i64>(5)?,
-                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(6)?,
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
                     ))
                 })
                 .map_err(ledger_store_error)?;
@@ -5081,6 +5164,7 @@ impl SqliteWorkGraphStore {
                     starts,
                     reconciled_from,
                     acknowledged_incomplete_end_starts,
+                    kept_marked_item_revision,
                     principal,
                     reason,
                     at_utc,
@@ -5100,6 +5184,8 @@ impl SqliteWorkGraphStore {
                         acknowledged_incomplete_end_starts,
                     )
                     .map_err(ledger_store_error)?,
+                    kept_marked_item_revision: u64::try_from(kept_marked_item_revision)
+                        .map_err(ledger_store_error)?,
                     principal,
                     reason,
                     at,
@@ -9827,24 +9913,243 @@ pub(super) mod tests {
             AttentionTurnStartDecision::AlreadyStarted
         );
 
+        // The receipts: an ordinary reconciliation and an acknowledgment
+        // with no mark kept none; an acknowledgment taken over a named mark
+        // names the marked revision it kept, on a record that moved on and
+        // on one still at the end. The fact is the receipt's own: it reads
+        // the same after the owed turn started and the row's mark was
+        // spent, and after a reopen of the file.
+        let expected = vec![
+            receipt(&binding, baseline, 1, Record::EndedIncomplete),
+            AttentionReconciliationReceipt {
+                acknowledged_incomplete_end_starts: 1,
+                ..receipt(&binding, item.revision, 1, Record::Baselined)
+            },
+            receipt(&second, second_baseline, 1, Record::EndedIncomplete),
+            AttentionReconciliationReceipt {
+                acknowledged_incomplete_end_starts: 1,
+                kept_marked_item_revision: other.revision,
+                ..receipt(&second, other.revision, 1, Record::Baselined)
+            },
+            AttentionReconciliationReceipt {
+                acknowledged_incomplete_end_starts: 1,
+                kept_marked_item_revision: third_item.revision,
+                ..receipt(&third, third_item.revision, 1, Record::EndedIncomplete)
+            },
+        ];
+        assert_eq!(receipts(&scene), expected);
         assert_eq!(
-            receipts(&scene),
-            vec![
-                receipt(&binding, baseline, 1, Record::EndedIncomplete),
-                AttentionReconciliationReceipt {
-                    acknowledged_incomplete_end_starts: 1,
-                    ..receipt(&binding, item.revision, 1, Record::Baselined)
+            scene
+                .row(&third)
+                .expect("row")
+                .weighing
+                .marked_item_revision,
+            0,
+            "the row's mark is spent"
+        );
+        let scene = scene.reopen();
+        assert_eq!(receipts(&scene), expected, "read back from the file");
+    }
+
+    /// A RECEIPT NAMES THE MARKED WRITE ITS ACKNOWLEDGMENT KEPT, IN MEMORY
+    /// TOO. The memory store's receipt of an acknowledgment taken with no
+    /// mark keeps none and the record is baselined at the item's revision;
+    /// taken over a named mark it names the marked revision, the record
+    /// stays at the ended start's revision, and the receipt reads the same
+    /// after the owed turn started.
+    #[tokio::test]
+    async fn attention_receipt_names_the_marked_write_an_acknowledgment_kept_in_memory() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        for named_write in [false, true] {
+            let mut scene = Scene::new("an acknowledgment's receipt in memory").await;
+            let now = Utc::now();
+            scene.mark_at(now).await;
+            assert_eq!(
+                scene.decide_at(scene.item.revision, 0, now).await,
+                AttentionTurnStartDecision::Started { starts: 1 }
+            );
+            let started_at = scene.item.revision;
+            scene
+                .store
+                .record_attention_turn_ended(
+                    &scene.item.realm_id,
+                    &scene.item.namespace,
+                    &scene.binding.binding_id,
+                    &incomplete_end(started_at, 0),
+                )
+                .await
+                .expect("the incomplete end");
+            scene.move_item().await;
+            let kept = if named_write {
+                scene.mark_at(Utc::now()).await.marked_item_revision
+            } else {
+                0
+            };
+            assert_eq!(kept != 0, named_write);
+            let acknowledged = scene
+                .store
+                .reconcile_attention_weighing(
+                    &scene.item.realm_id,
+                    &scene.item.namespace,
+                    &scene.binding.binding_id,
+                    &acknowledgment(&scene.binding, &scene.item, 1),
+                )
+                .await
+                .expect("the acknowledgment");
+            assert_eq!(acknowledged.record, Record::Baselined);
+            assert_eq!(acknowledged.incomplete_end_starts, 0);
+            assert_eq!(acknowledged.marked_item_revision, kept);
+            assert_eq!(
+                acknowledged.weighed_item_revision,
+                if named_write {
+                    started_at
+                } else {
+                    scene.item.revision
+                }
+            );
+            let expected = vec![AttentionReconciliationReceipt {
+                acknowledged_incomplete_end_starts: 1,
+                kept_marked_item_revision: kept,
+                ..receipt(
+                    &scene.binding,
+                    scene.item.revision,
+                    1,
+                    Record::EndedIncomplete,
+                )
+            }];
+            assert_eq!(
+                timeless(scene.store.attention_reconciliations().await),
+                expected,
+                "named write: {named_write}"
+            );
+            if named_write {
+                assert_eq!(
+                    scene.decide_at(scene.item.revision, 1, Utc::now()).await,
+                    AttentionTurnStartDecision::Started { starts: 2 },
+                    "the kept mark owes its one turn"
+                );
+                assert_eq!(
+                    timeless(scene.store.attention_reconciliations().await),
+                    expected,
+                    "the receipt reads the same after the owed turn started"
+                );
+            }
+        }
+    }
+
+    /// A FAILED COMMIT CALL ANSWERS THAT WHETHER IT COMMITTED IS NOT KNOWN. The
+    /// ledger never folds a failed commit call into the store failure that
+    /// wrote nothing: the call can fail before the write is durable and
+    /// after it, and its caller cannot tell which. The row fails the commit
+    /// call of a start both ways, through the ledger's own seam at that
+    /// call (the storage engine is not made to fail). The answer is the
+    /// same variant both times; the record read again tells which it was;
+    /// the witness settles the intent it was left with against what the
+    /// ledger holds; and one turn is started in each case, never two. The
+    /// declared restore's commit call answers the same variant and raises
+    /// no epoch.
+    #[tokio::test]
+    async fn attention_failed_commit_call_answers_that_whether_it_committed_is_not_known() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        fn fail_the_next_commit_call(how: super::ForcedCommitFailure) {
+            super::FORCED_COMMIT_FAILURE.with(|forced| forced.set(Some(how)));
+        }
+        fn seam_is_spent() -> bool {
+            super::FORCED_COMMIT_FAILURE
+                .with(std::cell::Cell::get)
+                .is_none()
+        }
+        fn try_start(
+            scene: &Durable,
+            binding: &WorkAttentionBinding,
+            item: &WorkItem,
+        ) -> Result<AttentionTurnStartDecision, AttentionLedgerError> {
+            scene.store.decide_attention_turn_start_at(
+                &binding.work_ref.realm_id,
+                &binding.work_ref.namespace,
+                &binding.binding_id,
+                AttentionTurnStartOffer {
+                    expected_binding_revision: binding.machine_state.revision,
+                    projected_item_revision: item.revision,
+                    offered_starts: 0,
+                    turn_starts_enabled: true,
+                    handover_target: TARGET.to_string(),
                 },
-                receipt(&second, second_baseline, 1, Record::EndedIncomplete),
-                AttentionReconciliationReceipt {
-                    acknowledged_incomplete_end_starts: 1,
-                    ..receipt(&second, other.revision, 1, Record::Baselined)
-                },
-                AttentionReconciliationReceipt {
-                    acknowledged_incomplete_end_starts: 1,
-                    ..receipt(&third, third_item.revision, 1, Record::EndedIncomplete)
-                },
-            ]
+                Utc::now(),
+            )
+        }
+
+        let scene = Durable::new(true);
+
+        // The call fails and nothing was committed.
+        let (item, binding) = scene
+            .goal("a commit call that fails before it commits")
+            .await;
+        let item = scene.move_item(&item).await;
+        scene.mark(&binding).expect("mark");
+        let owed = scene.row(&binding).expect("row");
+        fail_the_next_commit_call(super::ForcedCommitFailure::BeforeItCommits);
+        let failed = try_start(&scene, &binding, &item);
+        assert!(
+            matches!(failed, Err(AttentionLedgerError::CommitNotKnown { .. })),
+            "{failed:?}"
+        );
+        assert!(
+            seam_is_spent(),
+            "the start's own commit call was the one failed"
+        );
+        assert_eq!(
+            scene.row(&binding),
+            Some(owed),
+            "read again: nothing was written"
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 0),
+            AttentionTurnStartDecision::Started { starts: 1 },
+            "the turn is still owed and starts once"
+        );
+
+        // The transaction is committed and the call still fails.
+        let (item, binding) = scene
+            .goal("a commit call that fails after it committed")
+            .await;
+        let item = scene.move_item(&item).await;
+        scene.mark(&binding).expect("mark");
+        fail_the_next_commit_call(super::ForcedCommitFailure::AfterItCommitted);
+        let failed = try_start(&scene, &binding, &item);
+        assert!(
+            matches!(failed, Err(AttentionLedgerError::CommitNotKnown { .. })),
+            "{failed:?}"
+        );
+        assert!(seam_is_spent());
+        let started = scene.row(&binding).expect("row").weighing;
+        assert_eq!(
+            (started.record, started.starts),
+            (Record::Started, 1),
+            "read again: the start was written"
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::AlreadyStarted,
+            "no second start is made for it"
+        );
+        assert_eq!(scene.row(&binding).expect("row").weighing, started);
+
+        // The declared restore's commit call.
+        let head = scene.store.attention_ledger_head().expect("the head");
+        fail_the_next_commit_call(super::ForcedCommitFailure::BeforeItCommits);
+        let restored = scene.store.declare_attention_weighing_restored();
+        assert!(
+            matches!(restored, Err(AttentionLedgerError::CommitNotKnown { .. })),
+            "{restored:?}"
+        );
+        assert!(seam_is_spent());
+        assert_eq!(
+            scene.store.attention_ledger_head().expect("the head").epoch,
+            head.epoch,
+            "read again: no epoch was raised"
         );
     }
 
@@ -10585,6 +10890,7 @@ pub(super) mod tests {
             starts,
             reconciled_from,
             acknowledged_incomplete_end_starts: 0,
+            kept_marked_item_revision: 0,
             principal: "operator".to_string(),
             reason: "the row reconciles the attempt".to_string(),
             at: DateTime::<Utc>::UNIX_EPOCH,

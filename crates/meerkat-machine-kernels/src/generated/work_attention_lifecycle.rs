@@ -1119,6 +1119,7 @@ pub mod effects {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct AttentionIncompleteEndAcknowledged {
         pub starts: u64,
+        pub kept_marked_item_revision: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct AttentionIncompleteEndAcknowledgmentDeferred {

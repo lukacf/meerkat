@@ -57,7 +57,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AttentionAttemptClassified`(verdict: AttentionAttemptVerdict)
 - `AttentionContinuityObserved`(carried: Bool)
 - `AttentionAnothersWriteMarked`(item_revision: u64)
-- `AttentionIncompleteEndAcknowledged`(starts: u64)
+- `AttentionIncompleteEndAcknowledged`(starts: u64, kept_marked_item_revision: u64)
 - `AttentionIncompleteEndAcknowledgmentDeferred`(outstanding_starts: u64)
 
 ## Helpers

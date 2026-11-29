@@ -3853,6 +3853,50 @@ impl SqliteWorkGraphStore {
         })
     }
 
+    /// The same for a host that opted in to starting attention turns: a
+    /// FIRST creation is committed only with the witness enrolled. When it
+    /// would be closed (this store holds no witness, or the witness refuses
+    /// the enrollment), nothing is created and the reason is the answer,
+    /// so a refused start leaves no closed ledger behind and the next
+    /// start meets the same refusal, where a ledger created closed would
+    /// let it pass and wait for a declared restore that nothing calls for.
+    /// An existing ledger is left as it is. A file that holds rows of an
+    /// earlier ledger whose head was lost still gets its closed head: that
+    /// state is the declared restore's to open.
+    pub(crate) fn ensure_attention_weighing_ledger_enrolled(
+        &self,
+    ) -> Result<AttentionLedgerCreation, WorkGraphError> {
+        let witness = self.attention_continuity_witness();
+        self.with_connection(|conn| {
+            meerkat_sqlite::apply_domain_migrations(conn, &ATTENTION_WEIGHING_DOMAIN)
+                .map_err(ledger_store_error)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(ledger_store_error)?;
+            let holds_earlier_rows: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM workgraph_attention_weighing)",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(ledger_store_error)?;
+            let creation = create_ledger_in_transaction(&tx, witness)?;
+            if let AttentionLedgerCreation::CreatedClosed { witness_refusal } = &creation
+                && !holds_earlier_rows
+            {
+                // The transaction is let go: nothing is created.
+                return Err(WorkGraphError::Store(format!(
+                    "the attention weighing ledger was not created: {}",
+                    witness_refusal
+                        .as_deref()
+                        .unwrap_or("this store holds no continuity witness")
+                )));
+            }
+            tx.commit().map_err(ledger_store_error)?;
+            Ok(creation)
+        })
+    }
+
     /// Give this store the host's continuity witness of its file's ledger.
     /// A store takes one witness, once.
     pub(crate) fn hold_attention_continuity_witness(
@@ -11679,5 +11723,80 @@ pub(super) mod tests {
             .attention_ledger_namespaces()
             .await
             .expect("the listing answers");
+    }
+
+    /// A HOST THAT OPTED IN GETS ITS LEDGER ENROLLED OR NOT AT ALL. The
+    /// first creation for such a host is committed only with the witness
+    /// enrolled. When the witness refuses the enrollment, or the store
+    /// holds none, nothing is created and the reason is the answer: a
+    /// refused start leaves no closed ledger behind, the next start meets
+    /// the same refusal, and once the witness takes the enrollment the
+    /// ledger is created open. An existing ledger is left as it is, and
+    /// the plain creation still makes a closed ledger for a caller that
+    /// asks for one.
+    #[test]
+    fn attention_ledger_for_an_opted_in_host_is_created_enrolled_or_not_at_all() {
+        let scene = Durable::new(false);
+        for start in 0..2 {
+            scene.witness.refuse_next("enroll");
+            let refused = scene.store.ensure_attention_weighing_ledger_enrolled();
+            assert!(
+                matches!(
+                    &refused,
+                    Err(WorkGraphError::Store(reason)) if reason.contains("the row made enroll fail")
+                ),
+                "start {start}: {refused:?}"
+            );
+            let head = scene.store.attention_ledger_head();
+            assert!(
+                matches!(head, Err(AttentionLedgerError::NoLedger)),
+                "start {start}: nothing was created: {head:?}"
+            );
+        }
+        assert_eq!(
+            scene
+                .store
+                .ensure_attention_weighing_ledger_enrolled()
+                .expect("the creation"),
+            AttentionLedgerCreation::CreatedEnrolled
+        );
+        assert!(
+            scene
+                .store
+                .attention_ledger_head()
+                .expect("the head")
+                .enrolled
+        );
+        assert_eq!(
+            scene
+                .store
+                .ensure_attention_weighing_ledger_enrolled()
+                .expect("an existing ledger"),
+            AttentionLedgerCreation::Existed
+        );
+
+        // A handle that holds no witness.
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let bare = SqliteWorkGraphStore::open(Durable::path(&dir)).expect("open");
+        let refused = bare.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(
+                &refused,
+                Err(WorkGraphError::Store(reason)) if reason.contains("holds no continuity witness")
+            ),
+            "{refused:?}"
+        );
+        let head = bare.attention_ledger_head();
+        assert!(
+            matches!(head, Err(AttentionLedgerError::NoLedger)),
+            "nothing was created: {head:?}"
+        );
+        assert_eq!(
+            bare.ensure_attention_weighing_ledger()
+                .expect("the plain creation"),
+            AttentionLedgerCreation::CreatedClosed {
+                witness_refusal: None
+            }
+        );
     }
 }

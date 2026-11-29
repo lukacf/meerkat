@@ -503,10 +503,6 @@ struct ShellRecord {
     completed_at: Option<Instant>,
     // Wall-clock anchor captured at creation for epoch millis
     created_at_wall: SystemTime,
-    /// Whether this registry instance took the registration itself. A record
-    /// rebuilt from a persisted snapshot after a restart is not one: its
-    /// starter is not the live agent of this instance.
-    registered_live: bool,
 }
 
 #[derive(Debug)]
@@ -536,7 +532,6 @@ impl ShellRecord {
             started_at: None,
             completed_at: None,
             created_at_wall: SystemTime::now(),
-            registered_live: true,
         }
     }
 
@@ -1775,35 +1770,17 @@ impl ShellState {
         })
     }
 
-    /// Ask the generated classifier whether this ended operation continues
-    /// the agent that started it, from the kind, source and status the
-    /// authority holds for it and whether this instance registered it.
+    /// Ask the generated classifier, on this registry's own instance, whether
+    /// this ended operation continues the agent that started it, and hand
+    /// back the job the starter fact names.
     fn operation_starter_continuation(
-        &self,
+        &mut self,
         operation_id: &OperationId,
     ) -> Result<Option<meerkat_core::ops_lifecycle::OperationStarterJob>, OpsLifecycleError> {
-        let Some(record) = self.records.get(operation_id) else {
-            return Ok(None);
-        };
-        let (Some(kind), Some(status)) = (self.kind(operation_id), self.status(operation_id))
-        else {
-            return Ok(None);
-        };
         let operation_id_key = mm_dsl::OperationId::from_domain(operation_id).0;
-        let source = self
-            .dsl
-            .0
-            .state()
-            .op_sources
-            .get(&operation_id_key)
-            .cloned();
-        let effects = Self::apply_stateless_classifier(
+        let effects = self.dsl_apply_with_effects(
             mm_dsl::MeerkatMachineInput::ClassifyOperationStarterContinuation {
                 operation_id: operation_id_key.clone(),
-                kind: mm_dsl::OperationKind::from(kind),
-                source,
-                status: mm_dsl::OperationStatus::from(status),
-                registered_live: record.registered_live,
             },
             "ClassifyOperationStarterContinuation",
         )?;
@@ -1831,19 +1808,22 @@ impl ShellState {
         if !continues {
             return Ok(None);
         }
-        // The classifier said yes only for a detached-job source; hand back
-        // the job it names. Any other shape here is authority drift.
-        match self.operation_source(operation_id)? {
-            Some(OperationSource::DetachedJob { realm_id, job_id }) => {
-                Ok(Some(meerkat_core::ops_lifecycle::OperationStarterJob {
-                    realm_id,
-                    job_id,
-                }))
-            }
-            other => Err(OpsLifecycleError::Internal(format!(
-                "generated starter-continuation authority accepted {operation_id} without a detached-job source: {other:?}"
-            ))),
-        }
+        // The classifier said yes only for an operation that holds the
+        // starter fact; hand back the job it names.
+        self.dsl
+            .0
+            .state()
+            .op_starter_jobs
+            .get(&operation_id_key)
+            .map(|job_id| meerkat_core::ops_lifecycle::OperationStarterJob {
+                job_id: job_id.clone(),
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                OpsLifecycleError::Internal(format!(
+                    "generated starter-continuation authority accepted {operation_id} without a starter fact"
+                ))
+            })
     }
 
     fn operation_durability_class(
@@ -2795,7 +2775,6 @@ impl RuntimeOpsLifecycleRegistry {
                         started_at: None,
                         completed_at: None,
                         created_at_wall: SystemTime::now(),
-                        registered_live: false,
                     },
                 );
             }
@@ -2820,6 +2799,47 @@ impl RuntimeOpsLifecycleRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.capture_snapshot(epoch_id, cursor_state)
+    }
+
+    /// Whether a job the session's own agent started is still owed its end's
+    /// turn: an operation that holds the starter fact and has not ended, or
+    /// has ended (completed, failed or cancelled) with a completion that
+    /// neither the runtime's wake nor the agent's own boundary has taken yet.
+    ///
+    /// A read over this registry's generated state for the empty-resume
+    /// verdict (`ResolveEmptyResumeRetirement`): a registration that holds
+    /// such a job is not retired by a notice-only wake for something else.
+    pub fn starter_job_outstanding(&self) -> bool {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dsl = state.dsl.0.state();
+        let taken = dsl
+            .completion_runtime_injected_cursor
+            .max(dsl.completion_agent_applied_cursor);
+        dsl.op_starter_jobs
+            .keys()
+            .any(|operation_id| match dsl.op_statuses.get(operation_id) {
+                Some(
+                    mm_dsl::OperationStatus::Provisioning
+                    | mm_dsl::OperationStatus::Running
+                    | mm_dsl::OperationStatus::Retiring,
+                ) => true,
+                _ => {
+                    matches!(
+                        dsl.completion_feed_terminal_outcomes.get(operation_id),
+                        Some(
+                            mm_dsl::OperationTerminalOutcomeKind::Completed
+                                | mm_dsl::OperationTerminalOutcomeKind::Failed
+                                | mm_dsl::OperationTerminalOutcomeKind::Cancelled
+                        )
+                    ) && dsl
+                        .completion_feed_sequences
+                        .get(operation_id)
+                        .is_some_and(|seq| *seq > taken)
+                }
+            })
     }
 
     /// Snapshot generated completion-consumer cursor state.
@@ -3628,11 +3648,37 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         ShellState::operation_completion_wake_class(id, kind)
     }
 
+    fn declare_operation_starter_job(
+        &self,
+        id: &OperationId,
+        job_id: &str,
+    ) -> Result<(), OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        state.dsl_apply(
+            mm_dsl::MeerkatMachineInput::DeclareOperationStarterJob {
+                operation_id: mm_dsl::OperationId::from_domain(id).0,
+                job_id: job_id.to_string(),
+            },
+            "DeclareOperationStarterJob",
+        )
+    }
+
+    fn withdraw_operation_starter_job(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.dsl_apply(
+            mm_dsl::MeerkatMachineInput::WithdrawOperationStarterJob {
+                operation_id: mm_dsl::OperationId::from_domain(id).0,
+            },
+            "WithdrawOperationStarterJob",
+        )
+    }
+
     fn classify_operation_starter_continuation(
         &self,
         id: &OperationId,
     ) -> Result<Option<meerkat_core::ops_lifecycle::OperationStarterJob>, OpsLifecycleError> {
-        let state = self.read_state()?;
+        let mut state = self.write_state()?;
         state.operation_starter_continuation(id)
     }
 
@@ -3880,135 +3926,236 @@ mod tests {
         }
     }
 
-    /// A background tool operation registered with the detached-job source,
-    /// as the session tool's own fresh start of a background job registers it.
-    fn starter_spec(job_id: &str) -> OperationSpec {
-        OperationSpec {
-            operation_source: Some(OperationSource::detached_job("realm-a", job_id)),
-            ..background_spec(job_id)
-        }
-    }
-
     fn starter_job(job_id: &str) -> Option<meerkat_core::ops_lifecycle::OperationStarterJob> {
         Some(meerkat_core::ops_lifecycle::OperationStarterJob {
-            realm_id: "realm-a".into(),
             job_id: job_id.into(),
         })
     }
 
+    /// Registers a running background tool operation and declares `job_id`
+    /// as its starter job, as the session tool's own fresh start does.
+    fn started_by_the_agent(registry: &RuntimeOpsLifecycleRegistry, job_id: &str) -> OperationId {
+        let spec = background_spec(job_id);
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry.declare_operation_starter_job(&id, job_id).unwrap();
+        id
+    }
+
+    fn done(id: &OperationId) -> OperationResult {
+        OperationResult {
+            id: id.clone(),
+            content: "done".into(),
+            is_error: false,
+            duration_ms: 1,
+            tokens_used: 0,
+        }
+    }
+
     #[test]
-    fn an_end_applied_by_its_producer_continues_the_starter_of_a_sourced_background_operation() {
+    fn an_end_its_live_attempt_observed_continues_the_starter_of_a_declared_operation() {
         let registry = RuntimeOpsLifecycleRegistry::new();
-        let register = |spec: OperationSpec| {
-            let id = spec.id.clone();
-            registry.register_operation(spec).unwrap();
-            registry.provisioning_succeeded(&id).unwrap();
-            id
+        let classify = |id: &OperationId| {
+            registry
+                .classify_operation_starter_continuation(id)
+                .unwrap()
         };
 
         // Still running: no end, nothing to continue.
-        let running = register(starter_spec("job-running"));
-        assert_eq!(
-            registry
-                .classify_operation_starter_continuation(&running)
-                .unwrap(),
-            None
-        );
+        let running = started_by_the_agent(&registry, "job-running");
+        assert_eq!(classify(&running), None);
 
-        let completed = register(starter_spec("job-completed"));
+        let completed = started_by_the_agent(&registry, "job-completed");
         registry
-            .complete_operation(
-                &completed,
-                OperationResult {
-                    id: completed.clone(),
-                    content: "done".into(),
-                    is_error: false,
-                    duration_ms: 1,
-                    tokens_used: 0,
-                },
-            )
+            .complete_operation(&completed, done(&completed))
             .unwrap();
-        assert_eq!(
-            registry
-                .classify_operation_starter_continuation(&completed)
-                .unwrap(),
-            starter_job("job-completed")
-        );
+        assert_eq!(classify(&completed), starter_job("job-completed"));
 
-        let failed = register(starter_spec("job-failed"));
+        let failed = started_by_the_agent(&registry, "job-failed");
         registry.fail_operation(&failed, "boom".into()).unwrap();
-        assert_eq!(
-            registry
-                .classify_operation_starter_continuation(&failed)
-                .unwrap(),
-            starter_job("job-failed")
-        );
+        assert_eq!(classify(&failed), starter_job("job-failed"));
 
-        let cancelled = register(starter_spec("job-cancelled"));
+        let cancelled = started_by_the_agent(&registry, "job-cancelled");
         registry
             .cancel_operation(&cancelled, Some("cancelled by caller".into()))
             .unwrap();
-        assert_eq!(
-            registry
-                .classify_operation_starter_continuation(&cancelled)
-                .unwrap(),
-            starter_job("job-cancelled")
-        );
+        assert_eq!(classify(&cancelled), starter_job("job-cancelled"));
 
-        // The same ends without the source (the host's start, a monitor, a
-        // recovery registration): nothing.
-        let unsourced = register(background_spec("job-unsourced"));
-        registry.fail_operation(&unsourced, "boom".into()).unwrap();
-        assert_eq!(
-            registry
-                .classify_operation_starter_continuation(&unsourced)
-                .unwrap(),
-            None
-        );
-
-        // Another kind with the same source (an await binding): nothing.
-        let wait = register(OperationSpec {
-            kind: OperationKind::DetachedJobWait,
-            ..starter_spec("job-awaited")
-        });
-        registry.fail_operation(&wait, "boom".into()).unwrap();
-        assert_eq!(
-            registry
-                .classify_operation_starter_continuation(&wait)
-                .unwrap(),
-            None
-        );
+        // The same end without the declaration (the host's start, a monitor,
+        // a recovery registration): nothing.
+        let undeclared_spec = background_spec("job-undeclared");
+        let undeclared = undeclared_spec.id.clone();
+        registry.register_operation(undeclared_spec).unwrap();
+        registry.provisioning_succeeded(&undeclared).unwrap();
+        registry.fail_operation(&undeclared, "boom".into()).unwrap();
+        assert_eq!(classify(&undeclared), None);
 
         // An operation the registry never held: nothing.
-        assert_eq!(
-            registry
-                .classify_operation_starter_continuation(&OperationId::new())
-                .unwrap(),
-            None
-        );
+        assert_eq!(classify(&OperationId::new()), None);
 
         // An end the registry made itself: the owner is terminated while the
-        // sourced operation still runs.
+        // declared operation still runs.
         registry.terminate_owner("owner stopped".into()).unwrap();
         assert_eq!(
             registry.snapshot(&running).unwrap().map(|op| op.status),
             Some(OperationStatus::Terminated)
         );
+        assert_eq!(classify(&running), None);
+    }
+
+    /// The fact is declared only for a registered background tool operation
+    /// that has not ended.
+    #[test]
+    fn the_starter_fact_is_refused_for_another_kind_an_ended_or_an_unknown_operation() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+
+        let wait_spec = OperationSpec {
+            kind: OperationKind::DetachedJobWait,
+            operation_source: Some(OperationSource::detached_job("realm-a", "job-awaited")),
+            ..background_spec("job-awaited")
+        };
+        let wait = wait_spec.id.clone();
+        registry.register_operation(wait_spec).unwrap();
+        registry.provisioning_succeeded(&wait).unwrap();
+        assert!(
+            registry
+                .declare_operation_starter_job(&wait, "job-awaited")
+                .is_err(),
+            "an await binding is not a background tool operation"
+        );
+
+        let ended_spec = background_spec("job-ended");
+        let ended = ended_spec.id.clone();
+        registry.register_operation(ended_spec).unwrap();
+        registry.provisioning_succeeded(&ended).unwrap();
+        registry.fail_operation(&ended, "boom".into()).unwrap();
+        assert!(
+            registry
+                .declare_operation_starter_job(&ended, "job-ended")
+                .is_err(),
+            "an ended operation takes no starter fact"
+        );
         assert_eq!(
             registry
-                .classify_operation_starter_continuation(&running)
+                .classify_operation_starter_continuation(&ended)
                 .unwrap(),
             None
         );
+
+        assert!(
+            registry
+                .declare_operation_starter_job(&OperationId::new(), "job-unknown")
+                .is_err()
+        );
+        let unnamed = started_by_the_agent(&registry, "job-named");
+        assert!(
+            registry
+                .declare_operation_starter_job(&unnamed, "")
+                .is_err(),
+            "the fact names a job"
+        );
     }
 
+    /// Who applied the end: the producer withdraws the fact before it applies
+    /// an end its live attempt did not observe, and that end continues
+    /// nothing. A withdrawal after the end changes nothing.
     #[test]
-    fn a_record_read_back_after_a_restart_continues_nothing() {
+    fn a_withdrawn_starter_fact_continues_nothing_and_a_late_withdrawal_changes_nothing() {
         let registry = RuntimeOpsLifecycleRegistry::new();
-        let spec = starter_spec("job-before-restart");
-        let id = spec.id.clone();
-        registry.register_operation(spec).unwrap();
-        registry.provisioning_succeeded(&id).unwrap();
+        let classify = |id: &OperationId| {
+            registry
+                .classify_operation_starter_continuation(id)
+                .unwrap()
+        };
+
+        // A recovery pass finds the worker lost: it withdraws, then fails
+        // the operation the registry still holds from the agent's start.
+        let lost = started_by_the_agent(&registry, "job-lost");
+        registry.withdraw_operation_starter_job(&lost).unwrap();
+        registry
+            .fail_operation(&lost, "non-resumable shell worker was lost".into())
+            .unwrap();
+        assert_eq!(
+            registry.snapshot(&lost).unwrap().map(|op| op.status),
+            Some(OperationStatus::Failed)
+        );
+        assert_eq!(classify(&lost), None, "a lost worker continues nothing");
+
+        // The live attempt's own end, then a late withdrawal (a second cancel
+        // call, a pass that runs after the end): the answer stands.
+        let observed = started_by_the_agent(&registry, "job-observed");
+        registry
+            .cancel_operation(&observed, Some("cancelled by caller".into()))
+            .unwrap();
+        registry.withdraw_operation_starter_job(&observed).unwrap();
+        assert_eq!(classify(&observed), starter_job("job-observed"));
+
+        // Withdrawing what was never declared, or never registered, is not an
+        // error.
+        registry
+            .withdraw_operation_starter_job(&OperationId::new())
+            .unwrap();
+    }
+
+    /// A starter job is owed its turn from its declaration until its end is
+    /// taken by the wake or by the agent's own boundary; a withdrawn fact and
+    /// an end the registry made itself owe nothing.
+    #[test]
+    fn a_starter_job_is_outstanding_until_its_end_is_taken() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        assert!(!registry.starter_job_outstanding());
+
+        // The host's job owes nothing.
+        let hosts_spec = background_spec("job-of-the-host");
+        let hosts = hosts_spec.id.clone();
+        registry.register_operation(hosts_spec).unwrap();
+        registry.provisioning_succeeded(&hosts).unwrap();
+        assert!(!registry.starter_job_outstanding());
+
+        // The agent's own running job does.
+        let own = started_by_the_agent(&registry, "job-own");
+        assert!(registry.starter_job_outstanding());
+
+        // Still owed after it ended, until the wake takes the completion.
+        registry.complete_operation(&own, done(&own)).unwrap();
+        assert!(registry.starter_job_outstanding());
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::RuntimeInjected,
+                watermark,
+                Some(&cursor_state),
+            )
+            .unwrap();
+        assert!(
+            !registry.starter_job_outstanding(),
+            "the wake took the end: nothing is owed"
+        );
+
+        // A job whose fact was withdrawn owes nothing, running or ended.
+        let lost = started_by_the_agent(&registry, "job-lost");
+        registry.withdraw_operation_starter_job(&lost).unwrap();
+        assert!(!registry.starter_job_outstanding());
+
+        // A declared job the registry ends itself owes nothing either.
+        let running = started_by_the_agent(&registry, "job-terminated");
+        assert!(registry.starter_job_outstanding());
+        registry.terminate_owner("owner stopped".into()).unwrap();
+        assert_eq!(
+            registry.snapshot(&running).unwrap().map(|op| op.status),
+            Some(OperationStatus::Terminated)
+        );
+        assert!(!registry.starter_job_outstanding());
+    }
+
+    /// The fact lives as long as the completion-feed entry: collecting the
+    /// completed operation keeps it, a restart does not restore it.
+    #[test]
+    fn the_starter_fact_survives_collection_and_is_not_restored_by_recovery() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let id = started_by_the_agent(&registry, "job-before-restart");
         registry.fail_operation(&id, "boom".into()).unwrap();
         assert_eq!(
             registry
@@ -4029,19 +4176,39 @@ mod tests {
             .expect("the terminal record survives the restart");
         assert_eq!(read_back.status, OperationStatus::Failed);
         assert_eq!(
-            read_back.operation_source,
-            Some(OperationSource::detached_job(
-                "realm-a",
-                "job-before-restart"
-            )),
-            "the record keeps its source across the restart"
-        );
-        assert_eq!(
             recovered
                 .classify_operation_starter_continuation(&id)
                 .unwrap(),
             None,
-            "a record this instance only read back continues nothing"
+            "a record read back after a restart names no starter"
+        );
+        assert!(
+            recovered
+                .declare_operation_starter_job(&id, "job-before-restart")
+                .is_err(),
+            "and none can be declared for its ended operation"
+        );
+
+        assert!(
+            registry.starter_job_outstanding(),
+            "the end is not taken yet: the job is still owed its turn"
+        );
+        assert!(
+            !recovered.starter_job_outstanding(),
+            "a recovered registry holds no starter job"
+        );
+
+        // Collection removes the operation's own maps and keeps the feed
+        // entry: the answer for that entry stands.
+        let collected = registry.collect_completed().unwrap();
+        assert_eq!(collected.len(), 1);
+        assert!(registry.snapshot(&id).unwrap().is_none());
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&id)
+                .unwrap(),
+            starter_job("job-before-restart"),
+            "the fact lives as long as the feed entry"
         );
     }
 

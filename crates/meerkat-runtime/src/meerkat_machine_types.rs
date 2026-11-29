@@ -1572,10 +1572,19 @@ meerkat_machine_runtime_internal_inputs!(
     InputQueueLifecycle => [
         AbandonQueuedInput,
     ],
-    // Whether an ended operation continues the agent that started it,
-    // asked by the operations registry of its own instance.
+    // The starter fact of a background operation and its classifier, applied
+    // by the operations registry on its own instance: declared for the
+    // agent's own fresh start, withdrawn before an end the live attempt did
+    // not observe, asked when a completion is about to wake the session.
     OperationLifecycle => [
         ClassifyOperationStarterContinuation,
+        DeclareOperationStarterJob,
+        WithdrawOperationStarterJob,
+    ],
+    // The reset of the job-end turn chain, applied by the session's driver
+    // when it admits a content input whose origin is not the system.
+    InputQueueLifecycle => [
+        ResetStarterContinuationChain,
     ],
 );
 

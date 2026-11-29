@@ -4201,8 +4201,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_runtime_execution_kind: Map<String, Enum<RecoveredRuntimeExecutionKind>>,
             input_runtime_peer_response_terminal_apply_intent: Map<String, Enum<RecoveredPeerResponseTerminalApplyIntent>>,
             input_is_prompt: Map<String, bool>,
-            // Consecutive job-end turns admitted with no prompt, peer,
-            // external or flow-step input between them (the chain bound).
+            // Consecutive job-end turns admitted since the last
+            // `ResetStarterContinuationChain` (the chain bound).
             starter_continuation_chain: u64,
             // Unified work-lane membership for admitted inputs. Mutual
             // exclusion between Queue and Steer is structural: an input
@@ -4329,6 +4329,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             op_terminal_payload: Map<String, OpTerminalPayload>,
             op_kinds: Map<String, Enum<OperationKind>>,
             op_sources: Map<String, OperationSource>,
+            // The job an operation was started for by the session's own
+            // agent, by operation id: declared right after registration,
+            // withdrawn before an end its producer's live attempt did not
+            // observe, and kept until the completion-feed entry is evicted.
+            // Recovery never writes it: a record read back after a restart
+            // names no starter.
+            op_starter_jobs: Map<String, String>,
             op_peer_ready: Map<String, bool>,
             op_progress_counts: Map<String, u64>,
             active_op_count: u64,
@@ -5076,6 +5083,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             completion_feed_sequences = EmptyMap,
             completion_feed_kinds = EmptyMap,
             completion_feed_terminal_outcomes = EmptyMap,
+            op_starter_jobs = EmptyMap,
             completion_feed_terminal_payload = EmptyMap,
             op_terminal_outcomes = EmptyMap,
             op_terminal_payload = EmptyMap,
@@ -7523,7 +7531,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             // An empty resume (the resume batch ended with no pending
             // boundary) asks whether the registration retires: only a
             // Session-owned registration with nothing queued does.
-            ResolveEmptyResumeRetirement { queued_input_present: bool },
+            ResolveEmptyResumeRetirement {
+                queued_input_present: bool,
+                // Whether a job the session's own agent started is still owed
+                // its end's turn: it has not ended, or its end has not been
+                // taken by the wake yet (the operations registry's read).
+                starter_job_outstanding: bool,
+            },
             // The composition re-claims residency of a recovered registration
             // it placed: the boot rebind of its signal dispatcher applies no
             // placement, so it claims the exact recovered binding directly.
@@ -7608,18 +7622,22 @@ macro_rules! meerkat_catalog_machine_dsl {
                 input_id: String,
                 reason: Enum<InputAbandonReason>,
             },
-            // Whether an ended operation continues the agent that started it:
-            // the registry hands back the kind, the source and the status its
-            // own instance holds for the operation, and whether this registry
-            // instance took the registration itself (a record it only read
-            // back after a restart is not one).
-            ClassifyOperationStarterContinuation {
-                operation_id: String,
-                kind: Enum<OperationKind>,
-                source: Option<OperationSource>,
-                status: Enum<OperationStatus>,
-                registered_live: bool,
-            },
+            // Whether an ended operation continues the agent that started it,
+            // asked by the registry of its own instance and answered from
+            // what that instance holds for the operation.
+            ClassifyOperationStarterContinuation { operation_id: String },
+            // The session's own agent started this operation for `job_id`:
+            // applied by the shell right after it registered the operation
+            // for the agent's own fresh start of a background job.
+            DeclareOperationStarterJob { operation_id: String, job_id: String },
+            // The shell is about to apply an end to this operation that its
+            // producer's live attempt did not observe (a recovery pass, a
+            // cancel entry): the operation names no starter any more. An
+            // operation that has already ended keeps what it holds.
+            WithdrawOperationStarterJob { operation_id: String },
+            // A content input that is not the system's own was admitted
+            // (`input_id`): the chain of job-end turns starts again at zero.
+            ResetStarterContinuationChain { input_id: String },
         }
 
         surface_only [
@@ -15756,11 +15774,16 @@ macro_rules! meerkat_catalog_machine_dsl {
         // queued retires (the standalone recovery teardown). A
         // Composition-owned one keeps serving: the composition owns a mob
         // member's residency, so it stays loaded until its owner releases it.
-        // Queued input always keeps the registration serving.
+        // Queued input always keeps the registration serving, and so does a
+        // job of the session's own agent that is still owed its end's turn:
+        // a notice-only wake for something else (a host's job, a monitor, a
+        // job-end past the chain bound) must not retire the registration
+        // that agent is waiting in.
         transition ResolveEmptyResumeRetirementRetire {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input ResolveEmptyResumeRetirement { queued_input_present }
+            on input ResolveEmptyResumeRetirement { queued_input_present, starter_job_outstanding }
             guard "nothing_queued" { queued_input_present == false }
+            guard "no_starter_job_outstanding" { starter_job_outstanding == false }
             guard "session_owned" { self.residency_owner == SessionResidencyOwner::Session }
             update {}
             to Idle
@@ -15769,9 +15792,10 @@ macro_rules! meerkat_catalog_machine_dsl {
 
         transition ResolveEmptyResumeRetirementKeepServing {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input ResolveEmptyResumeRetirement { queued_input_present }
+            on input ResolveEmptyResumeRetirement { queued_input_present, starter_job_outstanding }
             guard "queued_or_composition_owned" {
                 queued_input_present == true
+                || starter_job_outstanding == true
                 || self.residency_owner == SessionResidencyOwner::Composition
             }
             update {}
@@ -20320,14 +20344,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && silent_intent_match == false
             }
             update {
-                if input_kind == AdmissionInputKind::Prompt
-                    || input_kind == AdmissionInputKind::PeerMessage
-                    || input_kind == AdmissionInputKind::PeerRequest
-                    || input_kind == AdmissionInputKind::ExternalEvent
-                    || input_kind == AdmissionInputKind::FlowStep
-                {
-                    self.starter_continuation_chain = 0;
-                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20427,14 +20443,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && silent_intent_match == false
             }
             update {
-                if input_kind == AdmissionInputKind::Prompt
-                    || input_kind == AdmissionInputKind::PeerMessage
-                    || input_kind == AdmissionInputKind::PeerRequest
-                    || input_kind == AdmissionInputKind::ExternalEvent
-                    || input_kind == AdmissionInputKind::FlowStep
-                {
-                    self.starter_continuation_chain = 0;
-                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20545,14 +20553,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && (silent_intent_match == false || input_kind == AdmissionInputKind::PeerRequest)
             }
             update {
-                if input_kind == AdmissionInputKind::Prompt
-                    || input_kind == AdmissionInputKind::PeerMessage
-                    || input_kind == AdmissionInputKind::PeerRequest
-                    || input_kind == AdmissionInputKind::ExternalEvent
-                    || input_kind == AdmissionInputKind::FlowStep
-                {
-                    self.starter_continuation_chain = 0;
-                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20676,14 +20676,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && (silent_intent_match == false || input_kind == AdmissionInputKind::PeerRequest)
             }
             update {
-                if input_kind == AdmissionInputKind::Prompt
-                    || input_kind == AdmissionInputKind::PeerMessage
-                    || input_kind == AdmissionInputKind::PeerRequest
-                    || input_kind == AdmissionInputKind::ExternalEvent
-                    || input_kind == AdmissionInputKind::FlowStep
-                {
-                    self.starter_continuation_chain = 0;
-                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20829,14 +20821,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                     || input_kind == AdmissionInputKind::ExternalEvent)
             }
             update {
-                if input_kind == AdmissionInputKind::Prompt
-                    || input_kind == AdmissionInputKind::PeerMessage
-                    || input_kind == AdmissionInputKind::PeerRequest
-                    || input_kind == AdmissionInputKind::ExternalEvent
-                    || input_kind == AdmissionInputKind::FlowStep
-                {
-                    self.starter_continuation_chain = 0;
-                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -20946,14 +20930,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && (silent_intent_match == false || input_kind == AdmissionInputKind::PeerRequest)
             }
             update {
-                if input_kind == AdmissionInputKind::Prompt
-                    || input_kind == AdmissionInputKind::PeerMessage
-                    || input_kind == AdmissionInputKind::PeerRequest
-                    || input_kind == AdmissionInputKind::ExternalEvent
-                    || input_kind == AdmissionInputKind::FlowStep
-                {
-                    self.starter_continuation_chain = 0;
-                }
                 if authority_binding != None {
                     self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
                 }
@@ -21447,12 +21423,11 @@ macro_rules! meerkat_catalog_machine_dsl {
         // The end of a background job the session's own agent started re-enters
         // as a fresh queued content turn, like a WorkGraph attention
         // continuation: the turn carries the job's completion record. The
-        // chain is bounded: after eight such turns in a row with no prompt,
-        // peer, external or flow-step input between them, the next one is
-        // admitted as an ordinary continuation (no turn of its own) until one
-        // of those inputs is admitted.
+        // chain is bounded: after eight such turns in a row the next one is
+        // admitted as an ordinary continuation (no turn of its own) until the
+        // chain is reset (`ResetStarterContinuationChain`).
         transition ResolveAdmissionPlanStarterJobEndedContinuation {
-            per_phase [Idle, Attached, Running]
+            per_phase [Idle, Attached]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
@@ -21502,6 +21477,13 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && silent_intent_match == false
             }
             guard "chain_below_bound" { self.starter_continuation_chain < 8 }
+            // A turn of its own only while no turn is active. Below the bound
+            // with a run in flight or an active turn boundary no arm admits
+            // the continuation: the producer keeps the completion and asks
+            // again, and the active turn's own next request may take it.
+            guard "no_active_turn" {
+                runtime_running == false && active_turn_boundary_available == false
+            }
             update {
                 self.starter_continuation_chain = self.starter_continuation_chain + 1;
                 if authority_binding != None {
@@ -21561,6 +21543,11 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // Past the chain bound the continuation is admitted as the ordinary
+        // detached wake, whatever the phase: this arm is the default
+        // continuation's whole update and emit. Like that arm it has no
+        // answer for a governed input while a run is in flight, which is
+        // refused and kept by its producer as an ordinary continuation is.
         transition ResolveAdmissionPlanStarterJobEndedContinuationWithheld {
             per_phase [Idle, Attached, Running]
             on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
@@ -29369,30 +29356,81 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
-        // An ended operation continues its starter exactly when it is a
-        // background tool operation registered with a detached-job source
-        // (only the agent's own fresh start registers one), this registry
-        // instance took that registration itself, and its end was applied by
-        // its producer: completed, failed or cancelled. An end the registry
-        // made itself (aborted, retired, terminated) continues nothing, and
-        // neither does a record read back after a restart.
+        // An ended operation continues its starter exactly when this instance
+        // still holds the starter fact for it (declared for the agent's own
+        // fresh start, never withdrawn, never restored by recovery) and its
+        // stored end is completed, failed or cancelled. An end the registry
+        // made itself (aborted, retired, terminated), an end applied by a
+        // recovery pass or a cancel entry (the fact was withdrawn first), a
+        // record read back after a restart and every other operation
+        // continue nothing.
         transition ClassifyOperationStarterContinuation {
-            per_phase [Idle]
-            on input ClassifyOperationStarterContinuation {
-                operation_id, kind, source, status, registered_live
-            }
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterContinuation { operation_id }
             update {}
             to Idle
             emit OperationStarterContinuationClassified {
                 operation_id: operation_id,
-                continues: registered_live
-                    && kind == OperationKind::BackgroundToolOp
-                    && source != None
-                    && source.get("value").kind == OperationSourceKind::DetachedJob
-                    && (status == OperationStatus::Completed
-                        || status == OperationStatus::Failed
-                        || status == OperationStatus::Cancelled)
+                continues: self.op_starter_jobs.contains_key(operation_id)
+                    && (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Completed)
+                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Failed)
+                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Cancelled))
             }
+        }
+
+        // The starter fact is declared only for a registered background tool
+        // operation that has not ended, and names a job.
+        transition DeclareOperationStarterJob {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input DeclareOperationStarterJob { operation_id, job_id }
+            guard "background_tool_operation" {
+                self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+            }
+            guard "operation_not_ended" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+            }
+            guard "job_named" { job_id != "" }
+            update {
+                self.op_starter_jobs.insert(operation_id, job_id);
+            }
+            to Idle
+        }
+
+        // Withdrawal removes the fact only while the operation has not ended:
+        // once an end is stored the fact is what the classifier answers from,
+        // so a late withdrawal cannot change the answer for that end.
+        transition WithdrawOperationStarterJob {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input WithdrawOperationStarterJob { operation_id }
+            update {
+                if self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+                {
+                    self.op_starter_jobs.remove(operation_id);
+                }
+            }
+            to Idle
+        }
+
+        // The driver applies this when it admits a prompt, peer message or
+        // request, external event or flow step whose typed origin is not the
+        // system: only such an input lets the chain of job-end turns start
+        // again. A system-origin input (another mechanism of the runtime's
+        // own) resets nothing, so two system mechanisms cannot keep each
+        // other going.
+        transition ResetStarterContinuationChain {
+            per_phase [Idle, Attached, Running]
+            on input ResetStarterContinuationChain { input_id }
+            guard "input_named" { input_id != "" }
+            update {
+                self.starter_continuation_chain = 0;
+            }
+            to Idle
         }
 
         transition ClassifyOperationDurabilityDiscard {
@@ -29683,6 +29721,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.completion_feed_kinds.remove(operation_id);
                 self.completion_feed_terminal_outcomes.remove(operation_id);
                 self.completion_feed_terminal_payload.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);

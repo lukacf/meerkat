@@ -11,9 +11,10 @@
 # space. It then reruns the same space once per reachability witness, with
 # that witness's negation as an extra action property, and requires TLC to
 # report exactly that violation, so the properties are not vacuous. With
-# --mutants it then seeds two defects into a copy of the generated model (the
-# Retire verdict without its owner guard, a placement that records no owner)
-# and requires TLC to refuse each with the property it breaks. An anchor this
+# --mutants it then seeds three defects into a copy of the generated model (the
+# Retire verdict without its owner guard, the Retire verdict without its
+# starter-job guard, a placement that records no owner) and requires TLC to
+# refuse each with the property it breaks. An anchor this
 # script expects but cannot find fails the run. Each TLC run is held to the
 # canonical lane's per-run cap (tlc_run_cap.sh) and fails closed as TLC
 # INCOMPLETE.
@@ -108,7 +109,7 @@ if [[ "${safety_status}" != "0" ]] \
   exit 1
 fi
 
-for witness in SessionOwnedRetires CompositionKeepsServing QueuedKeepsServing CompositionClaimed; do
+for witness in SessionOwnedRetires CompositionKeepsServing QueuedKeepsServing StarterJobKeepsServing CompositionClaimed; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "
   NotAuditWitness${witness}"
@@ -191,6 +192,12 @@ PY
   mutate verdict_ignores_owner \
     "Error: (Invariant AuditVerdictExactlyOne|Action property AuditRetireOnlySessionOwned) is violated" \
     'drop_guard("ResolveEmptyResumeRetirementRetireAttached", "residency_owner")' "$@"
+  # The Retire verdict without its starter-job guard: a Session-owned
+  # registration whose agent still waits for its own job would be unloaded by
+  # a notice-only wake (both verdicts answer).
+  mutate verdict_ignores_starter_job \
+    "Error: (Invariant AuditVerdictExactlyOne|Action property AuditRetireOnlySessionOwned) is violated" \
+    'drop_guard("ResolveEmptyResumeRetirementRetireAttached", "starter_job_outstanding")' "$@"
   # A Composition placement that records no owner.
   mutate placement_records_no_owner \
     "Error: Action property AuditPlacementOwnership is violated" \

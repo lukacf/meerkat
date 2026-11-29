@@ -102,16 +102,59 @@ comms = true
 const MARKER_A_TO_B: &str = "cross-mob-marker-alpha-to-bravo-7f3c";
 const MARKER_B_TO_A: &str = "cross-mob-marker-bravo-to-alpha-2e91";
 
-/// Probe a free loopback port. The port is released before the gateway
-/// binds it, so another process could race onto it; the same accepted
-/// caveat as `cross_mob_tcp.rs::ephemeral_port` (both directories must be
-/// written before either child boots, so `:0` cannot be used here).
-fn probe_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe port")
-        .local_addr()
-        .expect("probe addr")
-        .port()
+/// How many times the row is run before a taken control port is its failure.
+const PORT_ATTEMPTS: usize = 3;
+
+/// Two free loopback ports. Both probes are held until both ports are read,
+/// so the two are never one port.
+///
+/// The ports are released before the gateways bind them (both directories
+/// must be written before either child boots, so `:0` cannot be used here),
+/// and any process of the host can take one in between: the second gateway's
+/// port stays free for the whole boot of the first. A gateway whose port was
+/// taken refuses its init with [`control_port_taken`], and
+/// [`on_two_control_ports`] then runs the row again.
+fn probe_two_ports() -> (u16, u16) {
+    let first = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+    let second = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+    (
+        first.local_addr().expect("probe addr").port(),
+        second.local_addr().expect("probe addr").port(),
+    )
+}
+
+/// What `meta/init` answers when another socket holds the address of the
+/// gateway's control listener.
+fn control_port_taken(control_listen: &str) -> String {
+    format!(
+        "--control-listen {control_listen}: cross-mob control listener error: \
+         bind {control_listen}: Address already in use"
+    )
+}
+
+/// A gateway found its control port taken: the init answer that says so. It
+/// is the one outcome of the row that says nothing about the gateways.
+#[derive(Debug)]
+struct PortTaken(String);
+
+/// Runs `row` on the control addresses of two free loopback ports.
+///
+/// A row that returns [`PortTaken`] is run again from the start, on two new
+/// ports (and, in the row, on new state directories and keys), at most
+/// [`PORT_ATTEMPTS`] times; nothing else is tried again. Returns the init
+/// answers of the attempts that found a port taken.
+fn on_two_control_ports(row: impl Fn(&str, &str) -> Result<(), PortTaken>) -> Vec<String> {
+    let mut taken = Vec::new();
+    while taken.len() < PORT_ATTEMPTS {
+        let (port_a, port_b) = probe_two_ports();
+        let control_a = format!("tcp://127.0.0.1:{port_a}");
+        let control_b = format!("tcp://127.0.0.1:{port_b}");
+        match row(&control_a, &control_b) {
+            Ok(()) => return taken,
+            Err(PortTaken(answer)) => taken.push(answer),
+        }
+    }
+    panic!("another process took a control port on each of {PORT_ATTEMPTS} attempts: {taken:#?}");
 }
 
 struct Gateway {
@@ -200,10 +243,23 @@ impl Gateway {
         )
     }
 
-    /// Send one request and return its response. This harness declares no
-    /// host providers, so any `callback/*` arriving is a composition bug
-    /// the test must fail on, not stub around.
+    /// Send one request and return its response, which must not be an error.
     fn call(&mut self, id: &str, method: &str, params: Value, deadline: Duration) -> Value {
+        let message = self.exchange(id, method, params, deadline);
+        assert!(
+            message.get("error").is_none(),
+            "[{}] {method} failed: {message}\n{}",
+            self.label,
+            self.stderr_tail()
+        );
+        message
+    }
+
+    /// Send one request and return its response message, whether a result
+    /// or an error. This harness declares no host providers, so any
+    /// `callback/*` arriving is a composition bug the test must fail on, not
+    /// stub around.
+    fn exchange(&mut self, id: &str, method: &str, params: Value, deadline: Duration) -> Value {
         self.send(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -240,12 +296,6 @@ impl Gateway {
                 continue; // notification
             }
             if message.get("id").and_then(Value::as_str) == Some(id) {
-                assert!(
-                    message.get("error").is_none(),
-                    "[{}] {method} failed: {message}\n{}",
-                    self.label,
-                    self.stderr_tail()
-                );
                 return message;
             }
         }
@@ -280,6 +330,10 @@ impl Drop for Gateway {
 /// Boot one gateway: spawn with `--control-listen`, init with the inline
 /// contact directory pointing at the peer, and assert the init response
 /// reports the requested control address back.
+///
+/// The control listener is bound in `meta/init`. An init refused because
+/// another socket holds `control_listen` is [`PortTaken`]; every other init
+/// error fails the row, as it always did.
 fn boot(
     label: &str,
     state: &Path,
@@ -287,9 +341,9 @@ fn boot(
     control_listen: &str,
     contacts_toml: &str,
     control_grants_toml: &str,
-) -> Gateway {
+) -> Result<Gateway, PortTaken> {
     let mut gateway = Gateway::start(label, control_listen);
-    let response = gateway.call(
+    let response = gateway.exchange(
         "init",
         "meta/init",
         json!({
@@ -304,12 +358,22 @@ fn boot(
         }),
         INIT_TIMEOUT,
     );
+    if let Some(error) = response.get("error") {
+        let answer = error["message"].as_str().unwrap_or_default();
+        if answer.contains(&control_port_taken(control_listen)) {
+            return Err(PortTaken(answer.to_string()));
+        }
+        panic!(
+            "[{label}] meta/init failed: {response}\n{}",
+            gateway.stderr_tail()
+        );
+    }
     assert_eq!(
         response["result"]["control_listen_address"],
         json!(control_listen),
         "[{label}] init response must report the bound control-listener address: {response}"
     );
-    gateway
+    Ok(gateway)
 }
 
 fn spawn_member(gateway: &mut Gateway, member: &str) {
@@ -348,12 +412,48 @@ fn wired_to(gateway: &mut Gateway, member: &str) -> Vec<String> {
 
 #[test]
 fn two_process_cross_mob_wire_and_delivery_round_trip() {
+    on_two_control_ports(round_trip);
+}
+
+/// The fixture's own answer to a taken port, on the real gateways: the
+/// first attempt's second control port is held here before its gateway
+/// binds it, as another process of the host can hold it. That gateway's
+/// init must give the answer [`control_port_taken`] pins, and the whole
+/// round trip must then pass on two other ports.
+#[test]
+fn a_control_port_taken_before_its_gateway_binds_it_is_tried_again_on_other_ports() {
+    let held: Mutex<Vec<(String, Option<std::net::TcpListener>)>> = Mutex::new(Vec::new());
+    let taken = on_two_control_ports(|control_a, control_b| {
+        {
+            let mut held = held.lock().expect("held ports");
+            if held.is_empty() {
+                let address = control_b
+                    .strip_prefix("tcp://")
+                    .expect("a tcp control address");
+                // A bind refused here means another process already took
+                // the port, which holds it just as well.
+                let holder = std::net::TcpListener::bind(address).ok();
+                held.push((control_b.to_string(), holder));
+            }
+        }
+        round_trip(control_a, control_b)
+    });
+    let held = held.into_inner().expect("held ports");
+    let (held_address, _holder) = held.first().expect("the first attempt's port was held");
+    let first = taken
+        .first()
+        .expect("the attempt whose port was held must report its port taken");
+    assert!(
+        first.contains(&control_port_taken(held_address)),
+        "the first attempt's answer names the held address {held_address}: {first}"
+    );
+}
+
+/// The row on two control addresses: every assertion of the two-process
+/// round trip, on fresh state directories and gateway keys.
+fn round_trip(control_a: &str, control_b: &str) -> Result<(), PortTaken> {
     let state_a = tempfile::tempdir().expect("state dir a");
     let state_b = tempfile::tempdir().expect("state dir b");
-    let port_a = probe_port();
-    let port_b = probe_port();
-    let control_a = format!("tcp://127.0.0.1:{port_a}");
-    let control_b = format!("tcp://127.0.0.1:{port_b}");
     let keys_a = GatewayPeerKeys::load_or_create(state_a.path()).expect("gateway A keys");
     let keys_b = GatewayPeerKeys::load_or_create(state_b.path()).expect("gateway B keys");
     let contacts_a = format!(
@@ -377,18 +477,18 @@ fn two_process_cross_mob_wire_and_delivery_round_trip() {
         "A",
         state_a.path(),
         MOB_A,
-        &control_a,
+        control_a,
         &contacts_a,
         &grants_a,
-    );
+    )?;
     let mut gateway_b = boot(
         "B",
         state_b.path(),
         MOB_B,
-        &control_b,
+        control_b,
         &contacts_b,
         &grants_b,
-    );
+    )?;
 
     spawn_member(&mut gateway_a, "alice");
     spawn_member(&mut gateway_b, "bob");
@@ -482,4 +582,5 @@ fn two_process_cross_mob_wire_and_delivery_round_trip() {
     // process exit is then awaited directly rather than inferred by polling.
     gateway_a.shutdown_and_reap();
     gateway_b.shutdown_and_reap();
+    Ok(())
 }

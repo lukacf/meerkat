@@ -389,7 +389,8 @@ fn inserts_into(updates: &[Update], field: &str) -> bool {
 /// sweep pass over an untracked input, and the archive leaves the record
 /// alone.
 #[test]
-fn only_the_ending_staged_rollback_resolutions_write_the_defer_record() {
+fn only_the_ending_staged_rollback_resolutions_write_the_defer_record() -> Result<(), IdentityError>
+{
     const RECORD_INPUTS: &str = "staged_rollback_ended_inputs";
     const RECORD_RUN: &str = "staged_rollback_ended_run";
     let schema = dsl_meerkat_machine();
@@ -453,9 +454,7 @@ fn only_the_ending_staged_rollback_resolutions_write_the_defer_record() {
             // The insert is under the condition that the input has a run
             // association, so an input without one is never recorded.
             let has_run = Expr::MapContainsKey {
-                map: Box::new(Expr::Field(
-                    FieldId::parse("input_run_associations").expect("a field id"),
-                )),
+                map: Box::new(Expr::Field(FieldId::parse("input_run_associations")?)),
                 key: Box::new(Expr::Binding("input_id".into())),
             };
             assert!(
@@ -473,4 +472,5 @@ fn only_the_ending_staged_rollback_resolutions_write_the_defer_record() {
             );
         }
     }
+    Ok(())
 }

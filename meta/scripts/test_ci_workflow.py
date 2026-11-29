@@ -1302,6 +1302,69 @@ class CiWorkflowTests(unittest.TestCase):
         # expand them against the checkout.
         self.assertIn('read -r -a patterns <<< "${TESTS}"\n', job_block("rust-integration"))
 
+    def test_the_sdk_held_question_rows_run_in_the_shard_that_builds_their_seed(self):
+        """The held-question rows of the two SDKs need a question set that
+        is pending before a gateway starts; no SDK call opens one, so the
+        SDK jobs skip them. scripts/run-sdk-held-question-rows.sh seeds a
+        fresh directory per SDK with the ignored Rust test
+        seed_a_pending_question_set_for_an_sdk_row of the
+        decision_notice_at_opening target and runs each SDK's file on its
+        own directory. It runs as one step of the rust-integration shard
+        whose patterns select that target, after the shard's tests, so the
+        seed step and rpc_gateway are built already and the step compiles
+        nothing (--built-already fails it otherwise). The runtimes are set
+        up for that shard only, and the script counts the rows the two
+        files hold."""
+        seed_target = "decision_notice_at_opening"
+        seed_step = "seed_a_pending_question_set_for_an_sdk_row"
+        workflow = load(CI_WORKFLOW)
+        job = workflow["jobs"]["rust-integration"]
+        holders = [row["shard"] for row in job["strategy"]["matrix"]["include"]
+                   if any(fnmatch.fnmatchcase(seed_target, pattern) for pattern in row["tests"].split())]
+        self.assertEqual(len(holders), 1, holders)
+        only_that_shard = f"matrix.shard == {holders[0]}"
+        steps = steps_of(job)
+        names = [step.get("name") for step in steps]
+        rows_at = names.index("SDK held-question rows on seeded directories")
+        self.assertGreater(rows_at, names.index("Integration tests"))
+        rows_step = steps[rows_at]
+        self.assertEqual(rows_step["if"], only_that_shard)
+        self.assertEqual(rows_step["run"].splitlines(), [
+            "python -m pip install 'sdk/python[dev]'",
+            "npm --prefix sdk/typescript ci --silent --no-fund --no-audit",
+            "PYTHON=python scripts/run-sdk-held-question-rows.sh --built-already",
+        ])
+        # The step takes the job's default working directory (meta) and sets
+        # no variable of its own: no provider key, no seeded directory.
+        self.assertNotIn("working-directory", rows_step)
+        self.assertNotIn("env", rows_step)
+        for action in ("actions/setup-python", "actions/setup-node"):
+            setups = [step for step in steps if uses_of(step) == action]
+            self.assertEqual(len(setups), 1, action)
+            self.assertEqual(setups[0]["if"], only_that_shard, action)
+            self.assertLess(steps.index(setups[0]), rows_at, action)
+        # No other job of the workflow runs the script or names a seeded
+        # directory: the SDK jobs keep their ordinary selection.
+        text = CI_WORKFLOW.read_text()
+        self.assertEqual(text.count("scripts/run-sdk-held-question-rows.sh"), 1)
+        self.assertNotIn("META_SDK_HELD_QUESTION_STATE", text)
+        # The script names the seed step and target that exist, and counts
+        # the rows the two files hold.
+        script = (ROOT / "scripts/run-sdk-held-question-rows.sh").read_text()
+        self.assertIn(f'seed_target="{seed_target}"\n', script)
+        self.assertIn(f'seed_step="{seed_step}"\n', script)
+        seed_source = (ROOT / "crates/meerkat-meta/tests" / f"{seed_target}.rs").read_text()
+        self.assertIn(f"\nfn {seed_step}() {{\n", seed_source)
+        rows = int(re.search(r"(?m)^rows_per_sdk=([0-9]+)$", script).group(1))
+        python_rows = re.search(r'(?m)^python_rows="([^"]+)"$', script).group(1)
+        typescript_rows = re.search(r'(?m)^typescript_rows="([^"]+)"$', script).group(1)
+        python_text = (ROOT / python_rows).read_text()
+        self.assertEqual(len(re.findall(r"(?m)^async def test_", python_text)), rows)
+        self.assertEqual(python_text.count("@pytest.mark.skipif(_SKIP_REASON is not None"), rows)
+        typescript_text = (ROOT / "sdk/typescript" / typescript_rows).read_text()
+        self.assertEqual(len(re.findall(r'(?m)^  it\("', typescript_text)), rows)
+        self.assertEqual(typescript_text.count("describe("), 1)
+
     def test_the_unit_lane_builds_once_and_its_partitions_run_every_lib_test_once(self):
         """rust-unit-build compiles meerkat-meta's lib test harness once into
         a nextest archive, checks that the count partitions cover its tests

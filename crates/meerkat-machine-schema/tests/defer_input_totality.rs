@@ -36,8 +36,10 @@
 //! follows its own run's persisted terminal, before any other run starts.
 //!
 //! The machine's own staged rollback resolution can also end a member of
-//! the failed batch instead of returning it to a lane
-//! (`ResolveStagedRollbackMaxAttemptsExhausted`), and a persistent driver
+//! the failed batch instead of returning it to a lane: at the attempt cap
+//! (`ResolveStagedRollbackMaxAttemptsExhausted`) and for a stop of the run
+//! the member was staged for (`ResolveStagedRollbackRunStopped`). A
+//! persistent driver
 //! archives that input with its receipt before the defer sweep. The archive
 //! removes every per-input member, so no state the input once had can
 //! answer the sweep. The resolution therefore writes a record of its own,
@@ -51,6 +53,8 @@
 //!
 //! This test pins all five arms: removing a no-op, absorbing corruption, or
 //! widening archived admission must remain a deliberate, reviewed change.
+//! A second row pins who writes the record: those two resolutions and no
+//! other transition.
 
 use meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine;
 use meerkat_machine_schema::identity::{EnumTypeId, EnumVariantId, FieldId, IdentityError};
@@ -346,4 +350,38 @@ fn defer_input_behind_backlog_is_total_over_resolved_members() -> Result<(), Ide
         }
     }
     Ok(())
+}
+
+/// The record the staged-rollback no-op reads is written by the machine's
+/// own staged rollback resolutions that end an input (the attempt cap, a
+/// stop of the input's run) and by no other transition: nothing else can
+/// make the sweep pass over an untracked input, and the archive leaves the
+/// record alone.
+#[test]
+fn only_the_ending_staged_rollback_resolutions_write_the_defer_record() {
+    let writes_the_record = |updates: &[meerkat_machine_schema::Update]| {
+        let text = format!("{updates:?}");
+        text.contains("staged_rollback_ended_inputs") || text.contains("staged_rollback_ended_run")
+    };
+    let mut writers: Vec<String> = dsl_meerkat_machine()
+        .transitions
+        .iter()
+        .filter(|transition| writes_the_record(&transition.updates))
+        .map(|transition| transition.name.as_ref().to_string())
+        .collect();
+    writers.sort();
+    let mut expected: Vec<String> = PHASES
+        .iter()
+        .flat_map(|phase| {
+            [
+                format!("ResolveStagedRollbackMaxAttemptsExhausted{phase}"),
+                format!("ResolveStagedRollbackRunStopped{phase}"),
+            ]
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(
+        writers, expected,
+        "the transitions that write the staged rollback record"
+    );
 }

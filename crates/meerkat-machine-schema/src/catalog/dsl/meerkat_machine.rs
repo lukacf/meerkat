@@ -4877,7 +4877,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             // The inputs the machine's own staged rollback resolution ended
             // instead of returning to a lane, for the run whose failed batch
             // was resolved last (`staged_rollback_ended_run`):
-            // `ResolveStagedRollbackMaxAttemptsExhausted` writes them. A
+            // `ResolveStagedRollbackMaxAttemptsExhausted` and
+            // `ResolveStagedRollbackRunStopped` write them. A
             // persistent driver archives such an input with its receipt
             // before the runtime puts the failed batch behind the queued
             // work, and `ArchiveTerminalInput` removes every per-input
@@ -27122,7 +27123,8 @@ macro_rules! meerkat_catalog_machine_dsl {
 
         // The machine's own staged rollback resolution can end a member of
         // the failed batch instead of returning it to a lane (the attempt
-        // cap), and a persistent driver archives that input with its receipt
+        // cap, or a stop of the run the member was staged for), and a
+        // persistent driver archives that input with its receipt
         // before the defer sweep of the failed run. The archive removes every
         // per-input member, so the sweep is answered from the record the
         // resolution wrote: an input named in `staged_rollback_ended_inputs`
@@ -27437,6 +27439,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.input_run_associations.get_cloned(input_id) == self.run_stop_requested
             }
             update {
+                // As at the attempt cap: this resolution ended the input, and
+                // the record tells the defer sweep of the failed batch so
+                // after the input's archive.
+                if self.staged_rollback_ended_run != self.input_run_associations.get_cloned(input_id) {
+                    self.staged_rollback_ended_run = self.input_run_associations.get_cloned(input_id);
+                    self.staged_rollback_ended_inputs = EmptySet;
+                }
+                self.staged_rollback_ended_inputs.insert(input_id);
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);

@@ -17600,7 +17600,9 @@ ResolveStagedRollbackRunStoppedIdle(input_id, lane) ==
     /\ input_live_boundary_join_run' = MapRemove(input_live_boundary_join_run, input_id)
     /\ input_live_boundary_join_phase' = MapRemove(input_live_boundary_join_phase, input_id)
     /\ input_controller_holds' = (input_controller_holds \ {input_id})
-    /\ UnchangedFrame_28067c1c63f3bf73
+    /\ staged_rollback_ended_run' = IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None) ELSE staged_rollback_ended_run
+    /\ staged_rollback_ended_inputs' = ((IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN {} ELSE staged_rollback_ended_inputs) \cup {input_id})
+    /\ UnchangedFrame_cc225f12003a2993
 
 
 ResolveStagedRollbackRunStoppedAttached(input_id, lane) ==
@@ -17625,7 +17627,9 @@ ResolveStagedRollbackRunStoppedAttached(input_id, lane) ==
     /\ input_live_boundary_join_run' = MapRemove(input_live_boundary_join_run, input_id)
     /\ input_live_boundary_join_phase' = MapRemove(input_live_boundary_join_phase, input_id)
     /\ input_controller_holds' = (input_controller_holds \ {input_id})
-    /\ UnchangedFrame_28067c1c63f3bf73
+    /\ staged_rollback_ended_run' = IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None) ELSE staged_rollback_ended_run
+    /\ staged_rollback_ended_inputs' = ((IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN {} ELSE staged_rollback_ended_inputs) \cup {input_id})
+    /\ UnchangedFrame_cc225f12003a2993
 
 
 ResolveStagedRollbackRunStoppedRunning(input_id, lane) ==
@@ -17650,7 +17654,9 @@ ResolveStagedRollbackRunStoppedRunning(input_id, lane) ==
     /\ input_live_boundary_join_run' = MapRemove(input_live_boundary_join_run, input_id)
     /\ input_live_boundary_join_phase' = MapRemove(input_live_boundary_join_phase, input_id)
     /\ input_controller_holds' = (input_controller_holds \ {input_id})
-    /\ UnchangedFrame_28067c1c63f3bf73
+    /\ staged_rollback_ended_run' = IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None) ELSE staged_rollback_ended_run
+    /\ staged_rollback_ended_inputs' = ((IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN {} ELSE staged_rollback_ended_inputs) \cup {input_id})
+    /\ UnchangedFrame_cc225f12003a2993
 
 
 ResolveStagedRollbackRunStoppedRetired(input_id, lane) ==
@@ -17675,7 +17681,9 @@ ResolveStagedRollbackRunStoppedRetired(input_id, lane) ==
     /\ input_live_boundary_join_run' = MapRemove(input_live_boundary_join_run, input_id)
     /\ input_live_boundary_join_phase' = MapRemove(input_live_boundary_join_phase, input_id)
     /\ input_controller_holds' = (input_controller_holds \ {input_id})
-    /\ UnchangedFrame_28067c1c63f3bf73
+    /\ staged_rollback_ended_run' = IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None) ELSE staged_rollback_ended_run
+    /\ staged_rollback_ended_inputs' = ((IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN {} ELSE staged_rollback_ended_inputs) \cup {input_id})
+    /\ UnchangedFrame_cc225f12003a2993
 
 
 ResolveStagedRollbackRunStoppedStopped(input_id, lane) ==
@@ -17700,7 +17708,9 @@ ResolveStagedRollbackRunStoppedStopped(input_id, lane) ==
     /\ input_live_boundary_join_run' = MapRemove(input_live_boundary_join_run, input_id)
     /\ input_live_boundary_join_phase' = MapRemove(input_live_boundary_join_phase, input_id)
     /\ input_controller_holds' = (input_controller_holds \ {input_id})
-    /\ UnchangedFrame_28067c1c63f3bf73
+    /\ staged_rollback_ended_run' = IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None) ELSE staged_rollback_ended_run
+    /\ staged_rollback_ended_inputs' = ((IF (staged_rollback_ended_run # (IF (input_id \in DOMAIN input_run_associations) THEN Some((IF input_id \in DOMAIN input_run_associations THEN input_run_associations[input_id] ELSE "None")) ELSE None)) THEN {} ELSE staged_rollback_ended_inputs) \cup {input_id})
+    /\ UnchangedFrame_cc225f12003a2993
 
 
 ResolveUnstageableQueuedInputDeferredIdle(input_id, lane) ==

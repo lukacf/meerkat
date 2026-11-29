@@ -38174,7 +38174,9 @@ meerkat_ResolveStagedRollbackRunStoppedIdle(arg_input_id, arg_lane) ==
        /\ meerkat_input_live_boundary_join_run' = MapRemove(meerkat_input_live_boundary_join_run, packet.payload.input_id)
        /\ meerkat_input_live_boundary_join_phase' = MapRemove(meerkat_input_live_boundary_join_phase, packet.payload.input_id)
        /\ meerkat_input_controller_holds' = (meerkat_input_controller_holds \ {packet.payload.input_id})
-       /\ UnchangedFrame_67beba0b43f9b3c9
+       /\ meerkat_staged_rollback_ended_run' = IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None) ELSE meerkat_staged_rollback_ended_run
+       /\ meerkat_staged_rollback_ended_inputs' = ((IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN {} ELSE meerkat_staged_rollback_ended_inputs) \cup {packet.payload.input_id})
+       /\ UnchangedFrame_3447c1558981f549
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
@@ -38212,7 +38214,9 @@ meerkat_ResolveStagedRollbackRunStoppedAttached(arg_input_id, arg_lane) ==
        /\ meerkat_input_live_boundary_join_run' = MapRemove(meerkat_input_live_boundary_join_run, packet.payload.input_id)
        /\ meerkat_input_live_boundary_join_phase' = MapRemove(meerkat_input_live_boundary_join_phase, packet.payload.input_id)
        /\ meerkat_input_controller_holds' = (meerkat_input_controller_holds \ {packet.payload.input_id})
-       /\ UnchangedFrame_67beba0b43f9b3c9
+       /\ meerkat_staged_rollback_ended_run' = IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None) ELSE meerkat_staged_rollback_ended_run
+       /\ meerkat_staged_rollback_ended_inputs' = ((IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN {} ELSE meerkat_staged_rollback_ended_inputs) \cup {packet.payload.input_id})
+       /\ UnchangedFrame_3447c1558981f549
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
@@ -38250,7 +38254,9 @@ meerkat_ResolveStagedRollbackRunStoppedRunning(arg_input_id, arg_lane) ==
        /\ meerkat_input_live_boundary_join_run' = MapRemove(meerkat_input_live_boundary_join_run, packet.payload.input_id)
        /\ meerkat_input_live_boundary_join_phase' = MapRemove(meerkat_input_live_boundary_join_phase, packet.payload.input_id)
        /\ meerkat_input_controller_holds' = (meerkat_input_controller_holds \ {packet.payload.input_id})
-       /\ UnchangedFrame_67beba0b43f9b3c9
+       /\ meerkat_staged_rollback_ended_run' = IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None) ELSE meerkat_staged_rollback_ended_run
+       /\ meerkat_staged_rollback_ended_inputs' = ((IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN {} ELSE meerkat_staged_rollback_ended_inputs) \cup {packet.payload.input_id})
+       /\ UnchangedFrame_3447c1558981f549
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
@@ -38288,7 +38294,9 @@ meerkat_ResolveStagedRollbackRunStoppedRetired(arg_input_id, arg_lane) ==
        /\ meerkat_input_live_boundary_join_run' = MapRemove(meerkat_input_live_boundary_join_run, packet.payload.input_id)
        /\ meerkat_input_live_boundary_join_phase' = MapRemove(meerkat_input_live_boundary_join_phase, packet.payload.input_id)
        /\ meerkat_input_controller_holds' = (meerkat_input_controller_holds \ {packet.payload.input_id})
-       /\ UnchangedFrame_67beba0b43f9b3c9
+       /\ meerkat_staged_rollback_ended_run' = IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None) ELSE meerkat_staged_rollback_ended_run
+       /\ meerkat_staged_rollback_ended_inputs' = ((IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN {} ELSE meerkat_staged_rollback_ended_inputs) \cup {packet.payload.input_id})
+       /\ UnchangedFrame_3447c1558981f549
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
@@ -38326,7 +38334,9 @@ meerkat_ResolveStagedRollbackRunStoppedStopped(arg_input_id, arg_lane) ==
        /\ meerkat_input_live_boundary_join_run' = MapRemove(meerkat_input_live_boundary_join_run, packet.payload.input_id)
        /\ meerkat_input_live_boundary_join_phase' = MapRemove(meerkat_input_live_boundary_join_phase, packet.payload.input_id)
        /\ meerkat_input_controller_holds' = (meerkat_input_controller_holds \ {packet.payload.input_id})
-       /\ UnchangedFrame_67beba0b43f9b3c9
+       /\ meerkat_staged_rollback_ended_run' = IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None) ELSE meerkat_staged_rollback_ended_run
+       /\ meerkat_staged_rollback_ended_inputs' = ((IF (meerkat_staged_rollback_ended_run # (IF (packet.payload.input_id \in DOMAIN meerkat_input_run_associations) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_run_associations THEN meerkat_input_run_associations[packet.payload.input_id] ELSE "None")) ELSE None)) THEN {} ELSE meerkat_staged_rollback_ended_inputs) \cup {packet.payload.input_id})
+       /\ UnchangedFrame_3447c1558981f549
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes

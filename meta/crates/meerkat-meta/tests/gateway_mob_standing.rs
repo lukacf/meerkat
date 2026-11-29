@@ -9,13 +9,15 @@
 //! mob, `busy` while a member's turn is held, and `unknown` with a named
 //! cause when something could not be read.
 //!
-//! Meta serves no RPC method that carries a mob's standing. It reaches a
-//! caller of Meta in one way: an agent with mob scope over a mob asks its
-//! own `mob_list_members` for it (`include_standing: true`), and the tool's
-//! surface is the one Meta composes over its own session service layers.
-//! The rows read the standing there, and through the same mob set's bounded
-//! ask (`MobMcpState::mob_standing`, the answer Core's `mob/standing`
-//! gives), which is the read every surface of that set renders.
+//! The standing reaches a caller of Meta in two ways. An agent with mob
+//! scope over a mob asks its own `mob_list_members` for it
+//! (`include_standing: true`), on the tool surface Meta composes over its
+//! own session service layers. An operator asks `meta/mobs/standing`, which
+//! hands on the mob set's bounded ask (`MobMcpState::mob_standing`, the
+//! answer Core's `mob/standing` gives). The rows here read the standing by
+//! the agent's tool and by that bounded ask, the read both ways render; the
+//! method itself has its rows with the hosting family and on the stdio
+//! gateway.
 //!
 //! The rows run in this process, each on a state directory of its own, with
 //! members on a scripted model: no provider is called. Three compositions

@@ -3,8 +3,8 @@
 //! A host has the mobs of its mob set (`meerkat_mob_mcp::MobMcpState`): the
 //! mob its launch names (the launch mob), the mobs the host created beside
 //! it, and the mobs its members created. These methods list and read the
-//! mobs of the host, create one, stop and resume one, replace the definition
-//! of a stopped one, and destroy one. Each
+//! mobs of the host, say whether one is idle, create one, stop and resume
+//! one, replace the definition of a stopped one, and destroy one. Each
 //! lowers to the mob set, which owns which mobs the host has, their ids and
 //! where each stands. Nothing here keeps a list, a phase or an id of its
 //! own, and nothing here composes a mob: a mob the host creates is built by
@@ -13,7 +13,11 @@
 //!
 //! `list` and `get` read what the mob set's records keep. They open no mob
 //! store, load no mob and build nothing, so a mob that is known and not
-//! loaded is answered as such. `lifecycle`, `redefine` and `destroy` act on
+//! loaded is answered as such. `standing` is the mob set's own answer to
+//! whether a mob is idle, busy or not known to be either
+//! (`MobMcpState::mob_standing`, the answer of Meerkat's `mob/standing`),
+//! handed on as the set gave it: a loaded mob's actor is asked once, within
+//! the set's bound, and nothing is loaded for a mob that is not loaded. `lifecycle`, `redefine` and `destroy` act on
 //! a mob and so load one that is not loaded. They act on the mobs the host
 //! created beside its launch mob: the launch mob is listed and read, and a
 //! request to stop, resume, redefine or destroy it is refused
@@ -63,6 +67,8 @@ pub(crate) const MOBS_LIFECYCLE: &str = "meta/mobs/lifecycle";
 pub(crate) const MOBS_LIST: &str = "meta/mobs/list";
 /// Replace the definition of a stopped mob the host created.
 pub(crate) const MOBS_REDEFINE: &str = "meta/mobs/redefine";
+/// Whether one mob of the host is idle, busy or not known to be either.
+pub(crate) const MOBS_STANDING: &str = "meta/mobs/standing";
 
 /// The methods of this family, sorted.
 pub(crate) const MOB_HOSTING_METHODS: &[&str] = &[
@@ -72,6 +78,7 @@ pub(crate) const MOB_HOSTING_METHODS: &[&str] = &[
     MOBS_LIFECYCLE,
     MOBS_LIST,
     MOBS_REDEFINE,
+    MOBS_STANDING,
 ];
 
 /// The methods of this family whose own, required parameter `mob_id` is:
@@ -80,8 +87,13 @@ pub(crate) const MOB_HOSTING_METHODS: &[&str] = &[
 /// mob the mob set knows (one that is quarantined or held, one a member
 /// created), where the addressing seam answers only for the mobs requests
 /// are served for.
-pub(crate) const MOB_HOSTING_METHODS_NAMING_A_MOB: &[&str] =
-    &[MOBS_DESTROY, MOBS_GET, MOBS_LIFECYCLE, MOBS_REDEFINE];
+pub(crate) const MOB_HOSTING_METHODS_NAMING_A_MOB: &[&str] = &[
+    MOBS_DESTROY,
+    MOBS_GET,
+    MOBS_LIFECYCLE,
+    MOBS_REDEFINE,
+    MOBS_STANDING,
+];
 
 /// Whether `method` is one of this family's.
 pub(crate) fn is_mob_hosting_method(method: &str) -> bool {
@@ -105,6 +117,13 @@ pub(crate) const MOB_HOSTING_REFUSED_CODE: i64 = -32059;
 /// the family: a gateway without it answers such a method as one it does
 /// not know.
 pub(crate) const HOSTED_MOBS_FEATURE: &str = "hosted_mobs";
+
+/// The name, in `meta/capabilities.feature_capabilities`, of a gateway whose
+/// family has `meta/mobs/standing`. It is named wherever
+/// [`HOSTED_MOBS_FEATURE`] is. A client checks for it before it asks a mob's
+/// standing: a gateway that serves the family without it answers the method
+/// as one it does not know.
+pub(crate) const MOB_STANDING_FEATURE: &str = "mob_standing";
 
 /// Whether the host whose mob `mob` is serves this family. Two things must
 /// hold. Its launch declared its mob to its mob set, so the mobs of that
@@ -651,6 +670,45 @@ impl HostOfMobs {
             .await?
             .ok_or_else(|| self.not_a_mob_of_the_host(&mob_id))?;
         Ok(json!({ "mob": mob }))
+    }
+
+    /// `meta/mobs/standing`: where the mob the request names stands, as the
+    /// mob set answers it (`MobMcpState::mob_standing`): the answer of
+    /// Meerkat's `mob/standing`, member for member. This method chooses no
+    /// word of it and adds none: `idle` is said where the set says it, and an
+    /// `unknown` carries the causes the set gave.
+    ///
+    /// The order is `get`'s: the mob set's records (is it a mob of the
+    /// host), then the request's own parameters, then the one ask. An id
+    /// the host does not have answers this door's refusal of such an id, as
+    /// on `get`, and never the set's word for an id no mob has: a door with
+    /// callers answers a mob its caller may not address in the same way, and
+    /// the two are not told apart here.
+    ///
+    /// It loads nothing: a mob that is not loaded is answered from the
+    /// set's records with the word for that (`dormant`, `stopped`,
+    /// `quarantined`, `held`, `loading`, `unloading`), without counts. A
+    /// loaded mob's actor is asked once, on its own loop, and the set
+    /// bounds the wait: an actor that does not answer in time reads
+    /// `unknown` with that cause. It is a read for an occasion, not for a
+    /// poll.
+    async fn standing(&self, params: &Value) -> Result<Value, JsonRpcError> {
+        let mob_id = named_mob(params)?;
+        if standing_of(&self.inventory().await?, &mob_id).is_none() {
+            return Err(self.not_a_mob_of_the_host(&mob_id));
+        }
+        let _: NamesAMob = typed(params)?;
+        let answered = self
+            .set
+            .mob_standing(&mob_id)
+            .await
+            .map_err(|error| mob_error(&error))?;
+        serde_json::to_value(answered).map_err(|error| {
+            JsonRpcError::new(
+                -32603,
+                format!("the standing of the mob '{mob_id}' did not serialize: {error}"),
+            )
+        })
     }
 
     /// Load the mob `mob_id` for a read that names it, when the host
@@ -1408,7 +1466,9 @@ pub(crate) fn mob_a_request_names(method: &str, params: &Value) -> Option<Reques
                 .and_then(|Creates { mob_config }| definition_of(&mob_config))
                 .map(|definition| definition.id),
         )),
-        MOBS_GET | MOBS_LIFECYCLE | MOBS_REDEFINE | MOBS_DESTROY => Some(named(named_mob(params))),
+        MOBS_GET | MOBS_LIFECYCLE | MOBS_REDEFINE | MOBS_DESTROY | MOBS_STANDING => {
+            Some(named(named_mob(params)))
+        }
         _ => None,
     }
 }
@@ -1428,6 +1488,7 @@ pub(crate) async fn handle_mob_hosting_method_listing(
     match method {
         MOBS_LIST => host.list(lists).await,
         MOBS_GET => host.get(params).await,
+        MOBS_STANDING => host.standing(params).await,
         MOBS_CREATE => host.create(params).await,
         MOBS_LIFECYCLE => host.lifecycle(params).await,
         MOBS_DESTROY => host.destroy(params).await,
@@ -1726,7 +1787,7 @@ mod tests {
             "a create names the id of its definition"
         );
         assert_eq!(
-            mob_a_request_names("meta/mobs/a-seventh", &json!({"mob_id": "second"})),
+            mob_a_request_names("meta/mobs/an-eighth", &json!({"mob_id": "second"})),
             None,
             "a method the family does not have is not classified"
         );

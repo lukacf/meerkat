@@ -594,10 +594,10 @@ storage declarations (`runtime_store`, `event_log`) are documented in
 ## Mobs of a host
 
 A gateway hosts the mob its launch names, the launch mob, and any number of
-mobs beside it. These six methods list and read the mobs of the host, create
-one, stop and resume one, replace the definition of a stopped one, and
-destroy one. They are the host's own methods: they act on the host's set of
-mobs, not on one mob's members.
+mobs beside it. These seven methods list and read the mobs of the host, say
+whether one is idle, create one, stop and resume one, replace the definition
+of a stopped one, and destroy one. They are the host's own methods: they act
+on the host's set of mobs, not on one mob's members.
 
 `meta/capabilities` lists `hosted_mobs` in `feature_capabilities`, and the
 methods in `methods`, when the gateway serves them. A gateway serves them
@@ -607,18 +607,22 @@ the other methods: where its requests address a mob beside the launch mob
 mob alone lists neither the feature nor the methods. A gateway that does not
 list the feature answers each of them `-32601` (method not found). Call a
 method of this family only on a gateway that lists `hosted_mobs`.
+`meta/mobs/standing` joined the family in 0.9.20: a gateway that serves it
+lists `mob_standing` beside `hosted_mobs`, and a gateway that lists
+`hosted_mobs` without it answers the method `-32601`.
 
 | Method | Params | Result |
 |--------|--------|--------|
 | `meta/mobs/list` | none | `{mobs: [<entry>, ...]}`: the launch mob first, then the others by id |
 | `meta/mobs/get` | `{mob_id}` | `{mob: <entry>}` |
+| `meta/mobs/standing` | `{mob_id}` | `{mob_id, standing}`, and `reason`, `causes` and `counts` where they apply: whether the mob is idle, busy or not known to be either |
 | `meta/mobs/create` | `{mob_config}` | `{mob: <entry>}` |
 | `meta/mobs/lifecycle` | `{mob_id, action}`; `action` is `"stop"` or `"resume"` | `{mob: <entry>}`, and `stop_report` for a stop |
 | `meta/mobs/redefine` | `{mob_id, mob_config, expected_revision}` | `{mob: <entry>, receipt}` |
 | `meta/mobs/destroy` | `{mob_id}` | `{mob_id, destroy_report}` |
 
-On `get`, `lifecycle`, `redefine` and `destroy` the `mob_id` is required and
-is the mob the method acts on. A request without one is refused `-32602`; it
+On `get`, `standing`, `lifecycle`, `redefine` and `destroy` the `mob_id` is
+required and is the mob the method acts on. A request without one is refused `-32602`; it
 never means the launch mob. `list` and `create` name no mob; on them a
 `mob_id` is the addressing id of [Addressing a mob](#addressing-a-mob), as on
 every other method of the host.
@@ -680,6 +684,71 @@ loaded. Where the host's records do not say who created a mob that is not
 loaded, the mob is loaded to read that: a mob one of the host's agents
 created is then answered as an id the host does not have, and nothing else
 about it changes.
+
+### `meta/mobs/standing`
+
+Says whether the named mob is idle, busy, or not known to be either. The
+answer is Meerkat's own standing of the mob (the result of its
+`mob/standing`, see
+[Shutdown, destroy and admission](https://docs.rkat.ai/guides/mobs#shutdown-destroy-and-admission-rust-hosts)),
+handed on member for member: the gateway chooses no word of it and adds
+none.
+
+```json
+{
+  "mob_id": "support-desk",
+  "standing": "idle",
+  "counts": {
+    "roster_transitions": 0,
+    "runs": 0,
+    "parked_admission": 0,
+    "foreground_owners": 0
+  }
+}
+```
+
+| Member | Meaning |
+|--------|---------|
+| `mob_id` | The mob's id. |
+| `standing` | Where the mob stands, see below. |
+| `reason` | Present with `finished` (`completed` or `destroyed`) and with `closed` (why admission closed: `idle_close`, `last_owner_released`, `stand_down`, `shutdown`, `durability_fail_stop`, `actor_lost`, `dispatch_failed`). |
+| `causes` | Present with `unknown`, and never empty there: one word for each piece of evidence the read did not have. |
+| `counts` | Present when the mob's actor answered: roster changes in flight, member turns and flow runs in flight or accepted (`runs`), commands parked before their admission, and foreground owners. Diagnostics: all four at zero is not by itself idle. |
+
+`standing` is one of:
+
+| Standing | Meaning |
+|----------|---------|
+| `idle` | A running mob in which nothing is in flight, said on evidence: every piece of evidence the read uses was read, was empty, and held still while it was read. |
+| `busy` | Work is in flight or owed in the mob: a member's turn or a flow run, a roster change, a parked command, a foreground owner, or work the read accounted for itself. |
+| `unknown` | Nothing was counted in flight, and the read cannot say that the mob is idle. `causes` says what was missing. |
+| `finished`, `closed`, `stopped` | The mob has finished, its admission is closed, or it is stopped. |
+| `dormant`, `loading`, `unloading`, `held`, `quarantined`, `changed`, `set_incomplete` | The mob has no actor to ask: it is not loaded, is being loaded or unloaded, is held before activation, has a quarantined store, is served by another actor by now (ask again), or the host has not read every mob it holds yet. No `counts`. |
+
+Only `idle` means idle. The three vocabularies (`standing`, `reason`,
+`causes`) may grow: keep a word you do not know and never read it as idle.
+The causes are those of Meerkat's own read; the guide linked above lists
+each. Two matter on a gateway:
+
+- `owned_mob_members_unread`: a member of this mob created or owns another
+  mob that has members. The read of this mob does not read those members,
+  so this mob does not read `idle` while that mob has a member. Ask that
+  mob's standing too (a mob one of the host's agents created is a mob of
+  the host and is answered here), and treat the pair as idle when the owned
+  mob is idle and this one names no other cause.
+- `observation_timed_out`: the mob's actor did not answer within five
+  seconds. It may be inside a long command; ask again.
+
+`idle` speaks for the mob's own admission and nothing outside it: a schedule
+that is due and a delivery another owner holds for a member are not part of
+the answer, and the mob may be busy again when the caller next acts.
+
+The method loads nothing. A mob that is not loaded is answered from the
+host's records: `stopped` when the records keep its stop, `dormant`
+otherwise. A loaded mob's actor is asked once per request, on the mob's own
+loop: ask on an occasion (before a shutdown, after a run you started), not
+in a tight loop. An id the host does not have is refused as on
+`meta/mobs/get`; the method never answers `absent` for it.
 
 ### `meta/mobs/create`
 
@@ -882,12 +951,12 @@ method of the family.
 read-only console refuses them with `-32010`, and right before the change is
 made the caller's sign-in is checked again (`-32056`) and its grants and the
 mobs its rules list are read again, so a grant or a rule withdrawn meanwhile
-refuses the change. A read-only console lists only the two reads in
-`meta/capabilities` and still lists `hosted_mobs`. The multipart route does
+refuses the change. A read-only console lists only the three reads in
+`meta/capabilities` and still lists `hosted_mobs` and `mob_standing`. The multipart route does
 not serve the family.
 
 A launch that must act nowhere (a candidate launch) refuses the four changes
-and answers the two reads.
+and answers the three reads.
 
 ---
 

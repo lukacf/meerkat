@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- `rt.mobs.standing(mobId)` (`meta/mobs/standing`): whether a mob of the
+  host is idle, busy, or not known to be either, as a `MobStanding`
+  (`mobId`, `standing`, `isIdle`, `knownStanding`, `reason`, `causes`,
+  `counts`). `isIdle` is true for the word `idle` and for no other; an
+  `unknown` names its `causes`. New names: `MobStanding`,
+  `MobStandingCounts`, `MobStandingWord`, `MobStandingReason`,
+  `MobUnknownCause`, `parseMobStanding`, `MOB_STANDING`,
+  `supportsMobStanding`, and `MOB_STANDINGS`, `MOB_STANDING_REASONS` and
+  `MOB_UNKNOWN_CAUSES` with their `..._TOKENS` tuples. The call needs a
+  gateway that lists the feature capability `mob_standing` (0.9.20 and
+  later); without it the call rejects with `CapabilityUnavailableError` and
+  sends nothing.
+
 ### Changed
 
 - `MetaRuntime.onDecisionNotice(handler)`: with a stdio gateway of this

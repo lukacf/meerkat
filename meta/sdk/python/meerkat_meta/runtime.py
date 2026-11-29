@@ -177,9 +177,11 @@ from .types import (
     HOSTED_MOBS,
     HostedMob,
     MOB_ADDRESSING,
+    MOB_STANDING,
     MobDestroyResult,
     MobLifecycleResult,
     MobRedefineResult,
+    MobStanding,
     DeliveryHistoryResult,
     DeliveryResult,
     GatingAuditEntry,
@@ -767,8 +769,9 @@ class MobsHandle:
     """The mobs of the host this runtime talks to (``meta/mobs/*``).
 
     ``create`` adds a mob to the host, ``list`` and ``get`` read what the
-    host has, ``lifecycle`` stops or resumes one, ``redefine`` replaces its
-    definition and ``destroy`` removes it. Each call asks the gateway:
+    host has, ``standing`` says whether one is idle, ``lifecycle`` stops or
+    resumes one, ``redefine`` replaces its definition and ``destroy`` removes
+    it. Each call asks the gateway:
     nothing is kept between calls, so an entry is what the gateway said when
     it was asked. To work with one of the mobs, name it:
     ``runtime.mob(entry.mob_id)``.
@@ -827,6 +830,45 @@ class MobsHandle:
             raise TypeError("mob_id must be a string")
         raw = await self._call("meta/mobs/get", {"mob_id": mob_id})
         return HostedMob.from_dict(raw.get("mob") if isinstance(raw, dict) else None)
+
+    async def standing(self, mob_id: str) -> MobStanding:
+        """Where one mob of the host stands (``meta/mobs/standing``): idle,
+        busy, or not known to be either, as Meerkat itself answers it for
+        the mob.
+
+        ``result.is_idle`` is true only for the word ``idle``: nothing is in
+        flight in the mob and every piece of evidence of that was read.
+        ``busy`` is a mob with work in flight or owed. ``unknown`` is a mob
+        with nothing counted in flight whose evidence was not all read:
+        ``result.causes`` names each piece that was missing, and it is never
+        empty for an ``unknown``. A mob that is not loaded is answered from
+        the host's records (``dormant``, ``stopped``, ``quarantined``,
+        ``held``) without counts, and nothing is loaded for the call.
+
+        A loaded mob's actor is asked once and the gateway bounds the wait,
+        so the call costs one command on that mob: ask on an occasion, not
+        in a tight loop.
+
+        The gateway must advertise the ``mob_standing`` feature capability
+        beside ``hosted_mobs``; without it the call raises
+        :class:`CapabilityUnavailableError` and sends nothing. A mob the
+        host does not have raises :class:`RpcError` (data ``kind``
+        ``foreign_mob_target``).
+        """
+        if not isinstance(mob_id, str):
+            raise TypeError("mob_id must be a string")
+        method = "meta/mobs/standing"
+        await self._runtime._require_feature(
+            HOSTED_MOBS,
+            method=method,
+            without="this gateway does not serve the mobs of a host (meta/mobs/*)",
+        )
+        await self._runtime._require_feature(
+            MOB_STANDING,
+            method=method,
+            without="this gateway does not answer a mob's standing (meta/mobs/standing)",
+        )
+        return MobStanding.from_dict(await self._runtime._rpc(method, {"mob_id": mob_id}))
 
     async def lifecycle(self, mob_id: str, action: str) -> MobLifecycleResult:
         """Stop or resume a mob of the host (``meta/mobs/lifecycle``).

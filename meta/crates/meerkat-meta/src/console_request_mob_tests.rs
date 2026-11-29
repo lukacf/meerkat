@@ -4390,7 +4390,7 @@ async fn a_method_of_the_host_that_names_no_mob_or_the_launch_mob_is_served() {
         HOST_SCOPED_CONSOLE_METHODS.len() - 2,
         "every method of the host but the two that end a sign-in is asked"
     );
-    assert_eq!(asked, 48, "the host's methods");
+    assert_eq!(asked, 49, "the host's methods");
 
     drop(app);
     launch.shutdown().await;
@@ -10253,7 +10253,7 @@ async fn an_identity_request_of_a_caller_who_is_no_verified_person_states_nothin
 
 /// The methods over the mobs of the host (`meta/mobs/*`) need the runtime
 /// admin grant on a console that requires a sign-in and enforces access
-/// rules. A signed-in person no rule names is refused on each of the six
+/// rules. A signed-in person no rule names is refused on each of the seven
 /// with the door's access refusal, the reads too, and nothing is read or
 /// changed. A person a rule gives the grant, and an administrator, are
 /// answered by the family.
@@ -10273,6 +10273,7 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
     for (method, params) in [
         ("meta/mobs/list", json!({})),
         ("meta/mobs/get", json!({"mob_id": launch_mob})),
+        ("meta/mobs/standing", json!({"mob_id": launch_mob})),
         ("meta/mobs/create", json!({"mob_config": config(&second)})),
         (
             "meta/mobs/lifecycle",
@@ -10331,7 +10332,7 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
             "meta/mobs/list: a person with the grant is not served: {listed}"
         ));
     }
-    // An administrator is answered by the family on each of the six. The
+    // An administrator is answered by the family on each of the seven. The
     // redefinition of a mob that lives in memory is the family's own
     // refusal, not the door's.
     for (method, params, served) in [
@@ -10342,6 +10343,7 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
             "result",
         ),
         ("meta/mobs/get", json!({"mob_id": second}), "result"),
+        ("meta/mobs/standing", json!({"mob_id": second}), "result"),
         (
             "meta/mobs/lifecycle",
             json!({"mob_id": second, "action": "stop"}),
@@ -10653,12 +10655,13 @@ async fn kept_of_the_hosts_mobs(
 }
 
 /// The requests of the methods over the mobs of the host that name the mob
-/// `mob_id`, each with a word for it: the read, the stop, the resume, the
-/// redefinition, a create under the id, and the destroy last.
+/// `mob_id`, each with a word for it: the read, the standing, the stop, the
+/// resume, the redefinition, a create under the id, and the destroy last.
 fn requests_over_the_mob(mob_id: &str) -> Vec<(&'static str, &'static str, Value)> {
     let config = crate::rpc::mob_hosting_tests::config;
     vec![
         ("get", "meta/mobs/get", json!({"mob_id": mob_id})),
+        ("standing", "meta/mobs/standing", json!({"mob_id": mob_id})),
         (
             "stop",
             "meta/mobs/lifecycle",
@@ -11234,7 +11237,7 @@ async fn a_change_over_a_mob_of_the_host_judges_the_mob_with_its_callers_rules_r
     }
     let before = kept_of_the_hosts_mobs(&set, &second_id).await;
     for (what, method, params) in requests_over_the_mob(&second) {
-        if matches!(what, "get" | "resume") {
+        if matches!(what, "get" | "standing" | "resume") {
             continue;
         }
         let answer = asks(method, params).await;

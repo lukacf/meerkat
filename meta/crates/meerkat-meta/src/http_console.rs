@@ -19064,6 +19064,10 @@ async fn handle_console_runtime_rpc_with_visibility(
             if methods.contains(&crate::rpc::mob_hosting::MOBS_LIST) {
                 feature_capabilities.push(crate::rpc::mob_hosting::HOSTED_MOBS_FEATURE);
             }
+            // And that the family it serves has `meta/mobs/standing`.
+            if methods.contains(&crate::rpc::mob_hosting::MOBS_STANDING) {
+                feature_capabilities.push(crate::rpc::mob_hosting::MOB_STANDING_FEATURE);
+            }
             response_value(
                 response_id,
                 Some(serde_json::json!({

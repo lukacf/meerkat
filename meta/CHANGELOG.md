@@ -13,6 +13,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `meta/mobs/standing {mob_id}`: an operator of a gateway can read whether a
+  mob of the host is idle, busy, or not known to be either. Until now only an
+  agent with mob scope was told, in the result of its own `mob_list_members`
+  with `include_standing: true`; no method of the gateway carried it. The
+  answer is Meerkat's own standing of the mob (its `mob/standing` result),
+  handed on unchanged: `standing` (`idle`, `busy`, `unknown`, `finished`,
+  `closed`, `stopped`, or the word for a mob that has no actor to ask, such as
+  `dormant`), `reason` with `finished` and `closed`, `causes` with `unknown`
+  (never empty there), and the four `counts` when the mob's actor answered.
+  Only `idle` means idle. A mob whose member created or owns another mob with
+  members reads `unknown` with `owned_mob_members_unread`: ask that mob's
+  standing too. The method is one of the hosting family (`meta/mobs/*`): it
+  is served where `hosted_mobs` is listed, on the stdio gateway and on
+  `/console/rpc` (there with `runtime.admin`, for a mob the caller may
+  address, like `meta/mobs/get`), it loads no mob, and an id the host does
+  not have is refused as on `get`. A gateway that serves it lists the feature
+  capability `mob_standing` beside `hosted_mobs`. Python:
+  `runtime.mobs.standing(mob_id)` returns `MobStanding`
+  (`supports_mob_standing`, `MOB_STANDINGS`, `MOB_STANDING_REASONS`,
+  `MOB_UNKNOWN_CAUSES`, `MobStandingCounts`). TypeScript:
+  `rt.mobs.standing(mobId)` resolves `MobStanding` (`supportsMobStanding`,
+  `parseMobStanding`, and the same vocabularies). See
+  [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
+
 - `StdioDecisionConnection::notice_openings(owner)` (Rust): the task by which a stdio connection tells its host of open decisions without a list. A stdio gateway runs it in two steps: `DecisionOpeningsAtStart::read(owner)` before it reports that it is ready, and `StdioDecisionConnection::notice_openings_from(start)` once the connection serves. The gateway so lists its decision store before it is ready and not right after: a second process on the state directory that writes its first decision as soon as the gateway is ready meets no list of the gateway's. A connection that serves still reads the store of its own accord: once for each decision right before its notice (a decision that is no longer open by then is not noticed), and a list when its subscription fell behind the runtime's openings. Those reads record nothing, with one exception: a decision the connection is told its own runtime opened is read with the read that records an expiry it observes, as before. A decision it comes to by the list after a lag is read without recording, whoever opened it. An unsolicited notice of a decision another process opens after the gateway's reading is not supported; the list after a lag may happen to notice one.
 
 ### Changed

@@ -409,6 +409,7 @@ async fn a_method_that_acts_on_one_mob_never_takes_the_launch_mob_for_want_of_an
 
     for method in [
         "meta/mobs/get",
+        "meta/mobs/standing",
         "meta/mobs/lifecycle",
         "meta/mobs/redefine",
         "meta/mobs/destroy",
@@ -971,6 +972,7 @@ fn a_candidate_launch_refuses_the_changes_and_answers_the_reads() {
         ("meta/mobs/destroy", true),
         ("meta/mobs/list", false),
         ("meta/mobs/get", false),
+        ("meta/mobs/standing", false),
     ] {
         assert_eq!(
             crate::rpc::candidate_launch_refuses(method, &json!({}), None),
@@ -986,8 +988,8 @@ fn a_candidate_launch_refuses_the_changes_and_answers_the_reads() {
 /// request resolves a second mob is one of the two things a host needs;
 /// the other is its own: its launch declared its mob to its mob set. The
 /// set of this host exists and holds no launch mob, so its mobs are not
-/// this host's to list, create or destroy. Each of the six is answered as
-/// a method the gateway does not know, on both doors, and nothing is
+/// this host's to list, create or destroy. Each of the seven is answered
+/// as a method the gateway does not know, on both doors, and nothing is
 /// stopped or destroyed.
 #[tokio::test]
 async fn a_host_whose_launch_declared_its_mob_to_no_mob_set_serves_nothing_though_its_requests_resolve_a_second_mob()
@@ -1015,6 +1017,7 @@ async fn a_host_whose_launch_declared_its_mob_to_no_mob_set_serves_nothing_thoug
             ("meta/mobs/list", json!({})),
             ("meta/mobs/create", json!({"mob_config": config(&id("s"))})),
             ("meta/mobs/get", json!({"mob_id": default_mob})),
+            ("meta/mobs/standing", json!({"mob_id": default_mob})),
             (
                 "meta/mobs/lifecycle",
                 json!({"mob_id": default_mob, "action": "stop"}),
@@ -1177,6 +1180,12 @@ async fn the_console_serves_the_methods_over_the_mobs_of_the_host() {
         json!(listed(&host).await),
         "the console and the host list the same mobs"
     );
+    let stood = stood(&host, &second, "idle").await;
+    assert_eq!(
+        console_result(&app, "meta/mobs/standing", json!({"mob_id": second})).await,
+        stood,
+        "the console and the host are told the same standing"
+    );
     let stopped = console_result(
         &app,
         "meta/mobs/lifecycle",
@@ -1195,7 +1204,7 @@ async fn the_console_serves_the_methods_over_the_mobs_of_the_host() {
     assert_eq!(destroyed["mob_id"], json!(second));
     assert_eq!(listed(&host).await.len(), 1, "the host has one mob again");
 
-    for method in ["meta/mobs/get", "meta/mobs/destroy"] {
+    for method in ["meta/mobs/get", "meta/mobs/standing", "meta/mobs/destroy"] {
         let error = console_refusal(&app, method, json!({"mob_id": second})).await;
         assert_eq!(error["code"], json!(-32602), "{method}: {error}");
         assert_eq!(
@@ -1824,6 +1833,12 @@ async fn a_read_only_console_refuses_the_changes_and_answers_the_reads() {
         console_result(&app, "meta/mobs/get", json!({"mob_id": second})).await["mob"],
         got(&host, &second).await
     );
+    let stood = stood(&host, &second, "idle").await;
+    assert_eq!(
+        console_result(&app, "meta/mobs/standing", json!({"mob_id": second})).await,
+        stood,
+        "the standing is a read: a read-only console answers it"
+    );
     for (method, params) in [
         ("meta/mobs/create", json!({"mob_config": config(&id("t"))})),
         (
@@ -1856,6 +1871,211 @@ async fn a_read_only_console_refuses_the_changes_and_answers_the_reads() {
     shut_down(&host, &[&second]).await;
 }
 
+/// The answer of `meta/mobs/standing` for `mob_id`, asked until its
+/// `standing` is `word`: what a create, a spawn or a stop left behind
+/// drains on the mob's own loop. An `unknown` on the way names its cause.
+async fn stood(host: &UnifiedRuntime, mob_id: &str, word: &str) -> Value {
+    let mut last = Value::Null;
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answered = result(host, "meta/mobs/standing", json!({"mob_id": mob_id})).await;
+            if answered["standing"] == json!(word) {
+                break answered;
+            }
+            if answered["standing"] == json!("unknown") {
+                assert!(
+                    answered["causes"]
+                        .as_array()
+                        .is_some_and(|causes| !causes.is_empty()),
+                    "an unknown standing names its cause: {answered}"
+                );
+            }
+            last = answered;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    waited.unwrap_or_else(|elapsed| {
+        panic!("the mob {mob_id} never stood {word} ({elapsed}); last answer: {last}")
+    })
+}
+
+/// The four counts of a standing, all at zero.
+fn zero_counts() -> Value {
+    json!({
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    })
+}
+
+/// `standing` hands on the mob set's own answer for a mob of the host,
+/// member for member: the launch mob and a mob the host created read
+/// `idle` with the four counts at zero and no cause, a stopped mob reads
+/// `stopped`, a mob a member created is answered too, and each answer is
+/// the one `MobMcpState::mob_standing` gives at that moment. An id the host
+/// does not have is the dispatch's refusal of such an id and never the mob
+/// set's word for an absent mob; a member the request does not have is
+/// invalid params.
+#[tokio::test]
+async fn standing_hands_on_the_mob_sets_answer_for_a_mob_of_the_host() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let host = host(&temp, &launch_mob).await;
+    let set = set_of(&host);
+    let of_the_set = |mob_id: String| {
+        let set = Arc::clone(&set);
+        async move {
+            json!(
+                set.mob_standing(&MobId::from(mob_id.as_str()))
+                    .await
+                    .expect("the mob set answers the standing")
+            )
+        }
+    };
+
+    let idle = stood(&host, &launch_mob, "idle").await;
+    assert_eq!(
+        idle,
+        json!({"mob_id": launch_mob, "standing": "idle", "counts": zero_counts()}),
+        "a quiet launch mob: the word, its counts, no reason and no cause"
+    );
+    assert_eq!(
+        idle,
+        of_the_set(launch_mob.clone()).await,
+        "the method answers what the mob set answers"
+    );
+
+    let second = id("s");
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&second)}),
+    )
+    .await;
+    assert_eq!(
+        stood(&host, &second, "idle").await,
+        json!({"mob_id": second, "standing": "idle", "counts": zero_counts()})
+    );
+    result(
+        &host,
+        "meta/mobs/lifecycle",
+        json!({"mob_id": second, "action": "stop"}),
+    )
+    .await;
+    let stopped = stood(&host, &second, "stopped").await;
+    assert_eq!(
+        stopped,
+        json!({"mob_id": second, "standing": "stopped", "counts": zero_counts()}),
+        "a stopped mob that is loaded: the word and its counts"
+    );
+    assert_eq!(stopped, of_the_set(second.clone()).await);
+    assert_eq!(
+        got(&host, &second).await["state"],
+        json!("stopped"),
+        "the read resumed nothing"
+    );
+
+    let child = member_created_mob(&host, &id("c")).await;
+    let of_the_child = stood(&host, child.as_str(), "idle").await;
+    assert_eq!(
+        of_the_child,
+        json!({"mob_id": child.as_str(), "standing": "idle", "counts": zero_counts()}),
+        "a mob a member created is answered, as `get` answers it"
+    );
+
+    let nobody = id("n");
+    let error = refusal(&host, "meta/mobs/standing", json!({"mob_id": nobody})).await;
+    assert!(
+        is_not_a_mob_of_the_host(&error, &nobody, &launch_mob),
+        "an id the host does not have is refused, not answered `absent`: {error}"
+    );
+    let error = refusal(
+        &host,
+        "meta/mobs/standing",
+        json!({"mob_id": launch_mob, "extra": 1}),
+    )
+    .await;
+    assert_eq!(
+        error["code"],
+        json!(-32602),
+        "a member it does not know: {error}"
+    );
+    shut_down(&host, &[&second, child.as_str()]).await;
+}
+
+/// `standing` loads nothing. A stopped mob of the host that is not loaded
+/// reads `stopped` and a member's mob that is not loaded reads `dormant`,
+/// each from the mob set's records and without counts (no actor was
+/// asked), and the mobs the set has loaded are the same before and after.
+/// A `get` of the host's own mob would have loaded it.
+#[tokio::test]
+async fn standing_of_a_mob_that_is_not_loaded_is_answered_from_the_records_and_loads_nothing() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let host = stored_host(&temp, &launch_mob).await;
+    let second = id("s");
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&second)}),
+    )
+    .await;
+    result(
+        &host,
+        "meta/mobs/lifecycle",
+        json!({"mob_id": second, "action": "stop"}),
+    )
+    .await;
+    let members_mob = member_created_mob(&host, &id("c")).await;
+    let second_id = MobId::from(second.as_str());
+    let set = set_of(&host);
+    let loaded = || async {
+        let mut loaded: Vec<MobId> = set
+            .mob_inventory()
+            .await
+            .expect("the inventory reads")
+            .managed
+            .into_iter()
+            .map(|(mob_id, _)| mob_id)
+            .collect();
+        loaded.sort();
+        loaded
+    };
+
+    set.unload_idle_mobs_for_tests().await;
+    let inventory = set.mob_inventory().await.expect("the inventory reads");
+    assert!(
+        inventory.dormant.contains(&second_id) && inventory.dormant_stopped.contains(&second_id),
+        "the fixture of this row is a stopped mob that is not loaded and whose stop the \
+         records keep: {inventory:?}"
+    );
+    assert!(
+        inventory.dormant.contains(&members_mob),
+        "the fixture of this row is a member's mob that is not loaded: {inventory:?}"
+    );
+    let before = loaded().await;
+
+    assert_eq!(
+        result(&host, "meta/mobs/standing", json!({"mob_id": second})).await,
+        json!({"mob_id": second, "standing": "stopped"}),
+        "not loaded and stopped: the word, and no counts"
+    );
+    assert_eq!(
+        result(
+            &host,
+            "meta/mobs/standing",
+            json!({"mob_id": members_mob.as_str()})
+        )
+        .await,
+        json!({"mob_id": members_mob.as_str(), "standing": "dormant"}),
+        "not loaded: the word, and no counts"
+    );
+    assert_eq!(loaded().await, before, "a standing read loads nothing");
+    shut_down(&host, &[&second, members_mob.as_str()]).await;
+}
+
 /// The names of `meta/capabilities.feature_capabilities` and `methods` in
 /// an answer.
 fn announced(capabilities: &Value) -> (Vec<String>, Vec<String>) {
@@ -1875,20 +2095,29 @@ fn announced(capabilities: &Value) -> (Vec<String>, Vec<String>) {
 }
 
 /// A gateway that serves the methods says so: `meta/capabilities` names
-/// the feature `hosted_mobs` and lists the six methods, on the stdio
+/// the feature `hosted_mobs` and lists the seven methods, on the stdio
 /// dispatch and on the console; a read-only console lists the reads alone
-/// and still names the feature. A host whose launch declared its mob to no
+/// and still names the feature. With the family it names `mob_standing`,
+/// once, on every door that lists `meta/mobs/standing`. A host whose launch declared its mob to no
 /// mob set serves none of them and announces nothing of them.
 #[tokio::test]
 async fn a_gateway_that_serves_the_methods_announces_them() {
-    const METHODS: [&str; 6] = [
+    const METHODS: [&str; 7] = [
         "meta/mobs/create",
         "meta/mobs/destroy",
         "meta/mobs/get",
         "meta/mobs/lifecycle",
         "meta/mobs/list",
         "meta/mobs/redefine",
+        "meta/mobs/standing",
     ];
+    let names_the_standing_once = |features: &[String]| {
+        features
+            .iter()
+            .filter(|name| name.as_str() == "mob_standing")
+            .count()
+            == 1
+    };
     let temp = tempfile::tempdir().expect("tempdir");
     let host = host(&temp, &id("m")).await;
 
@@ -1900,6 +2129,10 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
             .count(),
         1,
         "the stdio dispatch names the feature once: {features:?}"
+    );
+    assert!(
+        names_the_standing_once(&features),
+        "the stdio dispatch names `mob_standing` once: {features:?}"
     );
     for method in METHODS {
         assert!(
@@ -1915,6 +2148,10 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
         features.iter().any(|name| name == "hosted_mobs"),
         "the console names the feature: {features:?}"
     );
+    assert!(
+        names_the_standing_once(&features),
+        "the console names `mob_standing` once: {features:?}"
+    );
     for method in METHODS {
         assert!(
             methods.iter().any(|listed| listed == method),
@@ -1927,6 +2164,10 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
     let (features, methods) =
         announced(&console_result(&read_only, "meta/capabilities", json!({})).await);
     assert!(features.iter().any(|name| name == "hosted_mobs"));
+    assert!(
+        names_the_standing_once(&features),
+        "a read-only console names `mob_standing` once: {features:?}"
+    );
     let listed_of_the_family: Vec<&str> = methods
         .iter()
         .map(String::as_str)
@@ -1934,7 +2175,7 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
         .collect();
     assert_eq!(
         listed_of_the_family,
-        vec!["meta/mobs/get", "meta/mobs/list"],
+        vec!["meta/mobs/get", "meta/mobs/list", "meta/mobs/standing"],
         "a read-only console lists the reads alone"
     );
     drop(read_only);
@@ -1948,7 +2189,9 @@ async fn a_gateway_that_serves_the_methods_announces_them() {
         .expect("runtime builds");
     let (features, methods) = announced(&result(&undeclared, "meta/capabilities", json!({})).await);
     assert!(
-        !features.iter().any(|name| name == "hosted_mobs"),
+        !features
+            .iter()
+            .any(|name| name == "hosted_mobs" || name == "mob_standing"),
         "a host that serves none of the methods names no feature: {features:?}"
     );
     assert!(

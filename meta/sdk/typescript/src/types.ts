@@ -6474,6 +6474,211 @@ function hostingReport(value: unknown, owner: string): Readonly<Record<string, u
 }
 
 /**
+ * The `meta/capabilities` feature capability of a gateway whose hosting
+ * calls include `meta/mobs/standing`. It is named beside `hosted_mobs`: a
+ * gateway that serves the hosting calls without it does not know the method.
+ */
+export const MOB_STANDING = "mob_standing" as const;
+
+/**
+ * Whether this gateway answers a mob's standing (`meta/mobs/standing`): its
+ * `featureCapabilities` name `"mob_standing"`. Takes a
+ * {@link CapabilitiesResult} or its `featureCapabilities`.
+ * `MetaRuntime.mobs.standing` checks it before each call.
+ */
+export function supportsMobStanding(
+  capabilities: CapabilitiesResult | readonly string[],
+): boolean {
+  const features = Array.isArray(capabilities)
+    ? (capabilities as readonly string[])
+    : (capabilities as CapabilitiesResult).featureCapabilities;
+  return features.includes(MOB_STANDING);
+}
+
+/**
+ * Where a mob stands. The first six are a loaded mob's, from what its actor
+ * observed: `busy` (work is in flight or owed), `idle` (nothing is in flight
+ * and every piece of evidence was read), `finished`, `closed`, `stopped`,
+ * `unknown` (nothing was counted in flight, and the read cannot say that the
+ * mob is idle: `causes` says why). The others say why the mob has no actor
+ * to ask: `unloading`, `held`, `quarantined`, `dormant`, `loading`,
+ * `changed`, `set_incomplete`, `absent`; a mob that is not loaded reads
+ * `stopped` when the host's record keeps its stop. Only `idle` means idle.
+ * An open list: a word newer than this SDK is kept as its text and never
+ * means idle.
+ */
+export const MOB_STANDING_TOKENS = [
+  "busy",
+  "idle",
+  "finished",
+  "closed",
+  "stopped",
+  "unknown",
+  "unloading",
+  "held",
+  "quarantined",
+  "dormant",
+  "loading",
+  "changed",
+  "set_incomplete",
+  "absent",
+] as const;
+/** One standing this SDK lists. */
+export type MobStandingWord = (typeof MOB_STANDING_TOKENS)[number];
+/** The standings this SDK lists, as a set. */
+export const MOB_STANDINGS: ReadonlySet<string> = new Set(MOB_STANDING_TOKENS);
+
+/**
+ * How a mob finished (`completed`, `destroyed`) or why its admission is
+ * closed (the others). An open list.
+ */
+export const MOB_STANDING_REASON_TOKENS = [
+  "completed",
+  "destroyed",
+  "idle_close",
+  "last_owner_released",
+  "stand_down",
+  "shutdown",
+  "durability_fail_stop",
+  "actor_lost",
+  "dispatch_failed",
+] as const;
+/** One standing reason this SDK lists. */
+export type MobStandingReason = (typeof MOB_STANDING_REASON_TOKENS)[number];
+/** The standing reasons this SDK lists, as a set. */
+export const MOB_STANDING_REASONS: ReadonlySet<string> = new Set(MOB_STANDING_REASON_TOKENS);
+
+/**
+ * What an `unknown` standing could not read, could not validate or found
+ * lost, one word per piece of evidence; the last two say that the mob's
+ * actor did not answer in time or could not be asked. An open list.
+ */
+export const MOB_UNKNOWN_CAUSE_TOKENS = [
+  "no_runtime_adapter",
+  "members_placed",
+  "sessions_not_readable",
+  "member_inbox_unread",
+  "peer_delivery_unconfirmed",
+  "unstable",
+  "member_work_unvalidated",
+  "detached_work_lost",
+  "aborted_task_left_work",
+  "session_exit_unread",
+  "live_channel_unread",
+  "remote_turn_intents_unread",
+  "previous_attachment_cleanup",
+  "inputs_owed_to_no_registration",
+  "scan_not_run",
+  "owned_mob_members_unread",
+  "member_operation_missing",
+  "observation_timed_out",
+  "observation_failed",
+] as const;
+/** One cause of an unknown standing this SDK lists. */
+export type MobUnknownCause = (typeof MOB_UNKNOWN_CAUSE_TOKENS)[number];
+/** The causes of an unknown standing this SDK lists, as a set. */
+export const MOB_UNKNOWN_CAUSES: ReadonlySet<string> = new Set(MOB_UNKNOWN_CAUSE_TOKENS);
+
+/**
+ * The four counts a mob's actor read with its standing, as diagnostics:
+ * roster changes in flight, member turns and flow runs in flight or
+ * accepted, commands parked before their admission, and foreground owners.
+ * All four at zero is not by itself idle: {@link MobStanding.standing} says.
+ */
+export interface MobStandingCounts {
+  readonly rosterTransitions: number;
+  readonly runs: number;
+  readonly parkedAdmission: number;
+  readonly foregroundOwners: number;
+}
+
+/**
+ * Where one mob of a host stands, as `meta/mobs/standing` answers it:
+ * Meerkat's own answer for the mob, handed on by the gateway unchanged.
+ *
+ * `standing` is one of {@link MOB_STANDINGS}; a gateway newer than this SDK
+ * may send another word, which is kept as its text with `knownStanding`
+ * false. Read `isIdle` to decide that a mob is idle: it is true for the word
+ * `idle` and for no other, so a word this SDK does not know never reads as
+ * idle. `reason` says how a `finished` mob finished or why a `closed` mob's
+ * admission is closed ({@link MOB_STANDING_REASONS}), and is `null`
+ * otherwise. `causes` is not empty exactly when the standing is `unknown`:
+ * each names one piece of evidence the read did not have
+ * ({@link MOB_UNKNOWN_CAUSES}). `counts` is present when the mob's actor
+ * answered, and `null` for a mob that has none to ask.
+ *
+ * `idle` covers the mob's own admission and nothing outside it: a schedule
+ * that is due, a delivery another owner holds for a member and the mobs its
+ * members created are not part of the answer. A mob whose member owns a mob
+ * with members reads `unknown` with `owned_mob_members_unread`: ask that
+ * mob's standing too.
+ *
+ * It is what the gateway said when it was asked: the mob may be busy again
+ * at the next call.
+ */
+export interface MobStanding {
+  readonly mobId: string;
+  readonly standing: MobStandingWord | (string & {});
+  /** Whether the mob stood idle: the word `idle`, and no other. */
+  readonly isIdle: boolean;
+  /** Whether `standing` is one of {@link MOB_STANDINGS}. */
+  readonly knownStanding: boolean;
+  readonly reason: MobStandingReason | (string & {}) | null;
+  readonly causes: readonly (MobUnknownCause | (string & {}))[];
+  readonly counts: MobStandingCounts | null;
+}
+
+function standingCount(counts: Record<string, unknown>, name: string): number {
+  const value = counts[name];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ContractMismatchError(`MobStandingCounts.${name} must be a whole number`);
+  }
+  return value;
+}
+
+/**
+ * Read a `meta/mobs/standing` answer. Throws `ContractMismatchError` for an
+ * answer without its mob or its word, or with a part this SDK cannot read:
+ * the gateway's doing, not a mistake in the caller's arguments.
+ */
+export function parseMobStanding(raw: unknown): MobStanding {
+  const answer = hostingAnswer(raw, "MobStanding");
+  if (typeof answer.mob_id !== "string") {
+    throw new ContractMismatchError("MobStanding.mob_id must be a string");
+  }
+  if (typeof answer.standing !== "string") {
+    throw new ContractMismatchError("MobStanding.standing must be a string");
+  }
+  const reason = answer.reason ?? null;
+  if (reason !== null && typeof reason !== "string") {
+    throw new ContractMismatchError("MobStanding.reason must be a string");
+  }
+  const causes = answer.causes ?? [];
+  if (!Array.isArray(causes) || !causes.every((cause) => typeof cause === "string")) {
+    throw new ContractMismatchError("MobStanding.causes must be a list of strings");
+  }
+  let counts: MobStandingCounts | null = null;
+  if (answer.counts !== undefined && answer.counts !== null) {
+    const read = hostingAnswer(answer.counts, "MobStandingCounts");
+    counts = {
+      rosterTransitions: standingCount(read, "roster_transitions"),
+      runs: standingCount(read, "runs"),
+      parkedAdmission: standingCount(read, "parked_admission"),
+      foregroundOwners: standingCount(read, "foreground_owners"),
+    };
+  }
+  return {
+    mobId: answer.mob_id,
+    standing: answer.standing,
+    isIdle: answer.standing === "idle",
+    knownStanding: MOB_STANDINGS.has(answer.standing),
+    reason,
+    causes: [...(causes as string[])],
+    counts,
+  };
+}
+
+/**
  * What `meta/mobs/lifecycle` answers: the mob's entry after the stop or the
  * resume, and for a stop the mob's own stop report as it came (`null` for a
  * resume). A report that is not an object throws `ContractMismatchError`, and

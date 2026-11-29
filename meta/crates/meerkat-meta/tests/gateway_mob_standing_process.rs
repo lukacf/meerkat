@@ -1,6 +1,6 @@
 //! A mob behind the shipped stdio gateway answers where it stands.
 //!
-//! The row is the `rpc_gateway --persistent` binary as a process over a
+//! Each row is the `rpc_gateway --persistent` binary as a process over a
 //! state directory of its own, driven over real stdio as an SDK drives it.
 //! The model is a loopback chat-completions server run by this test (a
 //! self-hosted server that needs no key): a user message holding
@@ -9,10 +9,11 @@
 //! everything else is answered "ok", and every request is recorded, so what
 //! an agent's tool call was answered is read from the agent's next request.
 //!
-//! Meta's gateway serves no method that carries a mob's standing. A caller
-//! of the gateway is told it in one way: an agent with mob scope over a mob
-//! asks its own `mob_list_members` with `include_standing: true`. The row
-//! reads it there, on the gateway's own composition.
+//! A caller of the gateway is told a mob's standing in two ways, and each
+//! has its row on the gateway's own composition. An operator asks
+//! `meta/mobs/standing` for a mob of the host. An agent with mob scope over
+//! a mob asks its own `mob_list_members` with `include_standing: true`.
+//! Both answers are Meerkat's own standing of the mob.
 
 #![cfg(unix)]
 #![allow(
@@ -30,7 +31,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use meerkat_contracts::{
-    WireMobStanding, WireMobStandingCounts, WireMobStandingReason, WireMobUnknownCause,
+    MobStandingResult, WireMobStanding, WireMobStandingCounts, WireMobStandingReason,
+    WireMobUnknownCause,
 };
 use serde_json::{Value, json};
 
@@ -53,6 +55,7 @@ const HELD_WORKER: &str = "held-worker";
 /// opened the gate.
 const HELD_TURN: &str = "HOLD-THIS-TURN-FOR-THE-STANDING-ROW";
 const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
 
 const INIT_TIMEOUT: Duration = Duration::from_mins(3);
 const RPC_TIMEOUT: Duration = Duration::from_mins(2);
@@ -615,6 +618,54 @@ impl Gateway {
         (standing, members)
     }
 
+    /// The standing of `mob_id` as an operator reads it:
+    /// `meta/mobs/standing`, read into the type Meerkat's own answer has.
+    fn standing_by_the_operators_method(&mut self, mob_id: &str) -> MobStandingResult {
+        let answered = self.call("meta/mobs/standing", json!({ "mob_id": mob_id }));
+        serde_json::from_value(answered.clone()).unwrap_or_else(|error| {
+            panic!(
+                "[{}] meta/mobs/standing answers Meerkat's standing ({error}): {answered}\n{}",
+                self.label,
+                self.stderr_tail()
+            )
+        })
+    }
+
+    /// [`Self::standing_by_the_operators_method`], asked until `done` says
+    /// so. An `unknown` on the way is a correct answer only with its cause.
+    fn operators_standing_until(
+        &mut self,
+        mob_id: &str,
+        when: &str,
+        done: impl Fn(&MobStandingResult) -> bool,
+    ) -> MobStandingResult {
+        let start = Instant::now();
+        let mut last: Option<MobStandingResult> = None;
+        loop {
+            let answered = self.standing_by_the_operators_method(mob_id);
+            if answered.standing == WireMobStanding::Unknown {
+                assert!(
+                    !answered.causes.is_empty(),
+                    "{when}: an unknown standing names its cause: {answered:?}"
+                );
+            }
+            if done(&answered) {
+                return answered;
+            }
+            if last.as_ref() != Some(&answered) {
+                eprintln!("ROW {when}: on the way: {answered:?}");
+            }
+            assert!(
+                start.elapsed() < SETTLE_BOUND,
+                "[{}] {when}: the method never read it so; last answer: {answered:?}\n{}",
+                self.label,
+                self.stderr_tail()
+            );
+            last = Some(answered);
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// [`Self::standing_by_the_foremans_tool`], asked in one turn after
     /// another until it says `idle`. An `unknown` on the way is a correct
     /// answer only with its cause.
@@ -709,8 +760,7 @@ impl Standing {
 ///   call reads `busy`, with a run counted and no cause;
 /// - after that turn ended it reads `idle` again, and lists both members.
 ///
-/// The gateway serves no method for the read: `mob/standing`, Core's method,
-/// is not found there. The gateway then shuts down whole.
+/// The gateway then shuts down whole.
 #[test]
 fn an_agent_on_the_stdio_gateway_reads_its_mob_idle_and_busy_while_a_member_turn_is_held() {
     let started = Instant::now();
@@ -782,20 +832,209 @@ fn an_agent_on_the_stdio_gateway_reads_its_mob_idle_and_busy_while_a_member_turn
         vec![HELD_WORKER.to_owned(), QUIET_WORKER.to_owned()]
     );
 
-    // No method of the gateway carries the read: an operator on stdio has
-    // no way to ask. A method that serves it replaces this statement with
-    // its own row.
-    let refused = gateway.request("mob/standing", json!({ "mob_id": CHILD }), RPC_TIMEOUT);
-    eprintln!("ROW the stdio gateway answers Core's mob/standing: {refused}");
-    assert_eq!(
-        refused["error"]["code"].as_i64(),
-        Some(METHOD_NOT_FOUND),
-        "the gateway serves no standing method: {refused}"
-    );
-
     gateway.shutdown_and_reap();
     eprintln!(
         "ROW the stdio gateway shut down whole after {:?}",
         started.elapsed()
     );
+}
+
+/// The mob the foreman creates, with [`QUIET_WORKER`] seated in it.
+fn foreman_creates_its_mob(gateway: &mut Gateway) {
+    gateway.foreman_calls(
+        "mob_create",
+        &json!({ "definition": {
+            "id": CHILD,
+            "profiles": { "worker": {
+                "model": MODEL,
+                "provider": "self_hosted",
+                "runtime_mode": "turn_driven",
+                "tools": { "comms": true }
+            } }
+        } }),
+    );
+    gateway.foreman_calls(
+        "mob_spawn_member",
+        &json!({ "mob_id": CHILD, "profile": "worker", "member_id": QUIET_WORKER }),
+    );
+}
+
+/// The standing of `mob_id` with nothing in flight and nothing unread.
+fn idle(mob_id: &str) -> MobStandingResult {
+    MobStandingResult {
+        mob_id: mob_id.to_string(),
+        standing: WireMobStanding::Idle,
+        reason: None,
+        causes: Vec::new(),
+        counts: Some(ZERO_COUNTS),
+    }
+}
+
+/// An operator of the shipped stdio gateway asks `meta/mobs/standing`, the
+/// gateway's method for the read, and is answered Meerkat's own standing of
+/// the mob:
+///
+/// - the gateway lists the method and names the feature `mob_standing`;
+/// - the quiet launch mob with its two members reads `idle`: no reason, no
+///   cause, the four counts at zero;
+/// - the mob an agent created reads `idle` with its quiet member, `busy`
+///   with a run counted while a member's turn is held open by the model,
+///   and `idle` again after it;
+/// - `unknown` with its cause: while its agent owns that mob with members,
+///   the launch mob reads `unknown` and names exactly
+///   `owned_mob_members_unread`, with its counts at zero, and it reads
+///   `idle` again once the agent destroyed the mob;
+/// - an id the host does not have, and a request that names no mob, are
+///   refused as on `meta/mobs/get`; Core's own method name `mob/standing`
+///   is not a method of the gateway.
+///
+/// The gateway then shuts down whole.
+#[test]
+fn an_operator_on_the_stdio_gateway_reads_a_mob_idle_busy_and_unknown_with_its_cause() {
+    let model = Model::new();
+    let _open_on_unwind = OpenOnDrop(Arc::clone(&model));
+    let mut gateway = Gateway::boot("operator", Arc::clone(&model));
+
+    let capabilities = gateway.call("meta/capabilities", json!({}));
+    let names = |member: &str| -> Vec<String> {
+        capabilities[member]
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert!(
+        names("methods")
+            .iter()
+            .any(|method| method == "meta/mobs/standing"),
+        "the gateway lists the method: {capabilities}"
+    );
+    assert_eq!(
+        names("feature_capabilities")
+            .iter()
+            .filter(|name| name.as_str() == "mob_standing")
+            .count(),
+        1,
+        "and names the feature, once: {capabilities}"
+    );
+
+    let is_idle = |stood: &MobStandingResult| stood.standing == WireMobStanding::Idle;
+    let launch = gateway.operators_standing_until(MOB_ID, "the launch mob at rest", is_idle);
+    eprintln!("ROW the operator's read of the launch mob at rest: {launch:?}");
+    assert_eq!(launch, idle(MOB_ID));
+
+    foreman_creates_its_mob(&mut gateway);
+    let at_rest = gateway.operators_standing_until(CHILD, "the agent's mob at rest", is_idle);
+    eprintln!("ROW the operator's read of the agent's mob at rest: {at_rest:?}");
+    assert_eq!(at_rest, idle(CHILD));
+
+    // The launch mob, whose agent now owns a mob with a member: quiet, and
+    // not told idle. The foreman's own turn has ended by the time the
+    // answer is other than busy.
+    let owning = gateway.operators_standing_until(
+        MOB_ID,
+        "the launch mob while its agent owns a mob with a member",
+        |stood| {
+            assert_ne!(
+                stood.standing,
+                WireMobStanding::Idle,
+                "a mob whose agent's own mob is unread never stands idle"
+            );
+            stood.standing == WireMobStanding::Unknown
+                && stood.causes == [WireMobUnknownCause::OwnedMobMembersUnread]
+        },
+    );
+    eprintln!("ROW the operator's read of the launch mob whose agent owns a mob: {owning:?}");
+    assert_eq!(
+        owning,
+        MobStandingResult {
+            mob_id: MOB_ID.to_string(),
+            standing: WireMobStanding::Unknown,
+            reason: None,
+            causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
+            counts: Some(ZERO_COUNTS),
+        }
+    );
+
+    // A member's first turn, held open by the model.
+    gateway.foreman_calls(
+        "mob_spawn_member",
+        &json!({
+            "mob_id": CHILD,
+            "profile": "worker",
+            "member_id": HELD_WORKER,
+            "initial_message": format!("{HELD_TURN} and then say ok"),
+        }),
+    );
+    let stderr = Arc::clone(&gateway.stderr);
+    model.wait_entered(1, &|| stderr_tail_of("operator", &stderr));
+    let held = gateway.standing_by_the_operators_method(CHILD);
+    eprintln!("ROW the operator's read of the agent's mob, a member's turn held: {held:?}");
+    assert_eq!(held.standing, WireMobStanding::Busy, "{held:?}");
+    assert_eq!(held.reason, None, "{held:?}");
+    assert!(held.causes.is_empty(), "busy names no cause: {held:?}");
+    assert!(
+        held.counts.is_some_and(|counts| counts.runs > 0),
+        "the held turn is a counted run: {held:?}"
+    );
+
+    model.open_gate();
+    let after_turn = gateway.operators_standing_until(CHILD, "after the turn ended", is_idle);
+    eprintln!("ROW the operator's read of the agent's mob after the turn ended: {after_turn:?}");
+    assert_eq!(after_turn, idle(CHILD));
+
+    // What the method refuses: an id the host does not have, by that id and
+    // never as an absent mob's standing, and a request that names no mob.
+    let nobody = "gateway-mob-standing-process-nobody";
+    let refused = gateway.request(
+        "meta/mobs/standing",
+        json!({ "mob_id": nobody }),
+        RPC_TIMEOUT,
+    );
+    eprintln!("ROW the operator's read of an id the host does not have: {refused}");
+    assert_eq!(
+        refused["error"]["code"].as_i64(),
+        Some(INVALID_PARAMS),
+        "{refused}"
+    );
+    assert_eq!(
+        refused["error"]["data"]["kind"],
+        json!("foreign_mob_target"),
+        "{refused}"
+    );
+    assert_eq!(
+        refused["error"]["data"]["requested_mob_id"],
+        json!(nobody),
+        "{refused}"
+    );
+    let unnamed = gateway.request("meta/mobs/standing", json!({}), RPC_TIMEOUT);
+    assert_eq!(
+        unnamed["error"]["code"].as_i64(),
+        Some(INVALID_PARAMS),
+        "a request without a mob never means the launch mob: {unnamed}"
+    );
+    let cores = gateway.request("mob/standing", json!({ "mob_id": CHILD }), RPC_TIMEOUT);
+    assert_eq!(
+        cores["error"]["code"].as_i64(),
+        Some(METHOD_NOT_FOUND),
+        "Core's method name is not the gateway's: {cores}"
+    );
+
+    // Once the agent destroyed its mob the launch mob is told idle again.
+    let destroyed = gateway.foreman_calls("mob_destroy", &json!({ "mob_id": CHILD }));
+    eprintln!("ROW the foreman's mob_destroy on the stdio gateway: {destroyed}");
+    let finished = gateway.operators_standing_until(
+        MOB_ID,
+        "the launch mob after its agent destroyed its mob",
+        is_idle,
+    );
+    eprintln!("ROW the operator's read of the launch mob after the destroy: {finished:?}");
+    assert_eq!(finished, idle(MOB_ID));
+
+    gateway.shutdown_and_reap();
 }

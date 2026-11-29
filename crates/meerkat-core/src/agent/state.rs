@@ -7909,7 +7909,11 @@ where
                 // names the job, its status and its result. Its end still
                 // counts as delivered (the event is emitted, the cursor
                 // moves); only the refresh notice, which would tell the same
-                // end a second time, is left out.
+                // end a second time, is left out. The record names the job
+                // by the id of the registry's starter fact; the notice names
+                // it by the process-local enrichment's id, or by the
+                // operation id without one. Both are matched, so a missing
+                // enrichment does not tell the end twice.
                 let recorded_jobs: std::collections::HashSet<String> =
                     if prepared_entries.is_empty() {
                         std::collections::HashSet::new()
@@ -7945,7 +7949,14 @@ where
                         terminal_status,
                         detail.clone(),
                     ));
-                    if recorded_jobs.contains(&job_id) {
+                    let recorded = recorded_jobs.contains(&job_id)
+                        || (!recorded_jobs.is_empty()
+                            && registry
+                                .classify_operation_starter_continuation(&entry.operation_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|job| recorded_jobs.contains(&job.job_id)));
+                    if recorded {
                         continue;
                     }
 
@@ -40852,15 +40863,20 @@ mod tests {
                 completed_at_ms: Some(1),
             });
         }
+        // Without process-local enrichment the notice would name the job by
+        // its operation id; the record names it by the id of the registry's
+        // starter fact. The two differ, and the end is still told once.
         let registry = Arc::new(CompletionCursorRegistry::new());
-
-        // Without process-local enrichment the notice names a job by its
-        // operation id, so the record names it the same way.
+        registry
+            .starter_jobs
+            .lock()
+            .expect("starter jobs lock")
+            .insert(recorded.clone(), "job-recorded".to_string());
         let mut session = crate::Session::new();
         session.push(Message::SystemNotice(
             SystemNoticeMessage::persisted_background_job(
                 "shell",
-                &recorded.to_string(),
+                "job-recorded",
                 crate::event::BackgroundJobTerminalStatus::Completed,
                 "RECORDED-RESULT".to_string(),
             ),
@@ -40921,7 +40937,7 @@ mod tests {
         assert_eq!(
             told,
             vec![
-                (recorded.to_string(), true),
+                ("job-recorded".to_string(), true),
                 (unrecorded.to_string(), false)
             ],
             "the recorded end is told by its record alone, the other by its notice"
@@ -40931,6 +40947,9 @@ mod tests {
     struct CompletionCursorRegistry {
         cursor: std::sync::atomic::AtomicU64,
         advance_failures_remaining: std::sync::atomic::AtomicUsize,
+        /// The starter fact's job id per operation, as the starter
+        /// classifier answers it for an ended operation.
+        starter_jobs: std::sync::Mutex<std::collections::HashMap<crate::ops::OperationId, String>>,
     }
 
     impl CompletionCursorRegistry {
@@ -40938,6 +40957,7 @@ mod tests {
             Self {
                 cursor: std::sync::atomic::AtomicU64::new(0),
                 advance_failures_remaining: std::sync::atomic::AtomicUsize::new(0),
+                starter_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
             }
         }
 
@@ -40945,6 +40965,7 @@ mod tests {
             Self {
                 cursor: std::sync::atomic::AtomicU64::new(0),
                 advance_failures_remaining: std::sync::atomic::AtomicUsize::new(advance_failures),
+                starter_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
             }
         }
 
@@ -41083,6 +41104,27 @@ mod tests {
             crate::ops_lifecycle::OpsLifecycleError,
         > {
             Ok(crate::ops_lifecycle::OperationCompletionWakeClass::Wake)
+        }
+
+        fn classify_operation_starter_continuation(
+            &self,
+            id: &crate::ops::OperationId,
+        ) -> Result<
+            Option<crate::ops_lifecycle::OperationStarterJob>,
+            crate::ops_lifecycle::OpsLifecycleError,
+        > {
+            Ok(self
+                .starter_jobs
+                .lock()
+                .map_err(|_| {
+                    crate::ops_lifecycle::OpsLifecycleError::Internal(
+                        "starter jobs lock poisoned".to_string(),
+                    )
+                })?
+                .get(id)
+                .map(|job_id| crate::ops_lifecycle::OperationStarterJob {
+                    job_id: job_id.clone(),
+                }))
         }
 
         fn completion_cursor(

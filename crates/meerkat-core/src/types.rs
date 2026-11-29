@@ -3689,24 +3689,28 @@ impl SystemNoticeMessage {
 
     fn joined_projection(&self, project: impl Fn(&SystemNoticeBlock) -> String) -> String {
         let mut parts = Vec::new();
-        if let Some(body) = self.body.as_deref().filter(|body| !body.trim().is_empty()) {
+        let body = self.body.as_deref().filter(|body| !body.trim().is_empty());
+        if let Some(body) = body {
             parts.push(body.to_string());
         }
-        let has_body = !parts.is_empty();
         for block in &self.blocks {
             // A refresh notice of a background job states its whole text in
             // its body, the outcome detail included; its block carries the
-            // same facts typed, not more text. Only a persisted completion
-            // record keeps its result in the block alone, after a body that
-            // is the header.
-            if has_body
-                && matches!(
-                    block,
-                    SystemNoticeBlock::BackgroundJob {
-                        persisted: false,
-                        ..
-                    }
-                )
+            // same detail typed, not more text. The block's text is left
+            // out exactly when the body already holds it. A persisted
+            // completion record keeps its result in the block alone, after
+            // a body that is the header, and a refresh block whose detail
+            // the body does not hold is read as before.
+            if let (
+                Some(body),
+                SystemNoticeBlock::BackgroundJob {
+                    persisted: false,
+                    detail: Some(detail),
+                    ..
+                },
+            ) = (body, block)
+                && !detail.trim().is_empty()
+                && body.contains(detail.as_str())
             {
                 continue;
             }

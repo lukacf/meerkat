@@ -350,9 +350,10 @@ impl FilesystemSkillSource {
     /// are not served: the skill's directory and its `references` directory
     /// are opened as directories of the source itself, and one that is a
     /// link answers [`SkillError::Load`]; an entry that is a link is not a
-    /// resource, also when it leads to a file of the skill itself. A
-    /// platform without directory handles (any that is not Unix) serves
-    /// nothing: every named skill answers [`SkillError::Load`] there. A read
+    /// resource, also when it leads to a file of the skill itself. On a
+    /// target that is neither Unix nor wasm32 (Windows among them) nothing
+    /// is served: every named skill answers [`SkillError::Load`] there. On
+    /// wasm32 this source is not built. A read
     /// of any path that is not a listed one (a file of another skill, a
     /// shared document, a path with `..`, an absolute path) answers
     /// [`SkillError::Load`], and so do a skill with more than

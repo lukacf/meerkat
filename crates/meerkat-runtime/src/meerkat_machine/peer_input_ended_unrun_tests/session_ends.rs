@@ -14,8 +14,22 @@
 //!
 //! - a retire and a destroy: `an_applied_input_whose_run_is_cancelled_is_answered_when_the_session_ends`
 //!   in the parent module;
+//! - a retire whose later step fails:
+//!   `an_interrupted_input_is_answered_once_by_a_retire_whose_later_step_fails`
+//!   (`failed_retire_end`);
+//! - the sweep of a retired runtime's pending inputs:
+//!   `an_input_interrupted_after_a_retire_is_answered_once_by_the_retired_sweep`
+//!   (`retired_sweep_end`);
+//! - a stop that leaves the registration standing:
+//!   `an_interrupted_input_is_answered_once_when_the_runtime_is_stopped`
+//!   (`stop_end`);
 //! - the registration's unregister, whose teardown stops the runtime:
 //!   [`an_interrupted_input_is_answered_once_when_its_registration_is_unregistered`].
+//!
+//! A mob reaches a member's session through these places. Its retirement of
+//! a member, and the retirement a respawn starts, are named in the mob
+//! crate's rows (`runtime::tests::peer_input_ended_unrun` and its `respawn`
+//! module).
 //!
 //! Not ends (the session lives on, the record and its mark stand, nothing is
 //! owed and nothing is sent):
@@ -23,12 +37,17 @@
 //! - a reset: `the_machine_decides_the_end_from_its_own_state_for_the_input`
 //!   and `an_applied_input_whose_run_is_cancelled_is_answered_when_the_session_ends`
 //!   in the parent module;
+//! - the recall of one queued input, which ends that input and no other:
+//!   `an_unrun_end_owes_one_answer` in the parent module, at its recall end;
 //! - a cancelled run, which is what marks the record:
 //!   `an_applied_request_whose_run_is_cancelled_can_still_be_replied_to` in
 //!   the parent module;
 //! - a recycle, which keeps the machine's state, and the sweep by which a
 //!   replaced executor's inputs end (its reason is `Cancelled`):
 //!   [`a_marked_record_stands_across_a_recycle_and_a_replaced_executors_sweep`].
+//!
+//! Ends that answer nothing, and answers that stay owed, are the explicit
+//! gaps: the `unanswered_ends` module names each.
 
 use super::*;
 

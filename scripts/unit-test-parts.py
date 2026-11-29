@@ -41,7 +41,13 @@ Rules (check fails on each; apply restores them):
     past the budget, `apply` assigns the unassigned ones to the lightest part;
   - the list's `modules` are exactly the gated modules by part. The planner
     runs a part after the first with a filter on its own modules (the first
-    part runs everything it compiles), so each test runs in one part.
+    part runs everything it compiles), so each test runs in one part;
+  - a line outside a comment that names the split feature or a part feature
+    is the part attribute of a module read as above (one line directly under
+    the `#[cfg(test)]` of a top-level `mod`, only one-line attributes down to
+    the `mod` line) or a line of the crate root's lint attribute: a part
+    attribute this tool cannot attach to a module would compile in one part
+    and be in no later part's filter.
 
 Assignment is sticky: a gated module keeps its part while that is
 consistent; an unassigned group goes to the lightest part.
@@ -423,6 +429,54 @@ def violations(tree):
             f"the ungated test modules hold {ungated} lines, over the budget of {tree.config['ungated_lines_budget']}: "
             "they compile in every part; run `scripts/unit-test-parts.py apply`"
         )
+    found.extend(unread_feature_lines(tree))
+    return found
+
+
+def unread_feature_lines(tree):
+    """Source lines that name a split feature where this tool does not read one.
+
+    The tool knows a gated module by its part attribute, and only the modules
+    it knows are in the list and so in a later part's filter. A part attribute
+    it cannot attach to a top-level `mod` (the module sits inside another
+    item, a comment, a blank line or an attribute over several lines stands
+    between the attribute and `mod`, the attribute is on another kind of
+    item, or `mod NAME;` resolves to no file) would compile that code in one
+    part and select its tests in none after the first. So every line outside
+    a comment that names the split feature or a part feature must be the part
+    attribute of a module the tool read, or a line of the crate root's lint
+    attribute, which is compared whole.
+    """
+    names = re.compile(r'"(?:' + re.escape(tree.split) + "|" + re.escape(tree.prefix) + r'\d+)"')
+    read = {(c["path"], c["part_line"]) for c in [*tree.candidates, *tree.not_library] if c["part_line"] is not None}
+    root = os.path.join(tree.src, "lib.rs")
+    lint = (
+        '#![cfg_attr(all(feature="' + tree.split + '",not(all('
+        + ",".join(f'feature="{tree.prefix}{part}"' for part in range(1, tree.parts + 1))
+        + "))),allow(unused_imports,dead_code))]"
+    )
+    lint_lines = set()
+    lines = tree.files.get(root, [])
+    for index, line in enumerate(lines):
+        if line.strip() != "#![cfg_attr(":
+            continue
+        end = index
+        while end < len(lines) and lines[end].strip() != ")]":
+            end += 1
+        if end < len(lines) and "".join("".join(lines[index:end + 1]).split()).replace(",)", ")") == lint:
+            lint_lines.update(range(index, end + 1))
+    found = []
+    for path in sorted(tree.files):
+        for index, line in enumerate(tree.files[path]):
+            if line.lstrip().startswith("//") or not names.search(line):
+                continue
+            if (path, index) in read or (path == root and index in lint_lines):
+                continue
+            found.append(
+                f"{tree.rel(path)}:{index + 1} names a unit split feature where this tool reads none: a part attribute is one "
+                "line directly under the `#[cfg(test)]` of a top-level `mod`, with only one-line attributes down to the `mod` "
+                "line; anything else would compile in one part and run in no later part's row"
+            )
     return found
 
 

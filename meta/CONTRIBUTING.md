@@ -167,11 +167,18 @@ a test module by it still do.
   have a line budget (`ungated_lines_budget` in
   `ci/meerkat-meta-unit-parts.json`).
 - `python3 scripts/unit-test-parts.py apply` (from the repository root)
-  assigns the unassigned modules to the lightest part and writes the gates
-  and the list together; `check` (run by `make ci-lanes-selftest`) fails
-  when a module names a module of another part, when an ungated module names
-  a gated one, when the budget is exceeded or when the list and the gates
-  differ, and says which.
+  writes the gates and the list together: a module that must share a part
+  moves to it, and past the budget (or with `--rebalance`) it assigns the
+  unassigned modules to the lightest part. `check` (run by
+  `make ci-lanes-selftest`) fails when a module names a module of another
+  part, when an ungated module names a gated one, when the budget is
+  exceeded, when the list and the gates differ, or when a line names a part
+  feature where the tool reads no part attribute, and says which.
+- Write a part attribute only in the form above, or let `apply` write it:
+  one line, directly under the `#[cfg(test)]` of a top-level `mod`, with
+  nothing but one-line attributes between it and the `mod` line. In any
+  other place the module would compile in one part and run in no later
+  part's row, so `check` refuses it.
 - A module that other test modules use for helpers either shares their part
   or stays ungated. `apply` keeps a module in its part while that is
   consistent, so adding one does not move the others.

@@ -34,11 +34,14 @@ use tokio::sync::RwLock;
 // turn, so the module is allowed dead code until then.
 #[allow(dead_code)]
 mod attention_weighing;
-// The continuity witness the ledger's rows keep in memory, for the rows of
-// other modules of this crate.
+// The continuity witness the ledger's rows keep in memory and the ledger's
+// own answers, for the rows of other modules of this crate.
 #[cfg(test)]
 #[allow(unused_imports)]
-pub(crate) use attention_weighing::tests::KeptWitness;
+pub(crate) use attention_weighing::{
+    AttentionLedgerCreation, AttentionReconciliation, AttentionTurnStartDecision,
+    AttentionTurnStartOffer, tests::KeptWitness,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkGraphStoreKind {
@@ -131,6 +134,22 @@ pub enum AttentionBindingCreator {
     AnotherThanTheTarget,
 }
 
+/// Why a host that opted in goes on with attention turns closed: a state of
+/// its ledger, not a failure of its start. Nothing starts until a declared
+/// restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionTurnsClosed {
+    /// The ledger exists and no continuity witness is enrolled for it.
+    LedgerExistsClosed,
+    /// The file held rows of an earlier ledger whose head was lost: the
+    /// head was created closed at this start. The next start finds a ledger
+    /// that exists closed.
+    LedgerCreatedClosedOverEarlierRows,
+    /// A continuity witness is enrolled for the ledger and does not carry
+    /// it now: the settling reading of this start said so.
+    ContinuityNotCarried,
+}
+
 /// What a store answers to a host's start for the attention weighing
 /// ledger: whether it took what the host handed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +161,11 @@ pub enum AttentionLedgerHostStartOutcome {
     /// The store took the host's statement and ran its own start step with
     /// it. For a host that did not opt in that step does nothing.
     Taken,
+    /// The store took the statement of a host that opted in, and the host
+    /// goes on with attention turns closed, for the reason named. It is not
+    /// a failure of the start and it is not `Taken`: a host says it once,
+    /// from this answer.
+    TakenAttentionTurnsClosed { reason: AttentionTurnsClosed },
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]

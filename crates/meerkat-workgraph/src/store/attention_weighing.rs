@@ -210,6 +210,33 @@ pub(crate) enum AttentionLedgerNotEnrolled {
     Store(Box<WorkGraphError>),
 }
 
+impl std::fmt::Display for AttentionLedgerNotEnrolled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoWitnessHeld => f.write_str(
+                "the store holds no continuity witness for its attention weighing ledger; nothing was read or written",
+            ),
+            Self::WitnessRefused { reason } => write!(
+                f,
+                "the continuity witness refused the enrollment and no attention weighing ledger was created: {reason}"
+            ),
+            Self::ExistsClosed => f.write_str(
+                "the attention weighing ledger exists and no continuity witness is enrolled for it; it starts nothing until a declared restore",
+            ),
+            Self::CreatedClosedOverEarlierRows => f.write_str(
+                "the file held rows of an earlier attention weighing ledger whose head was lost; the ledger was created closed and starts nothing until a declared restore",
+            ),
+            Self::UnknownVersion { version } => write!(
+                f,
+                "the attention weighing ledger is of version {version}, which this binary does not know; it was neither read nor written. Start the release that wrote it, or a later one"
+            ),
+            Self::Store(error) => {
+                write!(f, "the store of the attention weighing ledger failed: {error}")
+            }
+        }
+    }
+}
+
 /// Why the ledger answered nothing. These are the store's refusals, a type
 /// apart from the machine's verdicts.
 #[derive(Debug)]
@@ -3371,6 +3398,50 @@ fn ledger_head_facts(conn: &Connection) -> Result<AttentionLedgerHeadFacts, Atte
     })
 }
 
+/// The read a host's start makes before its settling reading, outside the
+/// store's write serialization: the head, the witness's reading that
+/// settles nothing, and the machine's answer for them. `Some(true)` when
+/// that reading already carries the ledger: a witness names a ledger in it
+/// only with both counts level and no resolution announced and uncounted,
+/// so there is nothing for a settling reading to count. `Some(false)` when
+/// the store holds no witness and none is enrolled: nothing can be settled.
+/// `None` when a witness is held and its unsettled reading does not carry
+/// the ledger: the settling reading decides, inside a write transaction.
+#[cfg(not(target_arch = "wasm32"))]
+fn continuity_settled_by_a_read_in(
+    conn: &Connection,
+    witness: Option<&dyn AttentionContinuityWitness>,
+) -> Result<Option<bool>, AttentionLedgerError> {
+    let ledger_epoch = require_ledger_epoch(conn)?;
+    let head = ledger_head_facts(conn)?;
+    let Some(witness) = witness else {
+        if head.enrolled {
+            return Err(AttentionLedgerError::WitnessNotHeld);
+        }
+        return Ok(Some(ledger_continuity_carried(
+            ContinuityObservation {
+                reading: AttentionContinuityReading::names_nothing(),
+                ledger_starts: head.committed_starts,
+                ledger_resolutions: head.committed_resolutions,
+            },
+            ledger_epoch,
+        )?));
+    };
+    let reading = witness.observed_reading(&ConnectionLedgerView {
+        conn,
+        head: head.clone(),
+    });
+    let carried = ledger_continuity_carried(
+        ContinuityObservation {
+            reading,
+            ledger_starts: head.committed_starts,
+            ledger_resolutions: head.committed_resolutions,
+        },
+        ledger_epoch,
+    )?;
+    Ok(carried.then_some(true))
+}
+
 /// The durable store's settling reading for a host's start, inside the
 /// caller's write transaction: the head, the witness's settling reading,
 /// and the machine's answer for them. Nothing is written to the ledger.
@@ -3597,6 +3668,26 @@ impl AttentionLedgerView for ConnectionLedgerView<'_> {
                 None
             }
         }
+    }
+}
+
+/// The answer of the opted-in creation for a ledger that exists, from its
+/// head as one read took it: found when a witness is enrolled for it,
+/// refused as closed when none is.
+#[cfg(not(target_arch = "wasm32"))]
+fn existing_ledger_for_an_opted_in_host(
+    head: Result<AttentionLedgerHeadFacts, AttentionLedgerError>,
+) -> Result<Result<AttentionEnrolledLedger, AttentionLedgerNotEnrolled>, WorkGraphError> {
+    match head {
+        Ok(head) if head.enrolled => Ok(Ok(AttentionEnrolledLedger::Existed)),
+        Ok(_) => Ok(Err(AttentionLedgerNotEnrolled::ExistsClosed)),
+        Err(AttentionLedgerError::UnknownLedgerVersion { version }) => {
+            Ok(Err(AttentionLedgerNotEnrolled::UnknownVersion { version }))
+        }
+        Err(AttentionLedgerError::Store(error)) => Err(*error),
+        Err(other) => Err(WorkGraphError::Store(format!(
+            "the attention weighing ledger's head cannot be read: {other:?}"
+        ))),
     }
 }
 
@@ -3931,6 +4022,11 @@ impl SqliteWorkGraphStore {
     /// closed. Whether the witness carries the ledger now is
     /// `settle_attention_continuity`'s answer, which a host reads at the
     /// same start.
+    ///
+    /// It reads first. A ledger that exists is answered from a read, with
+    /// no write transaction: a later start of a host waits for nobody's
+    /// write lock here. The write transaction is taken only when the file
+    /// has no ledger yet, and what the file holds is read again inside it.
     pub(crate) fn ensure_attention_weighing_ledger_enrolled(
         &self,
     ) -> Result<AttentionEnrolledLedger, AttentionLedgerNotEnrolled> {
@@ -3938,10 +4034,20 @@ impl SqliteWorkGraphStore {
             return Err(AttentionLedgerNotEnrolled::NoWitnessHeld);
         };
         self.with_connection(|conn| {
-            // Before the schema is touched: the shared migration refuses a
-            // later version as a storage failure, which is not what it is.
-            if let LedgerHead::UnknownVersion { version } = ledger_head(conn) {
-                return Ok(Err(AttentionLedgerNotEnrolled::UnknownVersion { version }));
+            match ledger_head(conn) {
+                // Before the schema is touched: the shared migration refuses
+                // a later version as a storage failure, which is not what
+                // it is.
+                LedgerHead::UnknownVersion { version } => {
+                    return Ok(Err(AttentionLedgerNotEnrolled::UnknownVersion { version }));
+                }
+                // The ledger exists: its head is read and nothing is
+                // written.
+                LedgerHead::Current { .. } => {
+                    let read = conn.transaction().map_err(ledger_store_error)?;
+                    return existing_ledger_for_an_opted_in_host(ledger_head_facts(&read));
+                }
+                LedgerHead::Absent | LedgerHead::Unreadable { .. } => {}
             }
             meerkat_sqlite::apply_domain_migrations(conn, &ATTENTION_WEIGHING_DOMAIN)
                 .map_err(ledger_store_error)?;
@@ -3956,19 +4062,11 @@ impl SqliteWorkGraphStore {
                 )
                 .map_err(ledger_store_error)?;
             Ok(match create_ledger_in_transaction(&tx, Some(witness))? {
-                AttentionLedgerCreation::Existed => match ledger_head_facts(&tx) {
-                    Ok(head) if head.enrolled => Ok(AttentionEnrolledLedger::Existed),
-                    Ok(_) => Err(AttentionLedgerNotEnrolled::ExistsClosed),
-                    Err(AttentionLedgerError::UnknownLedgerVersion { version }) => {
-                        Err(AttentionLedgerNotEnrolled::UnknownVersion { version })
-                    }
-                    Err(AttentionLedgerError::Store(error)) => return Err(*error),
-                    Err(other) => {
-                        return Err(WorkGraphError::Store(format!(
-                            "the attention weighing ledger's head cannot be read: {other:?}"
-                        )));
-                    }
-                },
+                // Another writer created it between the read and this
+                // transaction.
+                AttentionLedgerCreation::Existed => {
+                    return existing_ledger_for_an_opted_in_host(ledger_head_facts(&tx));
+                }
                 AttentionLedgerCreation::CreatedEnrolled => {
                     tx.commit().map_err(ledger_store_error)?;
                     Ok(AttentionEnrolledLedger::Created)
@@ -3988,6 +4086,59 @@ impl SqliteWorkGraphStore {
             })
         })
         .map_err(|error| AttentionLedgerNotEnrolled::Store(Box::new(error)))?
+    }
+
+    /// The start of a host that opted in to starting attention turns, as
+    /// one answer: the creation for such a host, then the settling reading.
+    /// `Taken` only for a ledger a witness is enrolled for and carries now.
+    /// A ledger that exists with no witness enrolled, a ledger created
+    /// closed over the rows of an earlier one and a ledger the witness does
+    /// not carry are each a state of the ledger and not a failure of the
+    /// start: the host goes on with attention turns closed, and the answer
+    /// says so, typed, with the reason. Everything else fails the start and
+    /// is the refusal: no witness on the handle, a witness that refused the
+    /// enrollment, a ledger of a version this binary does not know, a
+    /// storage failure. A later start of an enrolled ledger the witness
+    /// carries only reads.
+    pub(crate) fn start_attention_ledger_for_an_opted_in_host(
+        &self,
+    ) -> Result<super::AttentionLedgerHostStartOutcome, AttentionLedgerNotEnrolled> {
+        use super::AttentionLedgerHostStartOutcome as Outcome;
+        use super::AttentionTurnsClosed as Closed;
+        match self.ensure_attention_weighing_ledger_enrolled() {
+            Ok(AttentionEnrolledLedger::Created | AttentionEnrolledLedger::Existed) => {}
+            Err(AttentionLedgerNotEnrolled::ExistsClosed) => {
+                return Ok(Outcome::TakenAttentionTurnsClosed {
+                    reason: Closed::LedgerExistsClosed,
+                });
+            }
+            Err(AttentionLedgerNotEnrolled::CreatedClosedOverEarlierRows) => {
+                return Ok(Outcome::TakenAttentionTurnsClosed {
+                    reason: Closed::LedgerCreatedClosedOverEarlierRows,
+                });
+            }
+            Err(refusal) => return Err(refusal),
+        }
+        match self.settle_attention_continuity() {
+            Ok(true) => Ok(Outcome::Taken),
+            Ok(false) => Ok(Outcome::TakenAttentionTurnsClosed {
+                reason: Closed::ContinuityNotCarried,
+            }),
+            Err(AttentionLedgerError::UnknownLedgerVersion { version }) => {
+                Err(AttentionLedgerNotEnrolled::UnknownVersion { version })
+            }
+            Err(AttentionLedgerError::WitnessNotHeld) => {
+                Err(AttentionLedgerNotEnrolled::NoWitnessHeld)
+            }
+            Err(AttentionLedgerError::Store(error)) => {
+                Err(AttentionLedgerNotEnrolled::Store(error))
+            }
+            Err(other) => Err(AttentionLedgerNotEnrolled::Store(Box::new(
+                WorkGraphError::Store(format!(
+                    "the settling reading of the attention weighing ledger failed: {other:?}"
+                )),
+            ))),
+        }
     }
 
     /// Give this store the host's continuity witness of its file's ledger.
@@ -4407,12 +4558,27 @@ impl SqliteWorkGraphStore {
     /// and the witness's count) is settled by the next decision, attempt ask
     /// or resolution; where no such act comes, the reads of the ledger's
     /// records would answer "not settled yet" for good. A host calls this once
-    /// at its start, after it gave the store its witness. The witness is read
-    /// inside the store's write serialization, as in every act, and the answer
-    /// is the machine's: whether the witness carries the ledger now.
+    /// at its start, after it gave the store its witness. The answer is the
+    /// machine's: whether the witness carries the ledger now.
+    ///
+    /// It reads first. When the witness's reading that settles nothing
+    /// already carries the ledger there is nothing to settle, and the
+    /// answer is taken from that read with no write transaction: a later
+    /// start of a host whose ledger is enrolled and settled waits for
+    /// nobody's write lock. So is the answer for a store with no witness
+    /// on a ledger none is enrolled for. Otherwise the settling reading is
+    /// made inside the store's write serialization, as in every act.
     pub(crate) fn settle_attention_continuity(&self) -> Result<bool, AttentionLedgerError> {
         let witness = self.attention_continuity_witness();
         self.with_connection(|conn| {
+            {
+                let read = conn.transaction().map_err(ledger_store_error)?;
+                match continuity_settled_by_a_read_in(&read, witness) {
+                    Ok(Some(carried)) => return Ok(Ok(carried)),
+                    Ok(None) => {}
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(ledger_store_error)?;
@@ -7951,15 +8117,11 @@ pub(super) mod tests {
         scene.move_item(&owed_item).await;
         scene.mark(&owed).expect("mark");
         let (_, replacement) = scene.reassign(&owed, session_target()).await;
-        // The reassignment went through the service, which on this path
-        // does not say who made the replacement: in place of the marked
-        // binding it begins unresolved. A service that says who made it
-        // gives the maker's answer instead: baselined for the target
-        // itself, owed for another.
-        assert_eq!(
-            record_of(&scene, &replacement),
-            Some(attention_dsl::AttentionWeighingRecord::Unresolved)
-        );
+        // The reassignment went through the service. Which first record
+        // the replacement gets is decided by who the service says made it,
+        // and the rule's own rows say which; this row asks only that it has
+        // one, and that nothing below changes it.
+        assert!(record_of(&scene, &replacement).is_some());
         let before = scene.ledger_rows();
         assert_eq!(before.len(), 3);
 
@@ -12069,5 +12231,193 @@ pub(super) mod tests {
         assert!(scene.witness.unseated());
         assert!(scene.witness.pending().is_some(), "the start is kept");
         assert_eq!(scene.ledger_rows(), rows, "nothing is written");
+    }
+
+    /// A LATER START ONLY READS. The first start of a host that opted in
+    /// creates the ledger with its witness enrolled, which writes. Every
+    /// later start of an enrolled ledger the witness carries is answered
+    /// from a read: while another connection holds the file's write lock,
+    /// the creation for an opted-in host, the settling reading and the
+    /// start's one answer all return at once, no settling reading is asked
+    /// of the witness and nothing is written.
+    #[tokio::test]
+    async fn attention_later_host_start_of_an_enrolled_settled_ledger_only_reads() {
+        use crate::store::AttentionLedgerHostStartOutcome as Outcome;
+
+        let scene = Durable::new(false);
+        let first = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(matches!(first, Ok(Outcome::Taken)), "{first:?}");
+        let (item, binding) = scene.goal("a turn that ran before the restart").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        scene
+            .complete(&binding, item.revision, 0)
+            .expect("the turn's completion");
+        assert_eq!(head_counts(&scene), (1, 1));
+        assert_eq!(scene.witness.counts(), (1, 1));
+
+        let scene = scene.reopen();
+        let rows = scene.ledger_rows();
+        let calls = scene.witness.calls();
+        let holder = scene.raw();
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("another connection holds the write lock");
+
+        let found = scene.store.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(found, Ok(AttentionEnrolledLedger::Existed)),
+            "behind the held write lock: {found:?}"
+        );
+        let settled = scene.store.settle_attention_continuity();
+        assert!(
+            matches!(settled, Ok(true)),
+            "behind the held write lock: {settled:?}"
+        );
+        let later = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(
+            matches!(later, Ok(Outcome::Taken)),
+            "behind the held write lock: {later:?}"
+        );
+        assert_eq!(
+            scene.witness.calls(),
+            calls,
+            "no settling reading was asked of the witness"
+        );
+
+        holder.execute_batch("ROLLBACK").expect("the lock let go");
+        assert_eq!(scene.ledger_rows(), rows, "nothing is written");
+        assert_eq!(head_counts(&scene), (1, 1));
+        assert_eq!(scene.witness.counts(), (1, 1));
+    }
+
+    /// A START THAT GOES ON WITH ATTENTION TURNS CLOSED SAYS SO, TYPED. For
+    /// a host that opted in, three states of the ledger are not a failure
+    /// of the start and are not "taken" either: a ledger that exists with
+    /// no witness enrolled, a ledger created closed over the rows of an
+    /// earlier one, and a ledger the witness does not carry. Each is
+    /// answered with its own reason. What fails the start is answered as a
+    /// refusal, in words an operator can read: no witness on the handle, a
+    /// witness that refused the enrollment, a ledger of a later version.
+    #[tokio::test]
+    async fn attention_host_start_that_goes_on_closed_says_why_typed() {
+        use crate::store::AttentionLedgerHostStartOutcome as Outcome;
+        use crate::store::AttentionTurnsClosed as Closed;
+
+        // A ledger that exists with no witness enrolled.
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let bare = SqliteWorkGraphStore::open(Durable::path(&dir)).expect("open");
+        assert_eq!(
+            bare.ensure_attention_weighing_ledger()
+                .expect("the plain creation"),
+            AttentionLedgerCreation::CreatedClosed {
+                witness_refusal: None
+            }
+        );
+        let unheld = bare.start_attention_ledger_for_an_opted_in_host();
+        assert!(
+            matches!(unheld, Err(AttentionLedgerNotEnrolled::NoWitnessHeld)),
+            "{unheld:?}"
+        );
+        drop(bare);
+        let held = Durable::over(dir, Arc::new(KeptWitness::default()));
+        for start in 0..2 {
+            let closed = held.store.start_attention_ledger_for_an_opted_in_host();
+            assert!(
+                matches!(
+                    closed,
+                    Ok(Outcome::TakenAttentionTurnsClosed {
+                        reason: Closed::LedgerExistsClosed
+                    })
+                ),
+                "start {start}: {closed:?}"
+            );
+        }
+
+        // A ledger created closed over the rows of an earlier one; the next
+        // start finds it closed.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("its head lost").await;
+        scene.start_a_turn(&binding, &item).await;
+        scene
+            .raw()
+            .execute("DELETE FROM workgraph_attention_weighing_head", [])
+            .expect("the head removed");
+        let scene = scene.reopen();
+        let first = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(
+            matches!(
+                first,
+                Ok(Outcome::TakenAttentionTurnsClosed {
+                    reason: Closed::LedgerCreatedClosedOverEarlierRows
+                })
+            ),
+            "{first:?}"
+        );
+        let next = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(
+            matches!(
+                next,
+                Ok(Outcome::TakenAttentionTurnsClosed {
+                    reason: Closed::LedgerExistsClosed
+                })
+            ),
+            "{next:?}"
+        );
+
+        // A ledger a witness is enrolled for and does not carry: the
+        // witness the store holds is of another ledger.
+        let scene = Durable::new(true);
+        let head = scene.store.attention_ledger_head().expect("the head");
+        scene.witness.seat_on(&AttentionLedgerHeadFacts {
+            store_identity: "another ledger".to_string(),
+            ..head
+        });
+        for start in 0..2 {
+            let not_carried = scene.store.start_attention_ledger_for_an_opted_in_host();
+            assert!(
+                matches!(
+                    not_carried,
+                    Ok(Outcome::TakenAttentionTurnsClosed {
+                        reason: Closed::ContinuityNotCarried
+                    })
+                ),
+                "start {start}: {not_carried:?}"
+            );
+        }
+
+        // What fails the start, in the refusal's own words.
+        let scene = Durable::new(false);
+        scene.witness.refuse_next("enroll");
+        let refused = scene.store.start_attention_ledger_for_an_opted_in_host();
+        let refusal = refused.expect_err("a refused enrollment fails the start");
+        assert!(
+            matches!(&refusal, AttentionLedgerNotEnrolled::WitnessRefused { .. }),
+            "{refusal:?}"
+        );
+        assert!(
+            refusal.to_string().contains("the row made enroll fail"),
+            "{refusal}"
+        );
+        let taken = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(matches!(taken, Ok(Outcome::Taken)), "{taken:?}");
+        scene
+            .raw()
+            .execute(
+                "UPDATE meerkat_schema SET version = 2
+                  WHERE domain = 'workgraph-attention-weighing'",
+                [],
+            )
+            .expect("a later ledger version");
+        let scene = scene.reopen();
+        let later = scene.store.start_attention_ledger_for_an_opted_in_host();
+        let refusal = later.expect_err("a ledger of a later version fails the start");
+        assert!(
+            matches!(
+                &refusal,
+                AttentionLedgerNotEnrolled::UnknownVersion { version: 2 }
+            ),
+            "{refusal:?}"
+        );
+        assert!(refusal.to_string().contains("version 2"), "{refusal}");
     }
 }

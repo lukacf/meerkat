@@ -939,7 +939,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyOperationStarterContinuation`(operation_id: String)
 - `DeclareOperationStarterJob`(operation_id: String, job_id: String)
 - `WithdrawOperationStarterJob`(operation_id: String)
-- `ResetStarterContinuationChain`(input_id: String)
+- `ResetStarterContinuationChain`(input_id: String, input_kind: AdmissionInputKind, input_origin: AdmissionInputOriginKind)
+- `ClassifyOperationStarterOutstanding`(operation_id: String)
 
 ## Signals
 - `Initialize`
@@ -1221,6 +1222,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CompactionRequestConsumed`(run_id: RunId)
 - `QueuedInputAbandonResolved`(input_id: String, disposition: QueuedInputAbandonDisposition, phase: Option<InputPhase>)
 - `OperationStarterContinuationClassified`(operation_id: String, continues: Bool)
+- `OperationStarterOutstandingClassified`(operation_id: String, outstanding: Bool)
 
 ## Helpers
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
@@ -15758,34 +15760,174 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `OperationCompletionWakeClassified`
 - To: `Idle`
 
-### `ClassifyOperationStarterContinuationIdle`
+### `ClassifyOperationStarterContinuationContinuesIdle`
 - From: `Idle`
 - On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
 - Emits: `OperationStarterContinuationClassified`
 - To: `Idle`
 
-### `ClassifyOperationStarterContinuationAttached`
+### `ClassifyOperationStarterContinuationContinuesAttached`
 - From: `Attached`
 - On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
 - Emits: `OperationStarterContinuationClassified`
 - To: `Attached`
 
-### `ClassifyOperationStarterContinuationRunning`
+### `ClassifyOperationStarterContinuationContinuesRunning`
 - From: `Running`
 - On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
 - Emits: `OperationStarterContinuationClassified`
 - To: `Running`
 
-### `ClassifyOperationStarterContinuationRetired`
+### `ClassifyOperationStarterContinuationContinuesRetired`
 - From: `Retired`
 - On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
 - Emits: `OperationStarterContinuationClassified`
 - To: `Retired`
 
-### `ClassifyOperationStarterContinuationStopped`
+### `ClassifyOperationStarterContinuationContinuesStopped`
 - From: `Stopped`
 - On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `end_its_attempt_observed`
 - Emits: `OperationStarterContinuationClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterContinuationDeclinesIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterContinuationDeclinesAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterContinuationDeclinesRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterContinuationDeclinesRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterContinuationDeclinesStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterContinuation`(operation_id)
+- Guards:
+  - `no_starter_fact_or_no_such_end`
+- Emits: `OperationStarterContinuationClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterOutstandingOwedIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterOutstandingOwedAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterOutstandingOwedRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterOutstandingOwedRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterOutstandingOwedStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `not_ended_or_end_not_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterOutstandingSettledIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterOutstandingSettledAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterOutstandingSettledRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterOutstandingSettledRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterOutstandingSettledStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterOutstanding`(operation_id)
+- Guards:
+  - `no_starter_fact_or_end_taken`
+- Emits: `OperationStarterOutstandingClassified`
 - To: `Stopped`
 
 ### `DeclareOperationStarterJobIdle`
@@ -15860,23 +16002,47 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResetStarterContinuationChainIdle`
 - From: `Idle`
-- On: `ResetStarterContinuationChain`(input_id)
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
 - Guards:
-  - `input_named`
+  - `content_kind`
+  - `not_the_systems_own`
 - To: `Idle`
 
 ### `ResetStarterContinuationChainAttached`
 - From: `Attached`
-- On: `ResetStarterContinuationChain`(input_id)
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
 - Guards:
-  - `input_named`
+  - `content_kind`
+  - `not_the_systems_own`
 - To: `Attached`
 
 ### `ResetStarterContinuationChainRunning`
 - From: `Running`
-- On: `ResetStarterContinuationChain`(input_id)
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
 - Guards:
-  - `input_named`
+  - `content_kind`
+  - `not_the_systems_own`
+- To: `Running`
+
+### `ResetStarterContinuationChainKeptIdle`
+- From: `Idle`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `other_kind_or_the_systems_own`
+- To: `Idle`
+
+### `ResetStarterContinuationChainKeptAttached`
+- From: `Attached`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `other_kind_or_the_systems_own`
+- To: `Attached`
+
+### `ResetStarterContinuationChainKeptRunning`
+- From: `Running`
+- On: `ResetStarterContinuationChain`(input_id, input_kind, input_origin)
+- Guards:
+  - `other_kind_or_the_systems_own`
 - To: `Running`
 
 ### `ClassifyOperationDurabilityDiscardIdle`

@@ -1257,6 +1257,19 @@ impl JobManager {
             Ok(spawned) => spawned,
             Err(error) => {
                 let confinement_code = confinement_spawn_failure_code(&error);
+                // The start call itself reports this failure to the agent, in
+                // the turn that made the call: the end owes no turn of its
+                // own, whoever applies it to the operation.
+                if let Err(withdraw_error) = self
+                    .ops_registry
+                    .withdraw_operation_starter_job(&operation_id)
+                {
+                    warn!(
+                        job_id = %public_job_id,
+                        %withdraw_error,
+                        "the starter fact of a job that failed to spawn could not be withdrawn"
+                    );
+                }
                 terminal_fail(
                     &service,
                     &receipt.job_id,

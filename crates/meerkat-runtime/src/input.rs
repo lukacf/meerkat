@@ -948,29 +948,6 @@ pub enum ContinuationKind {
     StarterJobEnded,
 }
 
-/// Whether admitting `input` resets the chain of job-end turns
-/// ([`ContinuationKind::StarterJobEnded`]): a prompt, peer message or request,
-/// external event or flow step whose typed origin is not the system. The
-/// machine counts the chain and applies the reset; this names the inputs that
-/// are someone else's word to the agent rather than the runtime's own.
-pub(crate) fn resets_starter_continuation_chain(input: &Input) -> bool {
-    starter_chain_reset_for(input.kind(), &input.header().source)
-}
-
-/// The rule of [`resets_starter_continuation_chain`] over the two typed facts
-/// it reads: the input's kind and its origin.
-pub(crate) fn starter_chain_reset_for(kind: InputKind, origin: &InputOrigin) -> bool {
-    let content_kind = matches!(
-        kind,
-        InputKind::Prompt
-            | InputKind::PeerMessage
-            | InputKind::PeerRequest
-            | InputKind::ExternalEvent
-            | InputKind::FlowStep
-    );
-    content_kind && !matches!(origin, InputOrigin::System)
-}
-
 /// Explicit continuation request that asks the runtime to keep draining
 /// ordinary work after a boundary-local event (for example, terminal peer
 /// responses injected into session state).
@@ -2581,57 +2558,6 @@ mod tests {
                 .and_then(|overlay| overlay.allowed_tools),
             Some(vec!["workgraph_add_evidence".into()])
         );
-    }
-
-    /// The chain of job-end turns is reset by a prompt, a peer message or
-    /// request, an external event or a flow step, each only when its origin
-    /// is not the system; no other kind resets it, whatever its origin.
-    #[test]
-    fn the_job_end_chain_is_reset_by_a_content_kind_whose_origin_is_not_the_system() {
-        let origins = [
-            InputOrigin::Operator,
-            InputOrigin::Peer {
-                peer_id: "peer-a".into(),
-                display_identity: None,
-                runtime_id: None,
-            },
-            InputOrigin::Flow {
-                flow_id: "flow-a".into(),
-                step_index: 0,
-            },
-            InputOrigin::External {
-                source_name: "webhook".into(),
-            },
-            InputOrigin::System,
-        ];
-        for kind in [
-            InputKind::Prompt,
-            InputKind::PeerMessage,
-            InputKind::PeerRequest,
-            InputKind::ExternalEvent,
-            InputKind::FlowStep,
-        ] {
-            for origin in &origins {
-                assert_eq!(
-                    starter_chain_reset_for(kind, origin),
-                    !matches!(origin, InputOrigin::System),
-                    "{kind:?} from {origin:?}"
-                );
-            }
-        }
-        for kind in [
-            InputKind::PeerResponseProgress,
-            InputKind::PeerResponseTerminal,
-            InputKind::Continuation,
-            InputKind::Operation,
-        ] {
-            for origin in &origins {
-                assert!(
-                    !starter_chain_reset_for(kind, origin),
-                    "{kind:?} from {origin:?} reset the chain"
-                );
-            }
-        }
     }
 
     fn steer_peer_input(convention: PeerConvention, body: &str) -> Input {

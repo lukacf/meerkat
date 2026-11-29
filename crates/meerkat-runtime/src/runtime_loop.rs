@@ -7288,15 +7288,26 @@ fn batch_ended_starter_jobs(
 }
 
 /// The durable record of one ended job, in the one shape a detached job's
-/// completion record has (`SystemNoticeMessage::persisted_background_job`):
-/// the notice's body names the job, its one persisted block holds the job's
-/// id, status and bare result.
+/// completion record has (as `SystemNoticeMessage::persisted_background_job`
+/// builds it): the notice's body names the job, its one persisted block holds
+/// the job's id, display name, status and bare result. The body names the job
+/// by its id only: the operation's display name already holds it.
 fn starter_job_record(job: EndedStarterJob) -> meerkat_core::types::SystemNoticeMessage {
-    meerkat_core::types::SystemNoticeMessage::persisted_background_job(
-        &job.display_name,
-        &job.job_id,
-        job.status,
-        job.detail,
+    use meerkat_core::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+    SystemNoticeMessage::with_blocks(
+        SystemNoticeKind::BackgroundJob,
+        Some(format!(
+            "Background job {} finished ({}):",
+            job.job_id,
+            job.status.as_str()
+        )),
+        vec![SystemNoticeBlock::BackgroundJob {
+            job_id: job.job_id,
+            display_name: Some(job.display_name),
+            status: job.status,
+            detail: Some(job.detail),
+            persisted: true,
+        }],
     )
 }
 
@@ -16476,9 +16487,6 @@ mod tests {
                 "done".to_string(),
             ),
         ));
-        assert!(!crate::input::resets_starter_continuation_chain(
-            &system_prompt
-        ));
         guard
             .as_driver_mut()
             .accept_input(system_prompt)
@@ -16497,9 +16505,6 @@ mod tests {
         assert_eq!(chain(&guard), 2);
 
         let operator_prompt = Input::Prompt(crate::input::PromptInput::new("go on", None));
-        assert!(crate::input::resets_starter_continuation_chain(
-            &operator_prompt
-        ));
         guard
             .as_driver_mut()
             .accept_input(operator_prompt)

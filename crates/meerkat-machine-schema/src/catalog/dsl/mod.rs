@@ -1875,6 +1875,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 "AdmissionInputOriginKind",
                 &["Operator", "Peer", "Flow", "System", "External"],
             ),
+            NamedTypeBinding::string_enum("StarterWorkKind", &["Unbound", "Retained"]),
             NamedTypeBinding::string_enum(
                 "StarterJobEndKind",
                 &[
@@ -3442,6 +3443,8 @@ runtime_internal_inputs!(
         SettleOperationStarterJob,
         ResetStarterContinuationChain,
         ClassifyOperationStarterOutstanding,
+        ClassifyOperationStarterResume,
+        ReserveStarterJobEndedTurn,
         ClassifyOperationDurability,
         ClassifyRecoveredInputDurability,
         ClassifyStopInputDisposition,

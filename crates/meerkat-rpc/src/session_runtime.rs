@@ -3477,6 +3477,17 @@ impl meerkat::ContinuationDeliverySink for SessionRuntimeContinuationSink {
             .has_native_work_authorization_host()
     }
 
+    async fn starter_job_end(
+        &self,
+        session: &SessionId,
+        job_id: &str,
+    ) -> Result<Option<meerkat_runtime::starter_job_end::StarterJobEnd>, String> {
+        self.runtime
+            .runtime_adapter
+            .starter_job_end_for_resume(session, job_id)
+            .await
+    }
+
     async fn admit_retained(
         &self,
         session: &SessionId,

@@ -5131,6 +5131,15 @@ impl DriverEntry {
         }
     }
 
+    /// Reserve a job-end turn that the retained-work carrier delivers; see
+    /// [`EphemeralRuntimeDriver::reserve_starter_job_ended_turn`].
+    pub(crate) fn reserve_starter_job_ended_turn(&mut self) -> Result<bool, RuntimeDriverError> {
+        match self {
+            DriverEntry::Ephemeral(d) => d.reserve_starter_job_ended_turn(),
+            DriverEntry::Persistent(d) => d.inner_mut().reserve_starter_job_ended_turn(),
+        }
+    }
+
     pub(crate) fn runtime_lifecycle_facts(
         &self,
     ) -> Result<crate::meerkat_machine::RuntimeLifecycleFacts, RuntimeDriverError> {

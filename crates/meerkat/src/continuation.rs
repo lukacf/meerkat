@@ -2093,6 +2093,20 @@ pub trait ContinuationDeliverySink: Send + Sync {
         ))
     }
 
+    /// The end of `session`'s starter job `job_id` as the runtime's live
+    /// registration still owes it to a resume of the starting run's retained
+    /// work ([`meerkat_runtime::MeerkatMachine::starter_job_end_for_resume`]).
+    /// The drain confirms a committed starter job end against it on a
+    /// governed runtime. The default answers none, which refuses the row.
+    async fn starter_job_end(
+        &self,
+        session: &SessionId,
+        job_id: &str,
+    ) -> Result<Option<meerkat_runtime::starter_job_end::StarterJobEnd>, String> {
+        let _ = (session, job_id);
+        Ok(None)
+    }
+
     /// Whether this sink admits governed host originals
     /// ([`Self::admit_governed`]). A governed runtime refuses a host original
     /// typed, never leaving it pending, on a sink that answers `false`, the
@@ -2205,6 +2219,16 @@ impl ContinuationDeliverySink for MachineContinuationSink {
 
     fn governs_work_authority(&self) -> bool {
         self.runtime.has_native_work_authorization_host()
+    }
+
+    async fn starter_job_end(
+        &self,
+        session: &SessionId,
+        job_id: &str,
+    ) -> Result<Option<meerkat_runtime::starter_job_end::StarterJobEnd>, String> {
+        self.runtime
+            .starter_job_end_for_resume(session, job_id)
+            .await
     }
 
     async fn admit_retained(
@@ -2445,6 +2469,39 @@ pub(crate) async fn admit_continuation_row(
                     meerkat_runtime::RuntimeDeliveryRefusalReason::NoAdmissibleWorkBinding,
                 ));
             };
+            // A starter job's end is confirmed by the runtime's own live
+            // registration, whatever job source the host configured: it
+            // answers only while the registration that started the job
+            // still holds the starter fact with exactly this retained work
+            // and no turn has been told the end. Anything else (a restart,
+            // a replaced registration, a withdrawn fact, an end already
+            // told) is an immutably missing binding.
+            if crate::starter_job_end::is_starter_job_end(&row.delivery) {
+                let owed = sink
+                    .starter_job_end(session, &row.delivery.result.producer_id)
+                    .await
+                    .map_err(ContinuationAdmitError::Failed)?;
+                if !crate::starter_job_end::confirms_committed_end(
+                    owed.as_ref(),
+                    &identity,
+                    &row.delivery,
+                ) {
+                    return Err(ContinuationAdmitError::Refused(
+                        meerkat_runtime::RuntimeDeliveryRefusalReason::NoAdmissibleWorkBinding,
+                    ));
+                }
+                let target = AdmissionTarget {
+                    inbox,
+                    address,
+                    sink,
+                    session,
+                    observer,
+                };
+                // No job owner outside the runtime hears this admission: the
+                // registration's own cursors record that the end was taken.
+                admit_continuation(&target, record, row.delivery, Some(identity)).await?;
+                return Ok(());
+            }
             let source = job_source.ok_or_else(|| {
                 ContinuationAdmitError::Failed(
                     "no retained job source is configured for this governed runtime".into(),
@@ -2589,10 +2646,14 @@ fn continuation_prompt(
                 body.clone(),
                 blocks.clone(),
             );
-            let mut prompt = if is_consent_notice(delivery) {
+            let mut prompt = if is_consent_notice(delivery)
+                || crate::starter_job_end::is_starter_job_end(delivery)
+            {
                 // A consent notice keeps the handling its delivery declares
                 // (`Queue`): it waits for the owner's next turn in the queue
-                // lane, where a graceful requeue stop no longer ends it.
+                // lane, where a graceful requeue stop no longer ends it. So
+                // does a starter job's end: an idle starter gets one turn
+                // that sees the record.
                 meerkat_runtime::PromptInput::detached_job_completed_with_handling(
                     admission_key.to_string(),
                     notice,

@@ -400,6 +400,21 @@ pub fn build_runtime_backed_service_with_capacities(
     let detached_job_store = persistence.producer_job_store();
     #[cfg(not(target_arch = "wasm32"))]
     let runtime_delivery_inbox = persistence.runtime_delivery_inbox();
+    // A governed starter's job end is handed to this carrier, which commits
+    // it as a retained completion in the runtime's delivery inbox. The
+    // host's delivery owner admits it; a composition that arms none admits
+    // none, and the end stays a notice. A carrier installed earlier on this
+    // runtime is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    if runtime_adapter
+        .install_starter_job_end_carrier(Arc::new(crate::StarterJobEndContinuationCarrier::new(
+            runtime_delivery_inbox.clone(),
+            &runtime_adapter,
+        )))
+        .is_err()
+    {
+        tracing::debug!("this runtime already has a starter job end carrier; keeping it");
+    }
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     let event_projection = persistence.event_projection();
     let (store, runtime_store, blob_store) = persistence.into_parts();

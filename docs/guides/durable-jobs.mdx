@@ -65,6 +65,18 @@ starts no turn of its own:
   declared delivery decides how its signals arrive.
 - A job whose process could not be started. The `shell` call that asked for
   it returns the failure, in the turn that made the call.
+- A job whose starter is no longer permitted, in a governed realm. There the
+  turn is a governed turn: the host's delivery owner starts it as a resume of
+  the work the starting run held, and checks again the original invocation,
+  its grant and its ceilings at that moment. A job's identity is no
+  authority, and nothing of the starting turn's authority is kept for it. If
+  the invocation was withdrawn, the grant revoked or narrowed, or the
+  session's work superseded, no turn starts; the same holds after a restart
+  of the host. The job's end is then reported in the first request of the
+  agent's next governed turn.
+- A governed starter on a host with no delivery owner. The product surfaces
+  arm one. An embedder that composes its runtime with the low-level
+  `build_runtime_backed_service` and arms none gets the notice only.
 - A job whose worker was lost, and a job that a rebuilt session or a
   restarted host finds again. Only an end that the job's own running attempt
   observed wakes the agent, and only in the session that started the job.

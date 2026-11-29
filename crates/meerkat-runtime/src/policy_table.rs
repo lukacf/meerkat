@@ -584,6 +584,76 @@ mod tests {
         assert_eq!(restarted, expected);
     }
 
+    /// A job-end turn that the retained-work carrier delivers is reserved
+    /// under the job-end continuation arm's own rules: eight in a row, then
+    /// nothing is handed over; with a run in flight below the bound no arm
+    /// answers, so the wake keeps the completion and asks again. A reserved
+    /// turn counts in the same chain as an admitted job-end continuation.
+    #[test]
+    fn a_job_end_turn_for_the_carrier_is_reserved_under_the_same_bound_and_idle_rule() {
+        let reserve = |authority: &mut mm_dsl::MeerkatMachineAuthority, runtime_running: bool| {
+            mm_dsl::MeerkatMachineMutator::apply(
+                authority,
+                mm_dsl::MeerkatMachineInput::ReserveStarterJobEndedTurn { runtime_running },
+            )
+            .map(|transition| {
+                transition
+                    .into_effects()
+                    .into_iter()
+                    .find_map(|effect| match effect {
+                        mm_dsl::MeerkatMachineEffect::StarterJobEndedTurnReservation {
+                            reserved,
+                        } => Some(reserved),
+                        _ => None,
+                    })
+                    .expect("the reservation answers")
+            })
+        };
+
+        let mut authority = projection_authority(true).expect("authority");
+        assert!(
+            reserve(&mut authority, true).is_err(),
+            "a reservation while a run is in flight was answered"
+        );
+        assert_eq!(authority.state().starter_continuation_chain, 0);
+        for n in 1..=8 {
+            assert_eq!(
+                reserve(&mut authority, false).ok(),
+                Some(true),
+                "reservation {n} below the bound"
+            );
+            assert_eq!(authority.state().starter_continuation_chain, n);
+        }
+        assert_eq!(
+            reserve(&mut authority, false).ok(),
+            Some(false),
+            "the ninth reservation is withheld"
+        );
+        assert_eq!(
+            reserve(&mut authority, true).ok(),
+            Some(false),
+            "at the bound the answer does not depend on a run in flight"
+        );
+        assert_eq!(authority.state().starter_continuation_chain, 8);
+
+        // The chain is one chain: a job-end continuation after eight
+        // reservations is withheld too.
+        let withheld = generated_admission_projection_on(
+            &mut authority,
+            "starter-after-reservations".to_string(),
+            InputKind::Continuation,
+            Some(mm_dsl::InputLane::Queue),
+            mm_dsl::AdmissionContinuationKind::StarterJobEnded,
+            mm_dsl::AdmissionTurnAppendShape::Untyped,
+            true,
+        )
+        .expect("the continuation is admitted without a turn of its own");
+        assert_eq!(
+            withheld.runtime_semantics.execution_kind,
+            meerkat_core::lifecycle::RuntimeExecutionKind::ResumePending
+        );
+    }
+
     /// The job-end turn is a turn of its own only while no turn is active.
     /// Below the bound with a run in flight, or with an active turn boundary,
     /// no arm admits it: the feed wake keeps the completion and asks again.

@@ -1592,6 +1592,18 @@ meerkat_machine_runtime_internal_inputs!(
     OperationLifecycle => [
         ClassifyOperationStarterOutstanding,
     ],
+    // Whether an ended starter job's turn may be asked as a resume of the
+    // starting run's retained work, asked by the operations registry of its
+    // own instance.
+    OperationLifecycle => [
+        ClassifyOperationStarterResume,
+    ],
+    // The reservation of a job-end turn that the retained-work carrier
+    // delivers, applied by the session's driver under the continuation
+    // arm's own bound and "no active turn" rule.
+    InputQueueLifecycle => [
+        ReserveStarterJobEndedTurn,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

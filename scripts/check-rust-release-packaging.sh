@@ -18,6 +18,13 @@ done < <("$ROOT/scripts/release-rust-crates.sh")
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 TARGET_ROOT="${CARGO_TARGET_DIR:-$tmp_dir/targets}"
+# Whose the per-crate package build directories are. A caller's
+# CARGO_TARGET_DIR is the caller's: it can be persistent or shared with other
+# jobs, and this check never removes a build directory from it. Without one
+# the directories go under this run's own temporary directory, and only then
+# does own_target_root name them (drop_own_package_targets below).
+own_target_root=""
+[[ -n "${CARGO_TARGET_DIR:-}" ]] || own_target_root="$tmp_dir/targets"
 
 LOG_DIR="$tmp_dir/logs"
 mkdir -p "$LOG_DIR"
@@ -26,7 +33,7 @@ mkdir -p "$LOG_DIR"
 # sizes of its own directories, printed before the first package build, after
 # the last one and before the facade link smoke, so a run that ends for lack
 # of space says how much there was and where it went. Observation only:
-# nothing is removed, no check reads a reading, and a reading that cannot be
+# a reading removes nothing, no check reads one, and a reading that cannot be
 # taken prints "unavailable". Each boundary runs in a subshell whose errors
 # are not printed and whose status is discarded (space_reading below), so no
 # failure in it, a missing `df` or `du` included, reaches `set -e` or the
@@ -293,6 +300,48 @@ space_reading() {
     ( (space_boundary "$1") || echo "space reading [$1]: unavailable") 2>/dev/null || true
 }
 
+# Removes this run's own package build directories, once every archive is
+# staged and checked and before the link smoke. Nothing after that point
+# reads them: the smoke and the checks before it read the staged copies. The
+# readings above measured why (Nightly run 46215863656): 47 per-crate
+# directories of 82655 MiB beside 25 MiB of staged archives, 2308 MiB free
+# when the smoke started, and the smoke ended for lack of space.
+#
+# What is removed is one directory, the one this run created for them under
+# its own temporary directory, and only when all of this holds: the caller
+# named no CARGO_TARGET_DIR (own_target_root is set), the path is exactly
+# "targets" under this run's `mktemp -d` directory, the package builds went
+# there, and it is a directory, not a symbolic link. `rm -rf` follows no
+# symbolic link: the link each per-crate package directory holds into the
+# checkout is removed as a link. The staged archives are in another directory
+# of the temporary directory and stay.
+#
+# With a caller's CARGO_TARGET_DIR nothing is removed, the per-crate
+# directories of this run included: they stay beside whatever else that
+# directory holds, and the smoke runs with the space that leaves.
+#
+# The removal decides nothing. Each case prints one line (no path) and
+# returns 0: when the removal fails, `rm` has printed why, the line says the
+# directories are still there, and the run goes on to the smoke and ends with
+# the status its checks give it.
+drop_own_package_targets() {
+    if [[ -z "$own_target_root" ]]; then
+        echo "package build directories: kept (they are in the caller's CARGO_TARGET_DIR, which this check never removes from)"
+        return 0
+    fi
+    if [[ -z "$tmp_dir" || ! -d "$tmp_dir" || "$own_target_root" != "$tmp_dir/targets" ||
+        "$TARGET_ROOT" != "$own_target_root" || -L "$own_target_root" || ! -d "$own_target_root" ]]; then
+        echo "package build directories: kept (not this run's own temporary directory)"
+        return 0
+    fi
+    if rm -rf -- "$own_target_root"; then
+        echo "package build directories: removed before the link smoke (this run's own, under its temporary directory)"
+    else
+        echo "package build directories: could not all be removed; the link smoke runs beside what is left"
+    fi
+    return 0
+}
+
 run_package() {
     crate="$1"
     cfg="$LOG_DIR/$crate.config.toml"
@@ -412,6 +461,11 @@ done <<< "$license_map"
 # holds the manifests to the same rule; this reads what the archives ship.
 "$PYTHON" "$(dirname "${BASH_SOURCE[0]}")/check_packaged_internal_requirements.py" \
     "$version" "$package_target/package" "${RELEASE_CRATES[@]}"
+
+# Every archive is staged and has passed its checks: the package build
+# directories are no longer read. The reading below comes after the removal,
+# so it says what the smoke starts with.
+drop_own_package_targets
 
 space_reading "before the link smoke"
 

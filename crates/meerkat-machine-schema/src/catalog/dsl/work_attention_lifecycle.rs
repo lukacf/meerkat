@@ -1904,7 +1904,8 @@ machine! {
         // and on record, and only a reconciliation opens it. The
         // reconciliation leaves the record baselined at the item's
         // revision: that attributed act of an operator, and nothing else,
-        // is what clears the owed turn. That a turn
+        // is what clears the owed turn; a later write of the item owes a
+        // turn again, by the ordinary rule. That a turn
         // was owed is read from the replaced binding's own trusted row and
         // never inferred from a missing one: a replaced binding with no
         // row, an untrusted row or a start outstanding makes the store's

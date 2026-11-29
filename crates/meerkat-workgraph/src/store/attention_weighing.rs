@@ -223,6 +223,12 @@ pub(crate) enum AttentionLedgerError {
     /// listed: a reconciliation is taken only on a carried ledger, so the
     /// declared restore comes first.
     ContinuityNotCarried,
+    /// A read of the ledger's records was asked while the host's continuity
+    /// witness holds a resolution it was told of and has not counted yet.
+    /// Not settled yet, and not closed: the next act that settles counts
+    /// the resolution or unseats the witness. No record is listed; the
+    /// same read may be asked again.
+    AnnouncementOutstanding,
     Store(Box<WorkGraphError>),
 }
 
@@ -324,6 +330,13 @@ pub(crate) struct AttentionContinuityReading {
     pub(crate) epoch: u64,
     pub(crate) starts: u64,
     pub(crate) resolutions: u64,
+    /// The witness's own word, given only by the reading that settles
+    /// nothing: it was told of a resolution it has not counted yet, so it
+    /// names nothing for this moment. Not settled yet, not closed: the
+    /// next settling reading counts the resolution or unseats the witness.
+    /// It is never inferred from the counts, and the settling reading
+    /// never sets it.
+    pub(crate) announcement_outstanding: bool,
 }
 
 impl AttentionContinuityReading {
@@ -335,6 +348,7 @@ impl AttentionContinuityReading {
             epoch: 0,
             starts: 0,
             resolutions: 0,
+            announcement_outstanding: false,
         }
     }
 }
@@ -413,7 +427,9 @@ pub(crate) trait AttentionContinuityWitness:
     /// write transaction or lock.
     fn reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading;
     /// The witness's values as they are stored. It never writes and settles
-    /// nothing: the call for a read outside the write serialization.
+    /// nothing: the call for a read outside the write serialization. While
+    /// the witness was told of a resolution it has not counted, it names
+    /// nothing and says so with `announcement_outstanding`.
     fn observed_reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading;
     /// The ledger is about to commit this start; `ledger_starts_after` is
     /// the ledger's count of committed starts once it has. An error means
@@ -481,6 +497,7 @@ impl ContinuityObservation {
                 epoch: ledger_epoch,
                 starts: 0,
                 resolutions: 0,
+                announcement_outstanding: false,
             },
             ledger_starts: 0,
             ledger_resolutions: 0,
@@ -1885,7 +1902,8 @@ impl MemoryWorkGraphState {
     /// The head of a read of the ledger's records: the ledger's epoch and
     /// the continuity observation, taken with the witness's reading that
     /// settles nothing. Refused typed before any row: no ledger, a handle
-    /// with no witness on an enrolled ledger, and a ledger the machine says
+    /// with no witness on an enrolled ledger, a witness that holds a
+    /// resolution it has not counted yet, and a ledger the machine says
     /// the witness does not carry.
     fn carried_continuity_for_a_read(
         &self,
@@ -1903,6 +1921,9 @@ impl MemoryWorkGraphState {
             ledger_starts: self.attention_ledger_committed_starts,
             ledger_resolutions: self.attention_ledger_committed_resolutions,
         };
+        if continuity.reading.announcement_outstanding {
+            return Err(AttentionLedgerError::AnnouncementOutstanding);
+        }
         if !ledger_continuity_carried(continuity, ledger_epoch)? {
             return Err(AttentionLedgerError::ContinuityNotCarried);
         }
@@ -3269,8 +3290,9 @@ fn ledger_head_facts(conn: &Connection) -> Result<AttentionLedgerHeadFacts, Atte
 /// The head of a read of the durable ledger's records: the ledger's epoch
 /// and the continuity observation, taken with the witness's reading that
 /// settles nothing. Refused typed before any row: no ledger, a handle with
-/// no witness on an enrolled ledger, and a ledger the machine says the
-/// witness does not carry.
+/// no witness on an enrolled ledger, a witness that holds a resolution it
+/// has not counted yet, and a ledger the machine says the witness does not
+/// carry.
 #[cfg(not(target_arch = "wasm32"))]
 fn carried_continuity_for_a_read_in(
     conn: &Connection,
@@ -3293,6 +3315,9 @@ fn carried_continuity_for_a_read_in(
         ledger_starts: head.committed_starts,
         ledger_resolutions: head.committed_resolutions,
     };
+    if continuity.reading.announcement_outstanding {
+        return Err(AttentionLedgerError::AnnouncementOutstanding);
+    }
     if !ledger_continuity_carried(continuity, ledger_epoch)? {
         return Err(AttentionLedgerError::ContinuityNotCarried);
     }
@@ -3777,6 +3802,14 @@ impl SqliteWorkGraphStore {
         })
     }
 
+    /// Whether this store holds a continuity witness, however it was given
+    /// one. A host that opted in asks it before it lets a ledger be
+    /// created: a ledger created on a handle with no witness is closed
+    /// until a declared restore.
+    pub(crate) fn holds_attention_continuity_witness(&self) -> bool {
+        self.attention_continuity_witness.get().is_some()
+    }
+
     /// The witness this store holds.
     fn attention_continuity_witness(&self) -> Option<&dyn AttentionContinuityWitness> {
         self.attention_continuity_witness.get().map(Arc::as_ref)
@@ -4228,7 +4261,10 @@ pub(super) mod tests {
     /// at a reading from the ledger's own row; the count of resolutions it
     /// was told to expect; the ledger's count taken when the ledger holds
     /// exactly that many; unseated for good once the ledger holds fewer or
-    /// more, or commits a count that was never announced. A
+    /// more, commits a count that was never announced, or counts other
+    /// starts than the witness after the pending start is settled. Its
+    /// reading that settles nothing names nothing, and says so, while a
+    /// resolution it was told of is not counted. A
     /// row can make its next call of one kind fail (for a call with no
     /// answer: be lost, as when the process dies before it), and reads
     /// every call the ledger made.
@@ -4281,6 +4317,7 @@ pub(super) mod tests {
                         epoch: *epoch,
                         starts: self.starts,
                         resolutions: self.resolutions,
+                        announcement_outstanding: false,
                     }
                 }
                 _ => AttentionContinuityReading::names_nothing(),
@@ -4369,12 +4406,30 @@ pub(super) mod tests {
                     // before the ledger writes, so either is a mismatch.
                     state.unseated = true;
                 }
+                if head.committed_starts != state.starts {
+                    // The pending start is settled, or could not be: the
+                    // two counts of starts must now be equal. A ledger
+                    // ahead of the witness or behind it is a mismatch.
+                    state.unseated = true;
+                }
             }
             state.values(&head)
         }
 
         fn observed_reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading {
-            self.state().values(&ledger.head())
+            let state = self.state();
+            let head = ledger.head();
+            let names_this_ledger = !state.unseated
+                && matches!(&state.seated, Some((identity, _)) if identity == &head.store_identity);
+            if names_this_ledger && state.announced > state.resolutions {
+                // Told of a resolution and not counted yet: nothing is
+                // named for this moment, and the reading says why.
+                return AttentionContinuityReading {
+                    announcement_outstanding: true,
+                    ..AttentionContinuityReading::names_nothing()
+                };
+            }
+            state.values(&head)
         }
 
         fn intend_start(
@@ -8617,6 +8672,7 @@ pub(super) mod tests {
                         epoch: witness_epoch,
                         starts: counts[0],
                         resolutions: counts[2],
+                        announcement_outstanding: false,
                     },
                     ledger_starts: counts[1],
                     ledger_resolutions: counts[3],
@@ -11217,5 +11273,141 @@ pub(super) mod tests {
             scene.row(&replacement).map(|row| row.weighing),
             Some(baselined_at(reviewed.revision))
         );
+    }
+
+    /// NOT SETTLED YET IS NOT CLOSED. A resolution is announced to the
+    /// witness and committed by the ledger, and the witness has not
+    /// counted it yet: the call after the commit was lost. The read that
+    /// settles nothing answers that as its own typed refusal, for the
+    /// listing and for a namespace's records, in both stores: not "not
+    /// carried", which is closed until a declared restore. The reads
+    /// write nothing, settle nothing and unseat nothing. The next act that
+    /// settles counts the resolution, and the reads answer again.
+    #[tokio::test]
+    async fn attention_read_between_an_announcement_and_its_count_says_not_settled_yet() {
+        use attention_dsl::AttentionReconciliationScope as Scope;
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("ended, not yet counted").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        scene.witness.refuse_next("resolutions_committed");
+        scene
+            .complete(&binding, item.revision, 0)
+            .expect("the completion stands");
+        assert_eq!(scene.witness.counts(), (1, 0));
+        assert_eq!(head_counts(&scene), (1, 1));
+        let rows = scene.ledger_rows();
+
+        let listed = scene.store.attention_ledger_namespaces();
+        assert!(
+            matches!(listed, Err(AttentionLedgerError::AnnouncementOutstanding)),
+            "{listed:?}"
+        );
+        let read = scene.store.attention_records_awaiting_reconciliation_at(
+            &item.realm_id,
+            &item.namespace,
+            Scope::NamedRecord,
+            Utc::now(),
+        );
+        assert!(
+            matches!(read, Err(AttentionLedgerError::AnnouncementOutstanding)),
+            "{read:?}"
+        );
+        assert_eq!(scene.ledger_rows(), rows, "the reads write nothing");
+        assert_eq!(scene.witness.counts(), (1, 0), "the read settles nothing");
+        assert!(!scene.witness.unseated());
+
+        // A decision reads the witness inside its own write transaction:
+        // that reading counts the resolution.
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::UpToDate
+        );
+        assert_eq!(scene.witness.counts(), (1, 1));
+        scene
+            .store
+            .attention_ledger_namespaces()
+            .expect("the listing answers again");
+        assert!(
+            scene
+                .store
+                .attention_records_awaiting_reconciliation_at(
+                    &item.realm_id,
+                    &item.namespace,
+                    Scope::NamedRecord,
+                    Utc::now(),
+                )
+                .expect("the read answers again")
+                .is_empty()
+        );
+
+        // The memory store.
+        let scene = Scene::new("ended in memory, not yet counted").await;
+        let revision = scene.item.revision;
+        assert_eq!(
+            scene.decide_at(revision, 0, Utc::now()).await,
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        scene.witness.refuse_next("resolutions_committed");
+        scene
+            .complete(revision, 0)
+            .await
+            .expect("the completion stands");
+        let listed = scene.store.attention_ledger_namespaces().await;
+        assert!(
+            matches!(listed, Err(AttentionLedgerError::AnnouncementOutstanding)),
+            "{listed:?}"
+        );
+        let read = scene
+            .store
+            .attention_records_awaiting_reconciliation(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                Scope::NamedRecord,
+            )
+            .await;
+        assert!(
+            matches!(read, Err(AttentionLedgerError::AnnouncementOutstanding)),
+            "{read:?}"
+        );
+        assert!(!scene.witness.unseated());
+    }
+
+    /// A LEDGER AND A WITNESS THAT COUNT DIFFERENT STARTS. After a pending
+    /// start is settled, the witness names the ledger only when both count
+    /// the same starts. A witness seated on fewer starts than the ledger
+    /// holds, with no pending start that explains them, unseats itself at
+    /// the next settling reading and nothing starts; so does one seated on
+    /// more.
+    #[tokio::test]
+    async fn attention_witness_that_counts_other_starts_than_the_ledger_unseats() {
+        for witness_starts in [0, 2] {
+            let scene = Durable::new(true);
+            let (item, binding) = scene.goal("one start in the ledger").await;
+            let item = scene.start_a_turn(&binding, &item).await;
+            scene
+                .complete(&binding, item.revision, 0)
+                .expect("the completion");
+            assert_eq!(head_counts(&scene), (1, 1));
+            let head = scene.store.attention_ledger_head().expect("the head");
+            scene.witness.seat_on(&AttentionLedgerHeadFacts {
+                committed_starts: witness_starts,
+                ..head
+            });
+            assert!(!scene.witness.unseated());
+
+            let item = scene.move_item(&item).await;
+            let rows = scene.ledger_rows();
+            assert_eq!(
+                scene.decide(&binding, &item, 1),
+                AttentionTurnStartDecision::ContinuityNotCarried,
+                "a witness at {witness_starts} starts"
+            );
+            assert!(
+                scene.witness.unseated(),
+                "a witness at {witness_starts} starts"
+            );
+            assert_eq!(scene.ledger_rows(), rows, "nothing is written");
+            assert_eq!(head_counts(&scene), (1, 1));
+        }
     }
 }

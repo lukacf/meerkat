@@ -376,7 +376,8 @@ pub trait WorkGraphStore: Send + Sync {
     /// begins unresolved: it neither starts that work nor clears it, and
     /// only a reconciliation opens its record. The reconciliation leaves
     /// the record baselined at the item's revision: that attributed act
-    /// of an operator is what clears the owed turn. Over nothing owed the
+    /// of an operator is what clears the owed turn, and a later write of
+    /// the item owes a turn again. Over nothing owed the
     /// replacement is baselined. A replaced record that leaves a start
     /// unresolved makes the replacement begin unresolved, whoever made it.
     async fn reassign_attention_cas_created_by(

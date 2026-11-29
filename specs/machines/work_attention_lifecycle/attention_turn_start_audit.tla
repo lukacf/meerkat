@@ -24,7 +24,8 @@
 \*     place of one whose record owed a turn nobody started (it was marked,
 \*     or its item had moved past the revision it stood at), begins
 \*     unresolved: it neither starts that work nor clears it, and the
-\*     reconciliation that opens it leaves it baselined; a pursuing
+\*     reconciliation that opens it leaves it baselined, so that only a
+\*     later write owes a turn again; a pursuing
 \*     replacement made by another than its target owes its first turn as
 \*     any such creation does, and one its own target made is baselined;
 \*     the replaced record is

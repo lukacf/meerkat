@@ -312,6 +312,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # firing run, so the fake prints one trace state.
 # live_context_causal_tail_batch_audit.sh requires its four goals violated,
 # and with --mutants each seeded defect's property violated.
+# live_close_replay_audit.sh requires its seven goals and its six firing
+# properties violated, each with a non-empty trace, and with --mutants each
+# of its six seeded defects' invariant or action property violated.
 # run_start_hold_audit.sh requires each of its nine reachability witnesses
 # (seven in its main run, two in its reasons run) to be reported violated.
 # retained_run_settle_audit.sh requires its eleven witnesses violated, and
@@ -1400,6 +1403,23 @@ printf '%s\n' \
   'echo "Error: Invariant AuditEndedOwnerAcceptsNothing is violated."' \
   'echo "Error: Action property AuditCustodyEndLatches is violated."' \
   'echo "Error: Action property AuditCustodyEndKeepsTheFacts is violated."' \
+  'echo "Error: Invariant NotGoalRunningAfterTheClose is violated."' \
+  'echo "Error: Invariant NotGoalEndedClean is violated."' \
+  'echo "Error: Invariant NotGoalEndedRowsUnrecorded is violated."' \
+  'echo "Error: Invariant NotGoalEndedInterrupted is violated."' \
+  'echo "Error: Invariant NotGoalNoneBegun is violated."' \
+  'echo "Error: Invariant NotGoalEarlierOutcomeStaysWithItsChannel is violated."' \
+  'echo "Error: Invariant NotGoalEarlierReplayRunsBesideALaterChannel is violated."' \
+  'echo "Error: Action property NeverBeginAttached is violated."' \
+  'echo "Error: Action property NeverBeginRunning is violated."' \
+  'echo "Error: Action property NeverEndGoneAttached is violated."' \
+  'echo "Error: Action property NeverEndGoneRunning is violated."' \
+  'echo "Error: Action property NeverEndStillBoundAttached is violated."' \
+  'echo "Error: Action property NeverEndStillBoundRunning is violated."' \
+  'echo "Error: Invariant live_close_replay_running_channel_is_bound_or_revoked is violated."' \
+  'echo "Error: Invariant live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended is violated."' \
+  'echo "Error: Action property AuditEndKeepsAnOutcomeOnlyForAGoneChannel is violated."' \
+  'echo "Error: Action property AuditSubjectIsTheChannelAdmittedLast is violated."' \
   'echo "State 1: <Initial predicate>"' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"

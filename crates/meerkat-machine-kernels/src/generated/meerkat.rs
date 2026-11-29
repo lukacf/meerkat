@@ -14832,7 +14832,9 @@ pub struct State {
     pub live_close_status_by_channel: std::collections::BTreeMap<String, LiveClosePublicStatus>,
     pub live_close_settlement_deferred_channels: std::collections::BTreeSet<String>,
     pub live_close_replay_running_channels: std::collections::BTreeSet<String>,
-    pub live_close_replay_last_outcome: Option<LiveCloseReplayOutcome>,
+    pub live_close_replay_outcome_by_channel:
+        std::collections::BTreeMap<String, LiveCloseReplayOutcome>,
+    pub live_close_replay_subject_channel: Option<String>,
     pub live_command_result_sequence: u64,
     pub live_command_acceptance_sequence_by_channel: std::collections::BTreeMap<String, u64>,
     pub live_command_kind_by_channel: std::collections::BTreeMap<String, LiveCommandPublicKind>,
@@ -16158,8 +16160,12 @@ impl std::fmt::Debug for State {
                 &self.live_close_replay_running_channels,
             )
             .field(
-                "live_close_replay_last_outcome",
-                &self.live_close_replay_last_outcome,
+                "live_close_replay_outcome_by_channel",
+                &self.live_close_replay_outcome_by_channel,
+            )
+            .field(
+                "live_close_replay_subject_channel",
+                &self.live_close_replay_subject_channel,
             )
             .field(
                 "live_command_result_sequence",
@@ -18747,17 +18753,6 @@ pub mod inputs {
         pub channel_id: String,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct BeginLiveCloseReplay {
-        pub session_id: String,
-        pub channel_id: String,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct EndLiveCloseReplay {
-        pub session_id: String,
-        pub channel_id: String,
-        pub outcome: LiveCloseReplayOutcome,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordLiveCommandAccepted {
         pub channel_id: String,
         pub command: LiveCommandPublicKind,
@@ -19519,6 +19514,17 @@ pub mod inputs {
         pub input_id: String,
         pub reason: InputAbandonReason,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BeginLiveCloseReplay {
+        pub session_id: String,
+        pub channel_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct EndLiveCloseReplay {
+        pub session_id: String,
+        pub channel_id: String,
+        pub outcome: LiveCloseReplayOutcome,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19833,8 +19839,6 @@ pub enum Input {
     RecordLiveCloseClosed(inputs::RecordLiveCloseClosed),
     DeferLiveCloseSettlement(inputs::DeferLiveCloseSettlement),
     ResolveLiveCloseSettlement(inputs::ResolveLiveCloseSettlement),
-    BeginLiveCloseReplay(inputs::BeginLiveCloseReplay),
-    EndLiveCloseReplay(inputs::EndLiveCloseReplay),
     RecordLiveCommandAccepted(inputs::RecordLiveCommandAccepted),
     RecordLiveCommandRejected(inputs::RecordLiveCommandRejected),
     RecordLiveChannelRequestRejected(inputs::RecordLiveChannelRequestRejected),
@@ -19965,6 +19969,8 @@ pub enum Input {
     RequestCompaction(inputs::RequestCompaction),
     ConsumeCompactionRequest(inputs::ConsumeCompactionRequest),
     AbandonQueuedInput(inputs::AbandonQueuedInput),
+    BeginLiveCloseReplay(inputs::BeginLiveCloseReplay),
+    EndLiveCloseReplay(inputs::EndLiveCloseReplay),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20405,8 +20411,6 @@ impl Input {
             Self::RecordLiveCloseClosed(_) => InputKind::RecordLiveCloseClosed,
             Self::DeferLiveCloseSettlement(_) => InputKind::DeferLiveCloseSettlement,
             Self::ResolveLiveCloseSettlement(_) => InputKind::ResolveLiveCloseSettlement,
-            Self::BeginLiveCloseReplay(_) => InputKind::BeginLiveCloseReplay,
-            Self::EndLiveCloseReplay(_) => InputKind::EndLiveCloseReplay,
             Self::RecordLiveCommandAccepted(_) => InputKind::RecordLiveCommandAccepted,
             Self::RecordLiveCommandRejected(_) => InputKind::RecordLiveCommandRejected,
             Self::RecordLiveChannelRequestRejected(_) => {
@@ -20577,6 +20581,8 @@ impl Input {
             Self::RequestCompaction(_) => InputKind::RequestCompaction,
             Self::ConsumeCompactionRequest(_) => InputKind::ConsumeCompactionRequest,
             Self::AbandonQueuedInput(_) => InputKind::AbandonQueuedInput,
+            Self::BeginLiveCloseReplay(_) => InputKind::BeginLiveCloseReplay,
+            Self::EndLiveCloseReplay(_) => InputKind::EndLiveCloseReplay,
         }
     }
 }
@@ -20884,8 +20890,6 @@ pub enum InputKind {
     RecordLiveCloseClosed,
     DeferLiveCloseSettlement,
     ResolveLiveCloseSettlement,
-    BeginLiveCloseReplay,
-    EndLiveCloseReplay,
     RecordLiveCommandAccepted,
     RecordLiveCommandRejected,
     RecordLiveChannelRequestRejected,
@@ -21012,6 +21016,8 @@ pub enum InputKind {
     RequestCompaction,
     ConsumeCompactionRequest,
     AbandonQueuedInput,
+    BeginLiveCloseReplay,
+    EndLiveCloseReplay,
 }
 
 pub mod signals {
@@ -22040,17 +22046,6 @@ pub mod effects {
         pub channel_id: String,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct LiveCloseReplayBegun {
-        pub session_id: String,
-        pub channel_id: String,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct LiveCloseReplayEnded {
-        pub session_id: String,
-        pub channel_id: String,
-        pub outcome: LiveCloseReplayOutcome,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct LiveDelegationRequeued {
         pub channel_id: String,
         pub interaction_id: String,
@@ -22828,6 +22823,17 @@ pub mod effects {
         pub disposition: QueuedInputAbandonDisposition,
         pub phase: Option<InputPhase>,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct LiveCloseReplayBegun {
+        pub session_id: String,
+        pub channel_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct LiveCloseReplayEnded {
+        pub session_id: String,
+        pub channel_id: String,
+        pub outcome: LiveCloseReplayOutcome,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -22994,8 +23000,6 @@ pub enum Effect {
     LiveConsequentialEffectAuthorized(effects::LiveConsequentialEffectAuthorized),
     LiveCloseSettlementDeferred(effects::LiveCloseSettlementDeferred),
     LiveCloseSettlementResolved(effects::LiveCloseSettlementResolved),
-    LiveCloseReplayBegun(effects::LiveCloseReplayBegun),
-    LiveCloseReplayEnded(effects::LiveCloseReplayEnded),
     LiveDelegationRequeued(effects::LiveDelegationRequeued),
     LiveDelegationQueuedCancelled(effects::LiveDelegationQueuedCancelled),
     LiveDelegationNarrationAuthorized(effects::LiveDelegationNarrationAuthorized),
@@ -23113,6 +23117,8 @@ pub enum Effect {
     CompactionRequestResolved(effects::CompactionRequestResolved),
     CompactionRequestConsumed(effects::CompactionRequestConsumed),
     QueuedInputAbandonResolved(effects::QueuedInputAbandonResolved),
+    LiveCloseReplayBegun(effects::LiveCloseReplayBegun),
+    LiveCloseReplayEnded(effects::LiveCloseReplayEnded),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -23274,8 +23280,6 @@ pub enum EffectKind {
     LiveConsequentialEffectAuthorized,
     LiveCloseSettlementDeferred,
     LiveCloseSettlementResolved,
-    LiveCloseReplayBegun,
-    LiveCloseReplayEnded,
     LiveDelegationRequeued,
     LiveDelegationQueuedCancelled,
     LiveDelegationNarrationAuthorized,
@@ -23385,6 +23389,8 @@ pub enum EffectKind {
     CompactionRequestResolved,
     CompactionRequestConsumed,
     QueuedInputAbandonResolved,
+    LiveCloseReplayBegun,
+    LiveCloseReplayEnded,
 }
 
 pub mod command_capabilities {
@@ -25613,16 +25619,6 @@ pub enum TransitionId {
     ResolveLiveCloseSettlementRunning,
     ResolveLiveCloseSettlementRetired,
     ResolveLiveCloseSettlementStopped,
-    BeginLiveCloseReplayIdle,
-    BeginLiveCloseReplayAttached,
-    BeginLiveCloseReplayRunning,
-    BeginLiveCloseReplayRetired,
-    BeginLiveCloseReplayStopped,
-    EndLiveCloseReplayIdle,
-    EndLiveCloseReplayAttached,
-    EndLiveCloseReplayRunning,
-    EndLiveCloseReplayRetired,
-    EndLiveCloseReplayStopped,
     RecordLiveCommandAcceptedIdle,
     RecordLiveCommandAcceptedAttached,
     RecordLiveCommandAcceptedRunning,
@@ -26763,6 +26759,21 @@ pub enum TransitionId {
     DeferInputBehindBacklogEndedByStagedRollbackRunning,
     DeferInputBehindBacklogEndedByStagedRollbackRetired,
     DeferInputBehindBacklogEndedByStagedRollbackStopped,
+    BeginLiveCloseReplayIdle,
+    BeginLiveCloseReplayAttached,
+    BeginLiveCloseReplayRunning,
+    BeginLiveCloseReplayRetired,
+    BeginLiveCloseReplayStopped,
+    EndLiveCloseReplayChannelGoneIdle,
+    EndLiveCloseReplayChannelGoneAttached,
+    EndLiveCloseReplayChannelGoneRunning,
+    EndLiveCloseReplayChannelGoneRetired,
+    EndLiveCloseReplayChannelGoneStopped,
+    EndLiveCloseReplayChannelStillBoundIdle,
+    EndLiveCloseReplayChannelStillBoundAttached,
+    EndLiveCloseReplayChannelStillBoundRunning,
+    EndLiveCloseReplayChannelStillBoundRetired,
+    EndLiveCloseReplayChannelStillBoundStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27195,7 +27206,8 @@ pub fn initial_state() -> State {
         live_close_status_by_channel: Default::default(),
         live_close_settlement_deferred_channels: Default::default(),
         live_close_replay_running_channels: Default::default(),
-        live_close_replay_last_outcome: None,
+        live_close_replay_outcome_by_channel: Default::default(),
+        live_close_replay_subject_channel: None,
         live_command_result_sequence: 0,
         live_command_acceptance_sequence_by_channel: Default::default(),
         live_command_kind_by_channel: Default::default(),

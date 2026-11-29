@@ -11227,11 +11227,13 @@ struct LiveAssistantOutputRetirementHolds {
 }
 
 /// Custody of the replay one live channel's close detaches: the one reporter
-/// of its end to the session machine.
+/// of its end.
 ///
 /// [`MeerkatMachine::begin_live_close_replay`] hands it out before the close
-/// is recorded. Whoever holds it owns the rows the close left to replay, or
-/// knows there are none, and ends it exactly once:
+/// is recorded. Only a close of a live channel takes one (a stray begin for
+/// a bound channel would make the close's own begin refused). Whoever holds
+/// it owns the rows the close left to replay, or knows there are none, and
+/// ends it exactly once:
 ///
 /// - [`Self::finish`] when the replay ran to its end (also at once, when
 ///   the close detached nothing): the machine keeps `Clean`, or
@@ -11240,20 +11242,36 @@ struct LiveAssistantOutputRetirementHolds {
 ///   the close was recorded;
 /// - its drop, when the holder went away without either (its task was
 ///   cancelled or panicked): the end is reported as `Interrupted` from the
-///   process's cleanup runtime, so a replay that stopped running never reads
-///   as running for good.
+///   process's cleanup runtime, so a replay that stopped running does not
+///   read as running for good.
 ///
-/// Not clonable: one begin, one end. A custody the machine did not record
-/// reports nothing.
+/// From the begin to the reported end the custody is counted for its session
+/// in this process, also when the machine refused the begin and also across
+/// a new entry of the session: the quiescence read answers `Running` for the
+/// session for as long. A custody that cannot report its end (no cleanup
+/// runtime could be had and its holder dropped it) stays counted: the read
+/// then answers `Running` for the session until the process ends, never
+/// quiet.
+///
+/// Not clonable: one begin, one end.
+///
+/// Provisional and hidden: a seam between the runtime and the close's host
+/// realization, not a stable contract.
 #[cfg(feature = "live")]
+#[doc(hidden)]
 #[must_use = "dropping the custody unfinished reports the replay as interrupted"]
 pub struct LiveCloseReplayCustody {
     machine: MeerkatMachine,
     session_id: SessionId,
     channel_id: meerkat_core::LiveChannelId,
-    /// The cleanup runtime the drop reports on. `Some` exactly while the
-    /// machine holds this replay as running and no end was reported.
-    owes_end: Option<MachineCleanupTaskSpawner>,
+    /// The custody's number among the session's outstanding custodies.
+    /// `Some` from the begin until the end was reported.
+    outstanding: Option<u64>,
+    /// Whether the machine recorded the begin: the end is then owed to the
+    /// machine too.
+    recorded: bool,
+    /// The cleanup runtime the drop reports on.
+    cleanup: Option<MachineCleanupTaskSpawner>,
     rows_unrecorded: bool,
 }
 
@@ -11263,7 +11281,8 @@ impl std::fmt::Debug for LiveCloseReplayCustody {
         f.debug_struct("LiveCloseReplayCustody")
             .field("session_id", &self.session_id)
             .field("channel_id", &self.channel_id)
-            .field("recorded", &self.owes_end.is_some())
+            .field("outstanding", &self.outstanding.is_some())
+            .field("recorded", &self.recorded)
             .field("rows_unrecorded", &self.rows_unrecorded)
             .finish_non_exhaustive()
     }
@@ -11271,22 +11290,29 @@ impl std::fmt::Debug for LiveCloseReplayCustody {
 
 #[cfg(feature = "live")]
 impl LiveCloseReplayCustody {
-    fn recorded(
+    fn begun(
         machine: &MeerkatMachine,
         session_id: &SessionId,
         channel_id: &meerkat_core::LiveChannelId,
-        cleanup: MachineCleanupTaskSpawner,
+        outstanding: u64,
+        recorded: bool,
+        cleanup: Option<MachineCleanupTaskSpawner>,
     ) -> Self {
         Self {
             machine: machine.clone(),
             session_id: session_id.clone(),
             channel_id: channel_id.clone(),
-            owes_end: Some(cleanup),
+            outstanding: Some(outstanding),
+            recorded,
+            cleanup,
             rows_unrecorded: false,
         }
     }
 
-    fn unrecorded(
+    /// A custody that was never begun: it is counted nowhere and reports
+    /// nothing (test support).
+    #[cfg(any(test, feature = "test-support"))]
+    fn never_begun(
         machine: &MeerkatMachine,
         session_id: &SessionId,
         channel_id: &meerkat_core::LiveChannelId,
@@ -11295,16 +11321,18 @@ impl LiveCloseReplayCustody {
             machine: machine.clone(),
             session_id: session_id.clone(),
             channel_id: channel_id.clone(),
-            owes_end: None,
+            outstanding: None,
+            recorded: false,
+            cleanup: None,
             rows_unrecorded: false,
         }
     }
 
-    /// Whether the machine holds this replay as running: it recorded the
-    /// begin and no end was reported yet.
+    /// Whether the session machine recorded this replay's begin. A custody
+    /// the machine refused is still counted for its session until it ends.
     #[must_use]
     pub fn is_recorded(&self) -> bool {
-        self.owes_end.is_some()
+        self.recorded
     }
 
     /// The session refused a row of this replay: it is not in the
@@ -11330,55 +11358,57 @@ impl LiveCloseReplayCustody {
             .await;
     }
 
-    /// Report the end to the machine. The custody owes its end until the
-    /// machine answered: a holder cancelled inside this wait still reports
-    /// from its drop, and the machine refuses whichever report comes second.
+    /// Report the end. The custody owes its end until the report returned:
+    /// a holder cancelled inside this wait still reports from its drop, the
+    /// machine refuses whichever end comes second and the custody leaves the
+    /// outstanding set once.
     async fn report_end(&mut self, outcome: dsl::LiveCloseReplayOutcome) {
-        if self.owes_end.is_none() {
+        let Some(outstanding) = self.outstanding else {
             return;
-        }
-        let ended = self
-            .machine
-            .end_live_close_replay(&self.session_id, &self.channel_id, outcome)
+        };
+        self.machine
+            .end_live_close_replay(
+                &self.session_id,
+                &self.channel_id,
+                outstanding,
+                self.recorded,
+                outcome,
+            )
             .await;
-        self.owes_end = None;
-        if let Err(error) = ended {
-            tracing::warn!(
-                session_id = %self.session_id,
-                channel_id = %self.channel_id,
-                ?outcome,
-                %error,
-                "the end of a live close's replay could not be recorded in the machine"
-            );
-        }
+        self.outstanding = None;
     }
 }
 
 #[cfg(feature = "live")]
 impl Drop for LiveCloseReplayCustody {
     fn drop(&mut self) {
-        let Some(cleanup) = self.owes_end.take() else {
+        let Some(outstanding) = self.outstanding.take() else {
+            return;
+        };
+        let Some(cleanup) = self.cleanup.take() else {
+            // No runtime to report on. The custody stays counted: the
+            // session reads as running, never quiet, until the process ends.
+            tracing::warn!(
+                session_id = %self.session_id,
+                channel_id = %self.channel_id,
+                "a live close's replay custody was dropped with no cleanup runtime to report its end on; the session keeps reading a replay as running"
+            );
             return;
         };
         let machine = self.machine.clone();
         let session_id = self.session_id.clone();
         let channel_id = self.channel_id.clone();
+        let recorded = self.recorded;
         drop(cleanup.spawn(async move {
-            if let Err(error) = machine
+            machine
                 .end_live_close_replay(
                     &session_id,
                     &channel_id,
+                    outstanding,
+                    recorded,
                     dsl::LiveCloseReplayOutcome::Interrupted,
                 )
-                .await
-            {
-                tracing::warn!(
-                    %session_id,
-                    %channel_id,
-                    %error,
-                    "the interrupted end of a live close's replay could not be recorded in the machine"
-                );
-            }
+                .await;
         }));
     }
 }
@@ -12309,6 +12339,11 @@ pub struct MeerkatMachineShared {
     live_assistant_output_retirement_holds: StdMutex<
         HashMap<(SessionId, meerkat_core::LiveChannelId), LiveAssistantOutputRetirementHolds>,
     >,
+    /// The close replay custodies outstanding in this process, by session:
+    /// the closed side of the quiescence read's `live_close_replay` for a
+    /// replay no authority of the session holds (see
+    /// [`crate::session_quiescence::LiveCloseReplayCustodiesOutstanding`]).
+    live_close_replay_custodies: crate::session_quiescence::LiveCloseReplayCustodiesOutstanding,
     /// Count of live bridge commands that reached this member's drain arms
     /// (ADJ-P6B seam S3b). Deterministic lanes pin zero-bridge-traffic
     /// gates against it; mechanical observability, not machine state.
@@ -14466,6 +14501,7 @@ impl MeerkatMachine {
                 live_assistant_output_by_id: StdMutex::new(HashMap::new()),
                 #[cfg(feature = "live")]
                 live_assistant_output_retirement_holds: StdMutex::new(HashMap::new()),
+                live_close_replay_custodies: Default::default(),
                 live_commands_served: std::sync::atomic::AtomicU64::new(0),
                 member_incarnation_slots: StdRwLock::new(HashMap::new()),
                 auth_lease: StdRwLock::new(auth_lease),
@@ -14740,6 +14776,7 @@ impl MeerkatMachine {
                 live_assistant_output_by_id: StdMutex::new(HashMap::new()),
                 #[cfg(feature = "live")]
                 live_assistant_output_retirement_holds: StdMutex::new(HashMap::new()),
+                live_close_replay_custodies: Default::default(),
                 live_commands_served: std::sync::atomic::AtomicU64::new(0),
                 member_incarnation_slots: StdRwLock::new(HashMap::new()),
                 auth_lease: StdRwLock::new(auth_lease),

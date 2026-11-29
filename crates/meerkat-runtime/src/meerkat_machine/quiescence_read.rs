@@ -90,6 +90,16 @@ impl MeerkatMachine {
                 );
             };
             let Some(entry) = sessions.get(session_id) else {
+                // No entry, and a replay an earlier entry's live close
+                // detached has not ended: the session is not simply absent.
+                // A custody of a session without an entry enters and leaves
+                // under a read hold of this map, so this sample is of one
+                // instant.
+                if self.live_close_replay_custodies.any(session_id) {
+                    return SessionQuiescenceRead::Unavailable(
+                        SessionQuiescenceUnavailable::LiveCloseReplayOutstanding,
+                    );
+                }
                 return SessionQuiescenceRead::NotRegistered;
             };
             // Both references are live and held here: the slot's runtime is
@@ -137,13 +147,16 @@ impl MeerkatMachine {
                         .is_empty(),
                     live_opens_admitted,
                     // The session authority's own facts of the replay a
-                    // close detaches: the channels whose replay has not
-                    // ended and how the last one ended. Both are written
-                    // through the counted session apply.
+                    // close detaches (the channels whose replay has not
+                    // ended, the outcome kept with each channel and the
+                    // channel admitted last, all written through the
+                    // counted session apply), and the custodies of the
+                    // session outstanding in this process, which change
+                    // inside a hold of this lock with a bump of the counter.
                     live_close_replay: SessionLiveCloseReplay::sample(
                         state,
                         &session_key,
-                        live_opens_admitted,
+                        self.live_close_replay_custodies.any(session_id),
                     ),
                     input_phases,
                 }

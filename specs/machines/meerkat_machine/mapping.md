@@ -5795,19 +5795,34 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `BeginLiveCloseReplayStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `EndLiveCloseReplayIdle`
+- `EndLiveCloseReplayChannelGoneIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `EndLiveCloseReplayAttached`
+- `EndLiveCloseReplayChannelGoneAttached`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `EndLiveCloseReplayRunning`
+- `EndLiveCloseReplayChannelGoneRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `EndLiveCloseReplayRetired`
+- `EndLiveCloseReplayChannelGoneRetired`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `EndLiveCloseReplayStopped`
+- `EndLiveCloseReplayChannelGoneStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `RecordLiveCommandAcceptedIdle`
@@ -9211,12 +9226,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `LiveCloseSettlementResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `LiveCloseReplayBegun`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `LiveCloseReplayEnded`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
 - `LiveDelegationRequeued`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -9544,6 +9553,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `QueuedInputAbandonResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `LiveCloseReplayBegun`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `LiveCloseReplayEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `live_delegation_steer_records_are_authorized_and_single`
@@ -9616,6 +9631,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `live_close_settlement_deferral_is_for_closed_channels`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `live_close_replay_running_channel_is_bound_or_revoked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `live_delegation_operation_has_exact_join_identity`

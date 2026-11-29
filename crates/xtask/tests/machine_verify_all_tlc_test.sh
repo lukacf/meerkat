@@ -527,6 +527,32 @@ if run_part audits-f; then
   TLC_WORKERS="${tlc_workers}" "${live_media_health_audit}" "${LIVE_MEDIA_HEALTH_AUDIT_MAX_STEPS:-20}"
 fi
 
+# The replay a live channel's close detaches (BeginLiveCloseReplay,
+# EndLiveCloseReplay and the three state members they write) needs a bound
+# live channel, which the ci sweep never reaches. A hand-written audit over
+# the same generated model registers a session, binds its runtime, and
+# explores, over two channels in Attached and (after a run starts) Running,
+# the admitted open, the begin, the recorded close, the abandoned open and
+# both arms of the end with each outcome, under every generated invariant
+# (the replay's two among them) plus four action properties of its own (a
+# channel enters the running set only while bound; an outcome is written
+# once; an end keeps an outcome only for a gone channel; the subject is the
+# channel admitted last). It proves seven states reachable and each of the
+# six arms firing by requiring a counterexample, and with --mutants refuses
+# six seeded defects. Twenty TLC runs over 757 distinct states at the
+# default bound: 223 s locally with 4 TLC workers on a loaded host (load
+# above 400), nearly all of it JVM starts and model parses; not yet measured
+# on a hosted runner.
+live_close_replay_audit="${workspace_root}/specs/machines/meerkat_machine/live_close_replay_audit.sh"
+if [[ ! -x "${live_close_replay_audit}" ]]; then
+  echo "error: live close replay audit runner is missing from workspace runfiles: ${live_close_replay_audit}" >&2
+  exit 1
+fi
+if run_part audits-aa; then
+  echo "running bounded live close replay TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${live_close_replay_audit}" "${LIVE_CLOSE_REPLAY_AUDIT_MAX_STEPS:-10}" --mutants
+fi
+
 # Bounded audit of a durable worker start that resolves after its channel
 # closed (Turbo S S104 R7): from an authorized worker start it explores the
 # close and close settlement, start resolution through the operation's own
@@ -1796,7 +1822,9 @@ run_machine_verify() {
 # from audits-h: 387 s and 499 s of those shards on pull-request runs
 # 44819129634 and 44838991962, so about 410-520 s, and about 605 s at the
 # pace of those shards' slowest runs (298 s locally with 4 TLC
-# workers);
+# workers), and the live close replay audit with --mutants (twenty small
+# runs, 223 s locally with 4 TLC workers on a loaded host, not yet measured
+# hosted);
 # audits-ab = the created identity runner's downgrade cycle run, from
 # audits-u, and the scoped tool grant gate audit, from audits-s: 429 s
 # and 461 s of those shards on those runs, so about 450-480 s, and about

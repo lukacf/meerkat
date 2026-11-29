@@ -733,6 +733,25 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "DeferInputBehindBacklogEndedByStagedRollbackRunning",
     "DeferInputBehindBacklogEndedByStagedRollbackRetired",
     "DeferInputBehindBacklogEndedByStagedRollbackStopped",
+    // The replay a live channel's close detaches: its begin and the two
+    // arms of its end. Both inputs are declared after the appended-input
+    // section, so rendering refuses an arm of theirs that is not listed
+    // here.
+    "BeginLiveCloseReplayIdle",
+    "BeginLiveCloseReplayAttached",
+    "BeginLiveCloseReplayRunning",
+    "BeginLiveCloseReplayRetired",
+    "BeginLiveCloseReplayStopped",
+    "EndLiveCloseReplayChannelGoneIdle",
+    "EndLiveCloseReplayChannelGoneAttached",
+    "EndLiveCloseReplayChannelGoneRunning",
+    "EndLiveCloseReplayChannelGoneRetired",
+    "EndLiveCloseReplayChannelGoneStopped",
+    "EndLiveCloseReplayChannelStillBoundIdle",
+    "EndLiveCloseReplayChannelStillBoundAttached",
+    "EndLiveCloseReplayChannelStillBoundRunning",
+    "EndLiveCloseReplayChannelStillBoundRetired",
+    "EndLiveCloseReplayChannelStillBoundStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

@@ -82,7 +82,8 @@ const RUN_TRIGGERS: &[&str] = &[
 /// inputs), `live_active_channel_by_session` (the open live channel),
 /// `live_close_settlement_deferred_channels` (the deferred live-close
 /// settlement), and `live_close_replay_running_channels` with
-/// `live_close_replay_last_outcome` (the replay a close detaches).
+/// `live_close_replay_outcome_by_channel` and
+/// `live_close_replay_subject_channel` (the replay a close detaches).
 /// Read from the `update` blocks of the session machine's DSL
 /// (`crates/meerkat-machine-schema/src/catalog/dsl/meerkat_machine.rs`). A
 /// line that applies one of these statically is a counted line, never a
@@ -114,9 +115,10 @@ const SAMPLED_FACT_WRITERS: &[&str] = &[
     // settlement).
     "DeferLiveCloseSettlement",
     "ResolveLiveCloseSettlement",
-    // `live_close_replay_running_channels` and
-    // `live_close_replay_last_outcome` (the replay a close detaches).
-    // `ResolveLiveOpenAdmission`, above, clears the last outcome.
+    // `live_close_replay_running_channels`,
+    // `live_close_replay_outcome_by_channel` and
+    // `live_close_replay_subject_channel` (the replay a close detaches).
+    // `ResolveLiveOpenAdmission`, above, writes the subject channel.
     "BeginLiveCloseReplay",
     "EndLiveCloseReplay",
 ];

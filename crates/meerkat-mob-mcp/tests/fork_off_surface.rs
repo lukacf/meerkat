@@ -4749,10 +4749,10 @@ async fn idle_wire_standing(fixture: &CouncilFixture, when: &str) -> Value {
         }
     })
     .await;
-    match waited {
-        Ok(idle) => idle,
-        Err(_) => panic!("{when}: the mob never stood idle on the wire; last answer: {last}"),
-    }
+    let Ok(idle) = waited else {
+        panic!("{when}: the mob never stood idle on the wire; last answer: {last}");
+    };
+    idle
 }
 
 /// A POPULATED MOB STANDS IDLE THROUGH THE SURFACE, AND BUSY WHILE A MEMBER

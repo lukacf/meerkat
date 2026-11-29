@@ -2932,6 +2932,10 @@ fn held_dormant(scene: &Scene, key: &crate::machines::mob_machine::AgentIdentity
 /// durable work of that member: the very next observation is not idle, the
 /// mob stands busy by `durable_unregistered_work`, and the member is still
 /// Dormant. Without the store read for a dormant member this row is red.
+///
+/// No twin of this row asks through the surface: the surface's rig arms a
+/// delivery owner over the same store, which would claim the parked
+/// delivery, so a row there would race it.
 #[tokio::test]
 async fn a_dormant_member_whose_session_holds_durable_work_never_stands_idle() {
     let _serial = lock_real_comms_tests();

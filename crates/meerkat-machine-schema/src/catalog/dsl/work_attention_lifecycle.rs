@@ -466,11 +466,20 @@ machine! {
             // the item's revision as the store reads it now. It carries no
             // binding revision: a turn that ran did end, whatever was done
             // to its binding meanwhile, and its identity is the started
-            // revision and the count.
+            // revision and the count. `weighed_through_item_revision` is
+            // the revision the turn's own writes left the item at: the
+            // highest revision such that every revision above the started
+            // one up to it was written by the turn itself; the started
+            // revision when the turn wrote nothing. An item write is a
+            // compare-and-set on the item's revision, so a turn that wrote
+            // a revision read the one before it. The machine cannot know
+            // whose a write was: that is the executor's word. It takes the
+            // value only from the started revision up to the item's.
             RecordAttentionTurnCompleted {
                 item_revision: u64,
                 offered_starts: u64,
                 observed_item_revision: u64,
+                weighed_through_item_revision: u64,
                 continuity_carried: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
@@ -1990,7 +1999,11 @@ machine! {
         // started at, and for exactly the start its offer made: the count is
         // the offer's plus one. A completion of an earlier start, or of a
         // start that was never made, completes nothing. It never moves the
-        // count. It is taken in every phase and asks no binding revision: a
+        // count. It leaves the record weighed at the revision the turn's
+        // own writes left the item at, never before the started revision
+        // and never past the item: a write the turn made itself owes no
+        // turn, and a write by anybody else after it still does. It is
+        // taken in every phase and asks no binding revision: a
         // pause governs starts, not whether a turn that ran has weighed its
         // revision, and a turn whose binding was paused or replaced while
         // it ran did end.
@@ -2000,6 +2013,7 @@ machine! {
                 item_revision,
                 offered_starts,
                 observed_item_revision,
+                weighed_through_item_revision,
                 continuity_carried,
                 record_epoch,
                 ledger_epoch,
@@ -2014,13 +2028,20 @@ machine! {
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "completes_the_started_revision" { self.weighed_item_revision == item_revision }
             guard "completes_its_own_start" { self.weighing_starts == offered_starts + 1 }
+            guard "weighs_no_less_than_its_start" {
+                weighed_through_item_revision >= item_revision
+            }
+            guard "weighs_no_more_than_the_item" {
+                weighed_through_item_revision <= observed_item_revision
+            }
             update {
                 self.weighing_record = AttentionWeighingRecord::Weighed;
+                self.weighed_item_revision = weighed_through_item_revision;
             }
             to Active
             emit AttentionWeighingRecorded {
                 record: AttentionWeighingRecord::Weighed,
-                item_revision: item_revision
+                item_revision: weighed_through_item_revision
             }
         }
 

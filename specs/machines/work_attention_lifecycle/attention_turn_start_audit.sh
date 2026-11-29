@@ -166,6 +166,7 @@ audit_action_properties=(
   AuditCompletionNeverMovesTheCount
   AuditCompletionOnlyOfTheStartedRevision
   AuditCompletionOnlyOfItsOwnStart
+  AuditCompletionWeighsFromItsStartToTheItem
   AuditStartOnlyWhenOwed
   AuditStartOnlyForTheCurrentProjection
   AuditStartedLeavesOnlyByItsEndOrAReconciliation
@@ -316,7 +317,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   StartedAttemptAndItsFourAnswers PausedAttemptIsNotHandedOverAgain \
   AttemptBesideALostClaim UncarriedLedgerTakesNoCompletion \
   AttemptOfATargetThatClaimedAfterItsStart StandingStartIsReconciledOnlyByName \
-  StartOfAnotherEpochIsBehindTheBoundary BindOnlyUnderTheCarriedReading; do
+  StartOfAnotherEpochIsBehindTheBoundary BindOnlyUnderTheCarriedReading \
+  CompletionWeighsThroughTheTurnsOwnWrite; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -469,6 +471,27 @@ PY
 replace_arm_line("TurnCompletedActive", "weighed_item_revision = item_revision", "    /\\ TRUE")
 PY
 
+  # A completion that weighs the record before the revision its turn was
+  # started at, and one that weighs it past the item.
+  mutate completion_weighs_before_its_start AuditCompletionWeighsFromItsStartToTheItem \
+    "Action property AuditCompletionWeighsFromItsStartToTheItem" <<'PY'
+replace_arm_line(
+    "TurnCompletedActive",
+    "    /\\ (weighed_through_item_revision >= item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+  mutate completion_weighs_past_the_item AuditCompletionWeighsFromItsStartToTheItem \
+    "Action property AuditCompletionWeighsFromItsStartToTheItem" <<'PY'
+replace_arm_line(
+    "TurnCompletedActive",
+    "    /\\ (weighed_through_item_revision <= observed_item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
   # A completion taken whatever count it was offered under: the completion
   # of an earlier start, arriving late, completes the outstanding one.
   mutate completion_of_an_earlier_start AuditCompletionOnlyOfItsOwnStart \
@@ -598,8 +621,11 @@ PY
   done
   trust_defect reconciliation_on_a_row_of_another_binding ReconcileWeighingActive "${names_line}"
   trust_defect bind_on_a_record_ahead_of_its_item BindClaimActive "${ahead_line}"
-  trust_defect completion_on_a_record_ahead_of_its_item TurnCompletedActive \
-    "${ahead_line_of_the_completion}"
+  # No defect drops the completion's own "not ahead of the item" conjunct:
+  # a completion weighs from its started revision up to the item's, and
+  # those two bounds alone refuse a record ahead of its item, so the model
+  # without that conjunct takes the same steps. The defect that drops the
+  # upper bound (completion_weighs_past_the_item) is the refutable one.
   trust_defect withdrawal_on_a_record_ahead_of_its_item WithdrawTurnStartActive \
     "${ahead_line_of_the_completion}"
 

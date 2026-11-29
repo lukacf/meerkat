@@ -809,11 +809,13 @@ fn completion_input(
     scene: &WeighingScene,
     item_revision: u64,
     offered_starts: u64,
+    weighed_through_item_revision: u64,
 ) -> attention_dsl::WorkAttentionLifecycleInput {
     attention_dsl::WorkAttentionLifecycleInput::RecordAttentionTurnCompleted {
         item_revision,
         offered_starts,
         observed_item_revision: scene.item_revision,
+        weighed_through_item_revision,
         continuity_carried: scene.continuity_carried,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
@@ -1021,16 +1023,30 @@ fn decide_in(
 /// start: the count must be the offer's plus one. It is accepted in every
 /// phase of the binding: a turn that ran did end, whatever was done to its
 /// binding meanwhile. Like every resolution it is taken only while
-/// continuity is carried.
+/// continuity is carried. `item_revision` names the start (the revision the
+/// turn was started at). `weighed_through_item_revision` is the executor's
+/// word: the revision the turn's own writes left the item at, that is the
+/// highest revision such that every revision above the started one up to
+/// it was written by the turn itself, and the started revision when the
+/// turn wrote nothing. The record is weighed there, so a write the turn
+/// made itself owes no turn at the next decision or after a restart, and a
+/// write by anybody else still does. The machine refuses a value before
+/// the started revision or past the item's.
 fn complete_in(
     scene: &WeighingScene,
     item_revision: u64,
     offered_starts: u64,
+    weighed_through_item_revision: u64,
 ) -> Result<AttentionWeighing, AttentionLedgerError> {
     apply_weighing(
         &scene.binding,
         scene.weighing,
-        completion_input(scene, item_revision, offered_starts),
+        completion_input(
+            scene,
+            item_revision,
+            offered_starts,
+            weighed_through_item_revision,
+        ),
     )
     .map(|(weighed, _)| weighed)
     .map_err(|refusal| machine_refused("the turn completion", refusal))
@@ -1774,6 +1790,7 @@ impl MemoryWorkGraphState {
         binding_id: &WorkAttentionBindingId,
         item_revision: u64,
         offered_starts: u64,
+        weighed_through_item_revision: u64,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         // The completion asks no claim, so the clock it is read at decides
         // nothing.
@@ -1786,7 +1803,12 @@ impl MemoryWorkGraphState {
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
         self.resolution_needs_the_witness()?;
         let scene = scene.with_continuity(self.observe_continuity())?;
-        let weighed = complete_in(&scene, item_revision, offered_starts)?;
+        let weighed = complete_in(
+            &scene,
+            item_revision,
+            offered_starts,
+            weighed_through_item_revision,
+        )?;
         self.attention_resolution_intended()?;
         self.attention_weighing.insert(
             key,
@@ -1990,6 +2012,7 @@ impl MemoryWorkGraphStore {
         binding_id: &WorkAttentionBindingId,
         item_revision: u64,
         offered_starts: u64,
+        weighed_through_item_revision: u64,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         let mut guard = self.inner.write().await;
         guard.complete_attention_turn(
@@ -1998,6 +2021,7 @@ impl MemoryWorkGraphStore {
             binding_id,
             item_revision,
             offered_starts,
+            weighed_through_item_revision,
         )
     }
 
@@ -3535,12 +3559,18 @@ impl SqliteWorkGraphStore {
         binding_id: &WorkAttentionBindingId,
         item_revision: u64,
         offered_starts: u64,
+        weighed_through_item_revision: u64,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         // The completion asks no claim, so the clock it is read at decides
         // nothing.
         let act = WeighingAct::Resolution;
         self.weigh(realm_id, namespace, binding_id, Utc::now(), act, |scene| {
-            let weighed = complete_in(scene, item_revision, offered_starts)?;
+            let weighed = complete_in(
+                scene,
+                item_revision,
+                offered_starts,
+                weighed_through_item_revision,
+            )?;
             Ok((weighed, Some(weighed)))
         })
     }
@@ -4191,10 +4221,21 @@ pub(super) mod tests {
                 .expect("decision")
         }
 
+        /// The completion of a turn that wrote nothing.
         async fn complete(
             &self,
             item_revision: u64,
             offered_starts: u64,
+        ) -> Result<AttentionWeighing, AttentionLedgerError> {
+            self.complete_through(item_revision, offered_starts, item_revision)
+                .await
+        }
+
+        async fn complete_through(
+            &self,
+            item_revision: u64,
+            offered_starts: u64,
+            weighed_through_item_revision: u64,
         ) -> Result<AttentionWeighing, AttentionLedgerError> {
             self.store
                 .complete_attention_turn(
@@ -4203,6 +4244,7 @@ pub(super) mod tests {
                     &self.binding.binding_id,
                     item_revision,
                     offered_starts,
+                    weighed_through_item_revision,
                 )
                 .await
         }
@@ -5195,11 +5237,22 @@ pub(super) mod tests {
                 .expect("decision")
         }
 
+        /// The completion of a turn that wrote nothing.
         fn complete(
             &self,
             binding: &WorkAttentionBinding,
             item_revision: u64,
             offered_starts: u64,
+        ) -> Result<AttentionWeighing, AttentionLedgerError> {
+            self.complete_through(binding, item_revision, offered_starts, item_revision)
+        }
+
+        fn complete_through(
+            &self,
+            binding: &WorkAttentionBinding,
+            item_revision: u64,
+            offered_starts: u64,
+            weighed_through_item_revision: u64,
         ) -> Result<AttentionWeighing, AttentionLedgerError> {
             self.store.complete_attention_turn(
                 &binding.work_ref.realm_id,
@@ -5207,6 +5260,7 @@ pub(super) mod tests {
                 &binding.binding_id,
                 item_revision,
                 offered_starts,
+                weighed_through_item_revision,
             )
         }
 
@@ -7808,6 +7862,7 @@ pub(super) mod tests {
             &other.binding_id,
             other_item.revision,
             0,
+            other_item.revision,
         );
         assert!(
             matches!(completed, Err(AttentionLedgerError::WitnessNotHeld)),
@@ -7871,6 +7926,7 @@ pub(super) mod tests {
             &other.binding_id,
             other_item.revision,
             0,
+            other_item.revision,
         );
         assert!(
             completed
@@ -9300,6 +9356,133 @@ pub(super) mod tests {
         assert!(
             matches!(read, Err(AttentionLedgerError::NoLedger)),
             "{read:?}"
+        );
+    }
+
+    /// A COMPLETION WEIGHS THROUGH THE TURN'S OWN WRITES. A turn that works
+    /// on its item writes it. Its completion names the start by the
+    /// revision the turn was started at and says how far the turn's own
+    /// writes took the item; the record is weighed there. A write the turn
+    /// made itself then owes no turn, at the next decision and after a
+    /// restart. A write by somebody else after the turn's own still owes
+    /// one. The machine refuses a completion that weighs before the
+    /// started revision or past the item, and writes nothing.
+    #[tokio::test]
+    async fn attention_completion_weighs_through_the_turns_own_writes() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("the turn writes its own item").await;
+        let started = scene.start_a_turn(&binding, &item).await;
+        // The turn writes the item twice.
+        let written = scene.move_item(&started).await;
+        let written = scene.move_item(&written).await;
+        assert_eq!(written.revision, started.revision + 2);
+        let rows = scene.ledger_rows();
+        for outside in [started.revision - 1, written.revision + 1] {
+            let refused = scene.complete_through(&binding, started.revision, 0, outside);
+            assert!(
+                matches!(
+                    refused,
+                    Err(AttentionLedgerError::Refused {
+                        act: "the turn completion",
+                        ..
+                    })
+                ),
+                "weighed through {outside}: {refused:?}"
+            );
+        }
+        assert_eq!(scene.ledger_rows(), rows, "a refusal writes nothing");
+
+        let weighed = scene
+            .complete_through(&binding, started.revision, 0, written.revision)
+            .expect("the completion");
+        assert_eq!(
+            (
+                weighed.record,
+                weighed.weighed_item_revision,
+                weighed.starts
+            ),
+            (
+                attention_dsl::AttentionWeighingRecord::Weighed,
+                written.revision,
+                1
+            )
+        );
+        assert_eq!(
+            scene.decide(&binding, &written, 1),
+            AttentionTurnStartDecision::UpToDate,
+            "the turn's own writes owe no turn"
+        );
+        let scene = scene.reopen();
+        assert_eq!(
+            scene.decide(&binding, &written, 1),
+            AttentionTurnStartDecision::UpToDate,
+            "nor after a restart"
+        );
+
+        // Somebody else writes after the turn's own write: the completion
+        // weighs through the turn's own write only, and a turn is owed.
+        let (item, binding) = scene.goal("written by its turn, then by another").await;
+        let started = scene.start_a_turn(&binding, &item).await;
+        let own = scene.move_item(&started).await;
+        let foreign = scene.move_item(&own).await;
+        scene
+            .complete_through(&binding, started.revision, 0, own.revision)
+            .expect("the completion");
+        assert_eq!(
+            scene.decide(&binding, &foreign, 1),
+            AttentionTurnStartDecision::Started { starts: 2 },
+            "the other's write owes a turn"
+        );
+
+        // A turn that wrote nothing weighs the revision it was started at;
+        // a later write, anybody's, owes a turn.
+        let (item, binding) = scene.goal("the turn wrote nothing").await;
+        let started = scene.start_a_turn(&binding, &item).await;
+        let weighed = scene
+            .complete(&binding, started.revision, 0)
+            .expect("the completion");
+        assert_eq!(weighed.weighed_item_revision, started.revision);
+        assert_eq!(
+            scene.decide(&binding, &started, 1),
+            AttentionTurnStartDecision::UpToDate
+        );
+        let moved = scene.move_item(&started).await;
+        assert_eq!(
+            scene.decide(&binding, &moved, 1),
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+    }
+
+    /// The memory store completes through the same machine: past the item
+    /// is refused, and the started revision is taken.
+    #[tokio::test]
+    async fn attention_completion_in_the_memory_store_follows_the_same_bounds() {
+        let scene = Scene::new("completed in memory").await;
+        let now = Utc::now();
+        scene.mark_at(now).await;
+        let started = scene.item.revision;
+        assert_eq!(
+            scene.decide_at(started, 0, now).await,
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        let refused = scene.complete_through(started, 0, started + 1).await;
+        assert!(
+            matches!(
+                refused,
+                Err(AttentionLedgerError::Refused {
+                    act: "the turn completion",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        let weighed = scene
+            .complete_through(started, 0, started)
+            .await
+            .expect("the completion");
+        assert_eq!(
+            (weighed.record, weighed.weighed_item_revision),
+            (attention_dsl::AttentionWeighingRecord::Weighed, started)
         );
     }
 }

@@ -28,7 +28,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
-- `RecordAttentionTurnCompleted`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `RecordAttentionTurnCompleted`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, weighed_through_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `InitializeAttentionWeighing`(origin: AttentionWeighingOrigin, item_revision: u64)
 - `WithdrawAttentionTurnStart`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, scope: AttentionReconciliationScope, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
@@ -677,7 +677,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `TurnCompletedActive`
 - From: `Active`
-- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `continuity_carried`
   - `record_epoch_current`
@@ -686,12 +686,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
+  - `weighs_no_less_than_its_start`
+  - `weighs_no_more_than_the_item`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 
 ### `TurnCompletedPaused`
 - From: `Paused`
-- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `continuity_carried`
   - `record_epoch_current`
@@ -700,12 +702,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
+  - `weighs_no_less_than_its_start`
+  - `weighs_no_more_than_the_item`
 - Emits: `AttentionWeighingRecorded`
 - To: `Paused`
 
 ### `TurnCompletedSuperseded`
 - From: `Superseded`
-- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `continuity_carried`
   - `record_epoch_current`
@@ -714,12 +718,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
+  - `weighs_no_less_than_its_start`
+  - `weighs_no_more_than_the_item`
 - Emits: `AttentionWeighingRecorded`
 - To: `Superseded`
 
 ### `TurnCompletedStopped`
 - From: `Stopped`
-- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `continuity_carried`
   - `record_epoch_current`
@@ -728,6 +734,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
+  - `weighs_no_less_than_its_start`
+  - `weighs_no_more_than_the_item`
 - Emits: `AttentionWeighingRecorded`
 - To: `Stopped`
 

@@ -712,6 +712,7 @@ pub mod inputs {
         pub item_revision: u64,
         pub offered_starts: u64,
         pub observed_item_revision: u64,
+        pub weighed_through_item_revision: u64,
         pub continuity_carried: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,

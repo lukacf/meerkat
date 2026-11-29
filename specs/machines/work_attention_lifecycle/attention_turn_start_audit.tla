@@ -52,7 +52,10 @@
 \*     baselined or weighed at the item's revision;
 \*   - a completion counts only for the revision its turn was started at and
 \*     only for its own start (the count is its offer's plus one), never
-\*     moves the count, and is taken in every phase of the binding; marks,
+\*     moves the count, and is taken in every phase of the binding; it
+\*     leaves the record weighed at the revision the executor says the
+\*     turn's own writes left the item at, never before the started
+\*     revision and never past the item; marks,
 \*     completions, withdrawals and reconciliations do not ask the host's
 \*     switch;
 \*   - continuity is carried when the host's witness names the ledger, is of
@@ -501,11 +504,11 @@ AuditStart ==
 AuditComplete ==
     /\ \E completed \in AuditItemRevisions :
          \E offered \in AuditOfferedCounts :
-           \E continuity \in AuditContinuities :
-             /\ \/ TurnCompletedActive(completed, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedPaused(completed, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedSuperseded(completed, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedStopped(completed, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+           \E continuity \in AuditContinuities : \E through \in AuditItemRevisions :
+             /\ \/ TurnCompletedActive(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedPaused(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedSuperseded(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedStopped(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
              /\ audit_completed' = completed
              /\ audit_completion_offered' = offered
              /\ audit_resolution_continuity' = continuity
@@ -674,6 +677,13 @@ AuditCompletionNeverMovesTheCount ==
 AuditCompletionOnlyOfTheStartedRevision ==
     [][AuditCompletionStep => audit_completed' = weighed_item_revision]_<<vars, auditVars>>
 
+\* A completion leaves the record weighed from the started revision up to
+\* the item's, never before the one and never past the other.
+AuditCompletionWeighsFromItsStartToTheItem ==
+    [][AuditCompletionStep =>
+         /\ weighed_item_revision' >= weighed_item_revision
+         /\ weighed_item_revision' <= audit_item_revision]_<<vars, auditVars>>
+
 AuditCompletionOnlyOfItsOwnStart ==
     [][AuditCompletionStep => weighing_starts = audit_completion_offered' + 1]_<<vars, auditVars>>
 
@@ -686,7 +696,8 @@ AuditStartOnlyForTheCurrentProjection ==
 AuditStartedLeavesOnlyByItsEndOrAReconciliation ==
     [][(weighing_record = "Started" /\ weighing_record' # "Started") =>
          \/ /\ weighing_record' = "Weighed"
-            /\ weighed_item_revision' = weighed_item_revision
+            /\ weighed_item_revision' >= weighed_item_revision
+            /\ weighed_item_revision' <= audit_item_revision
          \/ /\ AuditWithdrawalStep
             /\ weighing_record' = "NeverWeighed"
          \/ /\ AuditReconciliationStep
@@ -904,13 +915,13 @@ AuditNoStartEnabled == \A offered \in AuditOfferedCounts : ~AuditStartEnabledUnd
 \* A completion of the started revision offered under `offered` is enabled
 \* now.
 AuditCompletionEnabledWith(offered, continuity) ==
-    ENABLED TurnCompletedActive(weighed_item_revision, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    ENABLED TurnCompletedActive(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditCompletionEnabledUnder(offered) == AuditCompletionEnabledWith(offered, "carried")
 
 \* The same for a binding that is paused.
 AuditCompletionEnabledWhilePausedUnder(offered) ==
     ENABLED TurnCompletedPaused(weighed_item_revision, offered, audit_item_revision,
-                                TRUE,
+                                weighed_item_revision, TRUE,
                                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 
 \* A mark is enabled now, by either arm.
@@ -1333,6 +1344,20 @@ NotAuditWitnessStandingStartIsReconciledOnlyByName ==
 NotAuditWitnessStartOfAnotherEpochIsBehindTheBoundary ==
     ~AuditWitnessStartOfAnotherEpochIsBehindTheBoundary
 NotAuditWitnessBindOnlyUnderTheCarriedReading == ~AuditWitnessBindOnlyUnderTheCarriedReading
+\* A turn that wrote its own item ended, and its completion weighed the
+\* record through that write: the record stands past the revision the turn
+\* was started at, at the item's, and no start is enabled.
+AuditWitnessCompletionWeighsThroughTheTurnsOwnWrite ==
+    /\ phase = "Active"
+    /\ audit_enabled
+    /\ weighing_record = "Weighed"
+    /\ AuditRecordTrusted
+    /\ audit_completed < weighed_item_revision
+    /\ weighed_item_revision = audit_item_revision
+    /\ ~AuditSomeStartEnabledWith("carried")
+
+NotAuditWitnessCompletionWeighsThroughTheTurnsOwnWrite ==
+    ~AuditWitnessCompletionWeighsThroughTheTurnsOwnWrite
 NotAuditWitnessStartUnderALiveClaim == ~AuditWitnessStartUnderALiveClaim
 NotAuditWitnessLapsedLeaseReadAsClaimLost == ~AuditWitnessLapsedLeaseReadAsClaimLost
 NotAuditWitnessReleasedClaimReadAsClaimLost == ~AuditWitnessReleasedClaimReadAsClaimLost

@@ -8787,17 +8787,52 @@ mod tests {
             .expect_err("an untracked input in the defer sweep is authority corruption");
     }
 
-    /// End `input_id` at the generated retry cap through the failed-run
-    /// rollback of `run_id`, as three failed starts do.
+    /// Fail `run_id` as the runtime loop's failed-run realization does
+    /// before it rolls the run's contributors back: `RunFailed` makes it the
+    /// run whose terminal the machine holds, and the run's return leaves the
+    /// running phase.
+    fn fail_the_run(driver: &mut EphemeralRuntimeDriver, run_id: &RunId) {
+        driver
+            .dsl_apply(
+                mm_dsl::MeerkatMachineInput::RunFailed {
+                    run_id: mm_dsl::RunId::from_domain(run_id),
+                    runtime_apply_failure_cause: Some(
+                        mm_dsl::RuntimeApplyFailureCause::RuntimeTurn,
+                    ),
+                    runtime_apply_failure_message: Some("the turn fails at its start".to_string()),
+                    machine_terminal_failure_observed: false,
+                    terminal_failure_source: None,
+                    error: "the turn fails at its start".to_string(),
+                },
+                "RunFailed",
+            )
+            .unwrap();
+        driver
+            .dsl_apply(
+                mm_dsl::MeerkatMachineInput::Fail {
+                    run_id: mm_dsl::RunId::from_domain(run_id),
+                },
+                "Fail",
+            )
+            .unwrap();
+    }
+
+    /// End `input_id` at the generated retry cap as three failed starts of
+    /// `run_id` do. The third start's run fails (`RunFailed`, which makes
+    /// `run_id` the run whose terminal the machine holds) and the failed
+    /// run's rollback ends the input.
     fn end_at_the_retry_cap(
         driver: &mut EphemeralRuntimeDriver,
         input_id: &InputId,
         run_id: &RunId,
     ) {
-        for _ in 0..3 {
+        for start in 1..=3 {
             driver
                 .machine_realize_stage_batch(std::slice::from_ref(input_id), run_id)
                 .unwrap();
+            if start == 3 {
+                fail_the_run(driver, run_id);
+            }
             driver
                 .rollback_staged(std::slice::from_ref(input_id))
                 .unwrap();
@@ -8806,6 +8841,19 @@ mod tests {
             driver.input_phase(input_id),
             Some(InputLifecycleState::Abandoned),
             "retry policy must abandon the input at the generated cap"
+        );
+    }
+
+    /// Archive `input_id` as a persistent driver does after the durable
+    /// receipt of its terminal: the machine tracks it no longer.
+    fn archive_as_after_its_receipt(driver: &mut EphemeralRuntimeDriver, input_id: &InputId) {
+        driver
+            .archive_terminal_inputs_after_durable_commit(std::slice::from_ref(input_id))
+            .expect("the ended input is archived as after its durable receipt");
+        assert_eq!(
+            driver.input_phase(input_id),
+            None,
+            "the archive removes the input from the machine's tracking"
         );
     }
 
@@ -8835,14 +8883,7 @@ mod tests {
             .contract_begin_run_authority(run_id.clone())
             .expect("runtime run authority should begin through generated DSL");
         end_at_the_retry_cap(&mut driver, &poison_id, &run_id);
-        driver
-            .archive_terminal_inputs_after_durable_commit(std::slice::from_ref(&poison_id))
-            .expect("the ended input is archived as after its durable receipt");
-        assert_eq!(
-            driver.input_phase(&poison_id),
-            None,
-            "the archive removes the input from the machine's tracking"
-        );
+        archive_as_after_its_receipt(&mut driver, &poison_id);
 
         driver
             .defer_queued_inputs_behind_backlog(&[poison_id.clone(), innocent_id.clone()], None)
@@ -8871,6 +8912,91 @@ mod tests {
         driver
             .defer_queued_inputs_behind_backlog(std::slice::from_ref(&poison_id), Some(&run_id))
             .expect_err("the record does not answer a cancellation's sweep");
+    }
+
+    /// The record is one run's, and the sweep's arm matches that run. An
+    /// input the cap ended in one run is not answered once another run has
+    /// been staged, nor after that other run failed and ended an input of
+    /// its own: the sweep of the later run passes over its own ended input
+    /// and still refuses the earlier one.
+    #[tokio::test]
+    async fn defer_refuses_an_input_a_staged_rollback_of_an_earlier_run_ended() {
+        let mut driver =
+            EphemeralRuntimeDriver::new(LogicalRuntimeId::new("defer-record-is-one-runs"));
+
+        let earlier = prompt_input("ended in the earlier run");
+        let earlier_id = earlier.id().clone();
+        driver.accept_input(earlier).await.unwrap();
+        let later = prompt_input("ended in the later run");
+        let later_id = later.id().clone();
+        driver.accept_input(later).await.unwrap();
+        let queued = prompt_input("queued behind both");
+        let queued_id = queued.id().clone();
+        driver.accept_input(queued).await.unwrap();
+
+        let earlier_run = RunId::new();
+        driver
+            .contract_begin_run_authority(earlier_run.clone())
+            .expect("the earlier run's authority begins through generated DSL");
+        end_at_the_retry_cap(&mut driver, &earlier_id, &earlier_run);
+        archive_as_after_its_receipt(&mut driver, &earlier_id);
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&earlier_id), None)
+            .expect("the earlier run's own sweep passes over the input its rollback ended");
+
+        // The later run is staged: the earlier run's record is over.
+        let later_run = RunId::new();
+        driver
+            .contract_begin_run_authority(later_run.clone())
+            .expect("the later run's authority begins through generated DSL");
+        driver
+            .machine_realize_stage_batch(std::slice::from_ref(&later_id), &later_run)
+            .unwrap();
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&earlier_id), None)
+            .expect_err("a later stage ends the earlier run's record");
+        driver
+            .rollback_staged(std::slice::from_ref(&later_id))
+            .unwrap();
+
+        // The later run fails and ends its own input at the cap.
+        end_at_the_retry_cap_after_one_start(&mut driver, &later_id, &later_run);
+        archive_as_after_its_receipt(&mut driver, &later_id);
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&earlier_id), None)
+            .expect_err("the later run's sweep does not answer the earlier run's input");
+        driver
+            .defer_queued_inputs_behind_backlog(&[later_id.clone(), queued_id.clone()], None)
+            .expect("the later run's sweep passes over the input its own rollback ended");
+        assert_eq!(driver.input_phase(&later_id), None);
+        assert_eq!(driver.dsl_queue_lane(), vec![queued_id]);
+    }
+
+    /// The remaining two failed starts of an input that already failed one
+    /// start of `run_id`: the last one fails the run and ends the input.
+    fn end_at_the_retry_cap_after_one_start(
+        driver: &mut EphemeralRuntimeDriver,
+        input_id: &InputId,
+        run_id: &RunId,
+    ) {
+        driver
+            .machine_realize_stage_batch(std::slice::from_ref(input_id), run_id)
+            .unwrap();
+        driver
+            .rollback_staged(std::slice::from_ref(input_id))
+            .unwrap();
+        driver
+            .machine_realize_stage_batch(std::slice::from_ref(input_id), run_id)
+            .unwrap();
+        fail_the_run(driver, run_id);
+        driver
+            .rollback_staged(std::slice::from_ref(input_id))
+            .unwrap();
+        assert_eq!(
+            driver.input_phase(input_id),
+            Some(InputLifecycleState::Abandoned),
+            "retry policy must abandon the input at the generated cap"
+        );
     }
 
     #[tokio::test]

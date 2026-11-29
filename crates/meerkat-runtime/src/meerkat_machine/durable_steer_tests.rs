@@ -2619,6 +2619,23 @@ async fn persistent_stop_of_a_failing_run_leaves_the_turn_queued_behind_it_to_ru
         .await;
     assert_next_run_carries_only_a_fresh_sentinel(&rig).await;
     assert_eq!(contributions(&rig.script.primitives(), &batch), 1);
+    // Read after the sweep and two later runs: the stopped input's stored
+    // record is what the stop left, with the one start it was staged for.
+    let runtime_id = MeerkatMachine::logical_runtime_id(&rig.session_id);
+    let row = store
+        .load_input_state(&runtime_id, &batch)
+        .await
+        .expect("load the stopped row")
+        .expect("the stopped row is stored");
+    assert_eq!(
+        (
+            row.seed.phase,
+            row.seed.terminal_outcome,
+            row.seed.attempt_count
+        ),
+        (InputLifecycleState::Abandoned, cancelled_terminal(), 1),
+        "the stopped input's stored record (phase, terminal record, attempts counted)"
+    );
 }
 
 /// Once the stop is committed, a failed interrupt dispatch does not fail the

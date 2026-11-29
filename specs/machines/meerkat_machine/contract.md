@@ -13409,6 +13409,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `sweep_is_not_a_cancellations`
   - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
   - `input_not_live`
   - `not_the_refused_run_sweep`
 - To: `Idle`
@@ -13419,6 +13420,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `sweep_is_not_a_cancellations`
   - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
   - `input_not_live`
   - `not_the_refused_run_sweep`
 - To: `Attached`
@@ -13429,6 +13431,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `sweep_is_not_a_cancellations`
   - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
   - `input_not_live`
   - `not_the_refused_run_sweep`
 - To: `Running`
@@ -13439,6 +13442,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `sweep_is_not_a_cancellations`
   - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
   - `input_not_live`
   - `not_the_refused_run_sweep`
 - To: `Retired`
@@ -13449,6 +13453,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `sweep_is_not_a_cancellations`
   - `input_ended_by_staged_rollback`
+  - `ended_in_the_run_whose_terminal_is_held`
   - `input_not_live`
   - `not_the_refused_run_sweep`
 - To: `Stopped`

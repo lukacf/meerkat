@@ -48,17 +48,23 @@
 //! input only when that record names it, for a sweep that is not a
 //! cancellation's, and only when the input is absent from every live input
 //! index. Absence alone never answers: an untracked input the record does
-//! not name stays a loud rejection. The arm names the cause of a failed
-//! apply only to stay apart from the refused-run arm.
+//! not name stays a loud rejection. The record is one run's
+//! (`staged_rollback_ended_run`), and the arm also requires that run to be
+//! the run whose terminal the machine holds: the failed run the sweep
+//! follows, since a sweep that is not a cancellation's names no run. An
+//! input without a run association is never recorded, and the record is
+//! cleared when an input is staged again (`StageForRun`), so it does not
+//! outlive the sweep it is for. The arm names the cause of a failed apply
+//! only to stay apart from the refused-run arm.
 //!
 //! This test pins all five arms: removing a no-op, absorbing corruption, or
 //! widening archived admission must remain a deliberate, reviewed change.
-//! A second row pins who writes the record: those two resolutions and no
-//! other transition.
+//! A second row pins who writes the record: those two resolutions name an
+//! input in it, `StageForRun` clears it, and no other transition touches it.
 
 use meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine;
 use meerkat_machine_schema::identity::{EnumTypeId, EnumVariantId, FieldId, IdentityError};
-use meerkat_machine_schema::{Expr, Guard, TriggerMatch};
+use meerkat_machine_schema::{Expr, Guard, TriggerMatch, Update};
 
 const DEFER_INPUT: &str = "DeferInputBehindBacklog";
 
@@ -192,7 +198,8 @@ fn disjuncts(expr: &Expr) -> Vec<&Expr> {
 
 /// The guards of the no-op for an input the staged rollback resolution
 /// ended: the sweep is not a cancellation's, the resolution's own record
-/// names the input, the input is absent from every live input index, and
+/// names the input, the run that record is for is the run whose terminal
+/// the machine holds, the input is absent from every live input index, and
 /// the run terminal is not a refused request (the refused-run arm answers
 /// that sweep, so the two never both match).
 fn assert_staged_rollback_guards(guards: &[Guard]) -> Result<(), IdentityError> {
@@ -211,6 +218,14 @@ fn assert_staged_rollback_guards(guards: &[Guard]) -> Result<(), IdentityError> 
             collection: Box::new(Expr::Field(FieldId::parse("staged_rollback_ended_inputs")?)),
             value: Box::new(Expr::Binding("input_id".into())),
         },
+        Expr::Neq(
+            Box::new(Expr::Field(FieldId::parse("staged_rollback_ended_run")?)),
+            Box::new(Expr::None),
+        ),
+        Expr::Eq(
+            Box::new(Expr::Field(FieldId::parse("turn_terminal_run_id")?)),
+            Box::new(Expr::Field(FieldId::parse("staged_rollback_ended_run")?)),
+        ),
     ];
     for expected in required {
         assert!(
@@ -352,36 +367,110 @@ fn defer_input_behind_backlog_is_total_over_resolved_members() -> Result<(), Ide
     Ok(())
 }
 
+/// Whether `updates`, at any depth of their conditions, insert a value
+/// into the set `field`.
+fn inserts_into(updates: &[Update], field: &str) -> bool {
+    updates.iter().any(|update| match update {
+        Update::SetInsert { field: set, .. } => format!("{set:?}").contains(field),
+        Update::Conditional {
+            then_updates,
+            else_updates,
+            ..
+        } => inserts_into(then_updates, field) || inserts_into(else_updates, field),
+        _ => false,
+    })
+}
+
 /// The record the staged-rollback no-op reads is written by the machine's
 /// own staged rollback resolutions that end an input (the attempt cap, a
-/// stop of the input's run) and by no other transition: nothing else can
-/// make the sweep pass over an untracked input, and the archive leaves the
-/// record alone.
+/// stop of the input's run): they alone name an input in it, and only an
+/// input that has a run association. `StageForRun` clears it and names
+/// nothing. No other transition touches it: nothing else can make the
+/// sweep pass over an untracked input, and the archive leaves the record
+/// alone.
 #[test]
 fn only_the_ending_staged_rollback_resolutions_write_the_defer_record() {
-    let writes_the_record = |updates: &[meerkat_machine_schema::Update]| {
-        let text = format!("{updates:?}");
-        text.contains("staged_rollback_ended_inputs") || text.contains("staged_rollback_ended_run")
+    const RECORD_INPUTS: &str = "staged_rollback_ended_inputs";
+    const RECORD_RUN: &str = "staged_rollback_ended_run";
+    let schema = dsl_meerkat_machine();
+    let names = |keep: &dyn Fn(&[Update]) -> bool| {
+        let mut names: Vec<String> = schema
+            .transitions
+            .iter()
+            .filter(|transition| keep(&transition.updates))
+            .map(|transition| transition.name.as_ref().to_string())
+            .collect();
+        names.sort();
+        names
     };
-    let mut writers: Vec<String> = dsl_meerkat_machine()
-        .transitions
-        .iter()
-        .filter(|transition| writes_the_record(&transition.updates))
-        .map(|transition| transition.name.as_ref().to_string())
-        .collect();
-    writers.sort();
-    let mut expected: Vec<String> = PHASES
-        .iter()
-        .flat_map(|phase| {
-            [
-                format!("ResolveStagedRollbackMaxAttemptsExhausted{phase}"),
-                format!("ResolveStagedRollbackRunStopped{phase}"),
-            ]
-        })
-        .collect();
-    expected.sort();
+    let family = |arms: &[&str]| {
+        let mut expected: Vec<String> = PHASES
+            .iter()
+            .flat_map(|phase| arms.iter().map(move |arm| format!("{arm}{phase}")))
+            .collect();
+        expected.sort();
+        expected
+    };
+
     assert_eq!(
-        writers, expected,
-        "the transitions that write the staged rollback record"
+        names(&|updates| inserts_into(updates, RECORD_INPUTS)),
+        family(&[
+            "ResolveStagedRollbackMaxAttemptsExhausted",
+            "ResolveStagedRollbackRunStopped"
+        ]),
+        "the transitions that name an input in the staged rollback record"
     );
+    assert_eq!(
+        names(&|updates| {
+            let text = format!("{updates:?}");
+            text.contains(RECORD_INPUTS) || text.contains(RECORD_RUN)
+        }),
+        family(&[
+            "ResolveStagedRollbackMaxAttemptsExhausted",
+            "ResolveStagedRollbackRunStopped",
+            "StageForRun"
+        ]),
+        "the transitions whose updates touch the staged rollback record"
+    );
+
+    for transition in &schema.transitions {
+        let name = transition.name.as_ref();
+        if name.starts_with("StageForRun") {
+            // The clear: the run is set to none and the set to the empty
+            // set, unconditionally.
+            let clears = |field: &str, value: &Expr| {
+                transition.updates.iter().any(|update| {
+                    matches!(update, Update::Assign { field: assigned, expr }
+                        if format!("{assigned:?}").contains(field) && expr == value)
+                })
+            };
+            assert!(
+                clears(RECORD_RUN, &Expr::None) && clears(RECORD_INPUTS, &Expr::EmptySet),
+                "{name}: staging an input clears the staged rollback record, got {:?}",
+                transition.updates
+            );
+        } else if inserts_into(&transition.updates, RECORD_INPUTS) {
+            // The insert is under the condition that the input has a run
+            // association, so an input without one is never recorded.
+            let has_run = Expr::MapContainsKey {
+                map: Box::new(Expr::Field(
+                    FieldId::parse("input_run_associations").expect("a field id"),
+                )),
+                key: Box::new(Expr::Binding("input_id".into())),
+            };
+            assert!(
+                !transition.updates.iter().any(|update| matches!(
+                    update,
+                    Update::SetInsert { field, .. } if format!("{field:?}").contains(RECORD_INPUTS)
+                )) && transition.updates.iter().any(|update| matches!(
+                    update,
+                    Update::Conditional { condition, then_updates, .. }
+                        if condition == &has_run && inserts_into(then_updates, RECORD_INPUTS)
+                )),
+                "{name}: the record names an input only under the condition that it has a run \
+                 association, got {:?}",
+                transition.updates
+            );
+        }
+    }
 }

@@ -6366,6 +6366,7 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "Weighed",
                     "Started",
                     "Unresolved",
+                    "EndedIncomplete",
                 ],
             ),
             NamedTypeBinding::string_enum(
@@ -6382,6 +6383,7 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "Unresolved",
                     "OptedOut",
                     "ContinuityNotCarried",
+                    "EndedIncomplete",
                 ],
             ),
             NamedTypeBinding::string_enum(
@@ -6414,6 +6416,10 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
             NamedTypeBinding::string_enum(
                 "AttentionHandoverDeduplication",
                 &["NotStated", "DurableForTheTarget"],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionRunTerminal",
+                &["NoneOnRecord", "Completed", "EndedWithoutCompleting"],
             ),
         ],
         vec![],

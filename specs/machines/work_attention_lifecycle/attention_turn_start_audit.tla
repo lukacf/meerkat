@@ -632,10 +632,10 @@ AuditReconcile ==
          \E fence \in AuditItemRevisions :
            \E offered \in AuditOfferedCounts :
              \E continuity \in AuditContinuities : \E scope \in AuditScopes :
-               /\ \/ ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                  \/ ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                  \/ ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                  \/ ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+               /\ \/ ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+                  \/ ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+                  \/ ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+                  \/ ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
                /\ audit_reconcile_grant' = grant
                /\ audit_reconcile_fence' = fence
                /\ audit_reconcile_offered' = offered
@@ -1068,7 +1068,7 @@ AuditBindOnlyWhileContinuityIsCarried ==
 AuditReconcileEnabled(grant, fence, offered) ==
     ENABLED ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant,
                                     "NamedRecord", TRUE,
-                                    audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                                    audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
 
 \* A reconciliation behind the boundary is enabled now, in some phase, under
 \* some grant, fence, count and reading of the witness.
@@ -1077,10 +1077,10 @@ AuditBoundaryReconcileEnabled ==
       \E fence \in AuditItemRevisions :
         \E offered \in AuditOfferedCounts :
           \E continuity \in AuditContinuities :
-            \/ ENABLED ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-            \/ ENABLED ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-            \/ ENABLED ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-            \/ ENABLED ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+            \/ ENABLED ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+            \/ ENABLED ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+            \/ ENABLED ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+            \/ ENABLED ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
 
 \* A record started in the ledger's current epoch is never reconciled
 \* behind the boundary, in any phase and whatever is granted or named.

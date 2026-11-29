@@ -16,6 +16,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `bound_claimed_at_utc_ms`: `u64`
 - `weighing_starts`: `u64`
 - `started_claimed_at_utc_ms`: `u64`
+- `incomplete_end_starts`: `u64`
+- `marked_item_revision`: `u64`
 
 ## Inputs
 - `Pause`(expected_revision: u64, until_utc_ms: Option<u64>)
@@ -32,9 +34,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecordAttentionTurnCompleted`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, weighed_through_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `InitializeAttentionWeighing`(origin: AttentionWeighingOrigin, item_revision: u64, creator: AttentionBindingCreator, mode: WorkAttentionMode, replaced_record: AttentionWeighingRecord, replaced_weighed_item_revision: u64)
 - `WithdrawAttentionTurnStart`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
-- `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, scope: AttentionReconciliationScope, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, scope: AttentionReconciliationScope, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool, acknowledges_incomplete_end: Bool)
 - `ClassifyAttentionAttempt`(attempt_starts: u64, handover_target_is_recorded: Bool, deduplication: AttentionHandoverDeduplication, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `ObserveAttentionContinuity`(witness_names_ledger: Bool, witness_epoch: u64, ledger_epoch: u64, witness_starts: u64, ledger_starts: u64, witness_resolutions: u64, ledger_resolutions: u64)
+- `RecordAttentionTurnEnded`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, terminal: AttentionRunTerminal, stage_attempts: u64, receipt_names_the_start: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 
 ## Signals
 
@@ -51,6 +54,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AttentionWeighingReconciled`(item_revision: u64, starts: u64)
 - `AttentionAttemptClassified`(verdict: AttentionAttemptVerdict)
 - `AttentionContinuityObserved`(carried: Bool)
+- `AttentionAnothersWriteMarked`(item_revision: u64)
+- `AttentionIncompleteEndAcknowledged`(starts: u64)
 
 ## Helpers
 - `attention_is_adversarial`(mode: WorkAttentionMode) -> `Bool`
@@ -79,6 +84,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `unrecorded_carries_no_revision`
 - `unrecorded_is_unbound`
 - `no_start_counted_means_no_start_claim`
+- `incomplete_end_names_a_counted_start`
+- `ended_incomplete_stands_at_its_own_start`
+- `anothers_write_is_marked_only_past_a_start`
 
 ## Transitions
 ### `PauseActive`
@@ -475,6 +483,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
   - `not_started_at_the_attempts_count`
+  - `no_incomplete_end_stands`
 - Emits: `AttentionAttemptClassified`
 - To: `Active`
 
@@ -649,6 +658,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `not_unresolved`
   - `claim_live`
   - `no_start_outstanding`
+  - `no_incomplete_end_stands`
   - `reopens_nothing_at_an_unchanged_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
@@ -665,6 +675,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `not_unresolved`
   - `claim_absent`
   - `no_start_outstanding`
+  - `no_incomplete_end_stands`
   - `reopens_nothing_at_an_unchanged_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
@@ -877,7 +888,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReconcileWeighingActive`
 - From: `Active`
-- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
 - Guards:
   - `continuity_carried`
   - `record_names_this_binding`
@@ -885,6 +896,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `has_record`
   - `attempt_unaccounted_for_or_record_not_carried`
   - `a_standing_start_is_named_singly`
+  - `acknowledges_no_incomplete_end`
   - `granted`
   - `fence_is_the_item_revision`
   - `reconciles_a_real_revision`
@@ -894,7 +906,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReconcileWeighingPaused`
 - From: `Paused`
-- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
 - Guards:
   - `continuity_carried`
   - `record_names_this_binding`
@@ -902,6 +914,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `has_record`
   - `attempt_unaccounted_for_or_record_not_carried`
   - `a_standing_start_is_named_singly`
+  - `acknowledges_no_incomplete_end`
   - `granted`
   - `fence_is_the_item_revision`
   - `reconciles_a_real_revision`
@@ -911,7 +924,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReconcileWeighingSuperseded`
 - From: `Superseded`
-- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
 - Guards:
   - `continuity_carried`
   - `record_names_this_binding`
@@ -919,6 +932,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `has_record`
   - `attempt_unaccounted_for_or_record_not_carried`
   - `a_standing_start_is_named_singly`
+  - `acknowledges_no_incomplete_end`
   - `granted`
   - `fence_is_the_item_revision`
   - `reconciles_a_real_revision`
@@ -928,7 +942,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReconcileWeighingStopped`
 - From: `Stopped`
-- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
 - Guards:
   - `continuity_carried`
   - `record_names_this_binding`
@@ -936,11 +950,299 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `has_record`
   - `attempt_unaccounted_for_or_record_not_carried`
   - `a_standing_start_is_named_singly`
+  - `acknowledges_no_incomplete_end`
   - `granted`
   - `fence_is_the_item_revision`
   - `reconciles_a_real_revision`
   - `names_the_record_attempt`
 - Emits: `AttentionWeighingReconciled`
+- To: `Stopped`
+
+### `TurnEndedIncomplete`
+- From: `Active`
+- On: `RecordAttentionTurnEnded`(item_revision, offered_starts, observed_item_revision, terminal, stage_attempts, receipt_names_the_start, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `ends_the_started_revision`
+  - `ends_its_own_start`
+  - `the_receipt_names_the_start`
+  - `ended_without_completing`
+  - `a_request_was_staged`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `TurnEndedNeverStaged`
+- From: `Active`
+- On: `RecordAttentionTurnEnded`(item_revision, offered_starts, observed_item_revision, terminal, stage_attempts, receipt_names_the_start, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `ends_the_started_revision`
+  - `ends_its_own_start`
+  - `the_receipt_names_the_start`
+  - `ended_without_completing`
+  - `no_request_was_ever_staged`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `MarkAnothersWriteWhileStarted`
+- From: `Active`
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `started`
+  - `the_write_is_past_the_started_revision`
+  - `the_mark_is_never_lowered`
+- Emits: `AttentionAnothersWriteMarked`
+- To: `Active`
+
+### `MarkAnothersWriteAfterIncompleteEnd`
+- From: `Active`
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `ended_incomplete`
+  - `the_write_is_past_the_started_revision`
+  - `the_mark_is_never_lowered`
+- Emits: `AttentionAnothersWriteMarked`
+- To: `Active`
+
+### `ClassifyWeighingEndedIncomplete`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `ended_incomplete`
+  - `claim_not_lost`
+  - `claim_stands`
+  - `no_write_by_another_is_marked_past_the_start`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `ClassifyWeighingOwedAfterIncompleteEnd`
+- From: `Active`
+- On: `ClassifyAttentionWeighing`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `ended_incomplete`
+  - `claim_not_lost`
+  - `claim_stands`
+  - `a_write_by_another_is_marked_past_the_start`
+- Emits: `AttentionWeighingClassified`
+- To: `Active`
+
+### `TurnStartAfterIncompleteEnd`
+- From: `Active`
+- On: `RecordAttentionTurnStart`(expected_revision, projected_item_revision, item_revision, offered_starts, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `weighs_the_current_item`
+  - `weighs_a_real_revision`
+  - `claim_stands`
+  - `offer_is_current`
+  - `ended_incomplete`
+  - `a_write_by_another_is_marked_past_the_start`
+  - `the_mark_is_not_ahead_of_the_item`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `ClassifyAttemptEndedIncomplete`
+- From: `Active`
+- On: `ClassifyAttentionAttempt`(attempt_starts, handover_target_is_recorded, deduplication, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `turn_starts_enabled`
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `ended_incomplete`
+- Emits: `AttentionAttemptClassified`
+- To: `Active`
+
+### `ReconcileAcknowledgingIncompleteEndActive`
+- From: `Active`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `ended_incomplete`
+  - `acknowledges_the_incomplete_end`
+  - `the_record_is_named`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `an_incomplete_end_is_on_record`
+  - `names_the_start_that_ended_incomplete`
+- Emits: `AttentionWeighingReconciled`, `AttentionIncompleteEndAcknowledged`
+- To: `Active`
+
+### `ReconcileAcknowledgingIncompleteEndPaused`
+- From: `Paused`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `ended_incomplete`
+  - `acknowledges_the_incomplete_end`
+  - `the_record_is_named`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `an_incomplete_end_is_on_record`
+  - `names_the_start_that_ended_incomplete`
+- Emits: `AttentionWeighingReconciled`, `AttentionIncompleteEndAcknowledged`
+- To: `Paused`
+
+### `ReconcileAcknowledgingIncompleteEndSuperseded`
+- From: `Superseded`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `ended_incomplete`
+  - `acknowledges_the_incomplete_end`
+  - `the_record_is_named`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `an_incomplete_end_is_on_record`
+  - `names_the_start_that_ended_incomplete`
+- Emits: `AttentionWeighingReconciled`, `AttentionIncompleteEndAcknowledged`
+- To: `Superseded`
+
+### `ReconcileAcknowledgingIncompleteEndStopped`
+- From: `Stopped`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `ended_incomplete`
+  - `acknowledges_the_incomplete_end`
+  - `the_record_is_named`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `an_incomplete_end_is_on_record`
+  - `names_the_start_that_ended_incomplete`
+- Emits: `AttentionWeighingReconciled`, `AttentionIncompleteEndAcknowledged`
+- To: `Stopped`
+
+### `AcknowledgeIncompleteEndActive`
+- From: `Active`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `no_incomplete_end_stands`
+  - `acknowledges_the_incomplete_end`
+  - `the_record_is_named`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `an_incomplete_end_is_on_record`
+  - `names_the_start_that_ended_incomplete`
+- Emits: `AttentionIncompleteEndAcknowledged`
+- To: `Active`
+
+### `AcknowledgeIncompleteEndPaused`
+- From: `Paused`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `no_incomplete_end_stands`
+  - `acknowledges_the_incomplete_end`
+  - `the_record_is_named`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `an_incomplete_end_is_on_record`
+  - `names_the_start_that_ended_incomplete`
+- Emits: `AttentionIncompleteEndAcknowledged`
+- To: `Paused`
+
+### `AcknowledgeIncompleteEndSuperseded`
+- From: `Superseded`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `no_incomplete_end_stands`
+  - `acknowledges_the_incomplete_end`
+  - `the_record_is_named`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `an_incomplete_end_is_on_record`
+  - `names_the_start_that_ended_incomplete`
+- Emits: `AttentionIncompleteEndAcknowledged`
+- To: `Superseded`
+
+### `AcknowledgeIncompleteEndStopped`
+- From: `Stopped`
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding, acknowledges_incomplete_end)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `no_incomplete_end_stands`
+  - `acknowledges_the_incomplete_end`
+  - `the_record_is_named`
+  - `granted`
+  - `fence_is_the_item_revision`
+  - `reconciles_a_real_revision`
+  - `an_incomplete_end_is_on_record`
+  - `names_the_start_that_ended_incomplete`
+- Emits: `AttentionIncompleteEndAcknowledged`
 - To: `Stopped`
 
 ## Coverage

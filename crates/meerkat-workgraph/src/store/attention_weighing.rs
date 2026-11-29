@@ -109,8 +109,11 @@ use crate::types::{
 type WeighingKey = (String, WorkNamespace, WorkAttentionBindingId);
 type WeighingRefusal = attention_dsl::WorkAttentionLifecycleMachineTransitionError;
 
-/// One binding's weighing record: the five machine members that are not part
-/// of the stored binding. The default is the machine's init: no record.
+/// One binding's weighing record: the seven machine members that are not
+/// part of the stored binding. The default is the machine's init: no record.
+/// A row written before the last two members existed reads them as zero; a
+/// build that does not know them reads a row that carries them as
+/// unreadable, which is closed for that binding and never "no record".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AttentionWeighing {
@@ -123,6 +126,17 @@ pub(crate) struct AttentionWeighing {
     /// The `claimed_at` of the claim the latest start was made under; 0 = no
     /// start yet, or a start made with no claim.
     pub(crate) started_claimed_at_utc_ms: u64,
+    /// The count of the latest start that ended incomplete with effects
+    /// unknown; 0 = none, or acknowledged. It is kept through a later
+    /// start, its completion and an ordinary reconciliation: only a
+    /// reconciliation that says it acknowledges the end clears it.
+    #[serde(default)]
+    pub(crate) incomplete_end_starts: u64,
+    /// The item's revision at which a write by another than a pursuer was
+    /// last marked while a start was outstanding or after it ended
+    /// incomplete; 0 = none.
+    #[serde(default)]
+    pub(crate) marked_item_revision: u64,
 }
 
 /// One row of the ledger: a binding's record with what the ledger knows of
@@ -314,6 +328,11 @@ pub(crate) enum AttentionTurnStartDecision {
     /// and nothing is written until a declared restore seats the witness
     /// again and the record is reconciled.
     ContinuityNotCarried,
+    /// The record's latest start ended incomplete, with effects unknown,
+    /// and no write by another than a pursuer is marked past the started
+    /// revision: nothing starts and nothing is written. The record waits
+    /// for such a write or for a reconciliation.
+    EndedIncomplete,
     /// A turn is owed and the machine refused this start: the projection is
     /// behind the item, or the offer was made under a count the record has
     /// passed.
@@ -828,7 +847,7 @@ fn weighing_scene(
 }
 
 /// Recover the machine from the binding's stored state with the record's
-/// five members filled in, apply one input, and read the record back from
+/// seven members filled in, apply one input, and read the record back from
 /// the machine's next state.
 fn apply_weighing(
     binding: &WorkAttentionBinding,
@@ -847,6 +866,8 @@ fn apply_weighing(
     state.bound_claimed_at_utc_ms = weighing.bound_claimed_at_utc_ms;
     state.weighing_starts = weighing.starts;
     state.started_claimed_at_utc_ms = weighing.started_claimed_at_utc_ms;
+    state.incomplete_end_starts = weighing.incomplete_end_starts;
+    state.marked_item_revision = weighing.marked_item_revision;
     let mut authority =
         attention_dsl::WorkAttentionLifecycleMachineAuthority::recover_from_state(state)?;
     let transition =
@@ -859,6 +880,8 @@ fn apply_weighing(
             bound_claimed_at_utc_ms: next.bound_claimed_at_utc_ms,
             starts: next.weighing_starts,
             started_claimed_at_utc_ms: next.started_claimed_at_utc_ms,
+            incomplete_end_starts: next.incomplete_end_starts,
+            marked_item_revision: next.marked_item_revision,
         },
         transition,
     ))
@@ -1072,10 +1095,12 @@ fn classify_weighing(
 
 /// The unweighed mark: takes a record that exists back to never weighed,
 /// bound to the target's live claim when there is one. It reaches only the
-/// two mark arms, so it cannot record a start. The machine refuses it on a
-/// missing, untrusted or unresolved record, on a record at "started", and on
-/// a record weighed at the item's revision: a mark carries no actor and no
-/// reason, so it brings nothing into being and reopens nothing.
+/// mark arms, so it cannot record a start. The machine refuses it on a
+/// missing, untrusted or unresolved record and on a record weighed at the
+/// item's revision: a mark carries no actor and no reason, so it brings
+/// nothing into being and reopens nothing. A record at "started" and a
+/// record whose start ended incomplete are never taken back to never
+/// weighed: see `mark_in` for what a mark leaves there.
 /// A pursuer's write, as the pursuit is told of it: a write to the item by
 /// the binding's own target or by another pursuer of the same item, which
 /// a running process weighs for nobody. The record moves to
@@ -1106,6 +1131,14 @@ fn weigh_pursuer_write_in(
     .map_err(|refusal| machine_refused("the pursuer's write", refusal))
 }
 
+/// The mark, through the machine's mark arms. On a record at "started" and
+/// on a record whose start ended incomplete it keeps the record's state and
+/// stores the item's revision as the revision of a write by another than a
+/// pursuer, only past the started revision and never lowered: after an
+/// incomplete end that mark is what owes one turn. Everywhere else it is
+/// the unweighed mark described above. The caller is the pursuit, and its
+/// word that the write was another's comes from the origin of the commit
+/// it was told of.
 fn mark_in(
     scene: &WeighingScene,
     expected_binding_revision: u64,
@@ -1195,6 +1228,9 @@ fn decide_in(
                 "the host's continuity witness does not carry the attention weighing ledger; no turn is started"
             );
             AttentionTurnStartDecision::ContinuityNotCarried
+        }
+        attention_dsl::AttentionWeighingVerdict::EndedIncomplete => {
+            AttentionTurnStartDecision::EndedIncomplete
         }
         attention_dsl::AttentionWeighingVerdict::ClaimChanged => {
             return Err(WorkGraphError::Store(format!(
@@ -1287,6 +1323,67 @@ fn withdraw_in(
     .map_err(|refusal| machine_refused("the withdrawal of a start", refusal))
 }
 
+/// The end of a started turn's run that did not complete, as its caller read
+/// it from the runtime's durable terminal receipt of the input bound to the
+/// start. Raw facts: the machine decides what they mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttentionTurnEnd {
+    /// The revision the start was decided at.
+    pub(crate) item_revision: u64,
+    /// The count the start was offered under.
+    pub(crate) offered_starts: u64,
+    /// How the input ended. `NoneOnRecord` when no receipt was read.
+    pub(crate) terminal: attention_dsl::AttentionRunTerminal,
+    /// The runtime's count of stage attempts for the input.
+    pub(crate) stage_attempts: u64,
+    /// The receipt is of the input whose key is this start's attempt
+    /// identity. False when the receipt is missing, unreadable or of
+    /// another input.
+    pub(crate) receipt_names_the_start: bool,
+}
+
+fn turn_end_input(
+    scene: &WeighingScene,
+    end: &AttentionTurnEnd,
+) -> attention_dsl::WorkAttentionLifecycleInput {
+    attention_dsl::WorkAttentionLifecycleInput::RecordAttentionTurnEnded {
+        item_revision: end.item_revision,
+        offered_starts: end.offered_starts,
+        observed_item_revision: scene.item_revision,
+        terminal: end.terminal,
+        stage_attempts: end.stage_attempts,
+        receipt_names_the_start: end.receipt_names_the_start,
+        continuity_carried: scene.continuity_carried,
+        record_epoch: scene.evidence.record_epoch,
+        ledger_epoch: scene.evidence.ledger_epoch,
+        record_names_binding: scene.evidence.record_names_binding,
+    }
+}
+
+/// The end of a started turn's run that did not complete. It is a
+/// resolution: it takes no claim observation and no binding revision, is
+/// taken only while continuity is carried, and names its start as a
+/// completion does (the revision it was decided at and the count it was
+/// offered under). The machine makes the split from the raw facts. With a
+/// receipt that names the start, an end without completing and any stage
+/// attempt, the record is left "ended incomplete": what the run did is not
+/// known, the old request is never sent again, and nothing starts until a
+/// write by another than a pursuer is marked past the started revision or
+/// an operator reconciles the record. With the same receipt and no stage
+/// attempt at all, the attempt started nothing and the record is left as a
+/// withdrawal leaves it. Anything else is refused and writes nothing: no
+/// receipt, a receipt of another input, a completed run (its completion
+/// settles it), another count or revision, an untrusted row, a ledger that
+/// is not carried, a binding that is not Active.
+fn end_turn_in(
+    scene: &WeighingScene,
+    end: &AttentionTurnEnd,
+) -> Result<AttentionWeighing, AttentionLedgerError> {
+    apply_weighing(&scene.binding, scene.weighing, turn_end_input(scene, end))
+        .map(|(ended, _)| ended)
+        .map_err(|refusal| machine_refused("the incomplete end of a turn", refusal))
+}
+
 /// A reconciliation as its actor gives it: the binding revision and the item
 /// revision the actor read, the count of the attempt the actor names, the
 /// host's grant, and who reconciles and why.
@@ -1306,6 +1403,15 @@ pub(crate) struct AttentionReconciliation {
     /// machine as given: under the second the machine refuses a record
     /// started in the ledger's current epoch.
     pub(crate) scope: attention_dsl::AttentionReconciliationScope,
+    /// The actor's own word that this act acknowledges an incomplete end:
+    /// `offered_starts` then names the count of the start that ended
+    /// incomplete. Only such an act clears the record's marker of that
+    /// end; it is taken on a named record the ledger's evidence carries.
+    /// On a record that stands at the incomplete end it also baselines
+    /// the record; on a record that has moved on it clears the marker and
+    /// nothing else. An acknowledgment says that the end was seen, never
+    /// that its effects are known or safe.
+    pub(crate) acknowledges_incomplete_end: bool,
     /// Who reconciles. Kept in the receipt; it decides nothing.
     pub(crate) principal: String,
     /// Why. Kept in the receipt; it decides nothing.
@@ -1323,8 +1429,16 @@ pub(crate) struct AttentionReconciliationReceipt {
     pub(crate) item_revision: u64,
     /// The count of the attempt that was reconciled.
     pub(crate) starts: u64,
-    /// The record's value before: "started" or "unresolved".
+    /// The record's value before the act. An act that acknowledged an
+    /// incomplete end on a record that had moved on left that value as it
+    /// was and baselined nothing: `item_revision` is then the fence only.
     pub(crate) reconciled_from: attention_dsl::AttentionWeighingRecord,
+    /// The count of the start whose incomplete end this act acknowledged;
+    /// 0 when it acknowledged none. With `reconciled_from` "ended
+    /// incomplete" the act also baselined the record; with any other
+    /// value it cleared the marker only. Acknowledged is not safe: the
+    /// receipt says who saw the end, never what the run did.
+    pub(crate) acknowledged_incomplete_end_starts: u64,
     pub(crate) principal: String,
     pub(crate) reason: String,
 }
@@ -1344,6 +1458,7 @@ fn reconcile_input(
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
+        acknowledges_incomplete_end: reconciliation.acknowledges_incomplete_end,
     }
 }
 
@@ -1422,6 +1537,7 @@ fn record_awaiting(
         offered_starts: scene.weighing.starts,
         grant: attention_dsl::AttentionReconciliationGrant::HostOperator,
         scope,
+        acknowledges_incomplete_end: false,
         principal: String::new(),
         reason: String::new(),
     };
@@ -1469,7 +1585,11 @@ fn record_awaiting(
 /// evidence carries that is neither started nor unresolved. An act with no
 /// principal or no reason is refused here, before the machine is asked: it
 /// would leave a receipt that names nobody. Nothing else reconciles: not a
-/// replacement, not a stop, not a released claim.
+/// replacement, not a stop, not a released claim. It also takes a record
+/// whose start ended incomplete, named singly, and leaves it baselined
+/// with its marker kept. An act that says it acknowledges an incomplete
+/// end goes to the two acknowledging arms instead: see
+/// `AttentionReconciliation::acknowledges_incomplete_end`.
 fn reconcile_in(
     scene: &WeighingScene,
     reconciliation: &AttentionReconciliation,
@@ -1487,12 +1607,23 @@ fn reconcile_in(
         .into());
     }
     let binding = &scene.binding;
-    let (reconciled, _) = apply_weighing(
+    let (reconciled, transition) = apply_weighing(
         binding,
         scene.weighing,
         reconcile_input(scene, reconciliation),
     )
     .map_err(|refusal| machine_refused("the reconciliation", refusal))?;
+    // Whether the act acknowledged an incomplete end, and of which start,
+    // is the machine's word: its effect, never the caller's argument.
+    let mut acknowledged_incomplete_end_starts = 0;
+    for effect in transition.effects() {
+        if let attention_dsl::WorkAttentionLifecycleEffect::AttentionIncompleteEndAcknowledged {
+            starts,
+        } = effect
+        {
+            acknowledged_incomplete_end_starts = *starts;
+        }
+    }
     Ok((
         reconciled,
         AttentionReconciliationReceipt {
@@ -1501,6 +1632,7 @@ fn reconcile_in(
             item_revision: scene.item_revision,
             starts: scene.weighing.starts,
             reconciled_from: scene.weighing.record,
+            acknowledged_incomplete_end_starts,
             principal: reconciliation.principal.clone(),
             reason: reconciliation.reason.clone(),
         },
@@ -1534,7 +1666,8 @@ fn next_row(
 }
 
 /// Whether a prune must leave a terminal binding: its ledger row holds a
-/// start with no end or an unresolved record, or is of another epoch than
+/// start with no end, a start that ended incomplete or an unresolved
+/// record, or is of another epoch than
 /// the ledger's. Only a completion, a withdrawal or a reconciliation takes
 /// such a record on, and each reads the binding; without it the record
 /// could leave by no act. A binding whose row is settled is pruned as
@@ -1545,6 +1678,7 @@ pub(super) fn row_keeps_its_binding(row: &AttentionLedgerRow, ledger_epoch: u64)
             row.weighing.record,
             attention_dsl::AttentionWeighingRecord::Started
                 | attention_dsl::AttentionWeighingRecord::Unresolved
+                | attention_dsl::AttentionWeighingRecord::EndedIncomplete
         )
 }
 
@@ -1681,7 +1815,9 @@ struct BindingCreation {
 /// unresolved. `rows` are the item's ledger rows by binding id, whatever
 /// their binding's target or phase and whether their binding still exists; a
 /// row that cannot be read is `None`. `bindings` are the item's other
-/// bindings. A row at "started" or "unresolved", a row of another epoch, a
+/// bindings. A row at "started" or "unresolved", a row whose start ended
+/// incomplete (its work was started, so it is never "owed, never started",
+/// whoever makes the replacement), a row of another epoch, a
 /// row ahead of the item, a row whose target is not its binding's, a row
 /// that cannot be read and a binding with no row each leave one. So does a
 /// re-creation, whatever the rows say, and an item that is older than the
@@ -1706,6 +1842,7 @@ fn origin_for_new_binding(
                 row.weighing.record,
                 attention_dsl::AttentionWeighingRecord::Started
                     | attention_dsl::AttentionWeighingRecord::Unresolved
+                    | attention_dsl::AttentionWeighingRecord::EndedIncomplete
             ) || row.epoch != ledger_epoch
                 || row.weighing.weighed_item_revision > item.revision
                 || bindings
@@ -2263,6 +2400,35 @@ impl MemoryWorkGraphState {
         Ok(withdrawn)
     }
 
+    fn record_attention_turn_ended(
+        &mut self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        end: &AttentionTurnEnd,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        // The end of a run asks no claim either.
+        let now = Utc::now();
+        let WeighingReading {
+            key,
+            scene,
+            row,
+            ledger_epoch,
+        } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
+        self.resolution_needs_the_witness()?;
+        let scene = scene.with_continuity(self.observe_continuity())?;
+        let ended = end_turn_in(&scene, end)?;
+        // The incomplete end is a resolution: announced before the ledger
+        // writes it, counted after.
+        self.attention_resolution_intended()?;
+        self.attention_weighing.insert(
+            key,
+            next_row(&scene.binding, row.as_ref(), ended, ledger_epoch),
+        );
+        self.attention_resolution_committed();
+        Ok(ended)
+    }
+
     fn reconcile_attention_weighing(
         &mut self,
         realm_id: &str,
@@ -2483,6 +2649,19 @@ impl MemoryWorkGraphStore {
         )
     }
 
+    /// Record that a started turn's run ended without completing: see
+    /// `end_turn_in`.
+    pub(crate) async fn record_attention_turn_ended(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        end: &AttentionTurnEnd,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        let mut guard = self.inner.write().await;
+        guard.record_attention_turn_ended(realm_id, namespace, binding_id, end)
+    }
+
     /// Reconcile a binding's record: see `reconcile_in`. The record and the
     /// receipt are written under the store's one lock.
     pub(crate) async fn reconcile_attention_weighing(
@@ -2655,6 +2834,7 @@ fn migration_0001_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), 
             item_revision INTEGER NOT NULL,
             starts INTEGER NOT NULL,
             reconciled_from TEXT NOT NULL,
+            acknowledged_incomplete_end_starts INTEGER NOT NULL,
             principal TEXT NOT NULL,
             reason TEXT NOT NULL,
             at_utc TEXT NOT NULL,
@@ -3308,8 +3488,8 @@ fn write_reconciliation_receipt(
     conn.execute(
         "INSERT INTO workgraph_attention_weighing_reconciliation
             (realm_id, namespace, binding_id, row_revision, item_id, item_revision, starts,
-             reconciled_from, principal, reason, at_utc)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             reconciled_from, acknowledged_incomplete_end_starts, principal, reason, at_utc)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             realm_id,
             namespace.as_str(),
@@ -3319,6 +3499,7 @@ fn write_reconciliation_receipt(
             ledger_number(receipt.item_revision)?,
             ledger_number(receipt.starts)?,
             reconciled_from,
+            ledger_number(receipt.acknowledged_incomplete_end_starts)?,
             receipt.principal,
             receipt.reason,
             now.to_rfc3339(),
@@ -3612,8 +3793,8 @@ enum WeighingAct<'a> {
     /// The ask whether an attempt may be handed over again: it reads the
     /// witness as a decision does and writes nothing to the ledger.
     Attempt,
-    /// A completion, a withdrawal or a reconciliation: it raises the
-    /// ledger's count of resolutions.
+    /// A completion, a withdrawal, an incomplete end or a reconciliation:
+    /// it raises the ledger's count of resolutions.
     Resolution,
 }
 
@@ -4278,6 +4459,23 @@ impl SqliteWorkGraphStore {
         })
     }
 
+    /// Record that a started turn's run ended without completing: see
+    /// `end_turn_in`. It is a resolution: the witness is told before the
+    /// ledger writes it and of its count after.
+    pub(crate) fn record_attention_turn_ended(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        end: &AttentionTurnEnd,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        let act = WeighingAct::Resolution;
+        self.weigh(realm_id, namespace, binding_id, Utc::now(), act, |scene| {
+            let ended = end_turn_in(scene, end)?;
+            Ok((ended, Some(ended)))
+        })
+    }
+
     /// Reconcile a binding's record: see `reconcile_in`. The record and the
     /// receipt are written in one transaction.
     pub(crate) fn reconcile_attention_weighing_at(
@@ -4359,7 +4557,7 @@ impl SqliteWorkGraphStore {
             let mut statement = conn
                 .prepare(
                     "SELECT binding_id, item_id, item_revision, starts, reconciled_from,
-                            principal, reason
+                            acknowledged_incomplete_end_starts, principal, reason
                      FROM workgraph_attention_weighing_reconciliation ORDER BY rowid ASC",
                 )
                 .map_err(ledger_store_error)?;
@@ -4371,8 +4569,9 @@ impl SqliteWorkGraphStore {
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
                         row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(5)?,
                         row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
                     ))
                 })
                 .map_err(ledger_store_error)?;
@@ -4384,6 +4583,7 @@ impl SqliteWorkGraphStore {
                     item_revision,
                     starts,
                     reconciled_from,
+                    acknowledged_incomplete_end_starts,
                     principal,
                     reason,
                 ) = row.map_err(ledger_store_error)?;
@@ -4393,6 +4593,10 @@ impl SqliteWorkGraphStore {
                     item_revision: u64::try_from(item_revision).map_err(ledger_store_error)?,
                     starts: u64::try_from(starts).map_err(ledger_store_error)?,
                     reconciled_from: record_from_name(&reconciled_from)?,
+                    acknowledged_incomplete_end_starts: u64::try_from(
+                        acknowledged_incomplete_end_starts,
+                    )
+                    .map_err(ledger_store_error)?,
                     principal,
                     reason,
                 });
@@ -4461,8 +4665,9 @@ pub(super) mod tests {
         AttentionContinuityWitness, AttentionEnrolledLedger, AttentionLedgerCreation,
         AttentionLedgerError, AttentionLedgerHeadFacts, AttentionLedgerNotEnrolled,
         AttentionLedgerRow, AttentionLedgerView, AttentionReconciliation,
-        AttentionReconciliationReceipt, AttentionTurnStartDecision, AttentionTurnStartOffer,
-        AttentionWeighing, ContinuityObservation, WeighingRefusal, attention_dsl,
+        AttentionReconciliationReceipt, AttentionTurnEnd, AttentionTurnStartDecision,
+        AttentionTurnStartOffer, AttentionWeighing, ContinuityObservation, WeighingRefusal,
+        attention_dsl,
     };
     use crate::{
         AttentionBindingRequest, AttentionDelegatedAuthority, AttentionPauseRequest,
@@ -5241,6 +5446,8 @@ pub(super) mod tests {
                 bound_claimed_at_utc_ms: millis(scene.claimed_at()),
                 starts: 1,
                 started_claimed_at_utc_ms: millis(scene.claimed_at()),
+                incomplete_end_starts: 0,
+                marked_item_revision: 0,
             }
         );
         scene.assert_binding_and_item_untouched().await;
@@ -5320,7 +5527,9 @@ pub(super) mod tests {
 
     /// TWICE-OFFERED. Two decisions under one count start one turn. After the
     /// item moves a start is still outstanding: neither the passed count nor
-    /// the current one starts a second turn, and a mark does not reopen it.
+    /// the current one starts a second turn, and a mark does not reopen it:
+    /// it keeps the record started and stores the revision of another's
+    /// write, once per revision.
     #[tokio::test]
     async fn attention_turn_start_offered_twice_under_one_count_starts_once() {
         let mut scene = Scene::new("twice offered").await;
@@ -5342,14 +5551,30 @@ pub(super) mod tests {
             assert_eq!(scene.weighing().await, started);
         }
 
-        let marked = scene.try_mark_at(now).await;
-        assert!(
-            marked
-                .as_ref()
-                .is_err_and(machine_refused_through_the_store),
-            "expected the mark on a started record to be refused, got {marked:?}"
+        // A mark on a started record keeps it started: it stores the
+        // revision of another's write and reopens nothing.
+        let marked = scene
+            .try_mark_at(now)
+            .await
+            .expect("the mark of another's write while a start is outstanding");
+        assert_eq!(
+            marked,
+            AttentionWeighing {
+                marked_item_revision: scene.item.revision,
+                ..started
+            }
         );
-        assert_eq!(scene.weighing().await, started);
+        for offered in [0, 1] {
+            let decision = scene.decide_at(scene.item.revision, offered, now).await;
+            assert_eq!(decision, AttentionTurnStartDecision::AlreadyStarted);
+            assert_eq!(scene.weighing().await, marked);
+        }
+        let again = scene.try_mark_at(now).await;
+        assert!(
+            again.as_ref().is_err_and(machine_refused_through_the_store),
+            "expected a second mark at the same revision to be refused, got {again:?}"
+        );
+        assert_eq!(scene.weighing().await, marked);
     }
 
     /// An unclaimed pursued item stands as it is: the start commits and the
@@ -5389,6 +5614,8 @@ pub(super) mod tests {
                 bound_claimed_at_utc_ms: 0,
                 starts: 1,
                 started_claimed_at_utc_ms: 0,
+                incomplete_end_starts: 0,
+                marked_item_revision: 0,
             }
         );
         scene.assert_binding_and_item_untouched().await;
@@ -5418,6 +5645,8 @@ pub(super) mod tests {
                 bound_claimed_at_utc_ms: 0,
                 starts: 1,
                 started_claimed_at_utc_ms: 0,
+                incomplete_end_starts: 0,
+                marked_item_revision: 0,
             }
         );
         let settled = scene.decide_at(first_revision, 1, Utc::now()).await;
@@ -5501,6 +5730,8 @@ pub(super) mod tests {
                 bound_claimed_at_utc_ms: 0,
                 starts: 1,
                 started_claimed_at_utc_ms: 0,
+                incomplete_end_starts: 0,
+                marked_item_revision: 0,
             }
         );
 
@@ -5665,7 +5896,8 @@ pub(super) mod tests {
         );
         scene.mark_at(Utc::now()).await;
 
-        // m1. A started record: the mark is refused and the record stays.
+        // m1. A started record whose item has not moved since the start: the
+        // mark is refused and the record stays.
         let revision = scene.item.revision;
         scene.decide_at(revision, 0, Utc::now()).await;
         let started = scene.weighing().await;
@@ -5716,6 +5948,8 @@ pub(super) mod tests {
                 bound_claimed_at_utc_ms: 0,
                 starts: 1,
                 started_claimed_at_utc_ms: 0,
+                incomplete_end_starts: 0,
+                marked_item_revision: 0,
             }
         );
         let next = scene.decide_at(scene.item.revision, 1, Utc::now()).await;
@@ -6431,6 +6665,8 @@ pub(super) mod tests {
                 bound_claimed_at_utc_ms: 0,
                 starts: 1,
                 started_claimed_at_utc_ms: 0,
+                incomplete_end_starts: 0,
+                marked_item_revision: 0,
             }
         );
 
@@ -6994,6 +7230,212 @@ pub(super) mod tests {
         );
     }
 
+    fn end_turn(
+        scene: &Durable,
+        binding: &WorkAttentionBinding,
+        end: &AttentionTurnEnd,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        scene.store.record_attention_turn_ended(
+            &binding.work_ref.realm_id,
+            &binding.work_ref.namespace,
+            &binding.binding_id,
+            end,
+        )
+    }
+
+    /// A started turn whose run ended without completing after a request
+    /// was staged. Without the receipt's positive word nothing is written.
+    /// With it the record is closed at "ended incomplete" and the old start
+    /// is over: its completion is refused and nothing starts while the item
+    /// only moves. One turn starts, under the next count, once a write by
+    /// another is marked past the started revision. The marker of the
+    /// incomplete end stays through that start and its completion; only an
+    /// act that says it acknowledges the end, and names its count, clears
+    /// it, and the receipt says so.
+    #[tokio::test]
+    async fn attention_turn_ended_incomplete_is_closed_until_anothers_write_is_marked() {
+        use attention_dsl::AttentionRunTerminal as Terminal;
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("a run that ended incomplete").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let started = scene.row(&binding).expect("row");
+        let end = AttentionTurnEnd {
+            item_revision: item.revision,
+            offered_starts: 0,
+            terminal: Terminal::EndedWithoutCompleting,
+            stage_attempts: 1,
+            receipt_names_the_start: true,
+        };
+
+        let refused = [
+            (
+                "no terminal on record",
+                AttentionTurnEnd {
+                    terminal: Terminal::NoneOnRecord,
+                    ..end
+                },
+            ),
+            (
+                "a completed run",
+                AttentionTurnEnd {
+                    terminal: Terminal::Completed,
+                    ..end
+                },
+            ),
+            (
+                "a receipt of another input",
+                AttentionTurnEnd {
+                    receipt_names_the_start: false,
+                    ..end
+                },
+            ),
+            (
+                "another count",
+                AttentionTurnEnd {
+                    offered_starts: 1,
+                    ..end
+                },
+            ),
+            (
+                "another revision",
+                AttentionTurnEnd {
+                    item_revision: item.revision - 1,
+                    ..end
+                },
+            ),
+        ];
+        for (case, facts) in refused {
+            assert!(
+                end_turn(&scene, &binding, &facts)
+                    .as_ref()
+                    .is_err_and(machine_refused_through_the_store),
+                "{case}: the end is refused"
+            );
+            assert_eq!(
+                scene.row(&binding),
+                Some(started.clone()),
+                "{case}: nothing is written"
+            );
+        }
+
+        let ended = end_turn(&scene, &binding, &end).expect("the incomplete end");
+        assert_eq!(
+            ended,
+            AttentionWeighing {
+                record: Record::EndedIncomplete,
+                incomplete_end_starts: 1,
+                ..started.weighing
+            }
+        );
+        assert!(
+            scene
+                .complete(&binding, item.revision, 0)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "the ended start takes no completion"
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::EndedIncomplete
+        );
+
+        // The item moves and nobody says whose write it was: nothing starts.
+        let item = scene.move_item(&item).await;
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::EndedIncomplete
+        );
+        assert_eq!(scene.row(&binding).map(|row| row.weighing), Some(ended));
+
+        // A write by another is marked: one turn, under the next count.
+        let marked = scene.mark(&binding).expect("the mark of another's write");
+        assert_eq!(
+            marked,
+            AttentionWeighing {
+                marked_item_revision: item.revision,
+                ..ended
+            }
+        );
+        assert!(
+            scene
+                .mark(&binding)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "a mark at the same revision writes nothing"
+        );
+        assert!(
+            matches!(
+                scene.decide(&binding, &item, 0),
+                AttentionTurnStartDecision::Refused { .. }
+            ),
+            "the ended start's count is never used again"
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+        let restarted = scene.row(&binding).expect("row").weighing;
+        assert_eq!(restarted.record, Record::Started);
+        assert_eq!(restarted.weighed_item_revision, item.revision);
+        assert_eq!(restarted.marked_item_revision, 0);
+        assert_eq!(restarted.incomplete_end_starts, 1);
+
+        let weighed = scene
+            .complete(&binding, item.revision, 1)
+            .expect("the later turn's completion");
+        assert_eq!(
+            weighed,
+            AttentionWeighing {
+                record: Record::Weighed,
+                ..restarted
+            },
+            "the marker stays through the later start and its completion"
+        );
+
+        // Only the act that says so, and names the ended start, clears it.
+        let named_wrongly = AttentionReconciliation {
+            acknowledges_incomplete_end: true,
+            ..reconciliation(&binding, &item, 2)
+        };
+        assert!(
+            reconcile(&scene, &binding, &named_wrongly)
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "an acknowledgment of another count clears nothing"
+        );
+        assert!(
+            reconcile(&scene, &binding, &reconciliation(&binding, &item, 2))
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "an ordinary reconciliation takes no weighed record"
+        );
+        assert_eq!(scene.row(&binding).map(|row| row.weighing), Some(weighed));
+        assert_eq!(receipts(&scene), Vec::new());
+
+        let acknowledging = AttentionReconciliation {
+            acknowledges_incomplete_end: true,
+            ..reconciliation(&binding, &item, 1)
+        };
+        let acknowledged = reconcile(&scene, &binding, &acknowledging).expect("the acknowledgment");
+        assert_eq!(
+            acknowledged,
+            AttentionWeighing {
+                incomplete_end_starts: 0,
+                ..weighed
+            },
+            "the acknowledgment clears the marker and nothing else"
+        );
+        assert_eq!(
+            receipts(&scene),
+            vec![AttentionReconciliationReceipt {
+                acknowledged_incomplete_end_starts: 1,
+                ..receipt(&binding, item.revision, 2, Record::Weighed)
+            }]
+        );
+    }
+
     /// The granted, attributed reconciliation of `binding`'s attempt
     /// `offered_starts`, fenced by `item`'s revision.
     fn reconciliation(
@@ -7007,6 +7449,7 @@ pub(super) mod tests {
             offered_starts,
             grant: attention_dsl::AttentionReconciliationGrant::HostOperator,
             scope: attention_dsl::AttentionReconciliationScope::NamedRecord,
+            acknowledges_incomplete_end: false,
             principal: "operator".to_string(),
             reason: "the row reconciles the attempt".to_string(),
         }
@@ -7046,6 +7489,7 @@ pub(super) mod tests {
             item_revision,
             starts,
             reconciled_from,
+            acknowledged_incomplete_end_starts: 0,
             principal: "operator".to_string(),
             reason: "the row reconciles the attempt".to_string(),
         }
@@ -7301,6 +7745,8 @@ pub(super) mod tests {
                 bound_claimed_at_utc_ms: 0,
                 starts: 0,
                 started_claimed_at_utc_ms: 0,
+                incomplete_end_starts: 0,
+                marked_item_revision: 0,
             }
         );
         assert_eq!(
@@ -7371,6 +7817,7 @@ pub(super) mod tests {
             scope: attention_dsl::AttentionReconciliationScope::NamedRecord,
             principal: "operator".to_string(),
             reason: "the row reconciles the attempt".to_string(),
+            acknowledges_incomplete_end: false,
         };
         let not_granted = AttentionReconciliation {
             grant: attention_dsl::AttentionReconciliationGrant::NotGranted,
@@ -10084,6 +10531,7 @@ pub(super) mod tests {
                     scope: Scope::RecordsBehindTheBoundary,
                     principal: "operator".to_string(),
                     reason: "listed behind the boundary".to_string(),
+                    acknowledges_incomplete_end: false,
                 },
             )
             .expect("the listed record");

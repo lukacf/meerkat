@@ -47,23 +47,24 @@ them.
   with a struct literal adds the fields; an exhaustive `match` over one of the
   enums adds arms.
   - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::State`
-    gains five fields: `weighing_record`, `weighed_item_revision`,
-    `bound_claimed_at_utc_ms`, `weighing_starts` and
-    `started_claimed_at_utc_ms`.
+    gains seven fields: `weighing_record`, `weighed_item_revision`,
+    `bound_claimed_at_utc_ms`, `weighing_starts`, `started_claimed_at_utc_ms`,
+    `incomplete_end_starts` and `marked_item_revision`.
   - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::Input` and
-    `generated::work_attention_lifecycle::InputKind` each gain eleven variants:
+    `generated::work_attention_lifecycle::InputKind` each gain twelve variants:
     `ClassifyAttentionWeighing`, `MarkAttentionUnweighed`,
     `WeighAttentionPursuerWrite`, `BindAttentionClaim`,
     `RecordAttentionTurnStart`, `RecordAttentionTurnCompleted`,
     `InitializeAttentionWeighing`, `WithdrawAttentionTurnStart`,
-    `ReconcileAttentionWeighing`, `ClassifyAttentionAttempt` and
-    `ObserveAttentionContinuity`.
+    `ReconcileAttentionWeighing`, `ClassifyAttentionAttempt`,
+    `ObserveAttentionContinuity` and `RecordAttentionTurnEnded`.
   - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::Effect` and
-    `generated::work_attention_lifecycle::EffectKind` each gain six variants:
+    `generated::work_attention_lifecycle::EffectKind` each gain eight variants:
     `AttentionWeighingClassified`, `AttentionWeighingRecorded`,
     `AttentionClaimBound`, `AttentionWeighingReconciled`,
-    `AttentionAttemptClassified` and `AttentionContinuityObserved`.
-  - `meerkat-machine-kernels` adds 61 variants to
+    `AttentionAttemptClassified`, `AttentionContinuityObserved`,
+    `AttentionAnothersWriteMarked` and `AttentionIncompleteEndAcknowledged`.
+  - `meerkat-machine-kernels` adds 77 variants to
     `generated::work_attention_lifecycle::TransitionId`:
     `ClassifyWeighingOptedOut`, `ClassifyWeighingContinuityNotCarried`,
     `ClassifyWeighingNoRecord`, `ClassifyWeighingUntrusted`,
@@ -95,13 +96,22 @@ them.
     `TurnCompletedStopped`, `WithdrawTurnStartActive`,
     `WithdrawTurnStartPaused`, `WithdrawTurnStartSuperseded`,
     `WithdrawTurnStartStopped`, `ReconcileWeighingActive`,
-    `ReconcileWeighingPaused`, `ReconcileWeighingSuperseded` and
-    `ReconcileWeighingStopped`.
+    `ReconcileWeighingPaused`, `ReconcileWeighingSuperseded`,
+    `ReconcileWeighingStopped`, `TurnEndedIncomplete`, `TurnEndedNeverStaged`,
+    `MarkAnothersWriteWhileStarted`, `MarkAnothersWriteAfterIncompleteEnd`,
+    `ClassifyWeighingEndedIncomplete`, `ClassifyWeighingOwedAfterIncompleteEnd`,
+    `TurnStartAfterIncompleteEnd`, `ClassifyAttemptEndedIncomplete`,
+    `ReconcileAcknowledgingIncompleteEndActive`,
+    `ReconcileAcknowledgingIncompleteEndPaused`,
+    `ReconcileAcknowledgingIncompleteEndSuperseded`,
+    `ReconcileAcknowledgingIncompleteEndStopped`,
+    `AcknowledgeIncompleteEndActive`, `AcknowledgeIncompleteEndPaused`,
+    `AcknowledgeIncompleteEndSuperseded` and `AcknowledgeIncompleteEndStopped`.
   - `meerkat-machine-schema`: in `catalog::dsl::work_attention_lifecycle`,
-    `WorkAttentionLifecycleMachineState` gains the same five fields,
+    `WorkAttentionLifecycleMachineState` gains the same seven fields,
     `WorkAttentionLifecycleInput` and `WorkAttentionLifecycleInputVariant` the
-    same eleven variants, and `WorkAttentionLifecycleEffect` and
-    `WorkAttentionLifecycleEffectVariant` the same six.
+    same twelve variants, and `WorkAttentionLifecycleEffect` and
+    `WorkAttentionLifecycleEffectVariant` the same eight.
 
 ### Added
 

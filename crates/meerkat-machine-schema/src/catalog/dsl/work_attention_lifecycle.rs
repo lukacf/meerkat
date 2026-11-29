@@ -93,6 +93,14 @@ pub enum AttentionWeighingRecord {
     /// start unresolved. Nothing is owed, no mark is taken and nothing
     /// starts; it leaves only by a reconciliation.
     Unresolved,
+    /// The record's latest start ended without completing after a request
+    /// for it was staged: what the run did is not known. The started
+    /// revision, the count and the claim the start was made under are
+    /// kept. Nothing is weighed and nothing starts for that revision
+    /// again; a turn is owed only once a write by another than a pursuer
+    /// is on record past it, and the record leaves otherwise only by a
+    /// reconciliation.
+    EndedIncomplete,
 }
 
 /// The machine's verdict over a binding's weighing record, the item's
@@ -132,6 +140,10 @@ pub enum AttentionWeighingVerdict {
     /// the record says, nothing starts until a declared restore re-seats
     /// the witness and the record is reconciled.
     ContinuityNotCarried,
+    /// The record's latest start ended incomplete, with effects unknown,
+    /// and no write by another than a pursuer is on record past the
+    /// started revision: nothing starts.
+    EndedIncomplete,
 }
 
 /// Which fact the store holds when it writes a binding's first weighing
@@ -324,6 +336,36 @@ pub enum AttentionHandoverDeduplication {
     DurableForTheTarget,
 }
 
+/// How the run of a started attention turn ended, as the runtime's durable
+/// terminal receipt of the input bound to that start says it. The store
+/// hands it to the machine as it was given. A receipt that is missing,
+/// unreadable or of another input is "none on record": nothing is taken
+/// from missing evidence.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionRunTerminal {
+    /// No terminal is on record for the start.
+    #[default]
+    NoneOnRecord,
+    /// The run completed: it is settled by its completion only.
+    Completed,
+    /// The run ended without completing: it was abandoned or refused
+    /// after a stop or a kill.
+    EndedWithoutCompleting,
+}
+
 machine! {
     machine WorkAttentionLifecycleMachine {
         version: 2,
@@ -338,14 +380,20 @@ machine! {
             // The attention weighing record: whether a turn is owed for the
             // item's revision, the claim the record is bound to (0 = never
             // bound), the turn starts committed for this binding and the claim
-            // the latest start was made under (0 = made with no claim). These
-            // five members are not part of the stored binding: the wire
-            // struct below does not carry them.
+            // the latest start was made under (0 = made with no claim); the
+            // count of the latest start that ended incomplete with effects
+            // unknown (0 = none, or acknowledged) and the item's revision at
+            // which a write by another than a pursuer was last marked while
+            // a start was outstanding or after it ended incomplete (0 =
+            // none). These seven members are not part of the stored binding:
+            // the wire struct below does not carry them.
             weighing_record: Enum<AttentionWeighingRecord>,
             weighed_item_revision: u64,
             bound_claimed_at_utc_ms: u64,
             weighing_starts: u64,
             started_claimed_at_utc_ms: u64,
+            incomplete_end_starts: u64,
+            marked_item_revision: u64,
         }
 
         init(Active) {
@@ -358,6 +406,8 @@ machine! {
             bound_claimed_at_utc_ms = 0,
             weighing_starts = 0,
             started_claimed_at_utc_ms = 0,
+            incomplete_end_starts = 0,
+            marked_item_revision = 0,
         }
 
         terminal [Superseded, Stopped]
@@ -598,6 +648,12 @@ machine! {
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
+                // The operator's own word that this act acknowledges an
+                // incomplete end: `offered_starts` then names the count of
+                // the start that ended incomplete. Only an act that says
+                // so clears the marker of that end; an act that does not
+                // say so never does.
+                acknowledges_incomplete_end: bool,
             },
             // The ask whether one attempt is still the binding's outstanding
             // start and may be handed over again. It changes nothing.
@@ -639,6 +695,31 @@ machine! {
                 witness_resolutions: u64,
                 ledger_resolutions: u64,
             },
+            // The end of a started turn's run that did not complete, as
+            // raw facts. `item_revision` is the revision the start was
+            // decided at and `offered_starts` the count it was offered
+            // under, as the completion and the withdrawal name a start;
+            // `observed_item_revision` is the item's revision as the store
+            // reads it now. The other three are the runtime's durable
+            // terminal receipt as the caller read it:
+            // `receipt_names_the_start` says that the receipt is of the
+            // input whose key is this start's attempt identity, `terminal`
+            // how that input ended, and `stage_attempts` the runtime's
+            // count of stage attempts for it. This machine owns what they
+            // mean: with any stage attempt the effects are unknown; with
+            // none, positively, the attempt started nothing.
+            RecordAttentionTurnEnded {
+                item_revision: u64,
+                offered_starts: u64,
+                observed_item_revision: u64,
+                terminal: Enum<AttentionRunTerminal>,
+                stage_attempts: u64,
+                receipt_names_the_start: bool,
+                continuity_carried: bool,
+                record_epoch: u64,
+                ledger_epoch: u64,
+                record_names_binding: bool,
+            },
         }
 
         effect WorkAttentionLifecycleEffect {
@@ -667,6 +748,8 @@ machine! {
             AttentionWeighingReconciled { item_revision: u64, starts: u64 },
             AttentionAttemptClassified { verdict: Enum<AttentionAttemptVerdict> },
             AttentionContinuityObserved { carried: bool },
+            AttentionAnothersWriteMarked { item_revision: u64 },
+            AttentionIncompleteEndAcknowledged { starts: u64 },
         }
 
         // Adversarial stances must never gain closure authority over the item
@@ -905,6 +988,23 @@ machine! {
             self.weighing_starts != 0 || self.started_claimed_at_utc_ms == 0
         }
 
+        invariant incomplete_end_names_a_counted_start {
+            self.incomplete_end_starts <= self.weighing_starts
+        }
+
+        invariant ended_incomplete_stands_at_its_own_start {
+            self.weighing_record != AttentionWeighingRecord::EndedIncomplete
+                || (self.incomplete_end_starts == self.weighing_starts
+                    && self.weighing_starts != 0)
+        }
+
+        invariant anothers_write_is_marked_only_past_a_start {
+            self.marked_item_revision == 0
+                || ((self.weighing_record == AttentionWeighingRecord::Started
+                    || self.weighing_record == AttentionWeighingRecord::EndedIncomplete)
+                    && self.marked_item_revision > self.weighed_item_revision)
+        }
+
         disposition AttentionPaused => local seam NoOwnerRealization,
         disposition AttentionResumed => local seam NoOwnerRealization,
         disposition AttentionSuperseded => local seam NoOwnerRealization,
@@ -917,6 +1017,8 @@ machine! {
         disposition AttentionWeighingReconciled => local seam NoOwnerRealization,
         disposition AttentionAttemptClassified => local seam SurfaceResultAlignment,
         disposition AttentionContinuityObserved => local seam SurfaceResultAlignment,
+        disposition AttentionAnothersWriteMarked => local seam NoOwnerRealization,
+        disposition AttentionIncompleteEndAcknowledged => local seam NoOwnerRealization,
 
         transition PauseActive {
             on input Pause { expected_revision, until_utc_ms }
@@ -1093,7 +1195,8 @@ machine! {
         //
         // The verdict over the weighing record, the item's revision and the
         // claim observation is a machine fact. Classification never mutates
-        // state. Exactly one of the thirteen arms below is enabled in every
+        // state. Exactly one of the thirteen arms below and the two for a
+        // record whose start ended incomplete (further down) is enabled in every
         // state for every argument, in this order: a binding that is not
         // Active is NotActive; an Active one whose host has not opted in to
         // starting turns is OptedOut; one whose ledger the host's witness
@@ -1547,7 +1650,8 @@ machine! {
         // The attempt classification: whether one attempt is still the
         // binding's outstanding start, and whether it may be handed over
         // again. It writes nothing and records no start. Exactly one of the
-        // nine arms below is enabled in every state for every argument, in
+        // nine arms below and the one for a record whose start ended
+        // incomplete (further down) is enabled in every state for every argument, in
         // this order: a binding that is not Active, a host that has not
         // opted in, a ledger the witness does not carry and a record the
         // ledger's evidence does not carry all answer "closed": nothing is
@@ -1642,6 +1746,9 @@ machine! {
             guard "not_started_at_the_attempts_count" {
                 self.weighing_record != AttentionWeighingRecord::Started
                     || self.weighing_starts != attempt_starts
+            }
+            guard "no_incomplete_end_stands" {
+                self.weighing_record != AttentionWeighingRecord::EndedIncomplete
             }
             update {}
             to Active
@@ -2014,6 +2121,9 @@ machine! {
         // reconciliation, and a record
         // baselined or weighed is
         // marked only once the item has moved past the revision it stands at.
+        // On a record at "started" and on a record whose start ended
+        // incomplete the mark has arms of its own (further down): they keep
+        // the record's state and store the marked revision.
         transition MarkUnweighedClaimed {
             on input MarkAttentionUnweighed {
                 expected_revision,
@@ -2041,6 +2151,9 @@ machine! {
             }
             guard "no_start_outstanding" {
                 self.weighing_record != AttentionWeighingRecord::Started
+            }
+            guard "no_incomplete_end_stands" {
+                self.weighing_record != AttentionWeighingRecord::EndedIncomplete
             }
             guard "reopens_nothing_at_an_unchanged_revision" {
                 (self.weighing_record != AttentionWeighingRecord::Baselined
@@ -2087,6 +2200,9 @@ machine! {
             }
             guard "no_start_outstanding" {
                 self.weighing_record != AttentionWeighingRecord::Started
+            }
+            guard "no_incomplete_end_stands" {
+                self.weighing_record != AttentionWeighingRecord::EndedIncomplete
             }
             guard "reopens_nothing_at_an_unchanged_revision" {
                 (self.weighing_record != AttentionWeighingRecord::Baselined
@@ -2315,6 +2431,7 @@ machine! {
             update {
                 self.weighing_record = AttentionWeighingRecord::Weighed;
                 self.weighed_item_revision = weighed_through_item_revision;
+                self.marked_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2352,6 +2469,7 @@ machine! {
             update {
                 self.weighing_record = AttentionWeighingRecord::NeverWeighed;
                 self.weighed_item_revision = 0;
+                self.marked_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2378,6 +2496,11 @@ machine! {
         // moved and is marked. The count is kept: a completion of the
         // reconciled start, arriving late, finds no record at "started" and
         // completes nothing, and a later start is made under the next count.
+        // It also takes a record whose start ended incomplete, named
+        // singly as a standing start is, and clears a mark of another's
+        // write with what was owed. It never clears the marker of an
+        // incomplete end: that takes the operator's own word, and the two
+        // acknowledging arms further down.
         transition ReconcileWeighing {
             per_phase [Active, Paused, Superseded, Stopped]
             on input ReconcileAttentionWeighing {
@@ -2390,7 +2513,8 @@ machine! {
                 continuity_carried,
                 record_epoch,
                 ledger_epoch,
-                record_names_binding
+                record_names_binding,
+                acknowledges_incomplete_end
             }
             guard "continuity_carried" { continuity_carried == true }
             guard "record_names_this_binding" { record_names_binding == true }
@@ -2399,14 +2523,17 @@ machine! {
             guard "attempt_unaccounted_for_or_record_not_carried" {
                 self.weighing_record == AttentionWeighingRecord::Started
                     || self.weighing_record == AttentionWeighingRecord::Unresolved
+                    || self.weighing_record == AttentionWeighingRecord::EndedIncomplete
                     || record_epoch != ledger_epoch
                     || item_revision < self.weighed_item_revision
             }
             guard "a_standing_start_is_named_singly" {
                 scope == AttentionReconciliationScope::NamedRecord
-                    || self.weighing_record != AttentionWeighingRecord::Started
+                    || (self.weighing_record != AttentionWeighingRecord::Started
+                        && self.weighing_record != AttentionWeighingRecord::EndedIncomplete)
                     || record_epoch != ledger_epoch
             }
+            guard "acknowledges_no_incomplete_end" { acknowledges_incomplete_end == false }
             guard "granted" { grant == AttentionReconciliationGrant::HostOperator }
             guard "fence_is_the_item_revision" { fenced_item_revision == item_revision }
             guard "reconciles_a_real_revision" { item_revision > 0 }
@@ -2414,12 +2541,502 @@ machine! {
             update {
                 self.weighing_record = AttentionWeighingRecord::Baselined;
                 self.weighed_item_revision = item_revision;
+                self.marked_item_revision = 0;
             }
             to Active
             emit AttentionWeighingReconciled {
                 item_revision: item_revision,
                 starts: offered_starts
             }
+        }
+
+        // --- A start whose run ended without completing ---
+        //
+        // The runtime ended the input bound to a start without completing
+        // it: a stop or a kill landed inside the turn, and at the next
+        // start the input was refused or abandoned. Nothing in the ledger
+        // says what the run did before it ended. The facts are raw: the
+        // runtime's durable terminal receipt names the input of this very
+        // start (`receipt_names_the_start`), says how it ended
+        // (`terminal`) and how many times a request for it was staged
+        // (`stage_attempts`). The machine makes the split. With any stage
+        // attempt at all the effects are unknown: the record leaves
+        // "started" for a state of its own, the started revision, the
+        // count and the claim the start was made under are kept, nothing
+        // is weighed, and the count of that start is kept on the record as
+        // the marker of an end with unknown effects. No old request is
+        // sent again, and no start is enabled for the started revision
+        // under any count: a turn is owed only once a write by another
+        // than a pursuer is on record past it (the two mark arms below),
+        // and otherwise the record waits for a reconciliation. A receipt
+        // that is missing, unreadable or of another input is "none on
+        // record" and has no arm; a completed run is settled by its
+        // completion only; a binding that is not Active stays started and
+        // is the operator's. Like every resolution it is taken only while
+        // continuity is carried and on a record the ledger's evidence
+        // carries.
+        transition TurnEndedIncomplete {
+            on input RecordAttentionTurnEnded {
+                item_revision,
+                offered_starts,
+                observed_item_revision,
+                terminal,
+                stage_attempts,
+                receipt_names_the_start,
+                continuity_carried,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= observed_item_revision
+            }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "ends_the_started_revision" { self.weighed_item_revision == item_revision }
+            guard "ends_its_own_start" { self.weighing_starts == offered_starts + 1 }
+            guard "the_receipt_names_the_start" { receipt_names_the_start == true }
+            guard "ended_without_completing" {
+                terminal == AttentionRunTerminal::EndedWithoutCompleting
+            }
+            guard "a_request_was_staged" { stage_attempts != 0 }
+            update {
+                self.weighing_record = AttentionWeighingRecord::EndedIncomplete;
+                self.incomplete_end_starts = self.weighing_starts;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::EndedIncomplete,
+                item_revision: item_revision
+            }
+        }
+
+        // The same end with positive proof that no request ever left the
+        // process: the receipt names the start, it ended without
+        // completing, and its recorded count of stage attempts is zero.
+        // The attempt started nothing, so the record is left exactly as
+        // the withdrawal of a start leaves it: never weighed, the count
+        // spent, the turn owed once under the next count. Nothing is
+        // inferred from missing evidence: without the receipt neither arm
+        // is taken.
+        transition TurnEndedNeverStaged {
+            on input RecordAttentionTurnEnded {
+                item_revision,
+                offered_starts,
+                observed_item_revision,
+                terminal,
+                stage_attempts,
+                receipt_names_the_start,
+                continuity_carried,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= observed_item_revision
+            }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "ends_the_started_revision" { self.weighed_item_revision == item_revision }
+            guard "ends_its_own_start" { self.weighing_starts == offered_starts + 1 }
+            guard "the_receipt_names_the_start" { receipt_names_the_start == true }
+            guard "ended_without_completing" {
+                terminal == AttentionRunTerminal::EndedWithoutCompleting
+            }
+            guard "no_request_was_ever_staged" { stage_attempts == 0 }
+            update {
+                self.weighing_record = AttentionWeighingRecord::NeverWeighed;
+                self.weighed_item_revision = 0;
+                self.marked_item_revision = 0;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::NeverWeighed,
+                item_revision: 0
+            }
+        }
+
+        // The mark of a write by another than a pursuer, taken while a
+        // start is outstanding. The mark is the pursuit's authenticated
+        // observation: it is made from a commit notice whose origin the
+        // service set from the authenticated operation. It keeps the
+        // record's state and stores the item's revision as the mark
+        // reads it, only past the started revision and never lowered. It
+        // reopens nothing and starts nothing: the completion of the start
+        // clears it (the record then stands behind the item by the
+        // ordinary rule), and so do the withdrawal and a reconciliation.
+        // If the start ends incomplete instead, the mark is what says
+        // that a later revision is positively another's. Like every mark
+        // it asks no claim and no continuity and is no resolution.
+        transition MarkAnothersWriteWhileStarted {
+            on input MarkAttentionUnweighed {
+                expected_revision,
+                item_revision,
+                claimed_at_utc_ms,
+                lease_expires_at_utc_ms,
+                now_utc_ms,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "the_write_is_past_the_started_revision" {
+                item_revision > self.weighed_item_revision
+            }
+            guard "the_mark_is_never_lowered" { item_revision > self.marked_item_revision }
+            update {
+                self.marked_item_revision = item_revision;
+            }
+            to Active
+            emit AttentionAnothersWriteMarked { item_revision: item_revision }
+        }
+
+        // The same mark on a record whose start ended incomplete: the one
+        // thing that owes a turn there. A write nobody observed (made
+        // while no pursuit ran) is not marked, and the record then stays
+        // closed for the next observed write or a reconciliation: nothing
+        // is inferred for it at a host's start.
+        transition MarkAnothersWriteAfterIncompleteEnd {
+            on input MarkAttentionUnweighed {
+                expected_revision,
+                item_revision,
+                claimed_at_utc_ms,
+                lease_expires_at_utc_ms,
+                now_utc_ms,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "ended_incomplete" {
+                self.weighing_record == AttentionWeighingRecord::EndedIncomplete
+            }
+            guard "the_write_is_past_the_started_revision" {
+                item_revision > self.weighed_item_revision
+            }
+            guard "the_mark_is_never_lowered" { item_revision > self.marked_item_revision }
+            update {
+                self.marked_item_revision = item_revision;
+            }
+            to Active
+            emit AttentionAnothersWriteMarked { item_revision: item_revision }
+        }
+
+        // The verdict over a record whose start ended incomplete, under a
+        // claim that stands (a lost or a changed claim is answered by its
+        // own arm first, as for a record that stands at a revision). With
+        // no write by another marked past the started revision nothing is
+        // owed, whether or not the item has moved: the machine cannot
+        // tell another's write from the ended run's own.
+        transition ClassifyWeighingEndedIncomplete {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "ended_incomplete" {
+                self.weighing_record == AttentionWeighingRecord::EndedIncomplete
+            }
+            guard "claim_not_lost" {
+                attention_claim_not_lost(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms,
+                    claim_held_elsewhere
+                )
+            }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms,
+                    claim_held_elsewhere
+                )
+            }
+            guard "no_write_by_another_is_marked_past_the_start" {
+                self.marked_item_revision <= self.weighed_item_revision
+            }
+            update {}
+            to Active
+            emit AttentionWeighingClassified {
+                verdict: AttentionWeighingVerdict::EndedIncomplete
+            }
+        }
+
+        // With a write by another marked past the started revision one
+        // turn is owed: a distinct obligation, never the old one again.
+        transition ClassifyWeighingOwedAfterIncompleteEnd {
+            on input ClassifyAttentionWeighing {
+                item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "ended_incomplete" {
+                self.weighing_record == AttentionWeighingRecord::EndedIncomplete
+            }
+            guard "claim_not_lost" {
+                attention_claim_not_lost(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms,
+                    claim_held_elsewhere
+                )
+            }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms,
+                    claim_held_elsewhere
+                )
+            }
+            guard "a_write_by_another_is_marked_past_the_start" {
+                self.weighed_item_revision < self.marked_item_revision
+            }
+            update {}
+            to Active
+            emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::Owed }
+        }
+
+        // The one start after an incomplete end: under every gate of a
+        // first start (Active, the host's switch, continuity, a trusted
+        // record, the claim that stands, the current projection, the
+        // current count), and only when a write by another is marked past
+        // the started revision. It is made at the item's revision, which
+        // the mark never exceeds, so it is never a start at the revision
+        // of the ended one; and under the next count, so the ended start's
+        // count is never used again. It clears the mark and keeps the
+        // marker of the incomplete end.
+        transition TurnStartAfterIncompleteEnd {
+            on input RecordAttentionTurnStart {
+                expected_revision,
+                projected_item_revision,
+                item_revision,
+                offered_starts,
+                claimed_at_utc_ms,
+                lease_expires_at_utc_ms,
+                now_utc_ms,
+                claim_held_elsewhere,
+                turn_starts_enabled,
+                continuity_carried,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "weighs_the_current_item" { projected_item_revision == item_revision }
+            guard "weighs_a_real_revision" { item_revision > 0 }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms,
+                    claim_held_elsewhere
+                )
+            }
+            guard "offer_is_current" { self.weighing_starts == offered_starts }
+            guard "ended_incomplete" {
+                self.weighing_record == AttentionWeighingRecord::EndedIncomplete
+            }
+            guard "a_write_by_another_is_marked_past_the_start" {
+                self.weighed_item_revision < self.marked_item_revision
+            }
+            guard "the_mark_is_not_ahead_of_the_item" {
+                self.marked_item_revision <= item_revision
+            }
+            update {
+                self.weighing_record = AttentionWeighingRecord::Started;
+                self.weighed_item_revision = item_revision;
+                self.weighing_starts += 1;
+                self.started_claimed_at_utc_ms = self.bound_claimed_at_utc_ms;
+                self.marked_item_revision = 0;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::Started,
+                item_revision: item_revision
+            }
+        }
+
+        // The attempt ask after an incomplete end: the old start is over.
+        // It is never handed over again, whatever de-duplication the
+        // caller states.
+        transition ClassifyAttemptEndedIncomplete {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "ended_incomplete" {
+                self.weighing_record == AttentionWeighingRecord::EndedIncomplete
+            }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::NotThisAttempt
+            }
+        }
+
+        // The acknowledging reconciliation of a record that stands at an
+        // incomplete end: the operator's attributed act on the named
+        // record, with its own word that it acknowledges the end. It
+        // leaves the record baselined at the item's revision, as the
+        // ordinary reconciliation does, and clears the marker. It is
+        // taken only on a record the ledger's evidence carries: a record
+        // of an older epoch is first carried into the current one by the
+        // ordinary reconciliation, which keeps the marker. It names the
+        // count of the start that ended incomplete. An acknowledgment
+        // says that the operator has seen the end; it never says that the
+        // effects are known or safe.
+        transition ReconcileAcknowledgingIncompleteEnd {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input ReconcileAttentionWeighing {
+                expected_revision,
+                item_revision,
+                fenced_item_revision,
+                offered_starts,
+                grant,
+                scope,
+                continuity_carried,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding,
+                acknowledges_incomplete_end
+            }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "ended_incomplete" {
+                self.weighing_record == AttentionWeighingRecord::EndedIncomplete
+            }
+            guard "acknowledges_the_incomplete_end" { acknowledges_incomplete_end == true }
+            guard "the_record_is_named" { scope == AttentionReconciliationScope::NamedRecord }
+            guard "granted" { grant == AttentionReconciliationGrant::HostOperator }
+            guard "fence_is_the_item_revision" { fenced_item_revision == item_revision }
+            guard "reconciles_a_real_revision" { item_revision > 0 }
+            guard "an_incomplete_end_is_on_record" { self.incomplete_end_starts != 0 }
+            guard "names_the_start_that_ended_incomplete" {
+                self.incomplete_end_starts == offered_starts
+            }
+            update {
+                self.weighing_record = AttentionWeighingRecord::Baselined;
+                self.weighed_item_revision = item_revision;
+                self.marked_item_revision = 0;
+                self.incomplete_end_starts = 0;
+            }
+            to Active
+            emit AttentionWeighingReconciled {
+                item_revision: item_revision,
+                starts: offered_starts
+            }
+            emit AttentionIncompleteEndAcknowledged { starts: offered_starts }
+        }
+
+        // The acknowledgment of an incomplete end the record has moved on
+        // from: a later start, its completion or an ordinary
+        // reconciliation kept the marker. The same act with the same
+        // word clears the marker and changes nothing else: the record's
+        // state, revision, claim and count stay as they are.
+        transition AcknowledgeIncompleteEnd {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input ReconcileAttentionWeighing {
+                expected_revision,
+                item_revision,
+                fenced_item_revision,
+                offered_starts,
+                grant,
+                scope,
+                continuity_carried,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding,
+                acknowledges_incomplete_end
+            }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "no_incomplete_end_stands" {
+                self.weighing_record != AttentionWeighingRecord::EndedIncomplete
+            }
+            guard "acknowledges_the_incomplete_end" { acknowledges_incomplete_end == true }
+            guard "the_record_is_named" { scope == AttentionReconciliationScope::NamedRecord }
+            guard "granted" { grant == AttentionReconciliationGrant::HostOperator }
+            guard "fence_is_the_item_revision" { fenced_item_revision == item_revision }
+            guard "reconciles_a_real_revision" { item_revision > 0 }
+            guard "an_incomplete_end_is_on_record" { self.incomplete_end_starts != 0 }
+            guard "names_the_start_that_ended_incomplete" {
+                self.incomplete_end_starts == offered_starts
+            }
+            update {
+                self.incomplete_end_starts = 0;
+            }
+            to Active
+            emit AttentionIncompleteEndAcknowledged { starts: offered_starts }
         }
     }
 }
@@ -2490,12 +3107,14 @@ impl From<WorkAttentionLifecycleMachineStateWire> for WorkAttentionLifecycleMach
             terminal_at_utc_ms: wire.terminal_at_utc_ms,
             // The weighing record is not part of the stored binding: a state
             // read from the wire carries the init values, and the wire form
-            // above never writes the five members.
+            // above never writes the seven members.
             weighing_record: AttentionWeighingRecord::NoRecord,
             weighed_item_revision: 0,
             bound_claimed_at_utc_ms: 0,
             weighing_starts: 0,
             started_claimed_at_utc_ms: 0,
+            incomplete_end_starts: 0,
+            marked_item_revision: 0,
         }
     }
 }

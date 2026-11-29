@@ -133,7 +133,8 @@ variables = sorted(name.strip() for name in declared[0][len("VARIABLES "):].spli
 expected = sorted(["phase", "model_step_count", "revision", "paused_until_utc_ms",
                    "superseded_by_binding_key", "terminal_at_utc_ms", "weighing_record",
                    "weighed_item_revision", "bound_claimed_at_utc_ms", "weighing_starts",
-                   "started_claimed_at_utc_ms"])
+                   "started_claimed_at_utc_ms", "incomplete_end_starts",
+                   "marked_item_revision"])
 assert variables == expected, f"the audit names the generated variables {expected}, model.tla declares {variables}"
 PY
 

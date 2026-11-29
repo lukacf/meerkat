@@ -247,6 +247,54 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ReconcileWeighingStopped`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedIncomplete`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedNeverStaged`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteWhileStarted`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteAfterIncompleteEnd`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingEndedIncomplete`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingOwedAfterIncompleteEnd`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnStartAfterIncompleteEnd`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyAttemptEndedIncomplete`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 
 ### Effects
 - `AttentionPaused`
@@ -285,6 +333,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AttentionContinuityObserved`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `AttentionAnothersWriteMarked`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AttentionIncompleteEndAcknowledged`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 
 ### Invariants
 - `live_has_no_terminal_time`
@@ -303,6 +357,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 - `no_start_counted_means_no_start_claim`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `incomplete_end_names_a_counted_start`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ended_incomplete_stands_at_its_own_start`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `anothers_write_is_marked_only_past_a_start`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 

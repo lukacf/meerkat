@@ -38,6 +38,17 @@
 //! - a chain of such turns stops at eight: the ninth end is not handed over
 //!   and rides the next governed prompt, which lets a job end start a turn
 //!   again;
+//! - the eight count wakes, not job ends: two jobs started in one turn that
+//!   both end while that turn is still open are one wake. It hands over its
+//!   first end, which starts one governed turn; that turn's first request
+//!   holds that end's durable record and the other end's ordinary notice,
+//!   and the other end gets no continuation. Seven more wakes follow before
+//!   one is withheld, so nine job ends are told in eight turns;
+//! - no end is stranded behind a refused one: of two ends in one wake whose
+//!   jobs two different runs started, the host withdrew the first run's
+//!   work. The first end is handed over and refused; the second is handed
+//!   over by the wake after it and gets its governed turn, whose first
+//!   request also tells the first end as the ordinary notice;
 //! - an end committed before a restart (the first life arms no delivery
 //!   owner, so nothing drains it) is refused for good in the next life,
 //!   whose registration did not start the job: no turn, the host is not
@@ -318,6 +329,9 @@ struct Host {
     /// The host withdrew the starter's retained work: its current answer to
     /// a resume of it is a denial.
     retained_work_withdrawn: AtomicBool,
+    /// The runs whose retained work the host withdrew one by one: its
+    /// answer to a resume of exactly these is a denial.
+    withdrawn_runs: Mutex<Vec<String>>,
     asked: Mutex<Asked>,
 }
 
@@ -328,6 +342,7 @@ impl Host {
             basis: Mutex::new(None),
             controller: Mutex::new(None),
             retained_work_withdrawn: AtomicBool::new(false),
+            withdrawn_runs: Mutex::default(),
             asked: Mutex::new(Asked::default()),
         })
     }
@@ -358,12 +373,19 @@ impl Host {
     fn retained_resume_check(self: &Arc<Self>) -> Arc<NativeRetainedResumeCheck> {
         let host = Arc::clone(self);
         Arc::new(move |_runtime, _input, evidence| {
+            let run = format!("{:?}", evidence.identity().run_id());
             host.asked
                 .lock()
                 .expect("asked")
                 .retained_resumes
-                .push(format!("{:?}", evidence.identity().run_id()));
-            if host.retained_work_withdrawn.load(Ordering::SeqCst) {
+                .push(run.clone());
+            if host.retained_work_withdrawn.load(Ordering::SeqCst)
+                || host
+                    .withdrawn_runs
+                    .lock()
+                    .expect("withdrawn runs")
+                    .contains(&run)
+            {
                 return Err(RetainedResumeError::Refused(denied()));
             }
             host.controller.lock().expect("controller").clone().ok_or(
@@ -602,6 +624,9 @@ struct StandIn {
     /// With a durable record and nothing queued, start another background
     /// job instead of reading the ended job's status (the chain row).
     chains: AtomicBool,
+    /// While set, the next answer in words (the last request of a turn) is
+    /// not sent until the row releases it: the turn stays open meanwhile.
+    held_last_answer: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     unauthorized: AtomicUsize,
 }
 
@@ -612,8 +637,16 @@ impl StandIn {
             requests: Mutex::default(),
             acted: Mutex::default(),
             chains: AtomicBool::new(false),
+            held_last_answer: Mutex::default(),
             unauthorized: AtomicUsize::new(0),
         })
+    }
+
+    /// Hold the next answer in words until the returned sender is used.
+    fn hold_the_next_last_answer(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.held_last_answer.lock().expect("held answer") = Some(released);
+        release
     }
 
     fn push(&self, id: &str, name: &'static str, args: Value) {
@@ -692,6 +725,10 @@ impl StandIn {
             });
             Some(call)
         });
+        let held = match next {
+            None => self.held_last_answer.lock().expect("held answer").take(),
+            Some(_) => None,
+        };
         let events: Vec<Result<LlmEvent, LlmError>> = match next {
             Some((id, name, args)) => vec![
                 Ok(LlmEvent::ToolCallComplete {
@@ -714,7 +751,19 @@ impl StandIn {
                 }),
             ],
         };
-        Box::pin(futures::stream::iter(events))
+        match held {
+            None => Box::pin(futures::stream::iter(events)),
+            Some(released) => {
+                let mut events = Some(events);
+                Box::pin(
+                    futures::stream::once(async move {
+                        // A dropped sender releases the answer too.
+                        let _released = released.await;
+                    })
+                    .flat_map(move |()| futures::stream::iter(events.take().unwrap_or_default())),
+                )
+            }
+        }
     }
 }
 
@@ -774,6 +823,8 @@ impl LlmClient for StandIn {
 struct SeenEvent {
     at: Duration,
     name: String,
+    /// The run a `run_started` event names.
+    run: Option<String>,
 }
 
 /// The session's event channel, read from before its first turn.
@@ -786,17 +837,37 @@ impl Events {
         let events = Self(Arc::clone(&sink));
         tokio::spawn(async move {
             while let Some(envelope) = stream.next().await {
+                let run = match &envelope.payload {
+                    meerkat_core::AgentEvent::RunStarted { identity, .. } => {
+                        identity.run_id.as_ref().map(|run| format!("{run:?}"))
+                    }
+                    _ => None,
+                };
                 sink.lock().expect("events").push(SeenEvent {
                     at: started.elapsed(),
                     name: meerkat_core::agent_event_type(&envelope.payload).to_string(),
+                    run,
                 });
             }
             sink.lock().expect("events").push(SeenEvent {
                 at: started.elapsed(),
                 name: CHANNEL_ENDED.to_string(),
+                run: None,
             });
         });
         events
+    }
+
+    /// The runs whose `run_started` arrived at or after `from_ms`, in order,
+    /// each as the event names it.
+    fn runs_started(&self, from_ms: u128) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|event| event.name == "run_started" && event.at.as_millis() >= from_ms)
+            .map(|event| event.run.clone().unwrap_or_else(|| "(unnamed)".to_string()))
+            .collect()
     }
 
     /// How many events named `name` arrived at or after `from_ms`.
@@ -1826,6 +1897,23 @@ impl Governed {
             tokio::time::sleep(SAMPLE).await;
         }
     }
+
+    /// The runs started since `from`, read once their count has not moved
+    /// for twice the quiet window: a chain of job-end turns that stopped.
+    async fn runs_until_quiet(&self, from: u128) -> usize {
+        let mut runs = self.events.named("run_started", from);
+        let mut quiet_since = Instant::now();
+        let deadline = Instant::now() + Duration::from_mins(3);
+        while quiet_since.elapsed() < QUIET_WINDOW * 2 && Instant::now() < deadline {
+            tokio::time::sleep(SAMPLE).await;
+            let now = self.events.named("run_started", from);
+            if now != runs {
+                runs = now;
+                quiet_since = Instant::now();
+            }
+        }
+        runs
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1838,19 +1926,8 @@ async fn a_governed_chain_of_job_end_turns_stops_at_eight_and_a_prompt_reopens_i
     let from = realm.now();
     let first_job = realm.start_job("a4_start", CHAINED_JOB).await;
 
-    // The chain runs until an end starts no run: watch until the count of
-    // runs has not moved for twice the quiet window.
-    let mut runs = realm.events.named("run_started", from);
-    let mut quiet_since = Instant::now();
-    let deadline = Instant::now() + Duration::from_mins(3);
-    while quiet_since.elapsed() < QUIET_WINDOW * 2 && Instant::now() < deadline {
-        tokio::time::sleep(SAMPLE).await;
-        let now = realm.events.named("run_started", from);
-        if now != runs {
-            runs = now;
-            quiet_since = Instant::now();
-        }
-    }
+    // The chain runs until an end starts no run.
+    let runs = realm.runs_until_quiet(from).await;
     let acted = realm.stand_in.acted();
     // The jobs in order: the first, then the one each job-end turn started.
     let mut jobs = vec![first_job];
@@ -1935,6 +2012,526 @@ async fn a_governed_chain_of_job_end_turns_stops_at_eight_and_a_prompt_reopens_i
         "the start turn and one governed turn for the job it started"
     );
     assert_eq!(again_continuation, "Applied");
+    assert_eq!(
+        realm.stand_in.unauthorized.load(Ordering::SeqCst),
+        0,
+        "a request reached the controller without its authorization"
+    );
+    realm.close().await;
+}
+
+/// What the two-ends row read while the start turn's last answer was held.
+struct TwoEndsInOneTurn {
+    last_request_arrived: bool,
+    jobs: Vec<String>,
+    ends_before_release: usize,
+    ends_with_the_turn_open: Vec<String>,
+    /// The two jobs in the order the completion feed holds their ends.
+    feed_order: Vec<String>,
+    runs_completed_with_both_ends_in: usize,
+    requests_with_both_ends_in: usize,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_job_ends_in_one_wake_start_one_governed_turn_that_tells_both() {
+    use meerkat_core::completion_feed::CompletionFeed as _;
+    let realm = Governed::open("A6").await;
+    let row = realm.row;
+    let release = realm.dir().join("RELEASE");
+    let from = realm.now();
+    let requests_before = realm.stand_in.calls();
+    // One governed turn starts two jobs with the agent's own shell calls;
+    // its third request is its last, and the stand-in holds that answer.
+    for (call, token) in [("a6_first", "first-of-two"), ("a6_second", "second-of-two")] {
+        realm.stand_in.push(
+            call,
+            "shell",
+            json!({ "command": held_job(&release, token), "background": true }),
+        );
+    }
+    let release_the_answer = realm.stand_in.hold_the_next_last_answer();
+    let feed = realm
+        .machine
+        .ops_lifecycle_registry(&realm.session_id)
+        .await
+        .expect("the session's own operation registry")
+        .completion_feed_handle();
+    let staging = async {
+        let last_request_arrived = realm.request_after(requests_before + 2, TURN_BOUND).await;
+        let jobs: Vec<String> = ["a6_first", "a6_second"]
+            .iter()
+            .map(|call| {
+                let answer = realm
+                    .stand_in
+                    .answer(call)
+                    .expect("a start call was not answered");
+                assert!(
+                    !answer.is_error,
+                    "the host permits the shell, and the agent's own start was refused"
+                );
+                job_id_in(&answer.text_content()).expect("a start call's answer names no job id")
+            })
+            .collect();
+        let ends_before_release = feed.list_since(0).entries.len();
+        // Both jobs end while the turn that started them is still open: the
+        // registry's completion feed, which the wake reads, holds both ends.
+        std::fs::write(&release, b"go").expect("release the jobs");
+        let deadline = Instant::now() + JOB_END_BOUND;
+        while feed.list_since(0).entries.len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(SAMPLE).await;
+        }
+        let ended = feed.list_since(0).entries;
+        let ends_with_the_turn_open = ended
+            .iter()
+            .map(|entry| format!("{} ({:?})", entry.display_name, entry.terminal_outcome))
+            .collect();
+        // The two jobs in the feed's own order: an operation's display name
+        // holds its job's id.
+        let feed_order = ended
+            .iter()
+            .filter_map(|entry| {
+                jobs.iter()
+                    .find(|job| entry.display_name.contains(job.as_str()))
+                    .cloned()
+            })
+            .collect();
+        let read = TwoEndsInOneTurn {
+            last_request_arrived,
+            jobs,
+            ends_before_release,
+            ends_with_the_turn_open,
+            feed_order,
+            runs_completed_with_both_ends_in: realm.events.named("run_completed", from),
+            requests_with_both_ends_in: realm.stand_in.calls(),
+        };
+        // From here on a job-end turn starts one more job: a chain.
+        realm.stand_in.chains.store(true, Ordering::SeqCst);
+        // The turn ends without another model request.
+        assert!(
+            release_the_answer.send(()).is_ok(),
+            "the start turn's last answer was not held"
+        );
+        read
+    };
+    let (outcome, staged) =
+        tokio::join!(realm.prompt("start two jobs, then wait for them"), staging);
+    println!(
+        "OBS {row} one governed turn started jobs {:?}; its last request arrived and its answer was held: {}; ends in the session's completion feed before the release: {}; with the turn still open (runs completed {}, model requests {}): {:?}; the turn: {outcome}",
+        staged.jobs,
+        staged.last_request_arrived,
+        staged.ends_before_release,
+        staged.runs_completed_with_both_ends_in,
+        staged.requests_with_both_ends_in - requests_before,
+        staged.ends_with_the_turn_open
+    );
+
+    let runs = realm.runs_until_quiet(from).await;
+    let acted = realm.stand_in.acted();
+    let first_request = realm
+        .stand_in
+        .request(requests_before + 3)
+        .unwrap_or_default();
+    let blocks_of_the_turn = job_blocks(new_part(&first_request));
+    // The jobs the chain started, one per job-end turn.
+    let mut chained = Vec::new();
+    for act in &acted {
+        let answer = realm
+            .stand_in
+            .answer(&act.call_id)
+            .expect("a chained start call was not answered");
+        chained.push(job_id_in(&answer.text_content()).expect("a chained start names no job id"));
+    }
+    let mut two_ends = Vec::new();
+    for job in &staged.feed_order {
+        two_ends.push(realm.job_end_continuation(job).await);
+    }
+    let mut chain_ends = Vec::new();
+    for job in &chained {
+        chain_ends.push(realm.job_end_continuation(job).await);
+    }
+    // How often the conversation, as the last request held it, tells each
+    // of the two ends.
+    let last_request = realm
+        .stand_in
+        .request(realm.stand_in.calls().saturating_sub(1))
+        .unwrap_or_default();
+    let told: Vec<usize> = staged
+        .feed_order
+        .iter()
+        .map(|job| {
+            job_blocks(&last_request)
+                .iter()
+                .filter(|block| &block.job_id == job)
+                .count()
+        })
+        .collect();
+    let asks = realm.host.retained_resumes_asked();
+    let resumed_runs: std::collections::BTreeSet<String> = asks.iter().cloned().collect();
+    println!(
+        "OBS {row} the chain stopped at +{} ms: runs started {runs} (the start turn and {} for job ends); the two jobs in the feed's order {:?}: their continuations {two_ends:?}; every job block of the first job-end turn's first request: {blocks_of_the_turn:?}; job blocks for each of the two in the last request's whole conversation: {told:?}; jobs the stand-in started from a durable record {}; their ends' continuations in order: {chain_ends:?}; the host was asked for retained work {} times, for {} distinct runs; the delivery owner's last pass: {}; events: {}",
+        realm.now(),
+        runs.saturating_sub(1),
+        staged.feed_order,
+        acted.len(),
+        asks.len(),
+        resumed_runs.len(),
+        realm.last_delivery_pass(),
+        realm.events.line(from)
+    );
+
+    assert!(
+        staged.last_request_arrived,
+        "the start turn's last request did not arrive"
+    );
+    assert_eq!(
+        staged.ends_before_release, 0,
+        "a job ended before its release"
+    );
+    assert_eq!(
+        staged.ends_with_the_turn_open.len(),
+        2,
+        "both ends were not in the completion feed while the turn was open"
+    );
+    assert_eq!(
+        staged.feed_order.len(),
+        2,
+        "the feed's two ends are not the two jobs the turn started"
+    );
+    assert_eq!(
+        staged.runs_completed_with_both_ends_in, 0,
+        "the start turn had ended before both ends were in"
+    );
+    assert_eq!(
+        staged.requests_with_both_ends_in,
+        requests_before + 3,
+        "the model was asked again while the last answer was held"
+    );
+    assert_eq!(outcome, "completed", "the start turn did not complete");
+
+    // One wake, one end handed over: the first in the feed's order. The
+    // other gets no continuation.
+    assert_eq!(
+        two_ends,
+        ["Applied", "NotCommitted"],
+        "the wake did not hand over exactly its first end"
+    );
+    // That end's one governed turn tells both: its own durable record and
+    // the other end's ordinary notice.
+    assert_eq!(
+        blocks_of_the_turn
+            .iter()
+            .map(|block| (block.job_id.as_str(), block.persisted))
+            .collect::<Vec<_>>(),
+        [
+            (staged.feed_order[0].as_str(), true),
+            (staged.feed_order[1].as_str(), false)
+        ],
+        "the governed turn's first request does not hold the handed-over end's durable record and the other end's ordinary notice"
+    );
+    assert_eq!(
+        told,
+        [1, 1],
+        "an end was told more than once, or not at all"
+    );
+    // The wake took one place of the eight: seven more wakes hand an end
+    // over, the next does not.
+    assert_eq!(
+        runs, 9,
+        "the start turn, one governed turn for the wake's two ends, and seven for the seven wakes after it"
+    );
+    assert_eq!(
+        acted.len(),
+        8,
+        "each of the eight job-end turns started one more job"
+    );
+    assert_eq!(
+        acted[0].request,
+        requests_before + 3,
+        "the stand-in did not act on the first job-end turn's first request"
+    );
+    assert_eq!(
+        acted[0].block.job_id, staged.feed_order[0],
+        "the chain did not start from the handed-over end's record"
+    );
+    assert_eq!(chained.len(), 8);
+    assert!(
+        chain_ends[..7].iter().all(|status| status == "Applied"),
+        "the seven wakes after the first were not each admitted as a retained resume"
+    );
+    assert_eq!(
+        chain_ends[7], "NotCommitted",
+        "the ninth wake's end was handed over past the chain bound"
+    );
+    for (act, job) in acted.iter().skip(1).zip(&chained) {
+        assert_eq!(
+            &act.block.job_id, job,
+            "a job-end turn carried another job's record than the one that ended"
+        );
+    }
+    assert_eq!(
+        resumed_runs.len(),
+        8,
+        "the host was not asked for exactly eight runs' retained work"
+    );
+    assert_eq!(
+        realm.stand_in.unauthorized.load(Ordering::SeqCst),
+        0,
+        "a request reached the controller without its authorization"
+    );
+    realm.close().await;
+}
+
+/// No end is stranded behind a refused one. Two jobs started by two governed
+/// turns (two runs' retained work) end inside one later turn, so one wake
+/// holds both; the host withdrew the first run's work in between. The first
+/// end is handed over and refused by the host; the second end is handed over
+/// by the wake after it (never while the first end's continuation is
+/// pending, read from samples of the pair) and gets its governed turn, which
+/// also tells the first end as the ordinary notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_first_end_does_not_strand_the_second_end_of_the_same_wake() {
+    use meerkat_core::completion_feed::CompletionFeed as _;
+    let realm = Governed::open("A7").await;
+    let row = realm.row;
+    let release_first = realm.dir().join("RELEASE-FIRST");
+    let release_second = realm.dir().join("RELEASE-SECOND");
+    let from = realm.now();
+    let first = realm
+        .start_job("a7_first", &held_job(&release_first, "first-run-token"))
+        .await;
+    let second = realm
+        .start_job("a7_second", &held_job(&release_second, "second-run-token"))
+        .await;
+    let start_runs = realm.events.runs_started(from);
+    assert_eq!(
+        start_runs.len(),
+        2,
+        "the two start turns were not two runs: {start_runs:?}"
+    );
+    // The host withdraws the work of the run that started the first job,
+    // and of that run only.
+    realm
+        .host
+        .withdrawn_runs
+        .lock()
+        .expect("withdrawn runs")
+        .push(start_runs[0].clone());
+
+    // A third governed turn stays open (the stand-in holds its only answer)
+    // while both jobs end, the first one first: one wake holds both ends.
+    let requests_before = realm.stand_in.calls();
+    let third_from = realm.now();
+    let release_the_answer = realm.stand_in.hold_the_next_last_answer();
+    let feed = realm
+        .machine
+        .ops_lifecycle_registry(&realm.session_id)
+        .await
+        .expect("the session's own operation registry")
+        .completion_feed_handle();
+    let staging = async {
+        let request_arrived = realm.request_after(requests_before, TURN_BOUND).await;
+        let ends_before_release = feed.list_since(0).entries.len();
+        for (release, ends) in [(&release_first, 1), (&release_second, 2)] {
+            std::fs::write(release, b"go").expect("release a job");
+            let deadline = Instant::now() + JOB_END_BOUND;
+            while feed.list_since(0).entries.len() < ends && Instant::now() < deadline {
+                tokio::time::sleep(SAMPLE).await;
+            }
+        }
+        let feed_order: Vec<String> = feed
+            .list_since(0)
+            .entries
+            .iter()
+            .map(|entry| entry.display_name.clone())
+            .collect();
+        let read = (
+            request_arrived,
+            ends_before_release,
+            feed_order,
+            realm.events.named("run_completed", third_from),
+            realm.stand_in.calls(),
+        );
+        assert!(
+            release_the_answer.send(()).is_ok(),
+            "the third turn's answer was not held"
+        );
+        read
+    };
+    // The pair of continuations, sampled from before the release until the
+    // first end's is settled. The second is read before the first: a sample
+    // whose first reads Pending holds a second read no later than that.
+    let sampling = async {
+        let mut samples: Vec<(String, String)> = Vec::new();
+        let mut first_pending = 0_usize;
+        let mut second_ahead: Vec<(String, String)> = Vec::new();
+        let deadline = Instant::now() + TURN_BOUND + JOB_END_BOUND;
+        loop {
+            let second_now = realm.job_end_continuation(&second).await;
+            let first_now = realm.job_end_continuation(&first).await;
+            let settled = !(first_now == "NotCommitted" || first_now.starts_with("Pending"));
+            let sample = (first_now, second_now);
+            if sample.0.starts_with("Pending") {
+                first_pending += 1;
+                if sample.1 != "NotCommitted" && !second_ahead.contains(&sample) {
+                    second_ahead.push(sample.clone());
+                }
+            }
+            if samples.last() != Some(&sample) {
+                samples.push(sample);
+            }
+            if settled || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        (samples, first_pending, second_ahead)
+    };
+    let (outcome, staged, sampled) =
+        tokio::join!(realm.prompt("wait for the two jobs"), staging, sampling);
+    let (request_arrived, ends_before_release, feed_order, runs_completed_held, requests_held) =
+        staged;
+    let (samples, first_pending, second_ahead) = sampled;
+    let idle_from = realm.now();
+    // The third turn has exactly one request: the next one is a job end's.
+    let requests_idle = requests_before + 1;
+    println!(
+        "OBS {row} jobs {first} (run {}) and {second} (run {}), the host withdrew the first run's work; a third governed turn's request arrived and its answer was held: {request_arrived}; ends in the completion feed before the releases: {ends_before_release}; with that turn still open (runs completed {runs_completed_held}, model requests {}): {feed_order:?}; the turn: {outcome}",
+        start_runs[0],
+        start_runs[1],
+        requests_held - requests_before
+    );
+    println!(
+        "OBS {row} the pair of continuations (first end, second end) sampled until the first settled, repeats folded: {samples:?}; samples in which the first read Pending: {first_pending}{}; of those, with the second already handed over: {second_ahead:?}",
+        if first_pending == 0 {
+            " (THE ORDER WAS NOT SAMPLED IN THIS RUN: the first end settled before a sample saw it pending)"
+        } else {
+            ""
+        }
+    );
+
+    // The first end is refused; the second end's turn follows within the
+    // wake's own re-poll.
+    let first_settled = samples
+        .last()
+        .map_or_else(|| "NOT SAMPLED".to_string(), |sample| sample.0.clone());
+    let woke = realm.request_after(requests_idle, JOB_END_BOUND).await;
+    tokio::time::sleep(QUIET_WINDOW * 2).await;
+    // The runs after the third turn's own.
+    let runs_after: Vec<String> = realm
+        .events
+        .runs_started(third_from)
+        .into_iter()
+        .skip(1)
+        .collect();
+    let continuations = [
+        realm.job_end_continuation(&first).await,
+        realm.job_end_continuation(&second).await,
+    ];
+    let first_request = realm.stand_in.request(requests_idle).unwrap_or_default();
+    let blocks_of_the_turn = job_blocks(new_part(&first_request));
+    let last_request = realm
+        .stand_in
+        .request(realm.stand_in.calls().saturating_sub(1))
+        .unwrap_or_default();
+    let told: Vec<usize> = [&first, &second]
+        .iter()
+        .map(|job| {
+            job_blocks(&last_request)
+                .iter()
+                .filter(|block| &&block.job_id == job)
+                .count()
+        })
+        .collect();
+    let acted = realm.stand_in.acted();
+    let asks = realm.host.retained_resumes_asked();
+    println!(
+        "OBS {row} after the third turn (+{idle_from} ms): the first end's continuation settled as {first_settled}; a model request followed: {woke}; runs started since {runs_after:?}; continuations [first, second]: {continuations:?}; every job block of the new run's first request: {blocks_of_the_turn:?}; job blocks for [first, second] in the last request's whole conversation: {told:?}; the stand-in's acts: {acted:?}; runs the host was asked to resume, in order (repeats folded): {:?}; the delivery owner's last pass: {}; events: {}",
+        {
+            let mut folded: Vec<&String> = Vec::new();
+            for run in &asks {
+                if folded.last() != Some(&run) {
+                    folded.push(run);
+                }
+            }
+            folded
+        },
+        realm.last_delivery_pass(),
+        realm.events.line(third_from)
+    );
+
+    assert!(request_arrived, "the third turn's request did not arrive");
+    assert_eq!(ends_before_release, 0, "a job ended before its release");
+    assert_eq!(
+        feed_order.len(),
+        2,
+        "both ends were not in the completion feed while the turn was open"
+    );
+    assert!(
+        feed_order[0].contains(first.as_str()) && feed_order[1].contains(second.as_str()),
+        "the feed does not hold the first run's end first"
+    );
+    assert_eq!(
+        runs_completed_held, 0,
+        "the third turn had ended before both ends were in"
+    );
+    assert_eq!(
+        requests_held,
+        requests_before + 1,
+        "the model was asked again while the answer was held"
+    );
+    assert_eq!(outcome, "completed", "the third turn did not complete");
+
+    // One end at a time: while the first end's continuation is pending the
+    // second end has none.
+    assert!(
+        second_ahead.is_empty(),
+        "the second end was handed over while the first end was still pending: {second_ahead:?}"
+    );
+    assert!(
+        continuations[0].starts_with("Refused"),
+        "the end whose starter the host withdrew was not refused: {}",
+        continuations[0]
+    );
+    assert!(
+        asks.contains(&start_runs[0]),
+        "the host was not asked for the withdrawn run's retained work: the first end was refused for another reason"
+    );
+    assert_eq!(
+        continuations[1], "Applied",
+        "the second end was stranded behind the refused first end"
+    );
+    assert!(woke, "the second end started no model request");
+    assert_eq!(
+        runs_after.len(),
+        1,
+        "the two ends did not start exactly one governed turn"
+    );
+    assert!(
+        asks.contains(&start_runs[1]),
+        "the second end's turn started without the host authenticating its run's retained work"
+    );
+    // That turn's first request: the second end's durable record, and the
+    // first end as the ordinary notice (no turn of its own told it).
+    let mut carried: Vec<(&str, bool)> = blocks_of_the_turn
+        .iter()
+        .map(|block| (block.job_id.as_str(), block.persisted))
+        .collect();
+    carried.sort_by_key(|(_, persisted)| *persisted);
+    assert_eq!(
+        carried,
+        [(first.as_str(), false), (second.as_str(), true)],
+        "the governed turn's first request does not hold the second end's durable record and the first end's ordinary notice"
+    );
+    assert_eq!(
+        told,
+        [1, 1],
+        "an end was told more than once, or not at all"
+    );
+    assert_eq!(acted.len(), 1, "the stand-in did not act exactly once");
+    assert_eq!(
+        acted[0].block.job_id, second,
+        "the stand-in acted on another record than the second end's"
+    );
     assert_eq!(
         realm.stand_in.unauthorized.load(Ordering::SeqCst),
         0,

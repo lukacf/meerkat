@@ -1595,9 +1595,11 @@ tolerant_wire_vocabulary! {
         /// outstanding for a member that has gone dormant. While a live
         /// channel is open, or its replay runs under a member hosted
         /// here, the mob reads busy. A live channel that closed cleanly
-        /// leaves no cause. A replay that did not end cleanly stands
-        /// until a later live channel of that session has closed cleanly
-        /// or the session is registered anew.
+        /// leaves no cause. The cause follows the live channel admitted
+        /// last on the session: a replay that did not end cleanly stands
+        /// until another live channel is admitted there (what that
+        /// channel's own close leaves then decides) or the session is
+        /// registered anew.
         LiveChannelUnread => "live_channel_unread",
         /// The last scan of the remote turn intents could not read its
         /// store.

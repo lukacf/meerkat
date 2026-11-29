@@ -313,8 +313,11 @@ pub enum MobUnknownCause {
     /// released counts: the scan is not asked and the mob stands busy. A
     /// channel whose close's replay ended cleanly, or that went away on a
     /// path that detaches none, leaves no cause. A replay that did not end
-    /// cleanly stands until a later live channel of the session has closed
-    /// cleanly or the session is registered anew.
+    /// cleanly stands until another live channel is admitted on the session
+    /// or the session is registered anew: the fact follows the channel
+    /// admitted last, so from that admission on what that channel's own
+    /// close leaves decides (a channel that goes away without a replay
+    /// leaves no cause).
     LiveChannelUnread,
     /// The last scan of the remote turn intents could not read its store.
     RemoteTurnIntentsUnread,

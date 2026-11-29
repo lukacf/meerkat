@@ -3138,8 +3138,10 @@ async fn a_members_live_channel_closed_and_settled_lets_the_mob_stand_idle_again
 /// A REPLAY THAT DID NOT END CLEANLY KEEPS THE MOB UNKNOWN. The session
 /// refused a row of the closed channel, so that row is not in the
 /// transcript: nothing is in flight, and the mob still does not stand idle.
-/// It reads unknown with the live channel cause alone, on every ask, until
-/// a later live channel of the same session has closed cleanly.
+/// It reads unknown with the live channel cause alone, on every ask. The
+/// cause follows the channel admitted last: once another live channel is
+/// admitted on the session that channel decides, and here it closes
+/// cleanly, so the mob stands idle again.
 #[tokio::test]
 async fn a_live_close_replay_that_did_not_end_cleanly_keeps_the_mob_unknown() {
     use meerkat_runtime::meerkat_machine::dsl::LiveCloseReplayOutcome;
@@ -3168,6 +3170,32 @@ async fn a_live_close_replay_that_did_not_end_cleanly_keeps_the_mob_unknown() {
         );
     }
 
+    // The fact follows the channel admitted last. Another live channel is
+    // admitted and goes away with no replay begun for it (the provider's
+    // own close): the earlier channel's outcome is no longer read, and
+    // nothing of the later one is in flight or missing.
+    let machine = Arc::clone(&scene.service.runtime_adapter);
+    assert!(
+        machine
+            .__admit_live_open_for_test(&scene.first_session, "row-live-later-no-replay")
+            .await
+            .expect("the machine answers the admission"),
+        "the later live open is admitted"
+    );
+    machine
+        .__record_live_close_for_test(&scene.first_session, "row-live-later-no-replay")
+        .await
+        .expect("the close is recorded");
+    let gone = idle_on_a_direct_ask(
+        &scene.handle,
+        "after a later channel went away with no replay",
+        &[],
+    )
+    .await;
+    eprintln!("ROW a later live channel gone with no replay: {gone:?}");
+    assert!(gone.unread.is_none(), "{gone:?}");
+
+    // And a channel after that one, closed with a replay that ends cleanly.
     live_channel_opened_and_closed(
         &scene,
         &scene.first_session,

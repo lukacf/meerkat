@@ -210,7 +210,8 @@ For an end it is told of, the ledger's rows show:
   The ledger starts nothing for that binding until a write by a named
   writer other than the goal's own pursuers is marked for it (a member, or
   the host's operator), which owes one new turn, or until an operator
-  reconciles the record.
+  acknowledges the end (below). An ordinary reconciliation settles the
+  record and leaves it closed for a write nobody is named for.
 - No request was ever staged, and the receipt says so: the attempt started
   nothing, and the turn is owed again.
 - No receipt, or a receipt of another input: nothing is recorded and the
@@ -218,7 +219,10 @@ For an end it is told of, the ledger's rows show:
   opens it.
 
 The rows hand the ledger the receipt's facts directly: no row cuts a real
-model request, and none hands a turn over.
+model request, and none hands a turn over. They hand it the writer's name
+as well: in this line no service entry sends the ledger a mark that names
+its writer, a member or the operator, so which write counts as a named
+one is the part of the path that marks, not the ledger's.
 
 One limit follows from how the first two cases are told apart: the ledger
 reads the count of stage attempts and nothing else. A turn the runtime
@@ -253,7 +257,14 @@ proved to have started nothing (its hand-over was refused, or its receipt
 shows that no request was staged) puts the record back where it stood, and
 the named write owes its one turn again only while the binding is active
 and the claim the turn was started under still stands. Otherwise the record
-waits for a new named write.
+waits for a new named write. What is put back is the mark as it stands
+then: when a second named write was marked while that turn was
+outstanding, it is the later write, under its writer's name.
+
+A binding made for the item while a record of it carries the marker
+begins unresolved, whoever makes it and whatever that record has become
+since: a replacement is no new instruction that lifts the caution. It
+starts nothing until an operator reconciles it.
 
 Only a reconciliation that says it acknowledges the end clears the marker.
 It settles the record at the item's revision, so nothing written before it
@@ -265,10 +276,18 @@ that binding is outstanding, and the refusal says so. An acknowledgment
 records who saw the end, never that its effects are known or safe.
 
 An operator therefore has three choices for such a record: wait for the
-next write by a named writer other than the pursuers; write the item
-through a door that names the operator as the writer, which is a new
-instruction; or reconcile the named record, and acknowledge the end when
-the ordinary rule should hold again.
+next write by a named writer other than the pursuers; make such a write
+as the operator, which is a new instruction (in this line no entry names
+the operator as a writer yet: the rows build that name themselves); or
+reconcile the named record, and acknowledge the end when the ordinary
+rule should hold again.
+
+The order of the operator's two acts decides whether a marked write by a
+named writer gets its turn. An ordinary reconciliation settles the record
+at the item's revision and clears the mark with it, so that turn is
+dropped. The acknowledgment keeps the mark, and the write still owes its
+one turn. To keep the turn, acknowledge the end without reconciling the
+record first.
 
 A store file whose ledger was written by an earlier build is migrated
 once, at the start of a host that opted in. A build that does not know a

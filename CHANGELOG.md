@@ -142,7 +142,8 @@ them.
 
 ### Added
 
-- `meerkat-machine-schema`: the work attention lifecycle's catalog has two new
+- `meerkat-machine-schema` and `meerkat-machine-kernels`: the work attention
+  lifecycle's catalog and its generated kernel have two new
   enums, `AttentionRunTerminal` (how the run of a started attention turn ended,
   as the runtime's receipt says it) and `AttentionWriteAttribution` (whether the
   write a mark is sent for names its writer), and `AttentionWeighingRecord` and

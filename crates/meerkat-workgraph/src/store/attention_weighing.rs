@@ -2063,7 +2063,11 @@ struct BindingCreation {
 /// row that cannot be read is `None`. `bindings` are the item's other
 /// bindings. A row at "started" or "unresolved", a row whose start ended
 /// incomplete (its work was started, so it is never "owed, never started",
-/// whoever makes the replacement), a row of another epoch, a
+/// whoever makes the replacement), a row that carries the marker of an
+/// incomplete end nobody acknowledged, whatever its record has become since
+/// (the end is the same fact beside a reconciled or weighed record: a
+/// binding made in its place is no new instruction that lifts the caution),
+/// a row of another epoch, a
 /// row ahead of the item, a row whose target is not its binding's, a row
 /// that cannot be read and a binding with no row each leave one. So does a
 /// re-creation, whatever the rows say, and an item that is older than the
@@ -2089,7 +2093,8 @@ fn origin_for_new_binding(
                 attention_dsl::AttentionWeighingRecord::Started
                     | attention_dsl::AttentionWeighingRecord::Unresolved
                     | attention_dsl::AttentionWeighingRecord::EndedIncomplete
-            ) || row.epoch != ledger_epoch
+            ) || row.weighing.incomplete_end_starts != 0
+                || row.epoch != ledger_epoch
                 || row.weighing.weighed_item_revision > item.revision
                 || bindings
                     .iter()
@@ -10284,6 +10289,13 @@ pub(super) mod tests {
     /// was reconciled with the marker standing is left by the store's
     /// prune; the acknowledgment reaches it; then the prune removes it.
     /// Both stores ask the one rule.
+    ///
+    /// THE BINDING MADE IN ITS PLACE BEGINS UNRESOLVED. The unacknowledged
+    /// end is the same fact beside a reconciled record as beside an ended
+    /// one: a replacement is no new instruction that lifts the caution. Its
+    /// first record is unresolved, a later write nobody is named for starts
+    /// nothing on it under any count, and the acknowledgment of the replaced
+    /// binding's end does not open it: only its own reconciliation does.
     #[tokio::test]
     async fn attention_prune_leaves_a_binding_whose_row_carries_an_unacknowledged_end() {
         use attention_dsl::AttentionWeighingRecord as Record;
@@ -10309,7 +10321,25 @@ pub(super) mod tests {
         let scene = Durable::new(true);
         let (item, first) = scene.goal("pruned with its end unacknowledged").await;
         let (item, _) = reconciled_with_the_marker(&scene, &first, &item).await;
-        let (replaced, _) = scene.reassign(&first, session_target()).await;
+        let (replaced, successor) = scene.reassign(&first, session_target()).await;
+        assert_eq!(
+            scene.row(&successor).map(|row| row.weighing),
+            Some(unresolved()),
+            "a binding made in place of one whose end nobody acknowledged begins unresolved"
+        );
+        let item = scene.move_item(&item).await;
+        for offered in 0..=2 {
+            assert_eq!(
+                scene.decide(&successor, &item, offered),
+                AttentionTurnStartDecision::Unresolved,
+                "offered under {offered}"
+            );
+        }
+        assert_eq!(
+            scene.row(&successor).map(|row| row.weighing),
+            Some(unresolved()),
+            "nothing was written"
+        );
         let rows_before = scene.ledger_rows();
 
         assert_eq!(
@@ -10332,6 +10362,18 @@ pub(super) mod tests {
             "its end acknowledged, the replaced binding is pruned"
         );
         assert!(!stored(&scene.service, &replaced).await);
+
+        // The acknowledgment of the replaced binding's end does not open
+        // the binding made in its place; its own reconciliation does.
+        assert_eq!(
+            scene.decide(&successor, &item, 0),
+            AttentionTurnStartDecision::Unresolved
+        );
+        let opened = reconcile(&scene, &successor, &reconciliation(&successor, &item, 0))
+            .expect("the successor's own reconciliation");
+        assert_eq!(opened.record, Record::Baselined);
+        assert_eq!(opened.weighed_item_revision, item.revision);
+        assert_eq!(opened.incomplete_end_starts, 0);
 
         // The one rule, as both stores ask it.
         let row = scene.row(&replaced).expect("the row stays");

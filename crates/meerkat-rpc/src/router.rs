@@ -28081,6 +28081,142 @@ provider_params = { provider_tag = { provider = "anthropic", cache_control = "di
         );
     }
 
+    /// A MOB'S STANDING AROUND A MEMBER'S REAL LIVE CHANNEL. The channel is
+    /// opened and closed through the mob and the member live host, the path
+    /// a host serves, and `mob/standing` is read before, during and after.
+    /// A quiet mob stands `idle`. While the member's channel is open it never
+    /// reads `idle` and settles at `busy`: an open live channel is a run.
+    /// After `mob/member_live_close` it stands `idle` again with the four
+    /// counts at zero and no cause: what the close left has ended, and the
+    /// live channel cause does not outlive the channel.
+    #[cfg(all(feature = "mob", feature = "live-webrtc", feature = "comms"))]
+    #[tokio::test]
+    async fn mob_standing_reads_idle_again_after_a_members_live_channel_is_closed() {
+        const MOB: &str = "voice-standing-mob";
+        let _projection_guard = crate::session_runtime::realtime_open_projection_test_guard().await;
+        let transport = Arc::new(TestRemoteAnswerTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            provider_offers: std::sync::atomic::AtomicUsize::new(0),
+            fail: false,
+        });
+        let (router, _notifications) = member_live_webrtc_router(transport).await;
+        spawn_realtime_voice_member(&router, MOB).await;
+
+        let standing = || {
+            let router = &router;
+            async move {
+                let answered = router
+                    .dispatch(make_request(
+                        "mob/standing",
+                        serde_json::json!({ "mob_id": MOB }),
+                    ))
+                    .await
+                    .expect("mob/standing answers");
+                assert!(answered.error.is_none(), "{:?}", answered.error);
+                let value = result_value(&answered);
+                if value["standing"] == "unknown" {
+                    assert!(
+                        value["causes"]
+                            .as_array()
+                            .is_some_and(|causes| !causes.is_empty()),
+                        "an unknown standing names its cause: {value}"
+                    );
+                }
+                value
+            }
+        };
+        // Read until the mob stands `word`. Every answer on the way is busy,
+        // idle or an unknown that names its cause; the bound only turns a
+        // hang into a failure.
+        let stands = |word: &'static str| {
+            let standing = &standing;
+            async move {
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    loop {
+                        let value = standing().await;
+                        if value["standing"] == word {
+                            break value;
+                        }
+                        assert!(
+                            ["busy", "idle", "unknown"]
+                                .iter()
+                                .any(|other| value["standing"] == *other),
+                            "waiting for {word}: {value}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("the mob did not stand {word}"))
+            }
+        };
+        let idle = serde_json::json!({
+            "mob_id": MOB,
+            "standing": "idle",
+            "counts": {
+                "roster_transitions": 0,
+                "runs": 0,
+                "parked_admission": 0,
+                "foreground_owners": 0
+            }
+        });
+
+        let at_rest = stands("idle").await;
+        eprintln!("ROW a mob with a realtime member, at rest: {at_rest}");
+        assert_eq!(at_rest, idle);
+
+        let opened = router
+            .dispatch(make_request(
+                "mob/member_live_open",
+                serde_json::json!({
+                    "mob_id": MOB,
+                    "agent_identity": "voice-1",
+                    "transport": "webrtc"
+                }),
+            ))
+            .await
+            .expect("mob/member_live_open response");
+        assert!(opened.error.is_none(), "member open failed: {opened:?}");
+        let channel_id = result_value(&opened)["channel_id"]
+            .as_str()
+            .expect("channel_id")
+            .to_string();
+        let first = standing().await;
+        assert_ne!(
+            first["standing"], "idle",
+            "a mob whose member has a live channel open never stands idle: {first}"
+        );
+        let open = stands("busy").await;
+        eprintln!("ROW the member's live channel open: {open}");
+        assert!(
+            open["counts"]["runs"]
+                .as_u64()
+                .is_some_and(|runs| runs >= 1),
+            "an open live channel is a run: {open}"
+        );
+
+        let closed = router
+            .dispatch(make_request(
+                "mob/member_live_close",
+                serde_json::json!({
+                    "mob_id": MOB,
+                    "agent_identity": "voice-1",
+                    "channel_id": channel_id
+                }),
+            ))
+            .await
+            .expect("mob/member_live_close response");
+        assert!(closed.error.is_none(), "member close failed: {closed:?}");
+        let after = stands("idle").await;
+        eprintln!("ROW the member's live channel closed: {after}");
+        assert_eq!(
+            after, idle,
+            "the closed channel leaves no cause and no count"
+        );
+        // It reads idle again on a later ask too.
+        assert_eq!(stands("idle").await, idle);
+    }
+
     /// A gpt-live-1-shaped member open: `mob/member_live_open` with an
     /// execution identity opens through the member's mob and the RPC host's
     /// execution-identity authority, keeps the connection's playback custody

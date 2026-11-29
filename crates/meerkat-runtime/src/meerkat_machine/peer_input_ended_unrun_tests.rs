@@ -1794,3 +1794,6 @@ mod stop_end;
 
 /// The retired sweep answers a record marked after the retire.
 mod retired_sweep_end;
+
+/// A retire whose later step fails still sends what it made owed.
+mod failed_retire_end;

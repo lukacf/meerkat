@@ -3049,6 +3049,14 @@ impl MeerkatMachine {
                 .await
             }
         };
+        // The retire ended the session for the peer records the machine
+        // held marked: what it made owed is sent now, while the wire the
+        // input came over may still stand. It is sent before the retire's
+        // own answer: a step that failed after the durable retire (the
+        // first error below) does not undo the retirement, and nothing else
+        // would send what it made owed.
+        self.send_owed_peer_end_answers_through_drain_runtime(&session_id)
+            .await;
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -3063,11 +3071,6 @@ impl MeerkatMachine {
         })?;
         nondirected_result
             .map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?;
-        // The retire ended the session for the peer records the machine
-        // held marked: what it made owed is sent now, while the wire the
-        // input came over may still stand.
-        self.send_owed_peer_end_answers_through_drain_runtime(&session_id)
-            .await;
         Ok((report, archived_model_routing_handoffs))
     }
 }

@@ -2987,12 +2987,13 @@ async fn a_dormant_member_whose_session_holds_durable_work_never_stands_idle() {
 }
 
 /// A DORMANT MEMBER WHOSE STORE DOES NOT ANSWER KEEPS THE MOB UNKNOWN. The
-/// same scene over a store whose read of the runtimes that hold recovery
-/// work fails. With the store answering, the mob stands idle. With the read
-/// failing, whether the dormant member's session holds durable work cannot
-/// be said: the mob stands unknown and names `sessions_not_readable` with
-/// the count, never idle. With the store answering again it stands idle
-/// again.
+/// same scene over a store double. Whether the dormant member's session
+/// holds durable work is two reads of the store. While the store answers
+/// both, the mob stands idle. While it does not support one (the read of
+/// the delivery authority), or fails the other (the scan of the runtimes
+/// that hold recovery work), that cannot be said: the mob stands unknown
+/// and names `sessions_not_readable` with the count, never idle. With the
+/// store answering again it stands idle again.
 #[tokio::test]
 async fn a_dormant_member_whose_store_does_not_answer_keeps_the_mob_unknown() {
     let _serial = lock_real_comms_tests();
@@ -3001,22 +3002,38 @@ async fn a_dormant_member_whose_store_does_not_answer_keeps_the_mob_unknown() {
     ));
     let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = store.clone();
     let (scene, key) = scene_with_a_dormant_member(runtime_store, "dormant-unread").await;
+    let not_idle = |unread: &MobIdleObservation, what: &str| {
+        assert_ne!(
+            unread.standing(),
+            MobStanding::Idle,
+            "{what}: a mob whose dormant member's store does not answer never stands idle: \
+             {unread:?}"
+        );
+        assert_eq!(unread.unread.sessions_not_readable, 1, "{what}: {unread:?}");
+        assert_eq!(
+            causes_of(unread),
+            [MobUnknownCause::SessionsNotReadable],
+            "{what}: {unread:?}"
+        );
+    };
+
+    // The double does not support the read of the delivery authority. What
+    // the release left behind drains on the actor's own loop first.
+    let unsupported = observed_on(&scene.handle, "settled", |observed| {
+        observed.standing() != MobStanding::Busy
+    })
+    .await;
+    eprintln!("ROW a dormant member, the delivery authority read unsupported: {unsupported:?}");
+    not_idle(&unsupported, "the delivery authority read unsupported");
+
+    store.forward_delivery_authority_reads(true);
     let quiet = scene.observed_idle().await;
-    eprintln!("ROW a dormant member, the store answering: {quiet:?}");
+    eprintln!("ROW a dormant member, the store answering both reads: {quiet:?}");
 
     store.fail_recovery_work_reads(true);
-    let unread = scene.handle.observe_idle().await.expect("observe");
-    eprintln!("ROW a dormant member, the store's recovery work read failing: {unread:?}");
-    assert_ne!(
-        unread.standing(),
-        MobStanding::Idle,
-        "a mob whose dormant member's store does not answer never stands idle: {unread:?}"
-    );
-    assert_eq!(unread.unread.sessions_not_readable, 1, "{unread:?}");
-    assert!(
-        causes_of(&unread).contains(&MobUnknownCause::SessionsNotReadable),
-        "{unread:?}"
-    );
+    let failing = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW a dormant member, the recovery work read failing: {failing:?}");
+    not_idle(&failing, "the recovery work read failing");
     assert!(held_dormant(&scene, &key), "the member is still dormant");
 
     store.fail_recovery_work_reads(false);

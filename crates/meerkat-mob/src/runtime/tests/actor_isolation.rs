@@ -54,6 +54,10 @@ pub(super) struct FaultInjectingRuntimeStore {
     /// The scan of the runtimes that hold recovery work fails (store
     /// unavailable): the read a cold session's durable work is asked with.
     fail_recovery_work_reads: std::sync::atomic::AtomicBool,
+    /// Whether the read of a runtime's delivery authority is forwarded to
+    /// the wrapped store. Off, as before the switch existed, the trait's
+    /// default answers that the store does not support the read.
+    forward_delivery_authority_reads: std::sync::atomic::AtomicBool,
     fail_commit: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
     parked_admissions: std::sync::Mutex<HashSet<LogicalRuntimeId>>,
     release_admissions: Notify,
@@ -107,6 +111,7 @@ impl FaultInjectingRuntimeStore {
             inner,
             fail_input_reads: std::sync::Mutex::new(HashSet::new()),
             fail_recovery_work_reads: std::sync::atomic::AtomicBool::new(false),
+            forward_delivery_authority_reads: std::sync::atomic::AtomicBool::new(false),
             fail_commit: std::sync::Mutex::new(HashSet::new()),
             parked_admissions: std::sync::Mutex::new(HashSet::new()),
             release_admissions: Notify::new(),
@@ -337,6 +342,14 @@ impl FaultInjectingRuntimeStore {
             .unwrap_or(0)
     }
 
+    /// Forward the read of a runtime's delivery authority to the wrapped
+    /// store, while `enabled`: with both reads of a cold session's durable
+    /// work answered, the store can say that the session holds none.
+    pub(super) fn forward_delivery_authority_reads(&self, enabled: bool) {
+        self.forward_delivery_authority_reads
+            .store(enabled, Ordering::Relaxed);
+    }
+
     /// Fail every scan of the runtimes that hold recovery work as a store
     /// outage, while `enabled`.
     pub(super) fn fail_recovery_work_reads(&self, enabled: bool) {
@@ -415,6 +428,24 @@ impl RuntimeStore for FaultInjectingRuntimeStore {
             ));
         }
         self.inner.list_runtimes_with_recovery_work().await
+    }
+
+    async fn load_runtime_delivery_authority(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<
+        Option<meerkat_runtime::store::RuntimeDeliveryAuthorityRecord>,
+        meerkat_runtime::store::RuntimeStoreError,
+    > {
+        if self
+            .forward_delivery_authority_reads
+            .load(Ordering::Relaxed)
+        {
+            return self.inner.load_runtime_delivery_authority(runtime_id).await;
+        }
+        Err(meerkat_runtime::store::RuntimeStoreError::Unsupported(
+            "load_runtime_delivery_authority".into(),
+        ))
     }
 
     fn session_persistence_profile(

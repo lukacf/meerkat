@@ -438,6 +438,26 @@ async fn resources_opted_in_do_not_serve_a_resource_that_is_a_link() {
     assert_no_resource(&source, &key, "references/inside.md").await;
 }
 
+/// Authorized scope: a Markdown file whose name starts with a dot is not a
+/// resource of the skill. It is neither listed nor read.
+#[tokio::test]
+async fn resources_opted_in_do_not_serve_a_markdown_file_whose_name_starts_with_a_dot() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_skill(tmp.path(), "alpha", "body");
+    write_reference(tmp.path(), "alpha", "guide.md", "# Guide\n");
+    write_reference(tmp.path(), "alpha", ".draft.md", "# Draft\n");
+    write_reference(tmp.path(), "alpha", ".md", "# Bare\n");
+    let source = opted_in_source(tmp.path(), &["alpha"]);
+    let key = resource_key("alpha");
+
+    assert_eq!(
+        source.list_artifacts(&key).await.unwrap(),
+        vec![markdown("references/guide.md", "# Guide\n")]
+    );
+    assert_no_resource(&source, &key, "references/.draft.md").await;
+    assert_no_resource(&source, &key, "references/.md").await;
+}
+
 /// A refusal of a named skill's resources as a whole, with its exact text.
 async fn assert_resources_refused(source: &FilesystemSkillSource, key: &SkillKey, refusal: &str) {
     match source.list_artifacts(key).await {

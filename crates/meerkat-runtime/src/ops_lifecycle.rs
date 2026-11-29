@@ -573,6 +573,12 @@ struct ShellState {
     dsl: DslAuthority,
     /// Shell-owned per-operation records (specs, watchers, timestamps, peer handles).
     records: HashMap<OperationId, ShellRecord>,
+    /// The retained work of the run that started a starter job, by operation:
+    /// passive identity data kept beside the machine's starter fact
+    /// (`op_starter_work` is the fact; this is what it names). Process-only:
+    /// never persisted and never restored, like the fact. Read only when the
+    /// machine's classifier says a resume is admissible.
+    starter_retained_work: HashMap<OperationId, meerkat_core::retained_work::RetainedWorkIdentity>,
     /// Pending wait-all coordination (oneshot channel).
     pending_wait: Option<PendingWaitState>,
     /// FIFO ordering of completed operation IDs for bounded eviction.
@@ -654,6 +660,7 @@ impl ShellState {
         Self {
             dsl,
             records: HashMap::new(),
+            starter_retained_work: HashMap::new(),
             pending_wait: None,
             completed_order: VecDeque::new(),
             max_completed,
@@ -1235,6 +1242,7 @@ impl ShellState {
                     "EvictCompletedOp",
                 )?;
                 self.records.remove(&evicted);
+                self.starter_retained_work.remove(&evicted);
             }
         }
 
@@ -1826,6 +1834,57 @@ impl ShellState {
             })
     }
 
+    /// Ask the generated classifier, on this registry's own instance, whether
+    /// the turn this ended starter job is owed may be asked as a resume of
+    /// the starting run's retained work, and hand back that work.
+    fn operation_starter_resume(
+        &mut self,
+        operation_id: &OperationId,
+    ) -> Result<Option<meerkat_core::retained_work::RetainedWorkIdentity>, OpsLifecycleError> {
+        let operation_id_key = mm_dsl::OperationId::from_domain(operation_id).0;
+        let effects = self.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::ClassifyOperationStarterResume {
+                operation_id: operation_id_key.clone(),
+            },
+            "ClassifyOperationStarterResume",
+        )?;
+        let mut admissible = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::OperationStarterResumeClassified {
+                    operation_id,
+                    admissible: answer,
+                } if operation_id == operation_id_key => {
+                    admissible = Some(answer);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated operation starter-resume effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        let admissible = admissible.ok_or_else(|| {
+            OpsLifecycleError::Internal(format!(
+                "generated operation starter-resume authority emitted no effect for {operation_id}"
+            ))
+        })?;
+        if !admissible {
+            return Ok(None);
+        }
+        // The classifier said yes only for an operation whose fact names
+        // retained work; hand back the identity kept beside it.
+        self.starter_retained_work
+            .get(operation_id)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                OpsLifecycleError::Internal(format!(
+                    "generated starter-resume authority accepted {operation_id} without retained work"
+                ))
+            })
+    }
+
     fn operation_durability_class(
         operation_id: &OperationId,
         kind: OperationKind,
@@ -2299,6 +2358,7 @@ impl RuntimeOpsLifecycleRegistry {
             state: Arc::new(RwLock::new(ShellState {
                 dsl,
                 records: HashMap::new(),
+                starter_retained_work: HashMap::new(),
                 pending_wait: None,
                 completed_order: VecDeque::new(),
                 max_completed: DEFAULT_MAX_COMPLETED,
@@ -2854,7 +2914,69 @@ impl RuntimeOpsLifecycleRegistry {
                 }
             }
         }
+        // A starter whose run holds retained work is owed its turn until a
+        // turn of the agent has taken its end: its end is handed to the
+        // retained-work carrier, and the resume is admitted a moment later
+        // by the delivery owner. The machine's resume classifier answers.
+        let retained: Vec<OperationId> = state.starter_retained_work.keys().cloned().collect();
+        for operation_id in retained {
+            if state.operation_starter_resume(&operation_id)?.is_some() {
+                return Ok(true);
+            }
+        }
         Ok(false)
+    }
+
+    /// The end of the starter job `job_id` as the retained-work carrier
+    /// delivers it, when this registration's generated resume classifier
+    /// says the job's turn may still be asked as a resume of the starting
+    /// run's retained work. The shell only finds the operation the fact
+    /// names for that job and builds the record; the machine decides.
+    pub fn starter_job_end_for_resume(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<crate::starter_job_end::StarterJobEnd>, OpsLifecycleError> {
+        let (operation_id, retained_work) = {
+            let mut state = self.write_state()?;
+            let named: Option<OperationId> = {
+                let facts = &state.dsl.0.state().op_starter_jobs;
+                state
+                    .starter_retained_work
+                    .keys()
+                    .find(|operation_id| {
+                        facts
+                            .get(&mm_dsl::OperationId::from_domain(operation_id).0)
+                            .is_some_and(|named| named == job_id)
+                    })
+                    .cloned()
+            };
+            let Some(operation_id) = named else {
+                return Ok(None);
+            };
+            let Some(retained_work) = state.operation_starter_resume(&operation_id)? else {
+                return Ok(None);
+            };
+            (operation_id, retained_work)
+        };
+        // The stored end, from the registration's own completion feed.
+        let Some(entry) = self
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .into_iter()
+            .find(|entry| entry.operation_id == operation_id)
+        else {
+            return Ok(None);
+        };
+        let record = crate::runtime_loop::starter_job_record_for_entry(&entry, job_id.to_string());
+        let result_digest = crate::starter_job_end::starter_job_end_result_digest(&record)
+            .map_err(OpsLifecycleError::Internal)?;
+        Ok(Some(crate::starter_job_end::StarterJobEnd {
+            job_id: job_id.to_string(),
+            record,
+            retained_work,
+            result_digest,
+        }))
     }
 
     /// Snapshot generated completion-consumer cursor state.
@@ -3528,6 +3650,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
             )));
         }
         state.records.remove(id);
+        state.starter_retained_work.remove(id);
         state.completed_order.retain(|queued| queued != id);
         Ok(())
     }
@@ -3674,9 +3797,39 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
             mm_dsl::MeerkatMachineInput::DeclareOperationStarterJob {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
                 job_id: job_id.to_string(),
+                work: mm_dsl::StarterWorkKind::Unbound,
             },
             "DeclareOperationStarterJob",
         )
+    }
+
+    fn declare_operation_starter_job_with_retained_work(
+        &self,
+        id: &OperationId,
+        job_id: &str,
+        retained_work: meerkat_core::retained_work::RetainedWorkIdentity,
+    ) -> Result<(), OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        state.dsl_apply(
+            mm_dsl::MeerkatMachineInput::DeclareOperationStarterJob {
+                operation_id: mm_dsl::OperationId::from_domain(id).0,
+                job_id: job_id.to_string(),
+                work: mm_dsl::StarterWorkKind::Retained,
+            },
+            "DeclareOperationStarterJob",
+        )?;
+        state
+            .starter_retained_work
+            .insert(id.clone(), retained_work);
+        Ok(())
+    }
+
+    fn classify_operation_starter_resume(
+        &self,
+        id: &OperationId,
+    ) -> Result<Option<meerkat_core::retained_work::RetainedWorkIdentity>, OpsLifecycleError> {
+        self.write_state()?.operation_starter_resume(id)
     }
 
     fn settle_operation_starter_job(
@@ -4237,6 +4390,166 @@ mod tests {
             Some(OperationStatus::Terminated)
         );
         assert!(!outstanding(&registry));
+    }
+
+    fn retained_work(run: &str) -> meerkat_core::retained_work::RetainedWorkIdentity {
+        meerkat_core::retained_work::RetainedWorkIdentity::new(
+            format!("rt:session:{run}"),
+            RunId::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+    }
+
+    /// A background job the agent started in a run that holds retained work.
+    fn started_with_retained_work(
+        registry: &RuntimeOpsLifecycleRegistry,
+        job_id: &str,
+    ) -> (
+        OperationId,
+        meerkat_core::retained_work::RetainedWorkIdentity,
+    ) {
+        let spec = background_spec(job_id);
+        let id = spec.id.clone();
+        let work = retained_work(job_id);
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry
+            .declare_operation_starter_job_with_retained_work(&id, job_id, work.clone())
+            .unwrap();
+        (id, work)
+    }
+
+    /// The turn an ended starter job is owed may be asked as a resume of the
+    /// starting run's retained work only on the registration that holds the
+    /// fact with that work, for an end the job's own attempt observed, and
+    /// until a turn of the agent has taken the end. The lookup the delivery
+    /// owner confirms a committed row with answers the same.
+    #[test]
+    fn a_retained_starters_resume_is_admissible_only_for_an_observed_end_no_turn_has_taken() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let resume = |id: &OperationId| registry.classify_operation_starter_resume(id).unwrap();
+        let by_job = |job_id: &str| registry.starter_job_end_for_resume(job_id).unwrap();
+
+        // Still running: nothing to resume yet.
+        let (own, work) = started_with_retained_work(&registry, "job-retained");
+        assert_eq!(resume(&own), None);
+        assert_eq!(by_job("job-retained"), None);
+
+        // Ended by its own attempt: the resume names the starting run's work,
+        // and the lookup by job hands back the record a job-end turn carries.
+        registry.complete_operation(&own, done(&own)).unwrap();
+        assert_eq!(resume(&own), Some(work.clone()));
+        let end = by_job("job-retained").expect("the registration owes the end");
+        assert_eq!(end.job_id, "job-retained");
+        assert_eq!(end.retained_work, work);
+        assert_eq!(
+            end.record.persisted_background_job_id(),
+            Some("job-retained")
+        );
+        assert_eq!(
+            end.result_digest,
+            crate::starter_job_end::starter_job_end_result_digest(&end.record).unwrap()
+        );
+        // The digest names the job's result, not the moment a record value
+        // was built: the wake and the delivery owner's confirmation build
+        // the record at different times and must agree.
+        let mut built_later = end.record.clone();
+        built_later.created_at = meerkat_core::types::MessageTimestamp::UNIX_EPOCH;
+        assert_ne!(built_later.created_at, end.record.created_at);
+        assert_eq!(
+            crate::starter_job_end::starter_job_end_result_digest(&built_later).unwrap(),
+            end.result_digest
+        );
+        // Asked again, the registration builds the record again and names
+        // the same result.
+        let again = by_job("job-retained").expect("the registration still owes the end");
+        assert_eq!(again.result_digest, end.result_digest);
+        assert_eq!(again.retained_work, end.retained_work);
+        assert_eq!(by_job("another-job"), None);
+
+        // The wake's own cursor does not take the end: the registration is
+        // still owed the turn while the delivery owner admits the resume.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::RuntimeInjected,
+                watermark,
+                Some(&cursor_state),
+            )
+            .unwrap();
+        assert_eq!(resume(&own), Some(work));
+        assert!(
+            outstanding(&registry),
+            "a retained starter is owed until a turn takes its end"
+        );
+
+        // A turn of the agent took the end: nothing is left to resume.
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::AgentApplied,
+                watermark,
+                Some(&cursor_state),
+            )
+            .unwrap();
+        assert_eq!(resume(&own), None);
+        assert_eq!(by_job("job-retained"), None);
+        assert!(!outstanding(&registry));
+
+        // A starter whose run holds no retained work has nothing to resume:
+        // its turn is the job-end continuation.
+        let unbound = started_by_the_agent(&registry, "job-unbound");
+        registry
+            .complete_operation(&unbound, done(&unbound))
+            .unwrap();
+        assert_eq!(resume(&unbound), None);
+        assert_eq!(by_job("job-unbound"), None);
+
+        // An end the attempt did not observe withdraws the fact, retained
+        // work included.
+        let (lost, _) = started_with_retained_work(&registry, "job-lost");
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
+        registry
+            .fail_operation(&lost, "non-resumable shell worker was lost".into())
+            .unwrap();
+        assert_eq!(resume(&lost), None);
+        assert_eq!(by_job("job-lost"), None);
+    }
+
+    /// A restart keeps no retained work: the record read back names no
+    /// starter, so its end can never be asked as a resume, and the lookup by
+    /// job answers none. The delivery owner then refuses a row committed
+    /// before the restart for good.
+    #[test]
+    fn a_recovered_registration_owes_no_resume_for_a_job_started_before_the_restart() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (id, work) = started_with_retained_work(&registry, "job-before-restart");
+        registry.complete_operation(&id, done(&id)).unwrap();
+        assert_eq!(
+            registry.classify_operation_starter_resume(&id).unwrap(),
+            Some(work)
+        );
+
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let snapshot = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(snapshot).unwrap();
+        assert_eq!(
+            recovered.classify_operation_starter_resume(&id).unwrap(),
+            None
+        );
+        assert_eq!(
+            recovered
+                .starter_job_end_for_resume("job-before-restart")
+                .unwrap(),
+            None
+        );
+        assert!(!outstanding(&recovered));
     }
 
     /// A start that is rolled back takes its fact with it: nothing is owed,

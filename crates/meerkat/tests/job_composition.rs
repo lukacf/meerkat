@@ -2745,13 +2745,18 @@ mod job_end_wakes_starter_rows {
         DurableShellJobRuntime, JobManager, ShellConfig, ShellJobDeliveryProjector,
     };
 
-    /// A turn the host asks for must return within this.
-    const TURN_BOUND: Duration = Duration::from_secs(20);
-    /// A job's end must show (a new run, or the job's event) within this.
-    const JOB_END_BOUND: Duration = Duration::from_secs(20);
+    /// A turn the host asks for must return within this. A wait on it ends
+    /// as soon as the turn returns, so the bound costs time only when a turn
+    /// does not: it is sized for a loaded host, not for the turn.
+    const TURN_BOUND: Duration = Duration::from_mins(2);
+    /// A job's end must show (a new run, or the job's event) within this. A
+    /// row that expects no run waits it out, so it stays well under a minute.
+    const JOB_END_BOUND: Duration = Duration::from_secs(45);
     /// How long the cancellation row waits for the committed terminal: the
     /// runner observes a durable cancel request on its lease heartbeat.
-    const CANCEL_BOUND: Duration = Duration::from_secs(40);
+    const CANCEL_BOUND: Duration = Duration::from_secs(90);
+    /// How long a row waits for a registration it took down to be gone.
+    const TAKE_DOWN_BOUND: Duration = Duration::from_mins(1);
     /// The realm every session of a row is built in.
     const REALM: &str = "default";
     /// How long a row keeps watching after the thing it waited for: a second
@@ -3292,10 +3297,19 @@ mod job_end_wakes_starter_rows {
             let row = self.row;
             let unregistered = self.adapter.unregister_session(session_id).await;
             let discarded = self.service.discard_live_session(session_id).await;
+            // An unregister that outlasts its caller's grace answers that it
+            // is still in progress. A row that rebuilds the session next
+            // waits here until the registration is gone.
+            let deadline = Instant::now() + TAKE_DOWN_BOUND;
+            while self.adapter.contains_session(session_id).await && Instant::now() < deadline {
+                tokio::time::sleep(SAMPLE).await;
+            }
+            let gone = !self.adapter.contains_session(session_id).await;
             println!(
-                "OBS {row} session {session_id} taken down at +{} ms: unregister {unregistered:?}; discard {discarded:?}",
+                "OBS {row} session {session_id} taken down at +{} ms: unregister {unregistered:?}; discard {discarded:?}; its registration is gone: {gone}",
                 self.now()
             );
+            assert!(gone, "the registration that was taken down did not go");
         }
 
         /// Builds the stored session again: a new registration for it.
@@ -4047,20 +4061,42 @@ mod job_end_wakes_starter_rows {
         let from = host.now();
         agent.start_job("r9_start", CHAINED_JOB).await;
 
-        // The chain runs until an end starts no run: watch until the count
-        // of runs has not moved for the quiet window.
-        let mut runs = agent.events_named("run_started", from);
-        let mut quiet_since = Instant::now();
-        let deadline = Instant::now() + Duration::from_mins(1);
-        while quiet_since.elapsed() < QUIET_WINDOW && Instant::now() < deadline {
+        // The chain runs until an end starts no run. Read from facts, not
+        // from a pause between runs (a loaded host makes such pauses): wait
+        // until the stand-in has started its eighth job from a job block,
+        // then for that job's own end, and only then watch the quiet window,
+        // in which a ninth job-end run would show.
+        let chain_deadline = Instant::now() + Duration::from_mins(5);
+        while host.stand_in.acted().len() < 8 && Instant::now() < chain_deadline {
             tokio::time::sleep(SAMPLE).await;
-            let now = agent.events_named("run_started", from);
-            if now != runs {
-                runs = now;
-                quiet_since = Instant::now();
+        }
+        let eighth_call = host.stand_in.acted().get(7).map(|act| act.call_id.clone());
+        let mut eighth_job = None;
+        if let Some(call_id) = eighth_call.as_deref() {
+            while Instant::now() < chain_deadline {
+                eighth_job = host
+                    .stand_in
+                    .answer(call_id)
+                    .and_then(|answer| job_id_in(&answer));
+                if eighth_job.is_some() {
+                    break;
+                }
+                tokio::time::sleep(SAMPLE).await;
             }
         }
+        let eighth_ended = match eighth_job.as_deref() {
+            Some(job_id) => host
+                .durable_terminal_within(job_id, JOB_END_BOUND)
+                .await
+                .is_some(),
+            None => false,
+        };
+        tokio::time::sleep(QUIET_WINDOW).await;
+        let runs = agent.events_named("run_started", from);
         let chained = host.stand_in.acted().len();
+        println!(
+            "OBS {row} the eighth job the stand-in started: {eighth_job:?}; it ended: {eighth_ended}"
+        );
         let registered = host
             .adapter
             .ops_lifecycle_registry(&agent.session_id)
@@ -4173,6 +4209,10 @@ mod job_end_wakes_starter_rows {
             agent.events_named("run_started", release_from)
         );
 
+        assert!(
+            eighth_ended,
+            "the eighth chained job did not end, so the bound was not reached"
+        );
         assert_eq!(
             runs, 9,
             "the start turn and exactly eight runs for job ends, then none"

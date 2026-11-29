@@ -775,6 +775,21 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "SettleOperationStarterJobAfterEndRunning",
     "SettleOperationStarterJobAfterEndRetired",
     "SettleOperationStarterJobAfterEndStopped",
+    "ClassifyOperationStarterResumeAdmissibleIdle",
+    "ClassifyOperationStarterResumeAdmissibleAttached",
+    "ClassifyOperationStarterResumeAdmissibleRunning",
+    "ClassifyOperationStarterResumeAdmissibleRetired",
+    "ClassifyOperationStarterResumeAdmissibleStopped",
+    "ClassifyOperationStarterResumeRefusedIdle",
+    "ClassifyOperationStarterResumeRefusedAttached",
+    "ClassifyOperationStarterResumeRefusedRunning",
+    "ClassifyOperationStarterResumeRefusedRetired",
+    "ClassifyOperationStarterResumeRefusedStopped",
+    "ReserveStarterJobEndedTurnReservedIdle",
+    "ReserveStarterJobEndedTurnReservedAttached",
+    "ReserveStarterJobEndedTurnWithheldIdle",
+    "ReserveStarterJobEndedTurnWithheldAttached",
+    "ReserveStarterJobEndedTurnWithheldRunning",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

@@ -2718,6 +2718,17 @@ pub enum StarterJobEndApplier {
     StartCall,
 }
 
+/// What the run that started a background job holds for its work: nothing a
+/// later turn could be asked under (`Unbound`, every ungoverned run), or the
+/// retained work of a governed run (`Retained`), which a job-end turn may be
+/// asked to resume. A raw fact the shell reads from its dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterWorkKind {
+    #[default]
+    Unbound,
+    Retained,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum AdmissionPolicyApplyMode {
     #[default]
@@ -4361,6 +4372,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             // Recovery never writes it: a record read back after a restart
             // names no starter.
             op_starter_jobs: Map<String, String>,
+            // The kind of work the starting run of each such job holds
+            // (`DeclareOperationStarterJob`), kept and removed with the fact.
+            op_starter_work: Map<String, Enum<StarterWorkKind>>,
             op_peer_ready: Map<String, bool>,
             op_progress_counts: Map<String, u64>,
             active_op_count: u64,
@@ -5109,6 +5123,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             completion_feed_kinds = EmptyMap,
             completion_feed_terminal_outcomes = EmptyMap,
             op_starter_jobs = EmptyMap,
+            op_starter_work = EmptyMap,
             completion_feed_terminal_payload = EmptyMap,
             op_terminal_outcomes = EmptyMap,
             op_terminal_payload = EmptyMap,
@@ -7654,7 +7669,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             // The session's own agent started this operation for `job_id`:
             // applied by the shell right after it registered the operation
             // for the agent's own fresh start of a background job.
-            DeclareOperationStarterJob { operation_id: String, job_id: String },
+            // `work` is what the starting run holds for its work, as the
+            // shell read it from its dispatch.
+            DeclareOperationStarterJob {
+                operation_id: String,
+                job_id: String,
+                work: Enum<StarterWorkKind>,
+            },
             // The shell is about to apply an end to this operation: the kind
             // of end the job's record states and who applies it, as the shell
             // read them. The machine decides whether that end is one the
@@ -7678,6 +7699,15 @@ macro_rules! meerkat_catalog_machine_dsl {
             // end's turn, asked by the registry of its own instance for one
             // operation that holds the starter fact.
             ClassifyOperationStarterOutstanding { operation_id: String },
+            // Whether the turn an ended starter job is owed may be asked as a
+            // resume of the starting run's retained work, asked by the
+            // registry of its own instance.
+            ClassifyOperationStarterResume { operation_id: String },
+            // The runtime is about to hand a job's end to the retained-work
+            // carrier instead of admitting the job-end continuation: the
+            // turn is reserved under the same bound and the same "no active
+            // turn" rule as the continuation's own arm.
+            ReserveStarterJobEndedTurn { runtime_running: bool },
         }
 
         surface_only [
@@ -9084,6 +9114,10 @@ macro_rules! meerkat_catalog_machine_dsl {
             OperationStarterContinuationClassified { operation_id: String, continues: bool },
             // The answer to `ClassifyOperationStarterOutstanding`.
             OperationStarterOutstandingClassified { operation_id: String, outstanding: bool },
+            // The answer to `ClassifyOperationStarterResume`.
+            OperationStarterResumeClassified { operation_id: String, admissible: bool },
+            // The answer to `ReserveStarterJobEndedTurn`.
+            StarterJobEndedTurnReservation { reserved: bool },
         }
 
         // =====================================================================
@@ -9383,6 +9417,8 @@ macro_rules! meerkat_catalog_machine_dsl {
         // The registry that asks reads the answer from its own transition.
         disposition OperationStarterContinuationClassified => local seam SurfaceResultAlignment,
         disposition OperationStarterOutstandingClassified => local seam SurfaceResultAlignment,
+        disposition OperationStarterResumeClassified => local seam SurfaceResultAlignment,
+        disposition StarterJobEndedTurnReservation => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
@@ -28654,6 +28690,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 // A registration begins with no starter fact: one a collected
                 // operation of the same id left behind is not this one's.
                 self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
                 self.active_op_count += 1;
             }
             to Idle
@@ -28784,6 +28821,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
                 self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
                 self.active_op_count -= 1;
             }
             to Idle
@@ -29162,6 +29200,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 // here makes that true of the machine by itself, whatever an
                 // earlier operation of the same id left behind.
                 self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
                 self.op_statuses.insert(operation_id, status);
                 self.op_kinds.insert(operation_id, kind);
                 if source != None {
@@ -29515,7 +29554,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         // operation that has not ended, and names a job.
         transition DeclareOperationStarterJob {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input DeclareOperationStarterJob { operation_id, job_id }
+            on input DeclareOperationStarterJob { operation_id, job_id, work }
             guard "background_tool_operation" {
                 self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
             }
@@ -29532,8 +29571,68 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             update {
                 self.op_starter_jobs.insert(operation_id, job_id);
+                self.op_starter_work.insert(operation_id, work);
             }
             to Idle
+        }
+
+        // The turn an ended starter job is owed may be asked as a resume of
+        // the starting run's retained work only while this registration holds
+        // the fact with retained work, the stored end is one the job's own
+        // attempt observed, and no turn of the agent has taken that end yet
+        // (its feed sequence is past the agent-applied cursor). A record read
+        // back after a restart, a withdrawn fact, an unbound starter and an
+        // end the agent already saw answer no: the delivery owner then
+        // refuses the committed row for good. Two arms, so the answer is
+        // which arm is enabled.
+        transition ClassifyOperationStarterResumeAdmissible {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterResume { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit OperationStarterResumeClassified {
+                operation_id: operation_id,
+                admissible: true
+            }
+        }
+
+        transition ClassifyOperationStarterResumeRefused {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterResume { operation_id }
+            guard "no_retained_starter_or_end_taken" {
+                !self.op_starter_jobs.contains_key(operation_id)
+                || !(self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained))
+                || !((self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Completed)
+                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Failed)
+                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Cancelled))
+                    && self.completion_feed_sequences.contains_key(operation_id)
+                    && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                        > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit OperationStarterResumeClassified {
+                operation_id: operation_id,
+                admissible: false
+            }
         }
 
         // Which end keeps the starter fact. Only an end the job's own
@@ -29578,6 +29677,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             update {
                 self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
             }
             to Idle
         }
@@ -29644,6 +29744,34 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             update {}
             to Idle
+        }
+
+        // A job-end turn delivered by the retained-work carrier is not
+        // admitted as the job-end continuation, so its arm cannot count it.
+        // The runtime reserves the turn here first, under that arm's own
+        // rules: below the bound and with no turn active the chain grows by
+        // one and the end is handed over; at the bound nothing is handed over
+        // (the end stays a notice); below the bound with a turn active no arm
+        // answers, the runtime keeps the completion and asks again.
+        transition ReserveStarterJobEndedTurnReserved {
+            per_phase [Idle, Attached]
+            on input ReserveStarterJobEndedTurn { runtime_running }
+            guard "chain_below_bound" { self.starter_continuation_chain < 8 }
+            guard "no_active_turn" { runtime_running == false }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain + 1;
+            }
+            to Idle
+            emit StarterJobEndedTurnReservation { reserved: true }
+        }
+
+        transition ReserveStarterJobEndedTurnWithheld {
+            per_phase [Idle, Attached, Running]
+            on input ReserveStarterJobEndedTurn { runtime_running }
+            guard "chain_at_bound" { self.starter_continuation_chain >= 8 }
+            update {}
+            to Idle
+            emit StarterJobEndedTurnReservation { reserved: false }
         }
 
         transition ClassifyOperationDurabilityDiscard {
@@ -29810,6 +29938,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 // instance, which holds no fact; the remove makes that true
                 // of the machine by itself.
                 self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
                 self.completion_sequence_claims.insert(completion_sequence);
                 self.completion_feed_sequences.insert(operation_id, completion_sequence);
                 self.completion_feed_kinds.insert(operation_id, kind);
@@ -29942,6 +30071,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.completion_feed_terminal_outcomes.remove(operation_id);
                 self.completion_feed_terminal_payload.remove(operation_id);
                 self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);

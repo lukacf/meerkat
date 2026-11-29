@@ -25,6 +25,7 @@ import {
   runProblems,
 } from "./ci-release-evidence.mjs";
 import { loadNonRustReaders, readerPackagesFor } from "./ci-non-rust-readers.mjs";
+import { UNIT_SPLIT_PACKAGES } from "./ci-cargo-lanes.mjs";
 import { classifyReleaseProjection, isForwardPatchBump } from "./release-projection-only.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -167,11 +168,20 @@ try {
   // Their lib and bin unit tests too (the hook reuses the parent's evidence
   // for a projection, so nothing else runs them), and meerkat-contracts'.
   assert.deepEqual(projectionPlan.unit_packages, [...new Set([...readers, "meerkat-contracts"])].sort());
+  // A package whose unit tests build in parts (UNIT_SPLIT_PACKAGES) has a
+  // row per part, each with its part's number.
   assert.deepEqual(
-    projectionPlan.unit_shards.flatMap((shard) => shard.packages).sort(),
+    projectionPlan.unit_shards.filter((shard) => shard.unit_part === undefined || shard.unit_part === 1).flatMap((shard) => shard.packages).sort(),
     projectionPlan.unit_packages,
     "every reader package and meerkat-contracts has a unit row",
   );
+  for (const split of UNIT_SPLIT_PACKAGES.filter((entry) => projectionPlan.unit_packages.includes(entry.package))) {
+    assert.deepEqual(
+      projectionPlan.unit_shards.filter((shard) => shard.packages.includes(split.package)).map((shard) => [shard.packages, shard.unit_part]),
+      Array.from({ length: split.parts }, (_, index) => [[split.package], index + 1]),
+      `${split.package}'s unit row is its ${split.parts} parts, never the whole library test binary`,
+    );
+  }
   assert.ok(projectionPlan.unit_packages.includes("rkat"), "rkat's unit row runs its bin's fenced docs example test");
   assert.deepEqual(
     Object.fromEntries(["generated_contract", "bazel_graph", "machine_authority", "machine_posters", "wasm", "sdk_host", "examples_browser", "example_web", "example_web_wasm"].map((key) => [key, projectionPlan[key]])),

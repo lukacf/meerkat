@@ -362,8 +362,8 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # runner's coverage parsing stays pinned to that form.
 # empty_resume_residency_audit.sh requires its five witnesses violated, and
 # with --mutants each seeded defect's invariant or property violated.
-# starter_continuation_chain_audit.sh requires its eight witnesses violated,
-# and with --mutants each of its sixteen seeded defects' invariant or action
+# starter_continuation_chain_audit.sh requires its twelve witnesses violated,
+# and with --mutants each of its twenty seeded defects' invariant or action
 # property violated.
 # operation_starter_job_audit.sh requires its ten witnesses violated (four
 # as action properties, six as invariants), and with --mutants each of its
@@ -830,7 +830,14 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessResetFromTheBound is violated."' \
   'echo "Error: Action property NotAuditWitnessResetKeptAtTheBound is violated."' \
   'echo "Error: Action property NotAuditWitnessTurnAfterReset is violated."' \
+  'echo "Error: Action property NotAuditWitnessReleaseFromTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessReleaseWhileRunning is violated."' \
+  'echo "Error: Action property NotAuditWitnessReleaseKeptAtZero is violated."' \
+  'echo "Error: Action property NotAuditWitnessNinthTurnAfterARelease is violated."' \
   'echo "Error: Invariant AuditChainNeverAboveTheBound is violated."' \
+  'echo "Error: Invariant AuditChainNeverBelowZero is violated."' \
+  'echo "Error: Invariant AuditReleaseArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Action property AuditReleaseGivesBackOnePlace is violated."' \
   'echo "Error: Invariant AuditJobEndArmsAnswerExactlyWhenDue is violated."' \
   'echo "Error: Invariant AuditResetArmsAnswerExactlyWhenDue is violated."' \
   'echo "Error: Invariant AuditReservationArmsAnswerExactlyWhenDue is violated."' \
@@ -840,7 +847,7 @@ printf '%s\n' \
   'echo "Error: Action property AuditJobEndTurnOnlyBelowTheBound is violated."' \
   'echo "Error: Action property AuditJobEndTurnOnlyWhileNoTurnIsActive is violated."' \
   'echo "Error: Action property AuditWithheldOnlyAtTheBound is violated."' \
-  'echo "Error: Action property AuditOnlyResetZeroesTheChain is violated."' \
+  'echo "Error: Action property AuditChainFallsOnlyByAResetOrARelease is violated."' \
   'echo "Error: Action property AuditResetOnlyForAContentInputNotTheSystems is violated."' \
   'echo "Error: Action property NotAuditWitnessFactDeclared is violated."' \
   'echo "Error: Action property NotAuditWitnessFactWithdrawn is violated."' \

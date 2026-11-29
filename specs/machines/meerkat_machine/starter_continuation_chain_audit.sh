@@ -5,8 +5,8 @@
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's finite
-# model values (one session, one runtime id, one run id), its four
-# invariants, its eight action properties and its step bound, and checks
+# model values (one session, one runtime id, one run id), its six
+# invariants, its nine action properties and its step bound, and checks
 # them over the whole bounded space (AuditSpec), comparing states by the
 # machine's variables alone (VIEW AuditMachineView; refused when the module
 # reads one of its own variables unprimed outside the lines named below).
@@ -16,7 +16,7 @@
 # (AuditPathSpec, whose steps are steps of the whole space) once per
 # reachability witness, with that witness's negation as an extra action
 # property, and requires TLC to report exactly that violation, so the
-# properties are not vacuous. With --mutants it then seeds sixteen defects
+# properties are not vacuous. With --mutants it then seeds twenty defects
 # into a copy of the generated model (a turn arm without its bound guard, a
 # turn arm whose bound admits one more, a turn that does not count, a turn
 # admitted with an active turn boundary, a turn arm that refuses the steer
@@ -26,7 +26,9 @@
 # guard, a Kept arm without its guard, a reset for an input that was not
 # admitted, a reservation without its bound guard, one taken while a run is
 # in flight, one that does not count, a Withheld reservation arm without
-# its bound guard), checks each with the one audit
+# its bound guard, a release without its guard, a release that gives
+# nothing back, a release that empties the chain, a Kept release arm
+# without its guard), checks each with the one audit
 # property it breaks (and every generated invariant; the three defects that
 # show only at the bound in the narrow space, the others in the whole
 # space), and requires TLC to refuse it with that property. An anchor this
@@ -55,17 +57,20 @@ work_dir="$(mktemp -d "${TMPDIR:-/tmp}/starter-continuation-chain-audit.XXXXXX")
 trap 'if declare -F tlc_run_cap_reap >/dev/null; then tlc_run_cap_reap; fi; rm -rf "${work_dir}"' EXIT
 
 audit_invariants="AuditChainNeverAboveTheBound
+AuditChainNeverBelowZero
 AuditJobEndArmsAnswerExactlyWhenDue
 AuditResetArmsAnswerExactlyWhenDue
-AuditReservationArmsAnswerExactlyWhenDue"
+AuditReservationArmsAnswerExactlyWhenDue
+AuditReleaseArmsAnswerExactlyWhenDue"
 audit_properties="AuditJobEndAdmittedOnlyByItsArms
 AuditChainCountsJobEndTurns
 AuditJobEndTurnOnlyBelowTheBound
 AuditJobEndTurnOnlyWhileNoTurnIsActive
 AuditWithheldOnlyAtTheBound
-AuditOnlyResetZeroesTheChain
+AuditChainFallsOnlyByAResetOrARelease
 AuditResetOnlyForAContentInputNotTheSystems
-AuditReservationOnlyBelowTheBoundAndIdle"
+AuditReservationOnlyBelowTheBoundAndIdle
+AuditReleaseGivesBackOnePlace"
 
 # The audit's "no other arm admits a job-end continuation" covers the arms it
 # names: require that it names every admission arm the generated model has.
@@ -103,11 +108,13 @@ indented_lines() {
 # The whole-space run compares states by the machine's variables alone
 # (AuditMachineView). That is sound only while the audit's own variables are
 # read primed by what that run checks: refuse the view when the module reads
-# one unprimed outside its declaration, AuditInit, the history's own update
+# one unprimed outside its declaration, AuditInit, the history's own updates
 # and the one witness that reads the history (witness runs use no view).
 unprimed_reads="$(sed -e 's/\\\*.*$//' "${spec_dir}/starter_continuation_chain_audit.tla" \
-  | grep -nE "audit_(step(_active_turn|_restarts)?|bound_reached)([^'_a-z]|\$)" \
-  | grep -vE "^[0-9]+:(    audit_[_a-z]*,? *\$|auditVars == |    /\\\\ audit_[_a-z]* = (\"init\"|FALSE)\$)" \
+  | grep -nE "audit_(step(_active_turn|_restarts)?|bound_reached|turns_in_a_row)([^'_a-z]|\$)" \
+  | grep -vE "^[0-9]+:(    audit_[_a-z]*,? *\$|auditVars == |    /\\\\ audit_[_a-z]* = (\"init\"|FALSE|0)\$)" \
+  | grep -vxE "[0-9]+:          ELSE IF AuditStagedAJobEndTurn\(step\) THEN audit_turns_in_a_row \+ 1" \
+  | grep -vxE "[0-9]+:          ELSE audit_turns_in_a_row\)" \
   | grep -vxE "[0-9]+:         \(audit_bound_reached \\\\/ starter_continuation_chain' = AuditChainBound\)" \
   | grep -vxE "[0-9]+:    AuditJobEndTurnStep /\\\\ audit_bound_reached /\\\\ starter_continuation_chain' = 1" || true)"
 if [[ -n "${unprimed_reads}" ]]; then
@@ -176,7 +183,8 @@ if [[ "${safety_status}" != "0" ]] \
 fi
 
 for witness in ChainReachesTheBound ReservationReachesTheBound TurnWhileAttached WithheldAtTheBound WithheldWhileRunning \
-  ResetFromTheBound ResetKeptAtTheBound TurnAfterReset; do
+  ResetFromTheBound ResetKeptAtTheBound TurnAfterReset \
+  ReleaseFromTheBound ReleaseWhileRunning ReleaseKeptAtZero NinthTurnAfterARelease; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" AuditPathSpec "${audit_properties}
 NotAuditWitness${witness}" "${audit_invariants}"
@@ -206,6 +214,8 @@ RESET = "ResetStarterContinuationChainIdle"
 KEPT = "ResetStarterContinuationChainKeptIdle"
 RESERVE = "ReserveStarterJobEndedTurnReservedIdle"
 RESERVE_WITHHELD = "ReserveStarterJobEndedTurnWithheldIdle"
+RELEASE = "ReleaseStarterJobEndedTurnReleasedIdle"
+RELEASE_KEPT = "ReleaseStarterJobEndedTurnKeptIdle"
 
 def _replace_body(arm, edit):
     global text
@@ -221,6 +231,16 @@ def keep_var(arm, var):
         hits = [i for i, line in enumerate(lines) if line.startswith("    /\\ " + var + "' = ")]
         assert len(hits) == 1, f"expected one update of {var} in {arm}, found {len(hits)}"
         lines[hits[0]] = "    /\\ " + var + "' = " + var
+        return "\n".join(lines)
+    _replace_body(arm, edit)
+
+def set_var(arm, var, assignment):
+    # The arm assigns `var` that value instead of its own update.
+    def edit(body):
+        lines = body.split("\n")
+        hits = [i for i, line in enumerate(lines) if line.startswith("    /\\ " + var + "' = ")]
+        assert len(hits) == 1, f"expected one update of {var} in {arm}, found {len(hits)}"
+        lines[hits[0]] = "    /\\ " + var + "' = " + assignment
         return "\n".join(lines)
     _replace_body(arm, edit)
 
@@ -316,7 +336,7 @@ PY
     'drop_guard(WITHHELD, "(starter_continuation_chain >= 8)")' "$@"
   # A prompt admission that zeroes the chain (any prompt, the system's own
   # included, would open the chain again).
-  mutate prompt_admission_zeroes_the_chain AuditSpec "Action property" AuditOnlyResetZeroesTheChain \
+  mutate prompt_admission_zeroes_the_chain AuditSpec "Action property" AuditChainFallsOnlyByAResetOrARelease \
     'frame_with("ResolveAdmissionPlanDefaultQueueKindIdle", "starter_continuation_chain", "0")' "$@"
   # The ordinary continuation arm without its kind test: a second arm would
   # admit a job-end continuation, also below the bound with a turn active.
@@ -354,5 +374,21 @@ PY
   # answer below the bound.
   mutate reservation_withheld_below_the_bound AuditSpec "Invariant" AuditReservationArmsAnswerExactlyWhenDue \
     'drop_guard(RESERVE_WITHHELD, "(starter_continuation_chain >= 8)")' "$@"
+  # The Released arm without its guard: a release asked for a chain a prompt
+  # restarted would take the chain below zero.
+  mutate release_without_a_place AuditSpec "Invariant" AuditChainNeverBelowZero \
+    'drop_guard(RELEASE, "(starter_continuation_chain > 0)")' "$@"
+  # A release that gives nothing back: the attempt after a failed hand-over
+  # would take a second place.
+  mutate release_gives_nothing_back AuditSpec "Action property" AuditReleaseGivesBackOnePlace \
+    'keep_var(RELEASE, "starter_continuation_chain")' "$@"
+  # A release that empties the chain: one failed hand-over would open the
+  # whole chain again, as only a content input may.
+  mutate release_empties_the_chain AuditSpec "Action property" AuditChainFallsOnlyByAResetOrARelease \
+    'set_var(RELEASE, "starter_continuation_chain", "0")' "$@"
+  # The Kept release arm without its guard: both arms would answer a chain
+  # above zero.
+  mutate release_kept_while_holding_a_place AuditSpec "Invariant" AuditReleaseArmsAnswerExactlyWhenDue \
+    'drop_guard(RELEASE_KEPT, "(starter_continuation_chain = 0)")' "$@"
 fi
 echo "starter continuation chain audit passed at model_step_count <= ${max_steps}"

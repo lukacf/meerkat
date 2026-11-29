@@ -120,7 +120,18 @@
 \* a rollback, a registration and a recovered record of an operation that
 \* holds a fact, and a held fact beside an end the registry made itself.
 \*
-\* Not covered here:
+\* What the session machine does not say, so this audit cannot:
+\*   - that an end was already handed over, or that its turn was started:
+\*     the resume classifier's arms change nothing, and the reservation of
+\*     the turn names no operation. The classifier says whether a starter
+\*     is permitted (asked at the wake and again at the drain); that one
+\*     ended job is one turn is the delivery inbox's fact: one key per
+\*     owner session and job id, claimed once; its admission index entry is
+\*     reserved and then applied (those rows are hand-written), and the
+\*     delivery row's applied or refused status is the generated
+\*     runtime-delivery machine's. That the committed row's owner and
+\*     digest confirm the end is checked outside the session machine too.
+\*     Rows hold all of it, not this audit;
 \*   - the walk over the operations that hold the fact, which asks the
 \*     outstanding classifier for each and hands the empty-resume verdict
 \*     one boolean: it is shell code (the empty-resume residency audit

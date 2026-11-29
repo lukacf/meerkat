@@ -109,6 +109,26 @@ fn a_refresh_job_notice_is_read_with_its_detail_once() {
         bare.model_projection_text(),
         "exit code 0 (0.4s)\nRESULT-ONCE"
     );
+
+    // A notice that holds a record and a refresh block together: the body is
+    // the record's header and does not hold the refresh block's detail, so
+    // both blocks are read, each once.
+    let mut mixed = SystemNoticeMessage::persisted_background_job(
+        "shell",
+        "job-7",
+        crate::event::BackgroundJobTerminalStatus::Completed,
+        "RECORD-RESULT".to_string(),
+    );
+    mixed.blocks.push(SystemNoticeBlock::BackgroundJob {
+        job_id: "job-8".to_string(),
+        display_name: Some("shell".to_string()),
+        status: crate::event::BackgroundJobTerminalStatus::Completed,
+        detail: Some("REFRESH-TEXT".to_string()),
+        persisted: false,
+    });
+    let projected = mixed.model_projection_text();
+    assert_eq!(projected.matches("RECORD-RESULT").count(), 1, "{projected}");
+    assert_eq!(projected.matches("REFRESH-TEXT").count(), 1, "{projected}");
 }
 
 #[test]

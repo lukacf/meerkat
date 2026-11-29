@@ -3,7 +3,8 @@
 # over the generated WorkAttentionLifecycleMachine model: a record begins by
 # one input only, baselined (an Active binding only) or unresolved; a start
 # commits only while the host has opted in, only while the host's
-# continuity witness carries the ledger, only on a trusted record, only
+# continuity witness carries the ledger (a completion, a withdrawal and a
+# reconciliation are taken only then too), only on a trusted record, only
 # while the record's claim stands (never beside another owner's claim), only
 # once per offered count, only from Active, only when a turn is owed and
 # only for the item's current revision, and keeps the claim it was made
@@ -16,8 +17,8 @@
 # exactly one classification verdict holds for every observation under
 # every reading of the witness; a completion never moves the count; asked
 # whether an attempt may be handed over again, exactly one verdict holds,
-# and "hand over again" only for the standing attempt, its recorded target
-# and a stated de-duplication.
+# and "hand over again" only for the standing attempt while its claim
+# stands, for its recorded target and on a stated de-duplication.
 #
 # usage: attention_turn_start_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
@@ -109,9 +110,13 @@ arms = [
     "TurnCompletedStopped", "WithdrawTurnStartActive", "WithdrawTurnStartPaused",
     "WithdrawTurnStartSuperseded", "WithdrawTurnStartStopped",
     "PauseActive", "ResumePaused", "SupersedeActive",
+    "ObserveContinuityCarriedActive", "ObserveContinuityCarriedPaused",
+    "ObserveContinuityCarriedSuperseded", "ObserveContinuityCarriedStopped",
+    "ObserveContinuityNotCarriedActive", "ObserveContinuityNotCarriedPaused",
+    "ObserveContinuityNotCarriedSuperseded", "ObserveContinuityNotCarriedStopped",
     "ClassifyAttemptOptedOut", "ClassifyAttemptContinuityNotCarried",
     "ClassifyAttemptUntrusted", "ClassifyAttemptNotTheStandingStart",
-    "ClassifyAttemptAnotherTarget",
+    "ClassifyAttemptClaimLost", "ClassifyAttemptAnotherTarget",
     "ClassifyAttemptDoNotResubmit", "ClassifyAttemptHandOverAgain",
     "ClassifyAttemptNotActivePaused", "ClassifyAttemptNotActiveSuperseded",
     "ClassifyAttemptNotActiveStopped",
@@ -144,6 +149,7 @@ replace_exact_line() {
 
 audit_invariants=(
   AuditVerdictExactlyOne
+  AuditContinuityAnswersTheComparison
   AuditAttemptVerdictExactlyOne
   AuditHandOverAgainOnlyForTheStandingAttempt
 )
@@ -152,6 +158,7 @@ audit_action_properties=(
   AuditNoStartBesideAnotherOwnersClaim
   AuditNoStartWhileOptedOut
   AuditStartOnlyWhileContinuityIsCarried
+  AuditResolutionOnlyWhileContinuityIsCarried
   AuditOneStartPerOfferedCount
   AuditNoStartWhenNotActive
   AuditCompletionNeverMovesTheCount
@@ -304,7 +311,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   StartAfterAReconciliationUnderTheNextCount \
   ReconciledUnresolvedRecordStartsOnceTheItemMoved SupersededRecordReconciled \
   ContinuityNotCarriedStartsNothing OptedOutIsAnsweredBeforeContinuity \
-  StartedAttemptAndItsFourAnswers PausedAttemptIsNotHandedOverAgain; do
+  StartedAttemptAndItsFourAnswers PausedAttemptIsNotHandedOverAgain \
+  AttemptBesideALostClaim UncarriedLedgerTakesNoCompletion; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -520,7 +528,7 @@ replace_arm_line(
 PY
 
   # A start that does not ask whether continuity is carried.
-  CONTINUITY_GUARD='    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)'
+  CONTINUITY_GUARD='    /\ (continuity_carried = TRUE)'
   export CONTINUITY_GUARD
   mutate start_without_continuity AuditStartOnlyWhileContinuityIsCarried \
     "Action property AuditStartOnlyWhileContinuityIsCarried" <<'PY'
@@ -689,6 +697,27 @@ PY
     '    /\ (weighing_record = "Started")'
   hand_over_defect hand_over_again_at_another_count \
     '    /\ (weighing_starts = attempt_starts)'
+
+  hand_over_defect hand_over_again_beside_a_lost_claim \
+    '    /\ attention_claim_stands(bound_claimed_at_utc_ms, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere)'
+
+  # A resolution on a ledger the witness does not carry, one defect for
+  # each: a completion, a withdrawal and a reconciliation that do not ask
+  # whether continuity is carried.
+  # usage: resolution_defect <name> <arm>
+  resolution_defect() {
+    local name="$1"
+    export AUDIT_DEFECT_ARM="$2"
+    mutate "${name}" AuditResolutionOnlyWhileContinuityIsCarried \
+      "Action property AuditResolutionOnlyWhileContinuityIsCarried" <<'PY'
+replace_arm_line(
+    os.environ["AUDIT_DEFECT_ARM"], os.environ["CONTINUITY_GUARD"], "    /\\ TRUE", whole_line=True
+)
+PY
+  }
+  resolution_defect completion_without_continuity TurnCompletedActive
+  resolution_defect withdrawal_without_continuity WithdrawTurnStartActive
+  resolution_defect reconciliation_without_continuity ReconcileWeighingActive
 
   # An attempt classification that answers "not this attempt" for an
   # opted-out host whatever the host's switch says: two verdicts hold at

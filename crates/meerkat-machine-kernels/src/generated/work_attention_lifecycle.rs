@@ -37,6 +37,8 @@ pub enum AttentionAttemptVerdict {
     DoNotResubmit,
     #[serde(rename = "HandOverAgain")]
     HandOverAgain,
+    #[serde(rename = "ClaimLost")]
+    ClaimLost,
 }
 impl AttentionAttemptVerdict {
     pub fn as_str(&self) -> &'static str {
@@ -45,6 +47,7 @@ impl AttentionAttemptVerdict {
             Self::AnotherTarget => "AnotherTarget",
             Self::DoNotResubmit => "DoNotResubmit",
             Self::HandOverAgain => "HandOverAgain",
+            Self::ClaimLost => "ClaimLost",
         }
     }
 }
@@ -56,6 +59,7 @@ impl std::convert::TryFrom<&str> for AttentionAttemptVerdict {
             "AnotherTarget" => Ok(Self::AnotherTarget),
             "DoNotResubmit" => Ok(Self::DoNotResubmit),
             "HandOverAgain" => Ok(Self::HandOverAgain),
+            "ClaimLost" => Ok(Self::ClaimLost),
             other => Err(format!("invalid AttentionAttemptVerdict value `{other}`")),
         }
     }
@@ -604,12 +608,7 @@ pub mod inputs {
         pub now_utc_ms: u64,
         pub claim_held_elsewhere: bool,
         pub turn_starts_enabled: bool,
-        pub witness_names_ledger: bool,
-        pub witness_epoch: u64,
-        pub witness_starts: u64,
-        pub ledger_starts: u64,
-        pub witness_resolutions: u64,
-        pub ledger_resolutions: u64,
+        pub continuity_carried: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -646,12 +645,7 @@ pub mod inputs {
         pub now_utc_ms: u64,
         pub claim_held_elsewhere: bool,
         pub turn_starts_enabled: bool,
-        pub witness_names_ledger: bool,
-        pub witness_epoch: u64,
-        pub witness_starts: u64,
-        pub ledger_starts: u64,
-        pub witness_resolutions: u64,
-        pub ledger_resolutions: u64,
+        pub continuity_carried: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -661,6 +655,7 @@ pub mod inputs {
         pub item_revision: u64,
         pub offered_starts: u64,
         pub observed_item_revision: u64,
+        pub continuity_carried: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -675,6 +670,7 @@ pub mod inputs {
         pub item_revision: u64,
         pub offered_starts: u64,
         pub observed_item_revision: u64,
+        pub continuity_carried: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -686,6 +682,7 @@ pub mod inputs {
         pub fenced_item_revision: u64,
         pub offered_starts: u64,
         pub grant: AttentionReconciliationGrant,
+        pub continuity_carried: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -696,16 +693,25 @@ pub mod inputs {
         pub handover_target_is_recorded: bool,
         pub deduplication: AttentionHandoverDeduplication,
         pub item_revision: u64,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
         pub turn_starts_enabled: bool,
+        pub continuity_carried: bool,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ObserveAttentionContinuity {
         pub witness_names_ledger: bool,
         pub witness_epoch: u64,
+        pub ledger_epoch: u64,
         pub witness_starts: u64,
         pub ledger_starts: u64,
         pub witness_resolutions: u64,
         pub ledger_resolutions: u64,
-        pub record_epoch: u64,
-        pub ledger_epoch: u64,
-        pub record_names_binding: bool,
     }
 }
 
@@ -726,6 +732,7 @@ pub enum Input {
     WithdrawAttentionTurnStart(inputs::WithdrawAttentionTurnStart),
     ReconcileAttentionWeighing(inputs::ReconcileAttentionWeighing),
     ClassifyAttentionAttempt(inputs::ClassifyAttentionAttempt),
+    ObserveAttentionContinuity(inputs::ObserveAttentionContinuity),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -745,6 +752,7 @@ impl Input {
             Self::WithdrawAttentionTurnStart(_) => InputKind::WithdrawAttentionTurnStart,
             Self::ReconcileAttentionWeighing(_) => InputKind::ReconcileAttentionWeighing,
             Self::ClassifyAttentionAttempt(_) => InputKind::ClassifyAttentionAttempt,
+            Self::ObserveAttentionContinuity(_) => InputKind::ObserveAttentionContinuity,
         }
     }
 }
@@ -765,6 +773,7 @@ pub enum InputKind {
     WithdrawAttentionTurnStart,
     ReconcileAttentionWeighing,
     ClassifyAttentionAttempt,
+    ObserveAttentionContinuity,
 }
 
 pub mod effects {
@@ -827,6 +836,10 @@ pub mod effects {
     pub struct AttentionAttemptClassified {
         pub verdict: AttentionAttemptVerdict,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionContinuityObserved {
+        pub carried: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -842,6 +855,7 @@ pub enum Effect {
     AttentionClaimBound(effects::AttentionClaimBound),
     AttentionWeighingReconciled(effects::AttentionWeighingReconciled),
     AttentionAttemptClassified(effects::AttentionAttemptClassified),
+    AttentionContinuityObserved(effects::AttentionContinuityObserved),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -856,6 +870,7 @@ pub enum EffectKind {
     AttentionClaimBound,
     AttentionWeighingReconciled,
     AttentionAttemptClassified,
+    AttentionContinuityObserved,
 }
 
 #[allow(non_camel_case_types)]
@@ -892,10 +907,19 @@ pub enum TransitionId {
     ClassifyWeighingNotActivePaused,
     ClassifyWeighingNotActiveSuperseded,
     ClassifyWeighingNotActiveStopped,
+    ObserveContinuityCarriedActive,
+    ObserveContinuityCarriedPaused,
+    ObserveContinuityCarriedSuperseded,
+    ObserveContinuityCarriedStopped,
+    ObserveContinuityNotCarriedActive,
+    ObserveContinuityNotCarriedPaused,
+    ObserveContinuityNotCarriedSuperseded,
+    ObserveContinuityNotCarriedStopped,
     ClassifyAttemptOptedOut,
     ClassifyAttemptContinuityNotCarried,
     ClassifyAttemptUntrusted,
     ClassifyAttemptNotTheStandingStart,
+    ClassifyAttemptClaimLost,
     ClassifyAttemptAnotherTarget,
     ClassifyAttemptDoNotResubmit,
     ClassifyAttemptHandOverAgain,

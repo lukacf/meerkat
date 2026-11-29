@@ -225,6 +225,11 @@ pub enum AttentionAttemptVerdict {
     /// caller states a de-duplication that holds for that target: the same
     /// attempt may be handed over again. No start is recorded.
     HandOverAgain,
+    /// The attempt is the outstanding start, and the claim it was started
+    /// under no longer stands: handing it over again could start the turn
+    /// beside another owner's claim, so nothing is handed over and the
+    /// record waits for its end or its reconciliation.
+    ClaimLost,
 }
 
 /// The de-duplication a caller states it relies on when it asks whether an
@@ -354,13 +359,14 @@ machine! {
             // It is a raw fact like the others; this machine owns what it
             // means: while it is off no start has an arm.
             //
-            // The six continuity values are raw too: whether the host's
-            // witness names this ledger (false when it is absent,
-            // unreadable or another ledger's), the witness's epoch, its
-            // count of committed starts and its count of committed
-            // resolutions, and the ledger's own two counts, read by the
-            // store in the decision's transaction. This machine owns
-            // the comparison.
+            // `continuity_carried` is the machine's own answer to
+            // `ObserveAttentionContinuity`, which the store asks in the
+            // same transaction and hands back: on a ledger the witness does
+            // not carry no start has an arm, and no completion, withdrawal
+            // or reconciliation either, so nothing leaves "started" or
+            // "unresolved" there and no later resolution can bring the two
+            // counts of resolutions level again after the state was put
+            // back. The resolutions still do not ask the switch.
             ClassifyAttentionWeighing {
                 item_revision: u64,
                 claimed_at_utc_ms: u64,
@@ -368,12 +374,7 @@ machine! {
                 now_utc_ms: u64,
                 claim_held_elsewhere: bool,
                 turn_starts_enabled: bool,
-                witness_names_ledger: bool,
-                witness_epoch: u64,
-                witness_starts: u64,
-                ledger_starts: u64,
-                witness_resolutions: u64,
-                ledger_resolutions: u64,
+                continuity_carried: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
@@ -413,12 +414,7 @@ machine! {
                 now_utc_ms: u64,
                 claim_held_elsewhere: bool,
                 turn_starts_enabled: bool,
-                witness_names_ledger: bool,
-                witness_epoch: u64,
-                witness_starts: u64,
-                ledger_starts: u64,
-                witness_resolutions: u64,
-                ledger_resolutions: u64,
+                continuity_carried: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
@@ -433,6 +429,7 @@ machine! {
                 item_revision: u64,
                 offered_starts: u64,
                 observed_item_revision: u64,
+                continuity_carried: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
@@ -473,6 +470,7 @@ machine! {
                 item_revision: u64,
                 offered_starts: u64,
                 observed_item_revision: u64,
+                continuity_carried: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
@@ -483,6 +481,7 @@ machine! {
                 fenced_item_revision: u64,
                 offered_starts: u64,
                 grant: Enum<AttentionReconciliationGrant>,
+                continuity_carried: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
@@ -500,16 +499,32 @@ machine! {
                 handover_target_is_recorded: bool,
                 deduplication: Enum<AttentionHandoverDeduplication>,
                 item_revision: u64,
+                claimed_at_utc_ms: u64,
+                lease_expires_at_utc_ms: u64,
+                now_utc_ms: u64,
+                claim_held_elsewhere: bool,
                 turn_starts_enabled: bool,
+                continuity_carried: bool,
+                record_epoch: u64,
+                ledger_epoch: u64,
+                record_names_binding: bool,
+            },
+            // The continuity observation, as raw values: whether the host's
+            // witness names this ledger (false when it is absent,
+            // unreadable, another ledger's or unseated), the witness's
+            // epoch, its count of committed starts and its count of
+            // committed resolutions, and the ledger's own epoch and two
+            // counts, read by the store in the transaction of the act that
+            // needs the answer. This machine owns the comparison, and makes
+            // it for this one input: the other inputs take its answer.
+            ObserveAttentionContinuity {
                 witness_names_ledger: bool,
                 witness_epoch: u64,
+                ledger_epoch: u64,
                 witness_starts: u64,
                 ledger_starts: u64,
                 witness_resolutions: u64,
                 ledger_resolutions: u64,
-                record_epoch: u64,
-                ledger_epoch: u64,
-                record_names_binding: bool,
             },
         }
 
@@ -538,6 +553,7 @@ machine! {
             AttentionClaimBound { claimed_at_utc_ms: u64 },
             AttentionWeighingReconciled { item_revision: u64, starts: u64 },
             AttentionAttemptClassified { verdict: Enum<AttentionAttemptVerdict> },
+            AttentionContinuityObserved { carried: bool },
         }
 
         // Adversarial stances must never gain closure authority over the item
@@ -767,6 +783,7 @@ machine! {
         disposition AttentionClaimBound => local seam NoOwnerRealization,
         disposition AttentionWeighingReconciled => local seam NoOwnerRealization,
         disposition AttentionAttemptClassified => local seam SurfaceResultAlignment,
+        disposition AttentionContinuityObserved => local seam SurfaceResultAlignment,
 
         transition PauseActive {
             on input Pause { expected_revision, until_utc_ms }
@@ -966,9 +983,8 @@ machine! {
         transition ClassifyWeighingOptedOut {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_not_enabled" { turn_starts_enabled == false }
@@ -991,23 +1007,12 @@ machine! {
         transition ClassifyWeighingContinuityNotCarried {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_not_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                ) == false
-            }
+            guard "continuity_not_carried" { continuity_carried == false }
             update {}
             to Active
             emit AttentionWeighingClassified {
@@ -1018,23 +1023,12 @@ machine! {
         transition ClassifyWeighingNoRecord {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
             update {}
             to Active
@@ -1048,23 +1042,12 @@ machine! {
         transition ClassifyWeighingUntrusted {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "has_record" { self.weighing_record != AttentionWeighingRecord::NoRecord }
             guard "record_not_trusted" {
                 record_epoch != ledger_epoch
@@ -1081,23 +1064,12 @@ machine! {
         transition ClassifyWeighingUnresolved {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1114,23 +1086,12 @@ machine! {
         transition ClassifyWeighingClaimLost {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1161,23 +1122,12 @@ machine! {
         transition ClassifyWeighingClaimChanged {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1215,23 +1165,12 @@ machine! {
         transition ClassifyWeighingNeverWeighed {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1266,23 +1205,12 @@ machine! {
         transition ClassifyWeighingStartedBehind {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1311,23 +1239,12 @@ machine! {
         transition ClassifyWeighingStartedCurrent {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1352,23 +1269,12 @@ machine! {
         transition ClassifyWeighingBehind {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1405,23 +1311,12 @@ machine! {
         transition ClassifyWeighingCurrent {
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1459,56 +1354,47 @@ machine! {
             per_phase [Paused, Superseded, Stopped]
             on input ClassifyAttentionWeighing {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                claim_held_elsewhere, turn_starts_enabled, witness_names_ledger, witness_epoch,
-                witness_starts, ledger_starts, witness_resolutions, ledger_resolutions,
-                record_epoch, ledger_epoch, record_names_binding
+                claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch,
+                ledger_epoch, record_names_binding
             }
             update {}
             to Paused
             emit AttentionWeighingClassified { verdict: AttentionWeighingVerdict::NotActive }
         }
 
-        // The attempt classification: whether one attempt is still the
-        // binding's outstanding start, and whether it may be handed over
-        // again. It writes nothing and records no start. Exactly one of the
-        // eight arms below is enabled in every state for every argument, in
-        // this order: a binding that is not Active, a host that has not
-        // opted in, a ledger the witness does not carry, a record the
-        // ledger's evidence does not carry, and a record that is not started
-        // at the attempt's count all answer "not this attempt". Then the
-        // attempt stands. A start that was recorded may have been handed
-        // over already, and nothing in the record says whether it arrived:
-        // the same attempt is handed over again only to the target the
-        // start was recorded for, and only when the caller states a
-        // de-duplication that holds for that target. Without the statement
-        // the answer is "do not resubmit"; for another target it is
-        // "another target"; either way the record stays started and waits
-        // for its end or its reconciliation.
-        transition ClassifyAttemptOptedOut {
-            on input ClassifyAttentionAttempt {
-                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
-                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
-                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
-                ledger_epoch, record_names_binding
+        // Whether the host's continuity witness carries the ledger. Exactly
+        // one of the two arms below is enabled for every argument, in every
+        // phase. The comparison is made here and nowhere else: the other
+        // inputs take this answer, so the six values are compared once per
+        // act and not drawn again with every act's own values.
+        transition ObserveContinuityCarried {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input ObserveAttentionContinuity {
+                witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts,
+                witness_resolutions, ledger_resolutions
             }
-            guard "active" { self.lifecycle_phase == Phase::Active }
-            guard "turn_starts_not_enabled" { turn_starts_enabled == false }
+            guard "continuity_carried" {
+                attention_continuity_carried(
+                    witness_names_ledger,
+                    witness_epoch,
+                    ledger_epoch,
+                    witness_starts,
+                    ledger_starts,
+                    witness_resolutions,
+                    ledger_resolutions
+                )
+            }
             update {}
             to Active
-            emit AttentionAttemptClassified {
-                verdict: AttentionAttemptVerdict::NotThisAttempt
-            }
+            emit AttentionContinuityObserved { carried: true }
         }
 
-        transition ClassifyAttemptContinuityNotCarried {
-            on input ClassifyAttentionAttempt {
-                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
-                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
-                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
-                ledger_epoch, record_names_binding
+        transition ObserveContinuityNotCarried {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input ObserveAttentionContinuity {
+                witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts,
+                witness_resolutions, ledger_resolutions
             }
-            guard "active" { self.lifecycle_phase == Phase::Active }
-            guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "continuity_not_carried" {
                 attention_continuity_carried(
                     witness_names_ledger,
@@ -1522,6 +1408,58 @@ machine! {
             }
             update {}
             to Active
+            emit AttentionContinuityObserved { carried: false }
+        }
+
+        // The attempt classification: whether one attempt is still the
+        // binding's outstanding start, and whether it may be handed over
+        // again. It writes nothing and records no start. Exactly one of the
+        // nine arms below is enabled in every state for every argument, in
+        // this order: a binding that is not Active, a host that has not
+        // opted in, a ledger the witness does not carry, a record the
+        // ledger's evidence does not carry, and a record that is not started
+        // at the attempt's count all answer "not this attempt". Then the
+        // attempt stands. Handing it over again may be the turn's real
+        // start, when the first hand-over never arrived, so it asks what a
+        // start asks of the claim: when the record's claim no longer stands
+        // (the target's lease ended, the target released the item, another
+        // owner holds it) the answer is "claim lost". A start that was
+        // recorded may have been handed
+        // over already, and nothing in the record says whether it arrived:
+        // the same attempt is handed over again only to the target the
+        // start was recorded for, and only when the caller states a
+        // de-duplication that holds for that target. Without the statement
+        // the answer is "do not resubmit"; for another target it is
+        // "another target"; either way the record stays started and waits
+        // for its end or its reconciliation.
+        transition ClassifyAttemptOptedOut {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_not_enabled" { turn_starts_enabled == false }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::NotThisAttempt
+            }
+        }
+
+        transition ClassifyAttemptContinuityNotCarried {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_not_carried" { continuity_carried == false }
+            update {}
+            to Active
             emit AttentionAttemptClassified {
                 verdict: AttentionAttemptVerdict::NotThisAttempt
             }
@@ -1530,23 +1468,13 @@ machine! {
         transition ClassifyAttemptUntrusted {
             on input ClassifyAttentionAttempt {
                 attempt_starts, handover_target_is_recorded, deduplication, item_revision,
-                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
-                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
-                ledger_epoch, record_names_binding
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_not_trusted" {
                 record_epoch != ledger_epoch
                     || record_names_binding == false
@@ -1562,23 +1490,13 @@ machine! {
         transition ClassifyAttemptNotTheStandingStart {
             on input ClassifyAttentionAttempt {
                 attempt_starts, handover_target_is_recorded, deduplication, item_revision,
-                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
-                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
-                ledger_epoch, record_names_binding
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1595,26 +1513,16 @@ machine! {
             }
         }
 
-        transition ClassifyAttemptAnotherTarget {
+        transition ClassifyAttemptClaimLost {
             on input ClassifyAttentionAttempt {
                 attempt_starts, handover_target_is_recorded, deduplication, item_revision,
-                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
-                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
-                ledger_epoch, record_names_binding
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1622,6 +1530,48 @@ machine! {
             }
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
+            guard "claim_does_not_stand" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms,
+                    claim_held_elsewhere
+                ) == false
+            }
+            update {}
+            to Active
+            emit AttentionAttemptClassified {
+                verdict: AttentionAttemptVerdict::ClaimLost
+            }
+        }
+
+        transition ClassifyAttemptAnotherTarget {
+            on input ClassifyAttentionAttempt {
+                attempt_starts, handover_target_is_recorded, deduplication, item_revision,
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms,
+                    claim_held_elsewhere
+                )
+            }
             guard "another_target" { handover_target_is_recorded == false }
             update {}
             to Active
@@ -1633,23 +1583,13 @@ machine! {
         transition ClassifyAttemptDoNotResubmit {
             on input ClassifyAttentionAttempt {
                 attempt_starts, handover_target_is_recorded, deduplication, item_revision,
-                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
-                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
-                ledger_epoch, record_names_binding
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1657,6 +1597,15 @@ machine! {
             }
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms,
+                    claim_held_elsewhere
+                )
+            }
             guard "the_recorded_target" { handover_target_is_recorded == true }
             guard "no_deduplication_stated" {
                 deduplication == AttentionHandoverDeduplication::NotStated
@@ -1671,23 +1620,13 @@ machine! {
         transition ClassifyAttemptHandOverAgain {
             on input ClassifyAttentionAttempt {
                 attempt_starts, handover_target_is_recorded, deduplication, item_revision,
-                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
-                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
-                ledger_epoch, record_names_binding
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -1695,6 +1634,15 @@ machine! {
             }
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
+            guard "claim_stands" {
+                attention_claim_stands(
+                    self.bound_claimed_at_utc_ms,
+                    claimed_at_utc_ms,
+                    lease_expires_at_utc_ms,
+                    now_utc_ms,
+                    claim_held_elsewhere
+                )
+            }
             guard "the_recorded_target" { handover_target_is_recorded == true }
             guard "deduplication_stated" {
                 deduplication == AttentionHandoverDeduplication::DurableForTheTarget
@@ -1710,9 +1658,9 @@ machine! {
             per_phase [Paused, Superseded, Stopped]
             on input ClassifyAttentionAttempt {
                 attempt_starts, handover_target_is_recorded, deduplication, item_revision,
-                turn_starts_enabled, witness_names_ledger, witness_epoch, witness_starts,
-                ledger_starts, witness_resolutions, ledger_resolutions, record_epoch,
-                ledger_epoch, record_names_binding
+                claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere,
+                turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch,
+                record_names_binding
             }
             update {}
             to Paused
@@ -1943,29 +1891,14 @@ machine! {
                 now_utc_ms,
                 claim_held_elsewhere,
                 turn_starts_enabled,
-                witness_names_ledger,
-                witness_epoch,
-                witness_starts,
-                ledger_starts,
-                witness_resolutions,
-                ledger_resolutions,
+                continuity_carried,
                 record_epoch,
                 ledger_epoch,
                 record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
-            guard "continuity_carried" {
-                attention_continuity_carried(
-                    witness_names_ledger,
-                    witness_epoch,
-                    ledger_epoch,
-                    witness_starts,
-                    ledger_starts,
-                    witness_resolutions,
-                    ledger_resolutions
-                )
-            }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -2017,10 +1950,12 @@ machine! {
                 item_revision,
                 offered_starts,
                 observed_item_revision,
+                continuity_carried,
                 record_epoch,
                 ledger_epoch,
                 record_names_binding
             }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -2051,10 +1986,12 @@ machine! {
                 item_revision,
                 offered_starts,
                 observed_item_revision,
+                continuity_carried,
                 record_epoch,
                 ledger_epoch,
                 record_names_binding
             }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -2100,10 +2037,12 @@ machine! {
                 fenced_item_revision,
                 offered_starts,
                 grant,
+                continuity_carried,
                 record_epoch,
                 ledger_epoch,
                 record_names_binding
             }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "revision_current" { self.revision == expected_revision }
             guard "has_record" { self.weighing_record != AttentionWeighingRecord::NoRecord }

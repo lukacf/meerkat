@@ -34,8 +34,9 @@
 //! therefore started only while the host's continuity witness carries the
 //! ledger. The witness is kept by the host outside that state
 //! (`AttentionContinuityWitness`); the store holds the one the host gave it
-//! and hands the machine its raw values beside the ledger's own two counts,
-//! and the machine owns the comparison. A store with no witness starts
+//! and hands the machine its raw values beside the ledger's own two counts
+//! with one input, `ObserveAttentionContinuity`; the machine owns the
+//! comparison, and its answer goes with every other input of the same act. A store with no witness starts
 //! nothing.
 //!
 //! A witness is enrolled for a ledger by the ledger's own creation, in the
@@ -44,7 +45,22 @@
 //! declared restore, whatever its counts: a missing witness beside a file
 //! with no start is not evidence of a first activation. On an enrolled
 //! ledger a completion, a withdrawal and a reconciliation are taken only
-//! through a store handle that holds the witness.
+//! through a store handle that holds the witness, and the machine takes
+//! them only while that witness carries the ledger: each reads the witness
+//! at the head of its own transaction. On a ledger that is not carried
+//! nothing starts and nothing is resolved; a declared restore opens it, and
+//! every record then waits for its reconciliation, whatever it said.
+//!
+//! Three rules sit outside the machine, by their nature. That a handle
+//! holds a witness at all is a fact about the handle, as "the store has a
+//! ledger" is: the store refuses with its own typed error. How a witness
+//! settles a pending start and when it unseats itself are the witness's,
+//! outside the state the machine's facts live in: the trait states them
+//! and the rows of the witness kept in the rows' memory are the checklist
+//! a host's witness is run against. That no claim is bound on a ledger
+//! that is not carried is the decision's order: it binds only on the
+//! verdict "claim changed", which the machine gives only when continuity
+//! is carried; a mark asks no continuity and starts nothing.
 //!
 //! Every start and every resolution is bracketed by the witness: an intent
 //! before the ledger writes, the count after a commit that is known. An
@@ -124,7 +140,10 @@ pub(crate) struct AttentionLedgerHeadFacts {
     pub(crate) committed_starts: u64,
     pub(crate) committed_resolutions: u64,
     /// A continuity witness was enrolled for this ledger, by its creation
-    /// or by a declared restore.
+    /// or by a declared restore. It says that a witness is required, not
+    /// that one is bound now: a declared restore sets it before it binds
+    /// the witness, and a ledger whose witness could not be bound stays
+    /// closed.
     pub(crate) enrolled: bool,
 }
 
@@ -468,6 +487,9 @@ struct WeighingScene {
     claim: ClaimObservation,
     evidence: LedgerEvidence,
     continuity: ContinuityObservation,
+    /// The machine's answer whether `continuity` carries the ledger. A
+    /// reading that asked no witness is not carried.
+    continuity_carried: bool,
     /// The hand-over target the ledger recorded with the record's latest
     /// start, when it recorded one.
     handover_target: Option<String>,
@@ -481,28 +503,79 @@ impl WeighingScene {
         self
     }
 
-    /// The same reading with the continuity observation a decision took.
-    fn with_continuity(mut self, continuity: ContinuityObservation) -> Self {
+    /// The same reading with the continuity observation an act took, and
+    /// the machine's answer whether that observation carries the ledger.
+    fn with_continuity(
+        mut self,
+        continuity: ContinuityObservation,
+    ) -> Result<Self, WorkGraphError> {
+        self.continuity_carried = observe_continuity_carried(
+            &self.binding,
+            self.weighing,
+            continuity,
+            self.evidence.ledger_epoch,
+        )?;
         self.continuity = continuity;
-        self
+        Ok(self)
     }
 
     /// The same reading as if the host's witness carried the ledger: for a
     /// read that shows the record's own verdict beside the witness's
-    /// values, never for a decision.
-    fn assuming_continuity(mut self) -> Self {
-        self.continuity = ContinuityObservation {
+    /// values, never for a decision. The machine still gives the answer.
+    fn assuming_continuity(self) -> Result<Self, WorkGraphError> {
+        let ledger_epoch = self.evidence.ledger_epoch;
+        self.with_continuity(ContinuityObservation {
             reading: AttentionContinuityReading {
                 names_ledger: true,
-                epoch: self.evidence.ledger_epoch,
+                epoch: ledger_epoch,
                 starts: 0,
                 resolutions: 0,
             },
             ledger_starts: 0,
             ledger_resolutions: 0,
-        };
-        self
+        })
     }
+}
+
+/// Ask the machine whether a continuity observation carries the ledger: the
+/// witness's raw values, the ledger's epoch and its own two counts go in,
+/// one answer comes out. Fails closed when the machine refuses or emits
+/// anything but exactly one answer.
+fn observe_continuity_carried(
+    binding: &WorkAttentionBinding,
+    weighing: AttentionWeighing,
+    continuity: ContinuityObservation,
+    ledger_epoch: u64,
+) -> Result<bool, WorkGraphError> {
+    let input = attention_dsl::WorkAttentionLifecycleInput::ObserveAttentionContinuity {
+        witness_names_ledger: continuity.reading.names_ledger,
+        witness_epoch: continuity.reading.epoch,
+        ledger_epoch,
+        witness_starts: continuity.reading.starts,
+        ledger_starts: continuity.ledger_starts,
+        witness_resolutions: continuity.reading.resolutions,
+        ledger_resolutions: continuity.ledger_resolutions,
+    };
+    let (_, transition) = apply_weighing(binding, weighing, input)
+        .map_err(|refusal| refused(binding, "the continuity observation", &refusal))?;
+    let mut observed = None;
+    for effect in transition.effects() {
+        if let attention_dsl::WorkAttentionLifecycleEffect::AttentionContinuityObserved { carried } =
+            effect
+            && observed.replace(*carried).is_some()
+        {
+            return Err(WorkGraphError::Store(format!(
+                "attention binding {} emitted multiple continuity answers",
+                binding.binding_id
+            )));
+        }
+    }
+    observed.ok_or_else(|| {
+        WorkGraphError::Store(format!(
+            "attention binding {} emitted no continuity answer",
+            binding.binding_id
+        ))
+    })
 }
 
 /// Read the item's stored claim as the binding's target sees it: the claim's
@@ -574,6 +647,7 @@ fn weighing_scene(
         claim: observe_claim(item, binding, now)?,
         evidence: observe_evidence(binding, row, ledger_epoch),
         continuity: ContinuityObservation::NOT_READ,
+        continuity_carried: false,
         handover_target: None,
     })
 }
@@ -643,12 +717,7 @@ fn classify_input(
         now_utc_ms: scene.claim.now_utc_ms,
         claim_held_elsewhere: scene.claim.held_elsewhere,
         turn_starts_enabled,
-        witness_names_ledger: scene.continuity.reading.names_ledger,
-        witness_epoch: scene.continuity.reading.epoch,
-        witness_starts: scene.continuity.reading.starts,
-        ledger_starts: scene.continuity.ledger_starts,
-        witness_resolutions: scene.continuity.reading.resolutions,
-        ledger_resolutions: scene.continuity.ledger_resolutions,
+        continuity_carried: scene.continuity_carried,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
@@ -697,12 +766,7 @@ fn start_input(
         now_utc_ms: scene.claim.now_utc_ms,
         claim_held_elsewhere: scene.claim.held_elsewhere,
         turn_starts_enabled: offer.turn_starts_enabled,
-        witness_names_ledger: scene.continuity.reading.names_ledger,
-        witness_epoch: scene.continuity.reading.epoch,
-        witness_starts: scene.continuity.reading.starts,
-        ledger_starts: scene.continuity.ledger_starts,
-        witness_resolutions: scene.continuity.reading.resolutions,
-        ledger_resolutions: scene.continuity.ledger_resolutions,
+        continuity_carried: scene.continuity_carried,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
@@ -718,6 +782,7 @@ fn completion_input(
         item_revision,
         offered_starts,
         observed_item_revision: scene.item_revision,
+        continuity_carried: scene.continuity_carried,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
@@ -742,13 +807,12 @@ fn classify_attempt(
         handover_target_is_recorded,
         deduplication: ask.deduplication,
         item_revision: scene.item_revision,
+        claimed_at_utc_ms: scene.claim.claimed_at_utc_ms,
+        lease_expires_at_utc_ms: scene.claim.lease_expires_at_utc_ms,
+        now_utc_ms: scene.claim.now_utc_ms,
+        claim_held_elsewhere: scene.claim.held_elsewhere,
         turn_starts_enabled: ask.turn_starts_enabled,
-        witness_names_ledger: scene.continuity.reading.names_ledger,
-        witness_epoch: scene.continuity.reading.epoch,
-        witness_starts: scene.continuity.reading.starts,
-        ledger_starts: scene.continuity.ledger_starts,
-        witness_resolutions: scene.continuity.reading.resolutions,
-        ledger_resolutions: scene.continuity.ledger_resolutions,
+        continuity_carried: scene.continuity_carried,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
@@ -924,7 +988,8 @@ fn decide_in(
 /// record a start and never moves the count. It completes only its own
 /// start: the count must be the offer's plus one. It is accepted in every
 /// phase of the binding: a turn that ran did end, whatever was done to its
-/// binding meanwhile.
+/// binding meanwhile. Like every resolution it is taken only while
+/// continuity is carried.
 fn complete_in(
     scene: &WeighingScene,
     item_revision: u64,
@@ -948,6 +1013,7 @@ fn withdrawal_input(
         item_revision,
         offered_starts,
         observed_item_revision: scene.item_revision,
+        continuity_carried: scene.continuity_carried,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
@@ -1025,6 +1091,7 @@ fn reconcile_input(
         fenced_item_revision: reconciliation.fenced_item_revision,
         offered_starts: reconciliation.offered_starts,
         grant: reconciliation.grant,
+        continuity_carried: scene.continuity_carried,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
@@ -1481,7 +1548,7 @@ impl MemoryWorkGraphState {
             row,
             ledger_epoch,
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
-        let scene = scene.with_continuity(self.observe_continuity());
+        let scene = scene.with_continuity(self.observe_continuity())?;
         let (decision, written) = decide_in(&scene, &offer)?;
         if let Some(weighing) = written {
             let witness = self.attention_continuity_witness.clone();
@@ -1536,7 +1603,7 @@ impl MemoryWorkGraphState {
         self.resolution_needs_the_witness()?;
         let WeighingReading { scene, .. } =
             self.weighing_reading(realm_id, namespace, binding_id, now)?;
-        let scene = scene.with_continuity(self.observe_continuity());
+        let scene = scene.with_continuity(self.observe_continuity())?;
         Ok(classify_attempt(&scene, ask)?)
     }
 
@@ -1558,6 +1625,7 @@ impl MemoryWorkGraphState {
             ledger_epoch,
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
         self.resolution_needs_the_witness()?;
+        let scene = scene.with_continuity(self.observe_continuity())?;
         let weighed = complete_in(&scene, item_revision, offered_starts)?;
         self.attention_resolution_intended()?;
         self.attention_weighing.insert(
@@ -1585,6 +1653,7 @@ impl MemoryWorkGraphState {
             ledger_epoch,
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
         self.resolution_needs_the_witness()?;
+        let scene = scene.with_continuity(self.observe_continuity())?;
         let withdrawn = withdraw_in(&scene, item_revision, offered_starts)?;
         self.attention_resolution_intended()?;
         self.attention_weighing.insert(
@@ -1610,6 +1679,7 @@ impl MemoryWorkGraphState {
             ledger_epoch,
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
         self.resolution_needs_the_witness()?;
+        let scene = scene.with_continuity(self.observe_continuity())?;
         let (reconciled, receipt) = reconcile_in(&scene, reconciliation)?;
         self.attention_resolution_intended()?;
         self.attention_weighing.insert(
@@ -1665,8 +1735,9 @@ impl MemoryWorkGraphStore {
             .map(|_| MemoryLedgerView { state: &guard }.head())
     }
 
-    /// Give this store the host's continuity witness of its ledger. A later
-    /// call replaces it.
+    /// Give this store the host's continuity witness of its ledger. The
+    /// durable store takes one witness once; this store lets a later call
+    /// replace it, which only rows use.
     pub(crate) async fn hold_attention_continuity_witness(
         &self,
         witness: Arc<dyn AttentionContinuityWitness>,
@@ -2851,10 +2922,12 @@ fn weigh_in_transaction<T>(
     };
     let mut scene = weighing_scene(&binding, &item, row.as_ref(), ledger_epoch, now)?
         .with_handover_target(handover_target);
-    if matches!(act, WeighingAct::Decision { .. } | WeighingAct::Attempt) {
-        // The witness is read inside the decision's transaction, with the
-        // ledger as it stands for this decision. A store with no witness
-        // names nothing.
+    if act != WeighingAct::Mark {
+        // The witness is read at the head of the act's own transaction,
+        // with the ledger as it stands for this act: a decision, the ask
+        // about an attempt, and every resolution. A resolution that did not
+        // read it could bring the counts level again after the state was
+        // put back. A store with no witness names nothing.
         let reading = match witness {
             Some(witness) => witness.reading(&ConnectionLedgerView {
                 conn,
@@ -2866,7 +2939,7 @@ fn weigh_in_transaction<T>(
             reading,
             ledger_starts: head.committed_starts,
             ledger_resolutions: head.committed_resolutions,
-        });
+        })?;
     }
     let (answer, written) = weigh(&scene)?;
     if let Some(weighing) = written {
@@ -3349,7 +3422,7 @@ impl SqliteWorkGraphStore {
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use chrono::{DateTime, Duration, Utc};
@@ -3384,7 +3457,7 @@ mod tests {
     /// answer: be lost, as when the process dies before it), and reads
     /// every call the ledger made.
     #[derive(Default)]
-    struct KeptWitness {
+    pub(crate) struct KeptWitness {
         state: std::sync::Mutex<KeptState>,
     }
 
@@ -3446,37 +3519,37 @@ mod tests {
 
         /// Put the witness on a head of the row's making: what a witness
         /// of another ledger, or of an earlier life of this one, holds.
-        fn seat_on(&self, head: &AttentionLedgerHeadFacts) {
+        pub(crate) fn seat_on(&self, head: &AttentionLedgerHeadFacts) {
             self.state().seat_on(head);
         }
 
-        fn refuse_next(&self, call: &'static str) {
+        pub(crate) fn refuse_next(&self, call: &'static str) {
             self.state().refuse_next = Some(call);
         }
 
         /// Every call the ledger made, in order.
-        fn calls(&self) -> String {
+        pub(crate) fn calls(&self) -> String {
             self.state().calls.join(" ")
         }
 
         /// The witness's counts of committed starts and of resolutions.
-        fn counts(&self) -> (u64, u64) {
+        pub(crate) fn counts(&self) -> (u64, u64) {
             let state = self.state();
             (state.starts, state.resolutions)
         }
 
-        fn pending(&self) -> Option<AttentionAttemptId> {
+        pub(crate) fn pending(&self) -> Option<AttentionAttemptId> {
             self.state()
                 .pending
                 .as_ref()
                 .map(|(attempt, _)| attempt.clone())
         }
 
-        fn epoch(&self) -> Option<u64> {
+        pub(crate) fn epoch(&self) -> Option<u64> {
             self.state().seated.as_ref().map(|(_, epoch)| *epoch)
         }
 
-        fn unseated(&self) -> bool {
+        pub(crate) fn unseated(&self) -> bool {
             self.state().unseated
         }
     }
@@ -3900,7 +3973,10 @@ mod tests {
                     now,
                 )
                 .expect("reading");
-            let scene = &reading.scene.with_continuity(state.observe_continuity());
+            let scene = &reading
+                .scene
+                .with_continuity(state.observe_continuity())
+                .expect("the continuity's answer");
             super::apply_weighing(
                 &scene.binding,
                 scene.weighing,
@@ -7255,12 +7331,15 @@ mod tests {
     /// A COPY TAKEN BETWEEN A START AND ITS END. Two turns are running when
     /// the store is copied; one ends; the copy is put back. No start was
     /// lost, so the counts of starts are level, and the ended turn's record
-    /// reads "started" again. The count of resolutions tells: the ledger's
-    /// reads lower than the witness's, continuity is not carried, and the
-    /// ended attempt is not called outstanding. It stays so when the other
-    /// turn, which really was still running, ends and brings the ledger's
-    /// count level with the witness's: the witness unseated itself when it
-    /// read the ledger lower.
+    /// reads "started" again. The count of resolutions tells, and it tells
+    /// whatever comes first. Here the first act after the put-back is not a
+    /// decision but the END of the other turn, which really was still
+    /// running: a resolution that the ledger took would bring its count
+    /// level with the witness's and hide the lost end. It reads the witness
+    /// at the head of its own transaction, the witness unseats itself, and
+    /// the machine refuses the resolution: nothing is written and the
+    /// counts stay apart. The ended attempt is not handed over again and
+    /// nothing starts.
     #[tokio::test]
     async fn attention_state_put_back_to_before_a_completion_is_not_carried_and_stays_so() {
         let scene = Durable::new(true);
@@ -7277,22 +7356,23 @@ mod tests {
 
         put_store_files_back(&scene, aside.path());
         let scene = scene.reopen();
+        let rows = scene.ledger_rows();
+        // No decision and no ask about an attempt comes first.
+        let levelling = scene.complete(&other, other_item.revision, 0);
+        assert!(
+            levelling
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "{levelling:?}"
+        );
+        assert!(scene.witness.unseated());
+        assert_eq!(scene.ledger_rows(), rows, "nothing is written");
         assert_eq!(head_counts(&scene), (2, 0));
+        assert_eq!(scene.witness.counts(), (2, 1));
         assert_eq!(
             scene.row(&binding).expect("row").weighing.record,
             attention_dsl::AttentionWeighingRecord::Started
         );
-        assert_eq!(
-            attempt(&scene, &binding, 1, TARGET, STATED),
-            attention_dsl::AttentionAttemptVerdict::NotThisAttempt
-        );
-        assert!(scene.witness.unseated());
-
-        scene
-            .complete(&other, other_item.revision, 0)
-            .expect("the other completion");
-        assert_eq!(head_counts(&scene), (2, 1));
-        assert_eq!(scene.witness.counts(), (2, 1));
         assert_eq!(
             attempt(&scene, &binding, 1, TARGET, STATED),
             attention_dsl::AttentionAttemptVerdict::NotThisAttempt
@@ -7302,6 +7382,23 @@ mod tests {
             scene.decide(&binding, &item, 1),
             AttentionTurnStartDecision::ContinuityNotCarried
         );
+
+        // The same when the ask about the attempt comes first.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("ended after the copy, asked first").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let aside = tempfile::tempdir().expect("a place aside");
+        copy_store_files(&scene, aside.path());
+        scene
+            .complete(&binding, item.revision, 0)
+            .expect("the completion");
+        put_store_files_back(&scene, aside.path());
+        let scene = scene.reopen();
+        assert_eq!(
+            attempt(&scene, &binding, 1, TARGET, STATED),
+            attention_dsl::AttentionAttemptVerdict::NotThisAttempt
+        );
+        assert!(scene.witness.unseated());
     }
 
     /// THE START AND THE WITNESS AT EVERY CUT. An intent the witness cannot
@@ -7470,6 +7567,36 @@ mod tests {
             matches!(asked, Err(AttentionLedgerError::WitnessNotHeld)),
             "{asked:?}"
         );
+        // A handle that holds the witness of ANOTHER ledger resolves nothing
+        // either: the machine takes a resolution only while the witness it
+        // was handed carries this ledger.
+        let misplaced = Arc::new(KeptWitness::default());
+        misplaced.seat_on(&AttentionLedgerHeadFacts {
+            store_identity: "another ledger".to_string(),
+            ..scene.store.attention_ledger_head().expect("the head")
+        });
+        let beside = SqliteWorkGraphStore::open(Durable::path(&scene.dir)).expect("open beside");
+        beside
+            .hold_attention_continuity_witness(misplaced.clone())
+            .expect("the handle takes a witness");
+        let completed = beside.complete_attention_turn(
+            &other.work_ref.realm_id,
+            &other.work_ref.namespace,
+            &other.binding_id,
+            other_item.revision,
+            0,
+        );
+        assert!(
+            completed
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "{completed:?}"
+        );
+        assert_eq!(
+            misplaced.counts(),
+            (3, 1),
+            "the other witness was told nothing"
+        );
         assert_eq!(scene.ledger_rows(), rows, "nothing is written");
         assert_eq!(head_counts(&scene), (3, 1));
         assert!(receipts(&scene).is_empty());
@@ -7604,6 +7731,7 @@ mod tests {
                     ledger_starts: counts[1],
                     ledger_resolutions: counts[3],
                 })
+                .expect("the continuity's answer")
         };
         let verdict = |scene: &super::WeighingScene, enabled: bool| {
             super::classify_weighing(scene, scene.weighing, enabled).expect("the verdict")
@@ -7662,7 +7790,14 @@ mod tests {
             attention_dsl::AttentionWeighingVerdict::ContinuityNotCarried
         );
         assert_eq!(
-            verdict(&reading.scene.clone().assuming_continuity(), true),
+            verdict(
+                &reading
+                    .scene
+                    .clone()
+                    .assuming_continuity()
+                    .expect("the continuity's answer"),
+                true
+            ),
             attention_dsl::AttentionWeighingVerdict::Owed
         );
     }
@@ -8286,7 +8421,7 @@ mod tests {
     /// is as the ledger left it. A process that dies between the
     /// announcement and the ledger's commit leaves an announced resolution
     /// the ledger does not hold: the witness unseats itself and nothing
-    /// starts until a declared restore; the turn's end is still recorded.
+    /// starts and nothing is resolved until a declared restore.
     ///
     /// And the combination that must never read as carried: the resolution
     /// committed, the witness's count not written, the state put back to
@@ -8375,9 +8510,16 @@ mod tests {
             AttentionTurnStartDecision::ContinuityNotCarried
         );
         assert!(scene.witness.unseated());
-        scene
-            .complete(&binding, item.revision, 1)
-            .expect("the turn's end is still recorded");
+        // A closed store records no resolution: the turn's end is refused,
+        // and the record waits for the reconciliation after the declared
+        // restore, as every record does then.
+        let closed = scene.complete(&binding, item.revision, 1);
+        assert!(
+            closed
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "{closed:?}"
+        );
         assert_eq!(
             scene.decide(&binding, &item, 2),
             AttentionTurnStartDecision::ContinuityNotCarried
@@ -8438,6 +8580,76 @@ mod tests {
         assert_eq!(
             scene.decide(&binding, &item, 1),
             AttentionTurnStartDecision::UpToDate
+        );
+    }
+    /// "HAND OVER AGAIN" ASKS WHAT A START ASKS OF THE CLAIM. When the first
+    /// hand-over never arrived, handing the attempt over again is the
+    /// turn's real start. A turn is started under the target's live claim
+    /// and its record is bound to it. While that claim stands, the attempt
+    /// may be handed over again. Once the target released the item, and
+    /// while another owner holds it, the answer is "claim lost" whatever
+    /// target is offered and whatever is stated; nothing is handed over,
+    /// the record stays started, and its reconciliation resolves it.
+    #[tokio::test]
+    async fn attention_attempt_is_not_handed_over_again_beside_a_claim_that_no_longer_stands() {
+        use attention_dsl::AttentionAttemptVerdict as Verdict;
+        async fn asked(
+            scene: &Scene,
+            handover_target: &str,
+            deduplication: attention_dsl::AttentionHandoverDeduplication,
+        ) -> Verdict {
+            scene
+                .store
+                .classify_attention_attempt(
+                    &scene.item.realm_id,
+                    &scene.item.namespace,
+                    &scene.binding.binding_id,
+                    &AttentionAttemptAsk {
+                        attempt_starts: 1,
+                        handover_target: handover_target.to_string(),
+                        deduplication,
+                        turn_starts_enabled: true,
+                    },
+                )
+                .await
+                .expect("the attempt's reading")
+                .verdict
+        }
+
+        let mut scene = Scene::new("handed over, perhaps, under a claim").await;
+        scene.claim(scene.target.clone(), None).await;
+        assert_eq!(
+            scene.decide_at(scene.item.revision, 0, Utc::now()).await,
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        assert_ne!(scene.weighing().await.started_claimed_at_utc_ms, 0);
+        assert_eq!(asked(&scene, TARGET, STATED).await, Verdict::HandOverAgain);
+        assert_eq!(
+            asked(&scene, TARGET, NOT_STATED).await,
+            Verdict::DoNotResubmit
+        );
+        assert_eq!(
+            asked(&scene, "another session", STATED).await,
+            Verdict::AnotherTarget
+        );
+
+        // The target released the item.
+        scene.release().await;
+        assert_eq!(asked(&scene, TARGET, STATED).await, Verdict::ClaimLost);
+        assert_eq!(asked(&scene, TARGET, NOT_STATED).await, Verdict::ClaimLost);
+        assert_eq!(
+            asked(&scene, "another session", STATED).await,
+            Verdict::ClaimLost
+        );
+
+        // Another owner holds it.
+        let another = WorkOwner::new(WorkOwnerKey::agent("another").expect("owner key"));
+        scene.claim(another, None).await;
+        assert_eq!(asked(&scene, TARGET, STATED).await, Verdict::ClaimLost);
+        assert_eq!(
+            scene.weighing().await.record,
+            attention_dsl::AttentionWeighingRecord::Started,
+            "the record stays started"
         );
     }
 }

@@ -34,6 +34,11 @@ use tokio::sync::RwLock;
 // turn, so the module is allowed dead code until then.
 #[allow(dead_code)]
 mod attention_weighing;
+// The continuity witness the ledger's rows keep in memory, for the rows of
+// other modules of this crate.
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use attention_weighing::tests::KeptWitness;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkGraphStoreKind {

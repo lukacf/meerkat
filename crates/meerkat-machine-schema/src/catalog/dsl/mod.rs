@@ -6399,6 +6399,7 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "AnotherTarget",
                     "DoNotResubmit",
                     "HandOverAgain",
+                    "ClaimLost",
                 ],
             ),
             NamedTypeBinding::string_enum(

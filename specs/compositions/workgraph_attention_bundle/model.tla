@@ -7518,7 +7518,7 @@ attention_ClassifyAuthorityStopped(arg_mode, arg_delegated_authority) ==
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingOptedOut(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingOptedOut(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7528,12 +7528,7 @@ attention_ClassifyWeighingOptedOut(arg_item_revision, arg_claimed_at_utc_ms, arg
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
@@ -7551,7 +7546,7 @@ attention_ClassifyWeighingOptedOut(arg_item_revision, arg_claimed_at_utc_ms, arg
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingContinuityNotCarried(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingContinuityNotCarried(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7561,19 +7556,14 @@ attention_ClassifyWeighingContinuityNotCarried(arg_item_revision, arg_claimed_at
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
+       /\ (packet.payload.continuity_carried = FALSE)
        /\ attention_phase' = "Active"
        /\ UnchangedFrame_6075d76d097bb195
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -7585,7 +7575,7 @@ attention_ClassifyWeighingContinuityNotCarried(arg_item_revision, arg_claimed_at
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingNoRecord(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingNoRecord(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7595,19 +7585,14 @@ attention_ClassifyWeighingNoRecord(arg_item_revision, arg_claimed_at_utc_ms, arg
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (attention_weighing_record = "NoRecord")
        /\ attention_phase' = "Active"
        /\ UnchangedFrame_6075d76d097bb195
@@ -7620,7 +7605,7 @@ attention_ClassifyWeighingNoRecord(arg_item_revision, arg_claimed_at_utc_ms, arg
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingUntrusted(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingUntrusted(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7630,19 +7615,14 @@ attention_ClassifyWeighingUntrusted(arg_item_revision, arg_claimed_at_utc_ms, ar
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (attention_weighing_record # "NoRecord")
        /\ (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (IF (packet.payload.record_names_binding = FALSE) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision)))
        /\ attention_phase' = "Active"
@@ -7656,7 +7636,7 @@ attention_ClassifyWeighingUntrusted(arg_item_revision, arg_claimed_at_utc_ms, ar
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingUnresolved(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingUnresolved(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7666,19 +7646,14 @@ attention_ClassifyWeighingUnresolved(arg_item_revision, arg_claimed_at_utc_ms, a
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -7694,7 +7669,7 @@ attention_ClassifyWeighingUnresolved(arg_item_revision, arg_claimed_at_utc_ms, a
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingClaimLost(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingClaimLost(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7704,19 +7679,14 @@ attention_ClassifyWeighingClaimLost(arg_item_revision, arg_claimed_at_utc_ms, ar
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -7734,7 +7704,7 @@ attention_ClassifyWeighingClaimLost(arg_item_revision, arg_claimed_at_utc_ms, ar
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingClaimChanged(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingClaimChanged(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7744,19 +7714,14 @@ attention_ClassifyWeighingClaimChanged(arg_item_revision, arg_claimed_at_utc_ms,
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -7777,7 +7742,7 @@ attention_ClassifyWeighingClaimChanged(arg_item_revision, arg_claimed_at_utc_ms,
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingNeverWeighed(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingNeverWeighed(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7787,19 +7752,14 @@ attention_ClassifyWeighingNeverWeighed(arg_item_revision, arg_claimed_at_utc_ms,
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -7817,7 +7777,7 @@ attention_ClassifyWeighingNeverWeighed(arg_item_revision, arg_claimed_at_utc_ms,
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingStartedBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingStartedBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7827,19 +7787,14 @@ attention_ClassifyWeighingStartedBehind(arg_item_revision, arg_claimed_at_utc_ms
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -7857,7 +7812,7 @@ attention_ClassifyWeighingStartedBehind(arg_item_revision, arg_claimed_at_utc_ms
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingStartedCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingStartedCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7867,19 +7822,14 @@ attention_ClassifyWeighingStartedCurrent(arg_item_revision, arg_claimed_at_utc_m
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -7897,7 +7847,7 @@ attention_ClassifyWeighingStartedCurrent(arg_item_revision, arg_claimed_at_utc_m
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7907,19 +7857,14 @@ attention_ClassifyWeighingBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_l
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -7938,7 +7883,7 @@ attention_ClassifyWeighingBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_l
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7948,19 +7893,14 @@ attention_ClassifyWeighingCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -7979,7 +7919,7 @@ attention_ClassifyWeighingCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingNotActivePaused(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingNotActivePaused(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -7989,12 +7929,7 @@ attention_ClassifyWeighingNotActivePaused(arg_item_revision, arg_claimed_at_utc_
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
@@ -8011,7 +7946,7 @@ attention_ClassifyWeighingNotActivePaused(arg_item_revision, arg_claimed_at_utc_
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingNotActiveSuperseded(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingNotActiveSuperseded(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -8021,12 +7956,7 @@ attention_ClassifyWeighingNotActiveSuperseded(arg_item_revision, arg_claimed_at_
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
@@ -8043,7 +7973,7 @@ attention_ClassifyWeighingNotActiveSuperseded(arg_item_revision, arg_claimed_at_
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionWeighing"
@@ -8053,12 +7983,7 @@ attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
@@ -8075,7 +8000,207 @@ attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptOptedOut(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ObserveContinuityCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Active"
+       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ attention_phase' = "Active"
+       /\ UnchangedFrame_6075d76d097bb195
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedActive"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityCarriedActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Paused"
+       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ attention_phase' = "Paused"
+       /\ UnchangedFrame_6075d76d097bb195
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedPaused"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityCarriedPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Superseded"
+       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ attention_phase' = "Superseded"
+       /\ UnchangedFrame_6075d76d097bb195
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedSuperseded"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityCarriedSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Stopped"
+       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ attention_phase' = "Stopped"
+       /\ UnchangedFrame_6075d76d097bb195
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityCarriedStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityCarriedStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityNotCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Active"
+       /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
+       /\ attention_phase' = "Active"
+       /\ UnchangedFrame_6075d76d097bb195
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedActive"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityNotCarriedActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityNotCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Paused"
+       /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
+       /\ attention_phase' = "Paused"
+       /\ UnchangedFrame_6075d76d097bb195
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedPaused"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityNotCarriedPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityNotCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Superseded"
+       /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
+       /\ attention_phase' = "Superseded"
+       /\ UnchangedFrame_6075d76d097bb195
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedSuperseded"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityNotCarriedSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ObserveContinuityNotCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveAttentionContinuity"
+       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
+       /\ packet.payload.witness_epoch = arg_witness_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.witness_starts = arg_witness_starts
+       /\ packet.payload.ledger_starts = arg_ledger_starts
+       /\ packet.payload.witness_resolutions = arg_witness_resolutions
+       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Stopped"
+       /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
+       /\ attention_phase' = "Stopped"
+       /\ UnchangedFrame_6075d76d097bb195
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionContinuityObserved", payload |-> [carried |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ObserveContinuityNotCarriedStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ObserveContinuityNotCarriedStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ClassifyAttemptOptedOut(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8083,13 +8208,12 @@ attention_ClassifyAttemptOptedOut(arg_attempt_starts, arg_handover_target_is_rec
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
@@ -8107,7 +8231,7 @@ attention_ClassifyAttemptOptedOut(arg_attempt_starts, arg_handover_target_is_rec
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptContinuityNotCarried(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyAttemptContinuityNotCarried(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8115,20 +8239,19 @@ attention_ClassifyAttemptContinuityNotCarried(arg_attempt_starts, arg_handover_t
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ (attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE)
+       /\ (packet.payload.continuity_carried = FALSE)
        /\ attention_phase' = "Active"
        /\ UnchangedFrame_6075d76d097bb195
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -8140,7 +8263,7 @@ attention_ClassifyAttemptContinuityNotCarried(arg_attempt_starts, arg_handover_t
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptUntrusted(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyAttemptUntrusted(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8148,20 +8271,19 @@ attention_ClassifyAttemptUntrusted(arg_attempt_starts, arg_handover_target_is_re
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (IF (packet.payload.record_names_binding = FALSE) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision)))
        /\ attention_phase' = "Active"
        /\ UnchangedFrame_6075d76d097bb195
@@ -8174,7 +8296,7 @@ attention_ClassifyAttemptUntrusted(arg_attempt_starts, arg_handover_target_is_re
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptNotTheStandingStart(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyAttemptNotTheStandingStart(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8182,20 +8304,19 @@ attention_ClassifyAttemptNotTheStandingStart(arg_attempt_starts, arg_handover_ta
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -8211,7 +8332,7 @@ attention_ClassifyAttemptNotTheStandingStart(arg_attempt_starts, arg_handover_ta
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptAnotherTarget(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyAttemptClaimLost(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8219,25 +8340,63 @@ attention_ClassifyAttemptAnotherTarget(arg_attempt_starts, arg_handover_target_i
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
        /\ (attention_weighing_record = "Started")
        /\ (attention_weighing_starts = packet.payload.attempt_starts)
+       /\ (attention__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere) = FALSE)
+       /\ attention_phase' = "Active"
+       /\ UnchangedFrame_6075d76d097bb195
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionAttemptClassified", payload |-> [verdict |-> "ClaimLost"], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyAttemptClaimLost"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ClassifyAttemptClaimLost", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_ClassifyAttemptAnotherTarget(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ClassifyAttentionAttempt"
+       /\ packet.payload.attempt_starts = arg_attempt_starts
+       /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
+       /\ packet.payload.deduplication = arg_deduplication
+       /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
+       /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
+       /\ packet.payload.continuity_carried = arg_continuity_carried
+       /\ packet.payload.record_epoch = arg_record_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.record_names_binding = arg_record_names_binding
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Active"
+       /\ (packet.payload.turn_starts_enabled = TRUE)
+       /\ (packet.payload.continuity_carried = TRUE)
+       /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
+       /\ (packet.payload.record_names_binding = TRUE)
+       /\ (attention_weighed_item_revision <= packet.payload.item_revision)
+       /\ (attention_weighing_record = "Started")
+       /\ (attention_weighing_starts = packet.payload.attempt_starts)
+       /\ attention__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)
        /\ (packet.payload.handover_target_is_recorded = FALSE)
        /\ attention_phase' = "Active"
        /\ UnchangedFrame_6075d76d097bb195
@@ -8250,7 +8409,7 @@ attention_ClassifyAttemptAnotherTarget(arg_attempt_starts, arg_handover_target_i
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptDoNotResubmit(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyAttemptDoNotResubmit(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8258,25 +8417,25 @@ attention_ClassifyAttemptDoNotResubmit(arg_attempt_starts, arg_handover_target_i
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
        /\ (attention_weighing_record = "Started")
        /\ (attention_weighing_starts = packet.payload.attempt_starts)
+       /\ attention__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)
        /\ (packet.payload.handover_target_is_recorded = TRUE)
        /\ (packet.payload.deduplication = "NotStated")
        /\ attention_phase' = "Active"
@@ -8290,7 +8449,7 @@ attention_ClassifyAttemptDoNotResubmit(arg_attempt_starts, arg_handover_target_i
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptHandOverAgain(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyAttemptHandOverAgain(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8298,25 +8457,25 @@ attention_ClassifyAttemptHandOverAgain(arg_attempt_starts, arg_handover_target_i
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
        /\ (attention_weighing_record = "Started")
        /\ (attention_weighing_starts = packet.payload.attempt_starts)
+       /\ attention__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)
        /\ (packet.payload.handover_target_is_recorded = TRUE)
        /\ (packet.payload.deduplication = "DurableForTheTarget")
        /\ attention_phase' = "Active"
@@ -8330,7 +8489,7 @@ attention_ClassifyAttemptHandOverAgain(arg_attempt_starts, arg_handover_target_i
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptNotActivePaused(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyAttemptNotActivePaused(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8338,13 +8497,12 @@ attention_ClassifyAttemptNotActivePaused(arg_attempt_starts, arg_handover_target
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
@@ -8361,7 +8519,7 @@ attention_ClassifyAttemptNotActivePaused(arg_attempt_starts, arg_handover_target
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptNotActiveSuperseded(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyAttemptNotActiveSuperseded(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8369,13 +8527,12 @@ attention_ClassifyAttemptNotActiveSuperseded(arg_attempt_starts, arg_handover_ta
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
@@ -8392,7 +8549,7 @@ attention_ClassifyAttemptNotActiveSuperseded(arg_attempt_starts, arg_handover_ta
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ClassifyAttemptNotActiveStopped(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ClassifyAttemptNotActiveStopped(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ClassifyAttentionAttempt"
@@ -8400,13 +8557,12 @@ attention_ClassifyAttemptNotActiveStopped(arg_attempt_starts, arg_handover_targe
        /\ packet.payload.handover_target_is_recorded = arg_handover_target_is_recorded
        /\ packet.payload.deduplication = arg_deduplication
        /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
@@ -8645,7 +8801,7 @@ attention_BindClaimActive(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_ex
        /\ model_step_count' = model_step_count + 1
 
 
-attention_TurnStartFirst(arg_expected_revision, arg_projected_item_revision, arg_item_revision, arg_offered_starts, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_TurnStartFirst(arg_expected_revision, arg_projected_item_revision, arg_item_revision, arg_offered_starts, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "RecordAttentionTurnStart"
@@ -8658,19 +8814,14 @@ attention_TurnStartFirst(arg_expected_revision, arg_projected_item_revision, arg
        /\ packet.payload.now_utc_ms = arg_now_utc_ms
        /\ packet.payload.claim_held_elsewhere = arg_claim_held_elsewhere
        /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
-       /\ packet.payload.witness_names_ledger = arg_witness_names_ledger
-       /\ packet.payload.witness_epoch = arg_witness_epoch
-       /\ packet.payload.witness_starts = arg_witness_starts
-       /\ packet.payload.ledger_starts = arg_ledger_starts
-       /\ packet.payload.witness_resolutions = arg_witness_resolutions
-       /\ packet.payload.ledger_resolutions = arg_ledger_resolutions
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
        /\ (packet.payload.turn_starts_enabled = TRUE)
-       /\ attention__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.item_revision)
@@ -8695,18 +8846,20 @@ attention_TurnStartFirst(arg_expected_revision, arg_projected_item_revision, arg
        /\ model_step_count' = model_step_count + 1
 
 
-attention_TurnCompletedActive(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_TurnCompletedActive(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "RecordAttentionTurnCompleted"
        /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.observed_item_revision)
@@ -8725,18 +8878,20 @@ attention_TurnCompletedActive(arg_item_revision, arg_offered_starts, arg_observe
        /\ model_step_count' = model_step_count + 1
 
 
-attention_TurnCompletedPaused(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_TurnCompletedPaused(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "RecordAttentionTurnCompleted"
        /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Paused"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.observed_item_revision)
@@ -8755,18 +8910,20 @@ attention_TurnCompletedPaused(arg_item_revision, arg_offered_starts, arg_observe
        /\ model_step_count' = model_step_count + 1
 
 
-attention_TurnCompletedSuperseded(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_TurnCompletedSuperseded(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "RecordAttentionTurnCompleted"
        /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Superseded"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.observed_item_revision)
@@ -8785,18 +8942,20 @@ attention_TurnCompletedSuperseded(arg_item_revision, arg_offered_starts, arg_obs
        /\ model_step_count' = model_step_count + 1
 
 
-attention_TurnCompletedStopped(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_TurnCompletedStopped(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "RecordAttentionTurnCompleted"
        /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Stopped"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.observed_item_revision)
@@ -8815,18 +8974,20 @@ attention_TurnCompletedStopped(arg_item_revision, arg_offered_starts, arg_observ
        /\ model_step_count' = model_step_count + 1
 
 
-attention_WithdrawTurnStartActive(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_WithdrawTurnStartActive(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "WithdrawAttentionTurnStart"
        /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.observed_item_revision)
@@ -8846,18 +9007,20 @@ attention_WithdrawTurnStartActive(arg_item_revision, arg_offered_starts, arg_obs
        /\ model_step_count' = model_step_count + 1
 
 
-attention_WithdrawTurnStartPaused(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_WithdrawTurnStartPaused(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "WithdrawAttentionTurnStart"
        /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Paused"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.observed_item_revision)
@@ -8877,18 +9040,20 @@ attention_WithdrawTurnStartPaused(arg_item_revision, arg_offered_starts, arg_obs
        /\ model_step_count' = model_step_count + 1
 
 
-attention_WithdrawTurnStartSuperseded(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_WithdrawTurnStartSuperseded(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "WithdrawAttentionTurnStart"
        /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Superseded"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.observed_item_revision)
@@ -8908,18 +9073,20 @@ attention_WithdrawTurnStartSuperseded(arg_item_revision, arg_offered_starts, arg
        /\ model_step_count' = model_step_count + 1
 
 
-attention_WithdrawTurnStartStopped(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_WithdrawTurnStartStopped(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "WithdrawAttentionTurnStart"
        /\ packet.payload.item_revision = arg_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Stopped"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_weighed_item_revision <= packet.payload.observed_item_revision)
@@ -8939,7 +9106,7 @@ attention_WithdrawTurnStartStopped(arg_item_revision, arg_offered_starts, arg_ob
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ReconcileWeighingActive(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ReconcileWeighingActive(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ReconcileAttentionWeighing"
@@ -8948,11 +9115,13 @@ attention_ReconcileWeighingActive(arg_expected_revision, arg_item_revision, arg_
        /\ packet.payload.fenced_item_revision = arg_fenced_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.grant = arg_grant
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Active"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_revision = packet.payload.expected_revision)
        /\ (attention_weighing_record # "NoRecord")
@@ -8974,7 +9143,7 @@ attention_ReconcileWeighingActive(arg_expected_revision, arg_item_revision, arg_
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ReconcileWeighingPaused(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ReconcileWeighingPaused(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ReconcileAttentionWeighing"
@@ -8983,11 +9152,13 @@ attention_ReconcileWeighingPaused(arg_expected_revision, arg_item_revision, arg_
        /\ packet.payload.fenced_item_revision = arg_fenced_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.grant = arg_grant
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Paused"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_revision = packet.payload.expected_revision)
        /\ (attention_weighing_record # "NoRecord")
@@ -9009,7 +9180,7 @@ attention_ReconcileWeighingPaused(arg_expected_revision, arg_item_revision, arg_
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ReconcileWeighingSuperseded(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ReconcileWeighingSuperseded(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ReconcileAttentionWeighing"
@@ -9018,11 +9189,13 @@ attention_ReconcileWeighingSuperseded(arg_expected_revision, arg_item_revision, 
        /\ packet.payload.fenced_item_revision = arg_fenced_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.grant = arg_grant
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Superseded"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_revision = packet.payload.expected_revision)
        /\ (attention_weighing_record # "NoRecord")
@@ -9044,7 +9217,7 @@ attention_ReconcileWeighingSuperseded(arg_expected_revision, arg_item_revision, 
        /\ model_step_count' = model_step_count + 1
 
 
-attention_ReconcileWeighingStopped(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
+attention_ReconcileWeighingStopped(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
        /\ packet.variant = "ReconcileAttentionWeighing"
@@ -9053,11 +9226,13 @@ attention_ReconcileWeighingStopped(arg_expected_revision, arg_item_revision, arg
        /\ packet.payload.fenced_item_revision = arg_fenced_item_revision
        /\ packet.payload.offered_starts = arg_offered_starts
        /\ packet.payload.grant = arg_grant
+       /\ packet.payload.continuity_carried = arg_continuity_carried
        /\ packet.payload.record_epoch = arg_record_epoch
        /\ packet.payload.ledger_epoch = arg_ledger_epoch
        /\ packet.payload.record_names_binding = arg_record_names_binding
        /\ ~HigherPriorityReady("attention_authority")
        /\ attention_phase = "Stopped"
+       /\ (packet.payload.continuity_carried = TRUE)
        /\ (packet.payload.record_names_binding = TRUE)
        /\ (attention_revision = packet.payload.expected_revision)
        /\ (attention_weighing_record # "NoRecord")
@@ -9681,27 +9856,36 @@ EntryPacketAdmissible_attention(packet) ==
     \/ /\ (packet.variant = "ClassifyAttentionAuthority") /\ (attention_phase = "Superseded")
     \/ /\ (packet.variant = "ClassifyAttentionAuthority") /\ (attention_phase = "Stopped")
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = FALSE))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((attention_weighing_record = "NoRecord"))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (IF (packet.payload.record_names_binding = FALSE) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Unresolved"))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((attention_weighing_record # "Unresolved")) /\ ((attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere) = FALSE))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((attention_weighing_record # "Unresolved")) /\ ((attention_weighing_record # "Started")) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ (attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)) /\ ((attention_bound_claimed_at_utc_ms # packet.payload.claimed_at_utc_ms))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "NeverWeighed")) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighed_item_revision < packet.payload.item_revision))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighed_item_revision >= packet.payload.item_revision))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed"))) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighed_item_revision < packet.payload.item_revision))
-    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed"))) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighed_item_revision >= packet.payload.item_revision))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = FALSE))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((attention_weighing_record = "NoRecord"))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (IF (packet.payload.record_names_binding = FALSE) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Unresolved"))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((attention_weighing_record # "Unresolved")) /\ ((attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere) = FALSE))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((attention_weighing_record # "Unresolved")) /\ ((attention_weighing_record # "Started")) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ (attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)) /\ ((attention_bound_claimed_at_utc_ms # packet.payload.claimed_at_utc_ms))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "NeverWeighed")) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighed_item_revision < packet.payload.item_revision))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighed_item_revision >= packet.payload.item_revision))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed"))) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighed_item_revision < packet.payload.item_revision))
+    \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed"))) /\ (attention__entry_packet__attention_claim_not_lost(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighed_item_revision >= packet.payload.item_revision))
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Paused")
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Superseded")
     \/ /\ (packet.variant = "ClassifyAttentionWeighing") /\ (attention_phase = "Stopped")
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Active") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Paused") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Superseded") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Stopped") /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Active") /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Paused") /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Superseded") /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
+    \/ /\ (packet.variant = "ObserveAttentionContinuity") /\ (attention_phase = "Stopped") /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = FALSE))
-    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions) = FALSE))
-    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (IF (packet.payload.record_names_binding = FALSE) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))
-    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((IF (attention_weighing_record # "Started") THEN TRUE ELSE (attention_weighing_starts # packet.payload.attempt_starts)))
-    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighing_starts = packet.payload.attempt_starts)) /\ ((packet.payload.handover_target_is_recorded = FALSE))
-    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighing_starts = packet.payload.attempt_starts)) /\ ((packet.payload.handover_target_is_recorded = TRUE)) /\ ((packet.payload.deduplication = "NotStated"))
-    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighing_starts = packet.payload.attempt_starts)) /\ ((packet.payload.handover_target_is_recorded = TRUE)) /\ ((packet.payload.deduplication = "DurableForTheTarget"))
+    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = FALSE))
+    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (IF (packet.payload.record_names_binding = FALSE) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))
+    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((IF (attention_weighing_record # "Started") THEN TRUE ELSE (attention_weighing_starts # packet.payload.attempt_starts)))
+    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighing_starts = packet.payload.attempt_starts)) /\ ((attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere) = FALSE))
+    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighing_starts = packet.payload.attempt_starts)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((packet.payload.handover_target_is_recorded = FALSE))
+    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighing_starts = packet.payload.attempt_starts)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((packet.payload.handover_target_is_recorded = TRUE)) /\ ((packet.payload.deduplication = "NotStated"))
+    \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighing_starts = packet.payload.attempt_starts)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((packet.payload.handover_target_is_recorded = TRUE)) /\ ((packet.payload.deduplication = "DurableForTheTarget"))
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Paused")
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Superseded")
     \/ /\ (packet.variant = "ClassifyAttentionAttempt") /\ (attention_phase = "Stopped")
@@ -9713,19 +9897,19 @@ EntryPacketAdmissible_attention(packet) ==
     \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Active") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((attention_weighing_record # "Unresolved")) /\ (attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)) /\ ((attention_weighing_record # "Started")) /\ ((IF ((attention_weighing_record # "Baselined") /\ (attention_weighing_record # "Weighed")) THEN TRUE ELSE (packet.payload.item_revision > attention_weighed_item_revision)))
     \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Active") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((attention_weighing_record # "Unresolved")) /\ ((attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms) = FALSE)) /\ ((attention_weighing_record # "Started")) /\ ((IF ((attention_weighing_record # "Baselined") /\ (attention_weighing_record # "Weighed")) THEN TRUE ELSE (packet.payload.item_revision > attention_weighed_item_revision)))
     \/ /\ (packet.variant = "BindAttentionClaim") /\ (attention_phase = "Active") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((attention_weighing_record # "Unresolved")) /\ ((attention_weighing_record # "Started")) /\ (attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)) /\ ((attention_bound_claimed_at_utc_ms # packet.payload.claimed_at_utc_ms))
-    \/ /\ (packet.variant = "RecordAttentionTurnStart") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ (attention__entry_packet__attention_continuity_carried(packet.payload.witness_names_ledger, packet.payload.witness_epoch, packet.payload.ledger_epoch, packet.payload.witness_starts, packet.payload.ledger_starts, packet.payload.witness_resolutions, packet.payload.ledger_resolutions)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((packet.payload.projected_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighing_starts = packet.payload.offered_starts)) /\ ((IF (attention_weighing_record = "NeverWeighed") THEN TRUE ELSE ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed")) /\ (packet.payload.item_revision > attention_weighed_item_revision))))
-    \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Active") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
-    \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Paused") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
-    \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Superseded") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
-    \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Stopped") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
-    \/ /\ (packet.variant = "WithdrawAttentionTurnStart") /\ (attention_phase = "Active") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
-    \/ /\ (packet.variant = "WithdrawAttentionTurnStart") /\ (attention_phase = "Paused") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
-    \/ /\ (packet.variant = "WithdrawAttentionTurnStart") /\ (attention_phase = "Superseded") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
-    \/ /\ (packet.variant = "WithdrawAttentionTurnStart") /\ (attention_phase = "Stopped") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
-    \/ /\ (packet.variant = "ReconcileAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (attention_weighing_record = "Started") THEN TRUE ELSE (IF (attention_weighing_record = "Unresolved") THEN TRUE ELSE (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))) /\ ((packet.payload.grant = "HostOperator")) /\ ((packet.payload.fenced_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ ((attention_weighing_starts = packet.payload.offered_starts))
-    \/ /\ (packet.variant = "ReconcileAttentionWeighing") /\ (attention_phase = "Paused") /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (attention_weighing_record = "Started") THEN TRUE ELSE (IF (attention_weighing_record = "Unresolved") THEN TRUE ELSE (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))) /\ ((packet.payload.grant = "HostOperator")) /\ ((packet.payload.fenced_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ ((attention_weighing_starts = packet.payload.offered_starts))
-    \/ /\ (packet.variant = "ReconcileAttentionWeighing") /\ (attention_phase = "Superseded") /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (attention_weighing_record = "Started") THEN TRUE ELSE (IF (attention_weighing_record = "Unresolved") THEN TRUE ELSE (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))) /\ ((packet.payload.grant = "HostOperator")) /\ ((packet.payload.fenced_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ ((attention_weighing_starts = packet.payload.offered_starts))
-    \/ /\ (packet.variant = "ReconcileAttentionWeighing") /\ (attention_phase = "Stopped") /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (attention_weighing_record = "Started") THEN TRUE ELSE (IF (attention_weighing_record = "Unresolved") THEN TRUE ELSE (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))) /\ ((packet.payload.grant = "HostOperator")) /\ ((packet.payload.fenced_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ ((attention_weighing_starts = packet.payload.offered_starts))
+    \/ /\ (packet.variant = "RecordAttentionTurnStart") /\ (attention_phase = "Active") /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((packet.payload.projected_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ (attention__entry_packet__attention_claim_stands(attention_bound_claimed_at_utc_ms, packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms, packet.payload.claim_held_elsewhere)) /\ ((attention_weighing_starts = packet.payload.offered_starts)) /\ ((IF (attention_weighing_record = "NeverWeighed") THEN TRUE ELSE ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed")) /\ (packet.payload.item_revision > attention_weighed_item_revision))))
+    \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Active") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
+    \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Paused") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
+    \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Superseded") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
+    \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Stopped") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
+    \/ /\ (packet.variant = "WithdrawAttentionTurnStart") /\ (attention_phase = "Active") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
+    \/ /\ (packet.variant = "WithdrawAttentionTurnStart") /\ (attention_phase = "Paused") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
+    \/ /\ (packet.variant = "WithdrawAttentionTurnStart") /\ (attention_phase = "Superseded") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
+    \/ /\ (packet.variant = "WithdrawAttentionTurnStart") /\ (attention_phase = "Stopped") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1)))
+    \/ /\ (packet.variant = "ReconcileAttentionWeighing") /\ (attention_phase = "Active") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (attention_weighing_record = "Started") THEN TRUE ELSE (IF (attention_weighing_record = "Unresolved") THEN TRUE ELSE (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))) /\ ((packet.payload.grant = "HostOperator")) /\ ((packet.payload.fenced_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ ((attention_weighing_starts = packet.payload.offered_starts))
+    \/ /\ (packet.variant = "ReconcileAttentionWeighing") /\ (attention_phase = "Paused") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (attention_weighing_record = "Started") THEN TRUE ELSE (IF (attention_weighing_record = "Unresolved") THEN TRUE ELSE (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))) /\ ((packet.payload.grant = "HostOperator")) /\ ((packet.payload.fenced_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ ((attention_weighing_starts = packet.payload.offered_starts))
+    \/ /\ (packet.variant = "ReconcileAttentionWeighing") /\ (attention_phase = "Superseded") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (attention_weighing_record = "Started") THEN TRUE ELSE (IF (attention_weighing_record = "Unresolved") THEN TRUE ELSE (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))) /\ ((packet.payload.grant = "HostOperator")) /\ ((packet.payload.fenced_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ ((attention_weighing_starts = packet.payload.offered_starts))
+    \/ /\ (packet.variant = "ReconcileAttentionWeighing") /\ (attention_phase = "Stopped") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((IF (attention_weighing_record = "Started") THEN TRUE ELSE (IF (attention_weighing_record = "Unresolved") THEN TRUE ELSE (IF (packet.payload.record_epoch # packet.payload.ledger_epoch) THEN TRUE ELSE (packet.payload.item_revision < attention_weighed_item_revision))))) /\ ((packet.payload.grant = "HostOperator")) /\ ((packet.payload.fenced_item_revision = packet.payload.item_revision)) /\ ((packet.payload.item_revision > 0)) /\ ((attention_weighing_starts = packet.payload.offered_starts))
 
 EntryPacketAdmissible_admission(packet) ==
     \/ /\ (packet.variant = "Bind") /\ (admission_phase = "Absent") /\ (((packet.payload.admission_key # None) /\ (packet.payload.request_digest # None)))
@@ -10336,31 +10520,40 @@ CoreNext ==
     \/ \E arg_mode \in WorkAttentionModeValues : \E arg_delegated_authority \in AttentionDelegatedAuthorityValues : attention_ClassifyAuthorityPaused(arg_mode, arg_delegated_authority)
     \/ \E arg_mode \in WorkAttentionModeValues : \E arg_delegated_authority \in AttentionDelegatedAuthorityValues : attention_ClassifyAuthoritySuperseded(arg_mode, arg_delegated_authority)
     \/ \E arg_mode \in WorkAttentionModeValues : \E arg_delegated_authority \in AttentionDelegatedAuthorityValues : attention_ClassifyAuthorityStopped(arg_mode, arg_delegated_authority)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingOptedOut(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, FALSE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingContinuityNotCarried(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNoRecord(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingUntrusted(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingUnresolved(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingClaimLost(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingClaimChanged(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingNeverWeighed(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingStartedBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingStartedCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNotActivePaused(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNotActiveSuperseded(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptOptedOut(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, FALSE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptContinuityNotCarried(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptUntrusted(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyAttemptNotTheStandingStart(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyAttemptAnotherTarget(arg_attempt_starts, FALSE, arg_deduplication, arg_item_revision, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyAttemptDoNotResubmit(arg_attempt_starts, TRUE, arg_deduplication, arg_item_revision, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyAttemptHandOverAgain(arg_attempt_starts, TRUE, arg_deduplication, arg_item_revision, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptNotActivePaused(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptNotActiveSuperseded(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
-    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptNotActiveStopped(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_turn_starts_enabled, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingOptedOut(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, FALSE, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingContinuityNotCarried(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, FALSE, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNoRecord(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingUntrusted(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingUnresolved(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingClaimLost(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingClaimChanged(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingNeverWeighed(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingStartedBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingStartedCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingBehind(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyWeighingCurrent(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNotActivePaused(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNotActiveSuperseded(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyWeighingNotActiveStopped(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityNotCarriedActive(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityNotCarriedPaused(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityNotCarriedSuperseded(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
+    \/ \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : attention_ObserveContinuityNotCarriedStopped(arg_witness_names_ledger, arg_witness_epoch, arg_ledger_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptOptedOut(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, FALSE, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptContinuityNotCarried(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, FALSE, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptUntrusted(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyAttemptNotTheStandingStart(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyAttemptClaimLost(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyAttemptAnotherTarget(arg_attempt_starts, FALSE, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyAttemptDoNotResubmit(arg_attempt_starts, TRUE, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ClassifyAttemptHandOverAgain(arg_attempt_starts, TRUE, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptNotActivePaused(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptNotActiveSuperseded(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
+    \/ \E arg_attempt_starts \in 0..2 : \E arg_handover_target_is_recorded \in BOOLEAN : \E arg_deduplication \in AttentionHandoverDeduplicationValues : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_turn_starts_enabled \in BOOLEAN : \E arg_continuity_carried \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_record_names_binding \in BOOLEAN : attention_ClassifyAttemptNotActiveStopped(arg_attempt_starts, arg_handover_target_is_recorded, arg_deduplication, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, arg_turn_starts_enabled, arg_continuity_carried, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : attention_InitializeWeighingAtCreation(arg_origin, arg_item_revision)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : attention_InitializeWeighingUnresolved(arg_origin, arg_item_revision)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : attention_InitializeWeighingUnresolvedNotActivePaused(arg_origin, arg_item_revision)
@@ -10369,19 +10562,19 @@ CoreNext ==
     \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_MarkUnweighedClaimed(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, TRUE)
     \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_MarkUnweighedUnclaimed(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, TRUE)
     \/ \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_BindClaimActive(arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_expected_revision \in {attention_revision} : \E arg_projected_item_revision \in 0..2 : \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_witness_names_ledger \in BOOLEAN : \E arg_witness_epoch \in 0..2 : \E arg_witness_starts \in 0..2 : \E arg_ledger_starts \in 0..2 : \E arg_witness_resolutions \in 0..2 : \E arg_ledger_resolutions \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnStartFirst(arg_expected_revision, arg_projected_item_revision, arg_item_revision, arg_offered_starts, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, arg_witness_names_ledger, arg_witness_epoch, arg_witness_starts, arg_ledger_starts, arg_witness_resolutions, arg_ledger_resolutions, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedActive(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedPaused(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedSuperseded(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedStopped(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_WithdrawTurnStartActive(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_WithdrawTurnStartPaused(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_WithdrawTurnStartSuperseded(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_WithdrawTurnStartStopped(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_fenced_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_grant \in AttentionReconciliationGrantValues : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ReconcileWeighingActive(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_fenced_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_grant \in AttentionReconciliationGrantValues : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ReconcileWeighingPaused(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_fenced_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_grant \in AttentionReconciliationGrantValues : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ReconcileWeighingSuperseded(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_record_epoch, arg_ledger_epoch, TRUE)
-    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_fenced_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_grant \in AttentionReconciliationGrantValues : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ReconcileWeighingStopped(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_projected_item_revision \in 0..2 : \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_claim_held_elsewhere \in BOOLEAN : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnStartFirst(arg_expected_revision, arg_projected_item_revision, arg_item_revision, arg_offered_starts, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_claim_held_elsewhere, TRUE, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedActive(arg_item_revision, arg_offered_starts, arg_observed_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedPaused(arg_item_revision, arg_offered_starts, arg_observed_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedSuperseded(arg_item_revision, arg_offered_starts, arg_observed_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedStopped(arg_item_revision, arg_offered_starts, arg_observed_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_WithdrawTurnStartActive(arg_item_revision, arg_offered_starts, arg_observed_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_WithdrawTurnStartPaused(arg_item_revision, arg_offered_starts, arg_observed_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_WithdrawTurnStartSuperseded(arg_item_revision, arg_offered_starts, arg_observed_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_WithdrawTurnStartStopped(arg_item_revision, arg_offered_starts, arg_observed_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_fenced_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_grant \in AttentionReconciliationGrantValues : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ReconcileWeighingActive(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_fenced_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_grant \in AttentionReconciliationGrantValues : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ReconcileWeighingPaused(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_fenced_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_grant \in AttentionReconciliationGrantValues : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ReconcileWeighingSuperseded(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_fenced_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_grant \in AttentionReconciliationGrantValues : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_ReconcileWeighingStopped(arg_expected_revision, arg_item_revision, arg_fenced_item_revision, arg_offered_starts, arg_grant, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
     \/ \E arg_admission_key \in OptionWorkAdmissionKeyRefValues : \E arg_request_digest \in OptionWorkAdmissionDigestRefValues : admission_BindKeyed(arg_admission_key, arg_request_digest)
     \/ \E arg_admission_key \in OptionWorkAdmissionKeyRefValues : \E arg_request_digest \in OptionWorkAdmissionDigestRefValues : admission_BindUnkeyed(arg_admission_key, arg_request_digest)
     \/ \E arg_requested_admission_key \in WorkAdmissionKeyRefValues : \E arg_requested_request_digest \in WorkAdmissionDigestRefValues : admission_ClassifyAdmissionReplayExactUnkeyed(arg_requested_admission_key, arg_requested_request_digest)

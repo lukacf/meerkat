@@ -23281,7 +23281,10 @@ mod tests {
     /// long the run then takes is the host's load, not a fact of the row.
     /// Every read must succeed. The bound is a hang guard, the one the lazy
     /// hosted set's waits use, and no budget for the run: when it passes the
-    /// row fails with `unsettled`.
+    /// row fails with `unsettled` and where the last read stood. That tells a
+    /// run that never ended (the last read's run is not terminal) from one
+    /// that ended with no machine change after it (the last read is behind
+    /// the store).
     async fn bound_flow_settled(
         state: &MobMcpState,
         mob_id: &MobId,
@@ -23295,7 +23298,8 @@ mod tests {
             .await
             .expect("the bound Flow's mob handle")
             .machine_state_changes();
-        tokio::time::timeout(Duration::from_mins(1), async {
+        let mut last_read = None;
+        let settled_read = tokio::time::timeout(Duration::from_mins(1), async {
             loop {
                 let reconciled = state
                     .reconcile_workgraph_flow(
@@ -23308,14 +23312,25 @@ mod tests {
                 if settled(&reconciled) {
                     break reconciled;
                 }
+                last_read = Some((
+                    reconciled.run.as_ref().map(|run| run.status.clone()),
+                    reconciled.evidence_projected,
+                    reconciled.work_item_closed,
+                ));
                 machine_changes
                     .changed()
                     .await
                     .expect("the mob's actor runs until its flow has ended");
             }
         })
-        .await
-        .unwrap_or_else(|_| panic!("{unsettled}"))
+        .await;
+        settled_read.unwrap_or_else(|_| match last_read {
+            Some((run_status, evidence_projected, work_item_closed)) => panic!(
+                "{unsettled}: the last read stood at run status {run_status:?}, \
+                 evidence_projected {evidence_projected}, work_item_closed {work_item_closed}"
+            ),
+            None => panic!("{unsettled}: no read of the binding returned"),
+        })
     }
 
     #[tokio::test]

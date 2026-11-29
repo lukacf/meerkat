@@ -3780,6 +3780,10 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ClassifyAttemptNotActivePaused",
                             "ClassifyAttemptNotActiveSuperseded",
                             "ClassifyAttemptNotActiveStopped",
+                            "WeighPursuerWriteBaselinedActive",
+                            "WeighPursuerWriteBaselinedPaused",
+                            "WeighPursuerWriteWeighedActive",
+                            "WeighPursuerWriteWeighedPaused",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",
@@ -3882,6 +3886,10 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ClassifyAttemptNotActivePaused",
                             "ClassifyAttemptNotActiveSuperseded",
                             "ClassifyAttemptNotActiveStopped",
+                            "WeighPursuerWriteBaselinedActive",
+                            "WeighPursuerWriteBaselinedPaused",
+                            "WeighPursuerWriteWeighedActive",
+                            "WeighPursuerWriteWeighedPaused",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",

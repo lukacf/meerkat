@@ -47,6 +47,14 @@
 \*     the item's revision with its count and its claims kept, in a row of
 \*     the ledger's epoch, so nothing is owed for that revision; it is the
 \*     one write the machine takes on a record that is not trusted;
+\*   - a pursuer's write (a write to the item by the binding's own target
+\*     or another pursuer of it, which a running process weighs for
+\*     nobody) moves a record that stands at a revision by exactly one
+\*     revision, to the revision the write left the item at and never past
+\*     the item, in an Active or Paused binding; it is refused on a started
+\*     record, on a marked or unresolved one and on a missing one, and it
+\*     changes nothing but the weighed revision; who wrote is the
+\*     pursuit's word;
 \*   - a mark reopens nothing and brings nothing into being: it is refused
 \*     with no record, on an unresolved or started record and on a record
 \*     baselined or weighed at the item's revision;
@@ -479,6 +487,23 @@ AuditBind ==
                          audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     /\ UNCHANGED historyVars
 
+\* A pursuer's write told to the ledger, for any written revision, in the
+\* binding's phase.
+AuditWeighPursuerWrite ==
+    /\ \E written \in AuditItemRevisions :
+         \/ WeighPursuerWriteBaselinedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+         \/ WeighPursuerWriteBaselinedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+         \/ WeighPursuerWriteWeighedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+         \/ WeighPursuerWriteWeighedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    /\ UNCHANGED historyVars
+
+\* A pursuer's write that left the item at `written` is taken now.
+AuditPursuerWriteEnabled(written) ==
+    \/ ENABLED WeighPursuerWriteBaselinedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED WeighPursuerWriteBaselinedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED WeighPursuerWriteWeighedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED WeighPursuerWriteWeighedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
 \* The committed start, under any offered count, for a projection at or one
 \* behind the item.
 AuditStart ==
@@ -580,6 +605,7 @@ AuditMachineStep ==
              \/ /\ UNCHANGED ledgerVars
                 /\ \/ AuditMark
                    \/ AuditBind
+                   \/ AuditWeighPursuerWrite
                    \/ AuditLifecycle
        \/ /\ UNCHANGED audit_start_continuity
           /\ \/ AuditReconcile
@@ -683,6 +709,24 @@ AuditCompletionWeighsFromItsStartToTheItem ==
     [][AuditCompletionStep =>
          /\ weighed_item_revision' >= weighed_item_revision
          /\ weighed_item_revision' <= audit_item_revision]_<<vars, auditVars>>
+
+\* The weighed revision moves under an unchanged record, outside a
+\* reconciliation, only by a pursuer's write: on a record that stands at a
+\* revision, by exactly one revision, never past the item, in an Active or
+\* Paused binding, and with nothing else of the record changed.
+AuditRevisionMovesUnderTheSameRecord ==
+    /\ weighing_record' = weighing_record
+    /\ weighed_item_revision' # weighed_item_revision
+    /\ ~AuditReconciliationStep
+AuditPursuerWriteMovesTheRecordOneRevision ==
+    [][AuditRevisionMovesUnderTheSameRecord =>
+         /\ weighing_record \in {"Baselined", "Weighed"}
+         /\ weighed_item_revision' = weighed_item_revision + 1
+         /\ weighed_item_revision' <= audit_item_revision
+         /\ phase \in {"Active", "Paused"}
+         /\ weighing_starts' = weighing_starts
+         /\ bound_claimed_at_utc_ms' = bound_claimed_at_utc_ms
+         /\ started_claimed_at_utc_ms' = started_claimed_at_utc_ms]_<<vars, auditVars>>
 
 AuditCompletionOnlyOfItsOwnStart ==
     [][AuditCompletionStep => weighing_starts = audit_completion_offered' + 1]_<<vars, auditVars>>
@@ -1358,6 +1402,28 @@ AuditWitnessCompletionWeighsThroughTheTurnsOwnWrite ==
 
 NotAuditWitnessCompletionWeighsThroughTheTurnsOwnWrite ==
     ~AuditWitnessCompletionWeighsThroughTheTurnsOwnWrite
+\* The item stands two revisions past a baselined record: a pursuer's
+\* write is taken for the next revision and not for the one after it.
+AuditWitnessPursuerWriteMovesOneRevisionAtATime ==
+    /\ phase = "Active"
+    /\ weighing_record = "Baselined"
+    /\ AuditRecordTrusted
+    /\ weighed_item_revision + 2 = audit_item_revision
+    /\ AuditPursuerWriteEnabled(weighed_item_revision + 1)
+    /\ ~AuditPursuerWriteEnabled(weighed_item_revision + 2)
+\* A record at "started" behind its item takes no pursuer's write, at any
+\* revision.
+AuditWitnessStartedRecordTakesNoPursuerWrite ==
+    /\ phase = "Active"
+    /\ weighing_record = "Started"
+    /\ AuditRecordTrusted
+    /\ weighed_item_revision < audit_item_revision
+    /\ \A written \in AuditItemRevisions : ~AuditPursuerWriteEnabled(written)
+
+NotAuditWitnessPursuerWriteMovesOneRevisionAtATime ==
+    ~AuditWitnessPursuerWriteMovesOneRevisionAtATime
+NotAuditWitnessStartedRecordTakesNoPursuerWrite ==
+    ~AuditWitnessStartedRecordTakesNoPursuerWrite
 NotAuditWitnessStartUnderALiveClaim == ~AuditWitnessStartUnderALiveClaim
 NotAuditWitnessLapsedLeaseReadAsClaimLost == ~AuditWitnessLapsedLeaseReadAsClaimLost
 NotAuditWitnessReleasedClaimReadAsClaimLost == ~AuditWitnessReleasedClaimReadAsClaimLost

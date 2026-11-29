@@ -429,6 +429,23 @@ machine! {
                 ledger_epoch: u64,
                 record_names_binding: bool,
             },
+            // A write to the item by one of its pursuers (the binding's own
+            // target or another pursuer of the same item), as the pursuit
+            // is told of it. In a running process such a write is weighed
+            // for nobody; this input lets the record say the same, so that
+            // a host's start owes no turn for it. `written_item_revision`
+            // is the revision the write left the item at and
+            // `item_revision` the item's revision as the store reads it.
+            // The machine cannot know who wrote: that is the pursuit's
+            // word, taken from the origin of the commit it was told of.
+            WeighAttentionPursuerWrite {
+                expected_revision: u64,
+                item_revision: u64,
+                written_item_revision: u64,
+                record_epoch: u64,
+                ledger_epoch: u64,
+                record_names_binding: bool,
+            },
             // The bind of a record to the target's live claim, inside a
             // decision. `continuity_carried` is the machine's own answer to
             // the continuity observation of the same decision: a record is
@@ -1900,6 +1917,76 @@ machine! {
         // The arm that binds and re-binds: a live claim in the target's own
         // key that the record is not bound to. It writes the claim and
         // nothing else, so what was owed stays owed.
+        // A pursuer's write, weighed for nobody: the record moves to the
+        // revision the write left the item at, and nothing else changes. It
+        // is taken only on a record that stands at a revision (baselined or
+        // weighed) and only when the chain is unbroken: the record stands
+        // at exactly the revision before the write, so a write by anybody
+        // else in between is never passed over, and the write is not past
+        // the item. Those two bounds also refuse a record ahead of its
+        // item. A record at "started" takes none: its turn's completion
+        // says how far the turn's own writes went. A marked record takes
+        // none: its turn is owed. It asks no claim and no continuity, like
+        // a mark: it starts nothing and raises no count. It is taken while
+        // the binding is paused as well: a pause governs starts, not what
+        // a pursuer's write owes.
+        transition WeighPursuerWriteBaselined {
+            per_phase [Active, Paused]
+            on input WeighAttentionPursuerWrite {
+                expected_revision,
+                item_revision,
+                written_item_revision,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "baselined" { self.weighing_record == AttentionWeighingRecord::Baselined }
+            guard "the_write_is_not_past_the_item" { written_item_revision <= item_revision }
+            guard "the_chain_is_unbroken" {
+                written_item_revision == self.weighed_item_revision + 1
+            }
+            update {
+                self.weighed_item_revision = written_item_revision;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::Baselined,
+                item_revision: written_item_revision
+            }
+        }
+
+        // The same for a record a turn has weighed.
+        transition WeighPursuerWriteWeighed {
+            per_phase [Active, Paused]
+            on input WeighAttentionPursuerWrite {
+                expected_revision,
+                item_revision,
+                written_item_revision,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "weighed" { self.weighing_record == AttentionWeighingRecord::Weighed }
+            guard "the_write_is_not_past_the_item" { written_item_revision <= item_revision }
+            guard "the_chain_is_unbroken" {
+                written_item_revision == self.weighed_item_revision + 1
+            }
+            update {
+                self.weighed_item_revision = written_item_revision;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::Weighed,
+                item_revision: written_item_revision
+            }
+        }
+
         transition BindClaimActive {
             on input BindAttentionClaim {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,

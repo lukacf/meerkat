@@ -681,6 +681,15 @@ pub mod inputs {
         pub record_names_binding: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct WeighAttentionPursuerWrite {
+        pub expected_revision: u64,
+        pub item_revision: u64,
+        pub written_item_revision: u64,
+        pub record_epoch: u64,
+        pub ledger_epoch: u64,
+        pub record_names_binding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct BindAttentionClaim {
         pub item_revision: u64,
         pub claimed_at_utc_ms: u64,
@@ -784,6 +793,7 @@ pub enum Input {
     ClassifyAttentionAuthority(inputs::ClassifyAttentionAuthority),
     ClassifyAttentionWeighing(inputs::ClassifyAttentionWeighing),
     MarkAttentionUnweighed(inputs::MarkAttentionUnweighed),
+    WeighAttentionPursuerWrite(inputs::WeighAttentionPursuerWrite),
     BindAttentionClaim(inputs::BindAttentionClaim),
     RecordAttentionTurnStart(inputs::RecordAttentionTurnStart),
     RecordAttentionTurnCompleted(inputs::RecordAttentionTurnCompleted),
@@ -804,6 +814,7 @@ impl Input {
             Self::ClassifyAttentionAuthority(_) => InputKind::ClassifyAttentionAuthority,
             Self::ClassifyAttentionWeighing(_) => InputKind::ClassifyAttentionWeighing,
             Self::MarkAttentionUnweighed(_) => InputKind::MarkAttentionUnweighed,
+            Self::WeighAttentionPursuerWrite(_) => InputKind::WeighAttentionPursuerWrite,
             Self::BindAttentionClaim(_) => InputKind::BindAttentionClaim,
             Self::RecordAttentionTurnStart(_) => InputKind::RecordAttentionTurnStart,
             Self::RecordAttentionTurnCompleted(_) => InputKind::RecordAttentionTurnCompleted,
@@ -825,6 +836,7 @@ pub enum InputKind {
     ClassifyAttentionAuthority,
     ClassifyAttentionWeighing,
     MarkAttentionUnweighed,
+    WeighAttentionPursuerWrite,
     BindAttentionClaim,
     RecordAttentionTurnStart,
     RecordAttentionTurnCompleted,
@@ -992,6 +1004,10 @@ pub enum TransitionId {
     InitializeWeighingUnresolvedNotActiveStopped,
     MarkUnweighedClaimed,
     MarkUnweighedUnclaimed,
+    WeighPursuerWriteBaselinedActive,
+    WeighPursuerWriteBaselinedPaused,
+    WeighPursuerWriteWeighedActive,
+    WeighPursuerWriteWeighedPaused,
     BindClaimActive,
     TurnStartFirst,
     TurnCompletedActive,

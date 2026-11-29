@@ -813,6 +813,21 @@ fn mark_input(
     }
 }
 
+fn pursuer_write_input(
+    scene: &WeighingScene,
+    expected_binding_revision: u64,
+    written_item_revision: u64,
+) -> attention_dsl::WorkAttentionLifecycleInput {
+    attention_dsl::WorkAttentionLifecycleInput::WeighAttentionPursuerWrite {
+        expected_revision: expected_binding_revision,
+        item_revision: scene.item_revision,
+        written_item_revision,
+        record_epoch: scene.evidence.record_epoch,
+        ledger_epoch: scene.evidence.ledger_epoch,
+        record_names_binding: scene.evidence.record_names_binding,
+    }
+}
+
 fn bind_input(scene: &WeighingScene) -> attention_dsl::WorkAttentionLifecycleInput {
     attention_dsl::WorkAttentionLifecycleInput::BindAttentionClaim {
         item_revision: scene.item_revision,
@@ -959,6 +974,34 @@ fn classify_weighing(
 /// missing, untrusted or unresolved record, on a record at "started", and on
 /// a record weighed at the item's revision: a mark carries no actor and no
 /// reason, so it brings nothing into being and reopens nothing.
+/// A pursuer's write, as the pursuit is told of it: a write to the item by
+/// the binding's own target or by another pursuer of the same item, which
+/// a running process weighs for nobody. The record moves to
+/// `written_item_revision`, the revision the write left the item at, so a
+/// host's start owes no turn for it. It reaches only the two arms of that
+/// input: it records no start and changes nothing but the weighed
+/// revision. The machine refuses it unless the record stands at a revision
+/// (baselined or weighed), is carried by the ledger's evidence, stands at
+/// exactly the revision before the write, and the write is not past the
+/// item: a started record's own turn says how far it wrote, at its
+/// completion; a marked record's turn is owed; a broken chain passes over
+/// somebody's write. A refusal writes nothing and is to be read as a
+/// refused mark is: there is nothing to do. Who wrote is the pursuit's
+/// word.
+fn weigh_pursuer_write_in(
+    scene: &WeighingScene,
+    expected_binding_revision: u64,
+    written_item_revision: u64,
+) -> Result<AttentionWeighing, AttentionLedgerError> {
+    apply_weighing(
+        &scene.binding,
+        scene.weighing,
+        pursuer_write_input(scene, expected_binding_revision, written_item_revision),
+    )
+    .map(|(weighed, _)| weighed)
+    .map_err(|refusal| machine_refused("the pursuer's write", refusal))
+}
+
 fn mark_in(
     scene: &WeighingScene,
     expected_binding_revision: u64,
@@ -1821,6 +1864,30 @@ impl MemoryWorkGraphState {
         }
     }
 
+    fn weigh_attention_pursuer_write(
+        &mut self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        expected_binding_revision: u64,
+        written_item_revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        let WeighingReading {
+            key,
+            scene,
+            row,
+            ledger_epoch,
+        } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
+        let weighed =
+            weigh_pursuer_write_in(&scene, expected_binding_revision, written_item_revision)?;
+        self.attention_weighing.insert(
+            key,
+            next_row(&scene.binding, row.as_ref(), weighed, ledger_epoch),
+        );
+        Ok(weighed)
+    }
+
     fn mark_attention_unweighed(
         &mut self,
         realm_id: &str,
@@ -2115,6 +2182,28 @@ impl MemoryWorkGraphStore {
                 .map_err(witness_refused)?;
         }
         Ok(epoch)
+    }
+
+    /// A pursuer's write, as the pursuit is told of it: see
+    /// `weigh_pursuer_write_in`.
+    pub(crate) async fn weigh_attention_pursuer_write(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        expected_binding_revision: u64,
+        written_item_revision: u64,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        let mut guard = self.inner.write().await;
+        let now = Utc::now();
+        guard.weigh_attention_pursuer_write(
+            realm_id,
+            namespace,
+            binding_id,
+            expected_binding_revision,
+            written_item_revision,
+            now,
+        )
     }
 
     pub(crate) async fn mark_attention_unweighed(
@@ -3673,6 +3762,26 @@ impl SqliteWorkGraphStore {
             })
             .unwrap_or_else(|error| Err(error.into()));
         tell_witness(witness, movement, answer)
+    }
+
+    /// A pursuer's write, as the pursuit is told of it: see
+    /// `weigh_pursuer_write_in`. Like a mark it reads no witness and raises
+    /// no count.
+    pub(crate) fn weigh_attention_pursuer_write_at(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        expected_binding_revision: u64,
+        written_item_revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<AttentionWeighing, AttentionLedgerError> {
+        let act = WeighingAct::Mark;
+        self.weigh(realm_id, namespace, binding_id, now, act, |scene| {
+            let weighed =
+                weigh_pursuer_write_in(scene, expected_binding_revision, written_item_revision)?;
+            Ok((weighed, Some(weighed)))
+        })
     }
 
     pub(crate) fn mark_attention_unweighed_at(
@@ -9879,6 +9988,164 @@ pub(super) mod tests {
         assert_eq!(
             attention_dsl::AttentionAttemptVerdict::default(),
             attention_dsl::AttentionAttemptVerdict::Closed
+        );
+    }
+
+    /// A PURSUER'S WRITE OWES NO TURN. A write to an item by one of its
+    /// pursuers is weighed for nobody in a running process; told to the
+    /// ledger, it moves the record to the revision the write left the item
+    /// at, so the next decision, and a host's start, owe no turn for it.
+    /// The chain must be unbroken: the record stands at exactly the
+    /// revision before the write, and the write is not past the item. A
+    /// record at "started" takes none (its turn's completion says how far
+    /// the turn wrote), and a refusal writes nothing. A write told after
+    /// the turn's end continues the chain from where the completion left
+    /// it. Somebody else's write is never told this way: it stays past the
+    /// record and owes a turn.
+    #[tokio::test]
+    async fn attention_pursuer_write_moves_the_record_and_owes_no_turn() {
+        fn told(
+            scene: &Durable,
+            binding: &WorkAttentionBinding,
+            written_item_revision: u64,
+        ) -> Result<AttentionWeighing, AttentionLedgerError> {
+            scene.store.weigh_attention_pursuer_write_at(
+                &binding.work_ref.realm_id,
+                &binding.work_ref.namespace,
+                &binding.binding_id,
+                binding.machine_state.revision,
+                written_item_revision,
+                Utc::now(),
+            )
+        }
+        fn refused(answer: &Result<AttentionWeighing, AttentionLedgerError>) -> bool {
+            matches!(
+                answer,
+                Err(AttentionLedgerError::Refused {
+                    act: "the pursuer's write",
+                    ..
+                })
+            )
+        }
+
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("written by its pursuer, outside a turn").await;
+        let first = scene.move_item(&item).await;
+        let second = scene.move_item(&first).await;
+        let rows = scene.ledger_rows();
+        let counts = scene.witness.counts();
+        // The chain is unbroken only for the next revision, and no write
+        // is past the item.
+        for broken in [item.revision, second.revision, second.revision + 1] {
+            let answer = told(&scene, &binding, broken);
+            assert!(refused(&answer), "told of {broken}: {answer:?}");
+        }
+        assert_eq!(scene.ledger_rows(), rows, "a refusal writes nothing");
+
+        let weighed = told(&scene, &binding, first.revision).expect("the first write");
+        assert_eq!(
+            (
+                weighed.record,
+                weighed.weighed_item_revision,
+                weighed.starts
+            ),
+            (
+                attention_dsl::AttentionWeighingRecord::Baselined,
+                first.revision,
+                0
+            )
+        );
+        // Told twice, the second telling finds the chain moved on.
+        let again = told(&scene, &binding, first.revision);
+        assert!(refused(&again), "{again:?}");
+        told(&scene, &binding, second.revision).expect("the second write");
+        assert_eq!(scene.witness.counts(), counts, "no count moves");
+        assert_eq!(
+            scene.decide(&binding, &second, 0),
+            AttentionTurnStartDecision::UpToDate,
+            "a pursuer's writes owe no turn"
+        );
+        let scene = scene.reopen();
+        assert_eq!(
+            scene.decide(&binding, &second, 0),
+            AttentionTurnStartDecision::UpToDate,
+            "nor after a restart"
+        );
+
+        // A record at "started" takes none; after the turn's end the chain
+        // continues from where the completion left it.
+        let started = scene.start_a_turn(&binding, &second).await;
+        let own = scene.move_item(&started).await;
+        let during = told(&scene, &binding, own.revision);
+        assert!(refused(&during), "{during:?}");
+        scene
+            .complete(&binding, started.revision, 0)
+            .expect("the completion");
+        let weighed = told(&scene, &binding, own.revision).expect("told after the turn's end");
+        assert_eq!(
+            (weighed.record, weighed.weighed_item_revision),
+            (
+                attention_dsl::AttentionWeighingRecord::Weighed,
+                own.revision
+            )
+        );
+        assert_eq!(
+            scene.decide(&binding, &own, 1),
+            AttentionTurnStartDecision::UpToDate
+        );
+
+        // Somebody else's write is not told: it owes a turn.
+        let foreign = scene.move_item(&own).await;
+        assert_eq!(
+            scene.decide(&binding, &foreign, 1),
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+    }
+
+    /// The memory store takes a pursuer's write through the same machine.
+    #[tokio::test]
+    async fn attention_pursuer_write_in_the_memory_store_follows_the_same_machine() {
+        let mut scene = Scene::new("written by its pursuer in memory").await;
+        // The record is baselined at the revision the item was created at,
+        // and the scene has written the item once since.
+        let created = scene.weighing().await.weighed_item_revision;
+        assert_eq!(scene.item.revision, created + 1);
+        // The target claims its item: a second write, by a pursuer.
+        scene.claim(scene.target.clone(), None).await;
+        assert_eq!(scene.item.revision, created + 2);
+        let told = |written| {
+            scene.store.weigh_attention_pursuer_write(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                &scene.binding.binding_id,
+                scene.binding_revision(),
+                written,
+            )
+        };
+        let skipped = told(created + 2).await;
+        assert!(
+            matches!(
+                skipped,
+                Err(AttentionLedgerError::Refused {
+                    act: "the pursuer's write",
+                    ..
+                })
+            ),
+            "a write told before the one it follows: {skipped:?}"
+        );
+        told(created + 1).await.expect("the first write");
+        let weighed = told(created + 2).await.expect("the second write");
+        assert_eq!(weighed.weighed_item_revision, scene.item.revision);
+        let again = told(created + 2).await;
+        assert!(
+            matches!(
+                again,
+                Err(AttentionLedgerError::Refused {
+                    act: "the pursuer's write",
+                    ..
+                })
+            ),
+            "{again:?}"
         );
     }
 }

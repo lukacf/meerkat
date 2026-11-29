@@ -26,6 +26,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyAttentionAuthority`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority)
 - `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `WeighAttentionPursuerWrite`(expected_revision: u64, item_revision: u64, written_item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnCompleted`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, weighed_through_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
@@ -640,6 +641,58 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `reopens_nothing_at_an_unchanged_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
+
+### `WeighPursuerWriteBaselinedActive`
+- From: `Active`
+- On: `WeighAttentionPursuerWrite`(expected_revision, item_revision, written_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `revision_current`
+  - `baselined`
+  - `the_write_is_not_past_the_item`
+  - `the_chain_is_unbroken`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `WeighPursuerWriteBaselinedPaused`
+- From: `Paused`
+- On: `WeighAttentionPursuerWrite`(expected_revision, item_revision, written_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `revision_current`
+  - `baselined`
+  - `the_write_is_not_past_the_item`
+  - `the_chain_is_unbroken`
+- Emits: `AttentionWeighingRecorded`
+- To: `Paused`
+
+### `WeighPursuerWriteWeighedActive`
+- From: `Active`
+- On: `WeighAttentionPursuerWrite`(expected_revision, item_revision, written_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `revision_current`
+  - `weighed`
+  - `the_write_is_not_past_the_item`
+  - `the_chain_is_unbroken`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `WeighPursuerWriteWeighedPaused`
+- From: `Paused`
+- On: `WeighAttentionPursuerWrite`(expected_revision, item_revision, written_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `revision_current`
+  - `weighed`
+  - `the_write_is_not_past_the_item`
+  - `the_chain_is_unbroken`
+- Emits: `AttentionWeighingRecorded`
+- To: `Paused`
 
 ### `BindClaimActive`
 - From: `Active`

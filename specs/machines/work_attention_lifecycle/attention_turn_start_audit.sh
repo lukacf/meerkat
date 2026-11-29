@@ -106,6 +106,8 @@ arms = [
     "ReconcileWeighingActive", "ReconcileWeighingPaused", "ReconcileWeighingSuperseded",
     "ReconcileWeighingStopped",
     "MarkUnweighedClaimed", "MarkUnweighedUnclaimed", "BindClaimActive", "TurnStartFirst",
+    "WeighPursuerWriteBaselinedActive", "WeighPursuerWriteBaselinedPaused",
+    "WeighPursuerWriteWeighedActive", "WeighPursuerWriteWeighedPaused",
     "TurnCompletedActive", "TurnCompletedPaused", "TurnCompletedSuperseded",
     "TurnCompletedStopped", "WithdrawTurnStartActive", "WithdrawTurnStartPaused",
     "WithdrawTurnStartSuperseded", "WithdrawTurnStartStopped",
@@ -167,6 +169,7 @@ audit_action_properties=(
   AuditCompletionOnlyOfTheStartedRevision
   AuditCompletionOnlyOfItsOwnStart
   AuditCompletionWeighsFromItsStartToTheItem
+  AuditPursuerWriteMovesTheRecordOneRevision
   AuditStartOnlyWhenOwed
   AuditStartOnlyForTheCurrentProjection
   AuditStartedLeavesOnlyByItsEndOrAReconciliation
@@ -318,7 +321,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   AttemptBesideALostClaim UncarriedLedgerTakesNoCompletion \
   AttemptOfATargetThatClaimedAfterItsStart StandingStartIsReconciledOnlyByName \
   StartOfAnotherEpochIsBehindTheBoundary BindOnlyUnderTheCarriedReading \
-  CompletionWeighsThroughTheTurnsOwnWrite; do
+  CompletionWeighsThroughTheTurnsOwnWrite \
+  PursuerWriteMovesOneRevisionAtATime StartedRecordTakesNoPursuerWrite; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -492,6 +496,35 @@ replace_arm_line(
 )
 PY
 
+  # A pursuer's write that passes over a revision, one that weighs past the
+  # item, and one taken on any record (a started one, a marked one, none).
+  # usage: pursuer_write_defect <name> <the conjunct's generated line>
+  pursuer_write_defect() {
+    local name="$1"
+    export AUDIT_DEFECT_LINE="$2"
+    mutate "${name}" AuditPursuerWriteMovesTheRecordOneRevision \
+      "Action property AuditPursuerWriteMovesTheRecordOneRevision" <<'PY'
+replace_arm_line(
+    "WeighPursuerWriteBaselinedActive", os.environ["AUDIT_DEFECT_LINE"], "    /\\ TRUE", whole_line=True
+)
+PY
+  }
+  pursuer_write_defect pursuer_write_over_a_broken_chain \
+    '    /\ (written_item_revision = (weighed_item_revision + 1))'
+  pursuer_write_past_the_item_line='    /\ (written_item_revision <= item_revision)'
+  pursuer_write_defect pursuer_write_past_the_item "${pursuer_write_past_the_item_line}"
+  # Taken on a started record as well: the turn's completion is then not
+  # the only word on how far the turn wrote.
+  mutate pursuer_write_on_a_started_record AuditPursuerWriteMovesTheRecordOneRevision \
+    "Action property AuditPursuerWriteMovesTheRecordOneRevision" <<'PY'
+replace_arm_line(
+    "WeighPursuerWriteBaselinedActive",
+    '    /\\ (weighing_record = "Baselined")',
+    '    /\\ (weighing_record = "Baselined" \\/ weighing_record = "Started")',
+    whole_line=True,
+)
+PY
+
   # A completion taken whatever count it was offered under: the completion
   # of an earlier start, arriving late, completes the outstanding one.
   mutate completion_of_an_earlier_start AuditCompletionOnlyOfItsOwnStart \
@@ -615,7 +648,8 @@ PY
   # record of another epoch or ahead of its item is what it is for.
   for pair in start:TurnStartFirst claimed_mark:MarkUnweighedClaimed \
     unclaimed_mark:MarkUnweighedUnclaimed bind:BindClaimActive \
-    completion:TurnCompletedActive withdrawal:WithdrawTurnStartActive; do
+    completion:TurnCompletedActive withdrawal:WithdrawTurnStartActive \
+    pursuer_write:WeighPursuerWriteBaselinedActive; do
     trust_defect "${pair%%:*}_on_a_row_of_another_epoch" "${pair##*:}" "${epoch_line}"
     trust_defect "${pair%%:*}_on_a_row_of_another_binding" "${pair##*:}" "${names_line}"
   done

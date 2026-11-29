@@ -187,6 +187,18 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `MarkUnweighedUnclaimed`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteBaselinedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteBaselinedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteWeighedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteWeighedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 - `BindClaimActive`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`

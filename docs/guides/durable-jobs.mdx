@@ -47,7 +47,9 @@ terminal status, and the result (its first 4096 characters;
 transcript. When several of the agent's own jobs have ended by the time the
 turn starts, the turn carries one record for each, each with its own job id
 and result, up to eight; any further job is reported by the ordinary notice
-in the same request.
+in the same request. A job that has its record in the request gets no second
+notice beside it, and a result that was cut ends with a line that names
+`shell_job_status`.
 
 While one of the agent's own jobs is still running, the session stays loaded
 for it: a notice for something else (a host's job, a monitor) does not unload

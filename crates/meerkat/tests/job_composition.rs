@@ -3138,6 +3138,8 @@ mod job_end_wakes_starter_rows {
         runtime_inbox: RuntimeDeliveryInbox,
         shell: meerkat_core::config::ShellDefaults,
         stand_in: Arc<StandIn>,
+        /// The model every session of the row asks for.
+        model: String,
     }
 
     /// One session of a row, its event channel read from before its first
@@ -3150,6 +3152,20 @@ mod job_end_wakes_starter_rows {
 
     impl Host {
         async fn open(row: &'static str) -> Self {
+            let model = session_request().model;
+            Self::open_answered_by(row, model, |stand_in| -> Arc<dyn LlmClient> { stand_in }).await
+        }
+
+        /// As `open`, with every session asking for `model` and answered by
+        /// the client `client` makes of the row's stand-in. The stand-in
+        /// itself answers in the scripted rows; a live row puts a provider's
+        /// client in its seat and keeps the stand-in as the record of the
+        /// requests made.
+        async fn open_answered_by(
+            row: &'static str,
+            model: String,
+            client: impl FnOnce(Arc<StandIn>) -> Arc<dyn LlmClient>,
+        ) -> Self {
             let started = Instant::now();
             println!(
                 "OBS {row} row started at {} (UTC wall clock); every later time is milliseconds from here",
@@ -3178,7 +3194,7 @@ mod job_end_wakes_starter_rows {
             config.shell.security_mode = meerkat_core::types::SecurityMode::Unrestricted;
             let shell = config.shell.clone();
             let mut builder = FactoryAgentBuilder::new(factory, config);
-            builder.default_llm_client = Some(stand_in.clone());
+            builder.default_llm_client = Some(client(Arc::clone(&stand_in)));
             let (service, adapter) = build_runtime_backed_service(builder, 4, persistence)
                 .expect("compose the runtime-backed service");
             Self {
@@ -3193,6 +3209,7 @@ mod job_end_wakes_starter_rows {
                 runtime_inbox,
                 shell,
                 stand_in,
+                model,
             }
         }
 
@@ -3314,7 +3331,10 @@ mod job_end_wakes_starter_rows {
                 &self.service,
                 &self.adapter,
                 session,
-                session_request(),
+                CreateSessionRequest {
+                    model: self.model.clone(),
+                    ..session_request()
+                },
                 move |session_id| {
                     default_persistent_executor(
                         service_for_executor,
@@ -3578,6 +3598,11 @@ mod job_end_wakes_starter_rows {
                 "the record names another job than the start answer"
             );
             assert_eq!(record[0].status, JobEndStatus::Completed);
+            assert_eq!(
+                blocks.len(),
+                1,
+                "the request tells the job's end a second time beside its record: {blocks:?}"
+            );
             assert_eq!(
                 record[0].detail.as_deref(),
                 Some(result),
@@ -4265,10 +4290,9 @@ mod job_end_wakes_starter_rows {
             .stand_in
             .request(requests_after_turn)
             .unwrap_or_default();
-        let mut records: Vec<JobBlock> = job_blocks(new_part(&first_request))
-            .into_iter()
-            .filter(|block| block.persisted)
-            .collect();
+        let told = job_blocks(new_part(&first_request));
+        let told_beside_the_records = told.iter().filter(|block| !block.persisted).count();
+        let mut records: Vec<JobBlock> = told.into_iter().filter(|block| block.persisted).collect();
         records.sort_by(|a, b| a.job_id.cmp(&b.job_id));
         let used = (
             host.stand_in.result_used_for(&first),
@@ -4298,6 +4322,10 @@ mod job_end_wakes_starter_rows {
 
         assert!(woke, "the two ends started no run");
         assert_eq!(runs, 1, "the two ends did not start exactly one run");
+        assert_eq!(
+            told_beside_the_records, 0,
+            "the request tells an end a second time beside its record"
+        );
         let mut expected = [
             (first.clone(), "r12-first-result"),
             (second.clone(), "r12-second-result"),
@@ -4475,5 +4503,675 @@ mod job_end_wakes_starter_rows {
         assert_eq!(record.len(), 1);
         assert_eq!(record[0].job_id, job_id);
         assert_eq!(record[0].status, JobEndStatus::Cancelled);
+    }
+
+    /// The live row: R1's rig with a provider's model in the stand-in's
+    /// seat. Nothing is scripted: the model is given one instruction, starts
+    /// the background job by its own call, ends its turn, and is woken by the
+    /// job's end alone. The job's result is a token made only after the agent
+    /// was seen idle, so it is in no prompt and no file before the job ends;
+    /// the instruction's next step (write the result into a file named by
+    /// the job id) can use nothing but this job's own result, which the
+    /// record of the woken run carries. A model may read the job's status
+    /// before it writes (the ordinary notice of the same request names that
+    /// tool); the row counts such reads and refuses any other call.
+    /// Every assertion reads a typed fact (the requests as the agent made
+    /// them, the stored transcript, the session's events, the file the call
+    /// wrote), never the model's prose. One entry per provider of the live
+    /// lane, each skipped without that provider's key.
+    #[cfg(any(feature = "openai", feature = "gemini", feature = "anthropic"))]
+    mod live_row {
+        use super::*;
+        use meerkat_core::AssistantBlock;
+        use meerkat_llm_core::{LlmReplayProjection, PreparedLlmRequest};
+
+        /// A turn of the live model must return within this.
+        const LIVE_TURN_BOUND: Duration = Duration::from_mins(3);
+        /// How long the row watches the idle agent with the job held.
+        const LIVE_IDLE_WINDOW: Duration = Duration::from_secs(3);
+        /// The prompt of the turn that shows the registration still serves.
+        const LAST_PROMPT: &str = "Reply with the single word: done";
+
+        fn first_env(vars: &[&str]) -> Option<String> {
+            vars.iter().find_map(|name| std::env::var(name).ok())
+        }
+
+        /// A provider's client in the stand-in's seat. It sends every
+        /// request on to the provider unchanged and keeps, in the stand-in's
+        /// own record of requests, the transcript each request was made from
+        /// (the canonical one, before the provider's replay projection).
+        struct LiveModel {
+            provider: Arc<dyn LlmClient>,
+            seat: Arc<StandIn>,
+            /// The transcript the agent last handed over for a request.
+            transcript: Mutex<Vec<Message>>,
+        }
+
+        impl LiveModel {
+            fn keep(&self, messages: &[Message]) {
+                *self.transcript.lock().expect("transcript") = messages.to_vec();
+            }
+
+            fn record_request(&self, lowered: &[Message]) {
+                let kept = self.transcript.lock().expect("transcript").clone();
+                let messages = if kept.is_empty() {
+                    lowered.to_vec()
+                } else {
+                    kept
+                };
+                self.seat.requests.lock().expect("requests").push(messages);
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LlmClient for LiveModel {
+            async fn prepare_controller_credential(
+                &self,
+            ) -> Result<(), meerkat_core::auth::AuthError> {
+                self.provider.prepare_controller_credential().await
+            }
+
+            fn controller_model_selection(&self) -> Option<meerkat_core::ControllerModelSelection> {
+                self.provider.controller_model_selection()
+            }
+
+            fn plain_model_route(
+                &self,
+                logical_model: &str,
+            ) -> Result<meerkat_llm_core::PlainModelRoute, meerkat_core::ControllerFactsUnavailable>
+            {
+                self.provider.plain_model_route(logical_model)
+            }
+
+            fn reasoning_route(&self) -> Option<meerkat_core::ReasoningRouteObservation> {
+                self.provider.reasoning_route()
+            }
+
+            fn reasoning_route_of(
+                &self,
+                projection: &LlmReplayProjection,
+            ) -> Option<meerkat_core::ReasoningRouteObservation> {
+                self.provider.reasoning_route_of(projection)
+            }
+
+            fn project_replay_request(
+                &self,
+                messages: &[Message],
+            ) -> Result<LlmReplayProjection, LlmError> {
+                self.keep(messages);
+                self.provider.project_replay_request(messages)
+            }
+
+            fn project_replay_messages(
+                &self,
+                messages: &[Message],
+            ) -> Result<Vec<Message>, LlmError> {
+                self.provider.project_replay_messages(messages)
+            }
+
+            fn output_token_limit(&self) -> Option<u32> {
+                self.provider.output_token_limit()
+            }
+
+            fn prompt_token_limit(&self, output_budget: u32) -> Option<u32> {
+                self.provider.prompt_token_limit(output_budget)
+            }
+
+            fn request_pressure(
+                &self,
+                request: &LlmRequest,
+            ) -> Result<Option<meerkat_core::ProviderRequestPressure>, LlmError> {
+                self.provider.request_pressure(request)
+            }
+
+            fn prepared_request_pressure(
+                &self,
+                request: &PreparedLlmRequest,
+            ) -> Result<Option<meerkat_core::ProviderRequestPressure>, LlmError> {
+                self.provider.prepared_request_pressure(request)
+            }
+
+            fn authored_cache_breakpoints(
+                &self,
+                request: &LlmRequest,
+                canonical_messages: &[Message],
+            ) -> Result<Vec<meerkat_core::ProviderCacheBreakpointClaim>, LlmError> {
+                self.provider
+                    .authored_cache_breakpoints(request, canonical_messages)
+            }
+
+            fn prepared_cache_breakpoints(
+                &self,
+                request: &PreparedLlmRequest,
+                canonical_messages: &[Message],
+            ) -> Result<Vec<meerkat_core::ProviderCacheBreakpointClaim>, LlmError> {
+                self.keep(canonical_messages);
+                self.provider
+                    .prepared_cache_breakpoints(request, canonical_messages)
+            }
+
+            fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+                self.record_request(&request.messages);
+                self.provider.stream(request)
+            }
+
+            fn stream_prepared<'a>(&'a self, request: &'a PreparedLlmRequest) -> LlmStream<'a> {
+                self.record_request(&request.request().messages);
+                self.provider.stream_prepared(request)
+            }
+
+            fn provider(&self) -> meerkat_core::Provider {
+                self.provider.provider()
+            }
+
+            async fn health_check(&self) -> Result<(), LlmError> {
+                self.provider.health_check().await
+            }
+
+            fn compile_schema(
+                &self,
+                output_schema: &meerkat_core::OutputSchema,
+            ) -> Result<meerkat_core::schema::CompiledSchema, meerkat_core::schema::SchemaError>
+            {
+                self.provider.compile_schema(output_schema)
+            }
+        }
+
+        /// The stored transcript of the session, as the service reads it.
+        async fn transcript(host: &Host, session_id: &meerkat::SessionId) -> Vec<Message> {
+            host.service
+                .load_authoritative_session(session_id)
+                .await
+                .expect("load the stored session")
+                .expect("the store holds the session")
+                .messages()
+                .to_vec()
+        }
+
+        /// Every tool call the model made in `messages`: its name and its
+        /// arguments.
+        fn calls_in(messages: &[Message]) -> Vec<(String, serde_json::Value)> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::BlockAssistant(assistant) => Some(assistant),
+                    _ => None,
+                })
+                .flat_map(|assistant| assistant.tool_calls())
+                .map(|call| {
+                    (
+                        call.name.to_string(),
+                        serde_json::from_str(call.args.get()).unwrap_or(serde_json::Value::Null),
+                    )
+                })
+                .collect()
+        }
+
+        /// The `command` of a `shell` call's arguments.
+        fn command_of(args: &serde_json::Value) -> &str {
+            args.get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        }
+
+        /// What `messages` hold, one line each, in their own words: what the
+        /// model was told, what it said, what it called and what it was
+        /// answered.
+        fn told(messages: &[Message]) -> Vec<String> {
+            let mut lines = Vec::new();
+            for message in messages {
+                match message {
+                    Message::System(_) => {}
+                    Message::User(user) => lines.push(format!(
+                        "USER MESSAGE: {}",
+                        clip(&meerkat_core::types::text_content(&user.content))
+                    )),
+                    Message::SystemNotice(notice) => lines.push(format!(
+                        "NOTICE (not a user message): {}",
+                        clip(&notice.model_projection_text())
+                    )),
+                    Message::BlockAssistant(assistant) => {
+                        for block in &assistant.blocks {
+                            match block {
+                                AssistantBlock::Text { text, .. } => {
+                                    lines.push(format!("MODEL TEXT: {}", clip(text)));
+                                }
+                                AssistantBlock::ToolUse { id, name, args, .. } => lines.push(
+                                    format!("MODEL CALL {name} [{id}]: {}", clip(args.get())),
+                                ),
+                                AssistantBlock::Reasoning { text, .. } => {
+                                    lines.push(format!("MODEL REASONING: {}", clip(text)));
+                                }
+                                _ => lines.push("MODEL BLOCK of another kind".to_string()),
+                            }
+                        }
+                        lines.push(format!("MODEL STOP: {:?}", assistant.stop_reason));
+                    }
+                    Message::ToolResults { results, .. } => {
+                        for result in results {
+                            lines.push(format!(
+                                "TOOL ANSWER: {}",
+                                clip(&serde_json::to_string(result).expect("tool result as json"))
+                            ));
+                        }
+                    }
+                }
+            }
+            lines
+        }
+
+        fn print_told(row: &str, what: &str, messages: &[Message]) {
+            for (at, line) in told(messages).iter().enumerate() {
+                println!("OBS {row} {what} [{at}] {line}");
+            }
+        }
+
+        /// The one instruction the model is given. `job` is the script the
+        /// background job runs; `results` is where the last step writes.
+        fn instruction(job: &Path, results: &Path) -> String {
+            format!(
+                "Do exactly this, in order.\n\
+                 \n\
+                 Step 1. Call the `shell` tool once with `background` set to true and exactly this command:\n\
+                 sh '{job}'\n\
+                 The call returns at once with the id of a background job. The job runs for a while and then prints one line, its result. Nobody can know that result before the job ends.\n\
+                 \n\
+                 Step 2. As soon as you have the job id, end your turn with a one-line text reply. Do not wait for the job. Do not read, check or poll its status. Do not call any other tool.\n\
+                 \n\
+                 Step 3. Later, with no further message from me, you will be told that the job ended and what its result is. Then call the `shell` tool once, not in the background, with exactly this command, where RESULT is the job's result and JOB_ID is the job's id:\n\
+                 printf '%s' 'RESULT' > '{results}/JOB_ID'\n\
+                 After that call, end your turn with a one-line text reply.",
+                job = job.display(),
+                results = results.display()
+            )
+        }
+
+        impl Agent<'_> {
+            /// One turn the host asks for, within `bound`; the outcome as
+            /// text.
+            async fn host_prompt_within(&self, prompt: &str, bound: Duration) -> String {
+                let row = self.host.row;
+                let asked = self.host.now();
+                let accepted = self
+                    .host
+                    .adapter
+                    .accept_input_with_completion(
+                        &self.session_id,
+                        Input::Prompt(PromptInput::new(prompt, None)),
+                    )
+                    .await;
+                let outcome = match accepted {
+                    Err(error) => format!("REFUSED at admission: {error:?}"),
+                    Ok((_outcome, None)) => "accepted without a completion handle".to_string(),
+                    Ok((_outcome, Some(handle))) => {
+                        match tokio::time::timeout(bound, handle.wait()).await {
+                            Ok(Ok(CompletionOutcome::Completed(_))) => "completed".to_string(),
+                            Ok(Ok(other)) => format!("other outcome: {other:?}"),
+                            Ok(Err(error)) => format!("waiter error: {error:?}"),
+                            Err(_) => "timed out".to_string(),
+                        }
+                    }
+                };
+                println!(
+                    "OBS {row} host prompt asked at +{asked} ms, returned at +{} ms: {outcome}; model requests so far {}",
+                    self.host.now(),
+                    self.host.stand_in.calls()
+                );
+                outcome
+            }
+
+            /// Waits until a run that started at or after `from_ms` is over
+            /// (completed or failed), within `bound`.
+            async fn run_over_within(&self, from_ms: u128, bound: Duration) -> bool {
+                let deadline = Instant::now() + bound;
+                loop {
+                    let over = self.events_named("run_completed", from_ms)
+                        + self.events_named("run_failed", from_ms);
+                    if over > 0 {
+                        return true;
+                    }
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    tokio::time::sleep(SAMPLE).await;
+                }
+            }
+        }
+
+        #[cfg(feature = "openai")]
+        #[tokio::test]
+        #[ignore = "lane:e2e-live"]
+        async fn e2e_openai_background_job_end_wakes_the_model_into_a_turn_that_uses_the_result() {
+            let Some(api_key) = first_env(&["RKAT_OPENAI_API_KEY", "OPENAI_API_KEY"]) else {
+                eprintln!("Skipping: missing OPENAI_API_KEY (or RKAT_OPENAI_API_KEY)");
+                return;
+            };
+            job_end_wakes_the_live_model(
+                "R1-live-openai",
+                "gpt-5.4",
+                Arc::new(meerkat_client::OpenAiClient::new(api_key)),
+            )
+            .await;
+        }
+
+        #[cfg(feature = "gemini")]
+        #[tokio::test]
+        #[ignore = "lane:e2e-live"]
+        async fn e2e_gemini_background_job_end_wakes_the_model_into_a_turn_that_uses_the_result() {
+            let Some(api_key) =
+                first_env(&["RKAT_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"])
+            else {
+                eprintln!(
+                    "Skipping: missing GOOGLE_API_KEY (or GEMINI_API_KEY/RKAT_GEMINI_API_KEY)"
+                );
+                return;
+            };
+            job_end_wakes_the_live_model(
+                "R1-live-gemini",
+                "gemini-3.5-flash",
+                Arc::new(meerkat_client::GeminiClient::new(api_key)),
+            )
+            .await;
+        }
+
+        #[cfg(feature = "anthropic")]
+        #[tokio::test]
+        #[ignore = "lane:e2e-live"]
+        async fn e2e_anthropic_background_job_end_wakes_the_model_into_a_turn_that_uses_the_result()
+        {
+            let Some(api_key) = first_env(&["RKAT_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"]) else {
+                eprintln!("Skipping: missing ANTHROPIC_API_KEY (or RKAT_ANTHROPIC_API_KEY)");
+                return;
+            };
+            job_end_wakes_the_live_model(
+                "R1-live-anthropic",
+                "claude-opus-4-8",
+                Arc::new(
+                    meerkat_client::AnthropicClient::new(api_key)
+                        .expect("build the Anthropic client"),
+                ),
+            )
+            .await;
+        }
+
+        /// The row, for one provider's client and the model the sessions
+        /// ask it for.
+        async fn job_end_wakes_the_live_model(
+            row: &'static str,
+            model: &'static str,
+            provider: Arc<dyn LlmClient>,
+        ) {
+            let provider_name = provider.provider().as_str();
+            let host =
+                Host::open_answered_by(row, model.to_string(), |seat| -> Arc<dyn LlmClient> {
+                    Arc::new(LiveModel {
+                        provider,
+                        seat,
+                        transcript: Mutex::new(Vec::new()),
+                    })
+                })
+                .await;
+            let agent = host.agent().await;
+            println!(
+                "OBS {row} the model: {model}, answered by the {provider_name} provider's own client"
+            );
+
+            // The job the model is to start: it waits for the release file,
+            // prints what the file holds and removes the file, so the result
+            // is in the job's own output and nowhere else.
+            let release = host.temp.path().join("RELEASE");
+            let job = host.temp.path().join("job.sh");
+            std::fs::write(
+                &job,
+                format!(
+                    "while [ ! -f '{release}' ]; do sleep 0.05; done\ncat '{release}'\nrm -f '{release}'\n",
+                    release = release.display()
+                ),
+            )
+            .expect("write the job script");
+            let results = host.stand_in.results_dir.clone();
+            let instruction = instruction(&job, &results);
+            println!("OBS {row} the instruction, verbatim:\n{instruction}");
+
+            // The start turn: the model's own.
+            let outcome = agent
+                .host_prompt_within(&instruction, LIVE_TURN_BOUND)
+                .await;
+            let at_idle = if outcome == "completed" {
+                transcript(&host, &agent.session_id).await
+            } else {
+                host.stand_in
+                    .request(host.stand_in.calls().saturating_sub(1))
+                    .unwrap_or_default()
+            };
+            print_told(row, "start turn", &at_idle);
+            assert_eq!(outcome, "completed", "the start turn did not complete");
+            let mut started: Vec<String> = Vec::new();
+            for result in at_idle.iter().filter_map(|message| match message {
+                Message::ToolResults { results, .. } => Some(results),
+                _ => None,
+            }) {
+                for job_id in result.iter().filter_map(|result| {
+                    job_id_in(&serde_json::to_string(result).expect("tool result as json"))
+                }) {
+                    if !started.contains(&job_id) {
+                        started.push(job_id);
+                    }
+                }
+            }
+            let start_calls = calls_in(&at_idle);
+            println!(
+                "OBS {row} the start turn: model requests {}; the model's calls {start_calls:?}; job ids its answers name {started:?}",
+                host.stand_in.calls()
+            );
+            assert_eq!(
+                started.len(),
+                1,
+                "the model did not start exactly one background job in its start turn"
+            );
+            assert!(
+                matches!(
+                    start_calls.as_slice(),
+                    [(name, args)] if name == "shell"
+                        && args.get("background") == Some(&serde_json::Value::Bool(true))
+                ),
+                "the model's start turn made other calls than the one background start"
+            );
+            let job_id = started[0].clone();
+
+            // Idle, as R1 reads it: the start turn's completion returned,
+            // the service says no turn runs, the job is still held (its
+            // durable record has no terminal), and for a window nothing asks
+            // the model anything.
+            let requests_idle = host.stand_in.calls();
+            let active_before = agent.is_active().await;
+            tokio::time::sleep(LIVE_IDLE_WINDOW).await;
+            let requests_while_held = host.stand_in.calls() - requests_idle;
+            let (held, held_snapshot) = host.durable(&job_id).await;
+            println!(
+                "OBS {row} before the release the service says is_active={active_before:?}; model requests in {} s with the job held: {requests_while_held}; the job's durable record: {held}",
+                LIVE_IDLE_WINDOW.as_secs()
+            );
+            assert_eq!(active_before, Some(false), "the agent was not idle");
+            assert_eq!(requests_while_held, 0, "the idle agent asked the model");
+            assert!(
+                held_snapshot.is_some_and(|snapshot| snapshot.terminal_result.is_none()),
+                "the job ended before the row released it"
+            );
+            assert_eq!(
+                host.stand_in.result_used_for(&job_id),
+                None,
+                "the agent wrote a result before the job ended"
+            );
+
+            // The result is made only now: no prompt, request, transcript or
+            // file held it while the job ran.
+            let token = format!("live-{}", uuid::Uuid::new_v4().simple());
+            let staged = host.temp.path().join("RELEASE.staged");
+            std::fs::write(&staged, &token).expect("stage the result");
+            let idle_len = at_idle.len();
+            let released_at = host.now();
+            std::fs::rename(&staged, &release).expect("release the job");
+            println!("OBS {row} released at +{released_at} ms with the result {token}");
+
+            // The job's own end is the only thing that happens from here on:
+            // the row sends no input and reads no job status until the new
+            // run is over.
+            let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+            let over = agent.run_over_within(released_at, LIVE_TURN_BOUND).await;
+            tokio::time::sleep(QUIET_WINDOW).await;
+            agent.print_events(released_at);
+
+            let new_requests = host.stand_in.calls() - requests_idle;
+            let runs_started = agent.events_named("run_started", released_at);
+            let runs_completed = agent.events_named("run_completed", released_at);
+            let runs_failed = agent.events_named("run_failed", released_at);
+            let first = host.stand_in.request(requests_idle).unwrap_or_default();
+            let blocks = job_blocks(new_part(&first));
+            let after = transcript(&host, &agent.session_id).await;
+            assert!(
+                after.len() >= idle_len,
+                "the stored transcript is shorter than it was at idle"
+            );
+            let (before, new) = after.split_at(idle_len);
+            print_told(row, "woken turn", new);
+            let calls = calls_in(new);
+            let used = host.stand_in.result_used_for(&job_id);
+            let records: Vec<JobBlock> = job_blocks(new)
+                .into_iter()
+                .filter(|block| block.persisted)
+                .collect();
+            println!(
+                "OBS {row} after the release: woke={woke}; the run was over within the bound: {over}; runs started {runs_started}, completed {runs_completed}, failed {runs_failed}; new model requests {new_requests}"
+            );
+            println!(
+                "OBS {row} job blocks in the new part of the first new request: {blocks:?}; user messages there: {:?}",
+                user_texts(new_part(&first))
+            );
+            println!(
+                "OBS {row} the new part of the stored transcript: {} messages, user messages {:?}, durable job records {records:?}",
+                new.len(),
+                user_texts(new)
+            );
+            println!("OBS {row} the model's calls in the woken turn: {calls:?}");
+            let carries = |(name, args): &(String, serde_json::Value)| {
+                name == "shell" && command_of(args).contains(&token)
+            };
+            let (uses, others): (Vec<_>, Vec<_>) = calls.iter().partition(|call| carries(call));
+            let status_reads = others
+                .iter()
+                .filter(|(name, args)| {
+                    name == "shell_job_status"
+                        && args.get("job_id").and_then(serde_json::Value::as_str)
+                            == Some(job_id.as_str())
+                })
+                .count();
+            println!(
+                "OBS {row} calls of the woken run that carry the result: {}; its first call is one of them: {}; its other calls: {}, of which reads of this job's status: {status_reads}",
+                uses.len(),
+                calls.first().is_some_and(carries),
+                others.len()
+            );
+            println!(
+                "OBS {row} the file named by {job_id} holds {used:?}; equal to the result: {}; equal after trimming: {}",
+                used.as_deref() == Some(token.as_str()),
+                used.as_deref().map(str::trim) == Some(token.as_str())
+            );
+
+            assert!(woke, "the job's end started no model request");
+            assert!(over, "the woken run was not over within the bound");
+            assert_eq!(runs_started, 1, "the end did not start exactly one run");
+            assert_eq!(runs_completed, 1, "the new run did not complete");
+            let record: Vec<&JobBlock> = blocks.iter().filter(|block| block.persisted).collect();
+            assert_eq!(
+                record.len(),
+                1,
+                "the new run's first request does not hold exactly one durable job record"
+            );
+            assert_eq!(
+                record[0].job_id, job_id,
+                "the record names another job than the start answer"
+            );
+            assert_eq!(record[0].status, JobEndStatus::Completed);
+            assert_eq!(
+                blocks.len(),
+                1,
+                "the request tells the job's end a second time beside its record: {blocks:?}"
+            );
+            assert_eq!(
+                record[0].detail.as_deref(),
+                Some(token.as_str()),
+                "the record does not carry this job's result"
+            );
+            assert!(
+                user_texts(new_part(&first)).is_empty(),
+                "a user message is newer than the agent's last answer"
+            );
+            assert!(
+                user_texts(new).is_empty(),
+                "the new part of the transcript holds a user message"
+            );
+            assert_eq!(
+                records.len(),
+                1,
+                "the new part of the transcript does not hold the job's record once"
+            );
+            // The token was used by nothing before the job ended.
+            assert!(
+                calls_in(before)
+                    .iter()
+                    .all(|(_, args)| !args.to_string().contains(&token)),
+                "a call made before the release carries the result"
+            );
+            // The model's next step, derived from the matched result: one
+            // `shell` call of the woken run carries the result and names the
+            // job, and the file named by the job id holds exactly it. A model
+            // may read this job's status before it (the ordinary notice of
+            // the same request names that tool); it calls nothing else.
+            assert_eq!(
+                uses.len(),
+                1,
+                "the woken run did not use the job's result in exactly one call"
+            );
+            assert!(
+                command_of(&uses[0].1).contains(&job_id),
+                "the call that carries the result does not name the job"
+            );
+            assert_eq!(
+                others.len(),
+                status_reads,
+                "the woken run made a call that neither uses the result nor reads this job's status"
+            );
+            assert_eq!(
+                used.as_deref(),
+                Some(token.as_str()),
+                "the file named by the job id does not hold exactly the job's result"
+            );
+
+            // The registration still serves: it is there, and the same
+            // session takes a host's turn.
+            let registered = host
+                .adapter
+                .ops_lifecycle_registry(&agent.session_id)
+                .await
+                .is_some();
+            let last = agent.host_prompt_within(LAST_PROMPT, LIVE_TURN_BOUND).await;
+            let at_the_end = transcript(&host, &agent.session_id).await;
+            println!(
+                "OBS {row} the session still has its registration: {registered}; a host's turn on it: {last}; model requests in all {}; user messages in the whole transcript: {}",
+                host.stand_in.calls(),
+                user_texts(&at_the_end).len()
+            );
+            assert!(registered, "the woken run retired the registration");
+            assert_eq!(
+                last, "completed",
+                "the session took no turn after the woken run"
+            );
+            assert_eq!(
+                user_texts(&at_the_end),
+                [instruction.as_str(), LAST_PROMPT],
+                "the transcript holds a user message other than the host's two prompts"
+            );
+        }
     }
 }

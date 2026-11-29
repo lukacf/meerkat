@@ -23271,6 +23271,53 @@ mod tests {
         );
     }
 
+    /// The first read of a bound Flow's binding that `settled` holds of.
+    ///
+    /// The binding is read at each change of its mob's machine state and at
+    /// no timer. A run's end is such a change, committed after the run's
+    /// terminal is in the store: the wake the host's own reconciler reads a
+    /// binding at. Every read of a run replays its authority inputs, so
+    /// reading on a timer competes with the run for the processor, and how
+    /// long the run then takes is the host's load, not a fact of the row.
+    /// Every read must succeed. The bound is a hang guard, the one the lazy
+    /// hosted set's waits use, and no budget for the run: when it passes the
+    /// row fails with `unsettled`.
+    async fn bound_flow_settled(
+        state: &MobMcpState,
+        mob_id: &MobId,
+        item: &meerkat::WorkItem,
+        binding_id: &meerkat::WorkExecutionBindingId,
+        unsettled: &str,
+        settled: impl Fn(&WorkGraphFlowReconcileResult) -> bool,
+    ) -> WorkGraphFlowReconcileResult {
+        let mut machine_changes = state
+            .handle_for(mob_id)
+            .await
+            .expect("the bound Flow's mob handle")
+            .machine_state_changes();
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let reconciled = state
+                    .reconcile_workgraph_flow(
+                        Some(item.realm_id.clone()),
+                        Some(item.namespace.clone()),
+                        binding_id.clone(),
+                    )
+                    .await
+                    .expect("reconcile bound Flow");
+                if settled(&reconciled) {
+                    break reconciled;
+                }
+                machine_changes
+                    .changed()
+                    .await
+                    .expect("the mob's actor runs until its flow has ended");
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{unsettled}"))
+    }
+
     #[tokio::test]
     async fn workgraph_flow_bridge_projects_terminal_failure_before_retry_eligibility() {
         let svc = Arc::new(MockSessionSvc::new());
@@ -23323,27 +23370,21 @@ mod tests {
             .expect("launch bound Flow");
 
         let binding_id = launched.binding.binding_id;
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let terminal = loop {
-            let reconciled = state
-                .reconcile_workgraph_flow(
-                    Some(item.realm_id.clone()),
-                    Some(item.namespace.clone()),
-                    binding_id.clone(),
-                )
-                .await
-                .expect("reconcile bound Flow");
-            if reconciled
-                .run
-                .as_ref()
-                .is_some_and(|run| matches!(run.status, meerkat_mob::MobRunStatus::Failed))
-                && reconciled.evidence_projected
-            {
-                break reconciled;
-            }
-            assert!(Instant::now() < deadline, "bound Flow did not terminalize");
-            sleep(Duration::from_millis(25)).await;
-        };
+        let terminal = bound_flow_settled(
+            &state,
+            &meerkat_mob::MobId::from(mob_id.as_str()),
+            &item,
+            &binding_id,
+            "bound Flow did not terminalize",
+            |reconciled| {
+                reconciled
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| matches!(run.status, meerkat_mob::MobRunStatus::Failed))
+                    && reconciled.evidence_projected
+            },
+        )
+        .await;
 
         assert_eq!(terminal.item.status, meerkat::WorkStatus::Open);
         assert!(terminal.item.evidence_refs.iter().any(|evidence| {
@@ -23412,22 +23453,15 @@ mod tests {
             .await
             .expect("launch bound Flow");
 
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let completed = loop {
-            let reconciled = state
-                .reconcile_workgraph_flow(
-                    Some(item.realm_id.clone()),
-                    Some(item.namespace.clone()),
-                    launched.binding.binding_id.clone(),
-                )
-                .await
-                .expect("reconcile bound Flow");
-            if reconciled.work_item_closed {
-                break reconciled;
-            }
-            assert!(Instant::now() < deadline, "bound Flow did not close work");
-            sleep(Duration::from_millis(25)).await;
-        };
+        let completed = bound_flow_settled(
+            &state,
+            &meerkat_mob::MobId::from(mob_id.as_str()),
+            &item,
+            &launched.binding.binding_id,
+            "bound Flow did not close work",
+            |reconciled| reconciled.work_item_closed,
+        )
+        .await;
 
         assert!(completed.evidence_projected);
         assert_eq!(completed.item.status, meerkat::WorkStatus::Completed);
@@ -52415,48 +52449,24 @@ mod tests {
                 .await
                 .expect("launch bound Flow");
             let binding_id = launched.binding.binding_id;
-            // The run ends before the process does. Its end is a change of its
-            // mob's machine state, committed after the run's terminal is in
-            // the store: the wake the host's own reconciler reads a binding
-            // at. The binding is read at each such change and at no timer:
-            // every read of a run replays its authority inputs, so reading
-            // on a timer competes with the run for the processor, and how
-            // long the run then takes is the host's load, not a fact of this
-            // row. The bound is this module's hang guard, as on its other
-            // waits.
-            let mut machine_changes = before
-                .handle_for(&mob_id)
-                .await
-                .expect("predecessor mob handle")
-                .machine_state_changes();
-            tokio::time::timeout(Duration::from_mins(1), async {
-                loop {
-                    let reconciled = before
-                        .reconcile_workgraph_flow(
-                            Some(item.realm_id.clone()),
-                            Some(item.namespace.clone()),
-                            binding_id.clone(),
-                        )
-                        .await
-                        .expect("reconcile bound Flow");
-                    if reconciled.run.as_ref().is_some_and(|run| {
+            // The run ends before the process does.
+            bound_flow_settled(
+                &before,
+                &mob_id,
+                &item,
+                &binding_id,
+                "bound Flow did not terminalize",
+                |reconciled| {
+                    reconciled.run.as_ref().is_some_and(|run| {
                         matches!(
                             run.status,
                             meerkat_mob::MobRunStatus::Completed
                                 | meerkat_mob::MobRunStatus::Failed
                         )
                     }) && reconciled.evidence_projected
-                    {
-                        break;
-                    }
-                    machine_changes
-                        .changed()
-                        .await
-                        .expect("the mob's actor runs until its flow has ended");
-                }
-            })
-            .await
-            .expect("bound Flow did not terminalize");
+                },
+            )
+            .await;
             before
                 .handle_for(&mob_id)
                 .await

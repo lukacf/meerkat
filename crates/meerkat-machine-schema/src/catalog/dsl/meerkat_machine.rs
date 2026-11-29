@@ -4873,6 +4873,22 @@ macro_rules! meerkat_catalog_machine_dsl {
             // it. A re-registration of the same session keeps it, as it keeps
             // the session's run-start holds; a new session binding clears it.
             compaction_requested: bool,
+
+            // The inputs the machine's own staged rollback resolution ended
+            // instead of returning to a lane, for the run whose failed batch
+            // was resolved last (`staged_rollback_ended_run`):
+            // `ResolveStagedRollbackMaxAttemptsExhausted` writes them. A
+            // persistent driver archives such an input with its receipt
+            // before the runtime puts the failed batch behind the queued
+            // work, and `ArchiveTerminalInput` removes every per-input
+            // member, so this is the one record that the input ended there:
+            // `DeferInputBehindBacklogEndedByStagedRollback` reads it. The
+            // set starts over when a resolution names another run, so it
+            // holds one failed batch at most. A fact of this process: never
+            // persisted, and empty after a restart, when no sweep of an
+            // earlier batch can come.
+            staged_rollback_ended_run: Option<RunId>,
+            staged_rollback_ended_inputs: Set<String>,
         }
 
         init(Initializing) {
@@ -5370,6 +5386,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             peer_projection_epoch = 0,
             mob_overlay_epoch = 0,
             compaction_requested = false,
+            staged_rollback_ended_run = None,
+            staged_rollback_ended_inputs = EmptySet,
         }
 
         terminal [Destroyed]
@@ -27102,6 +27120,40 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
+        // The machine's own staged rollback resolution can end a member of
+        // the failed batch instead of returning it to a lane (the attempt
+        // cap), and a persistent driver archives that input with its receipt
+        // before the defer sweep of the failed run. The archive removes every
+        // per-input member, so the sweep is answered from the record the
+        // resolution wrote: an input named in `staged_rollback_ended_inputs`
+        // and absent from every live input index is a no-op, for a sweep
+        // that is not a cancellation's. Nothing is re-queued, started again
+        // or returned to tracking, and nothing is said about the ended run.
+        // An untracked input the record does not name stays a rejection.
+        // The last guard keeps this arm apart from the refused-run arm
+        // above, which answers the sweep of a refused request.
+        transition DeferInputBehindBacklogEndedByStagedRollback {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input DeferInputBehindBacklog { input_id, cancelled_run_id }
+            guard "sweep_is_not_a_cancellations" { cancelled_run_id == None }
+            guard "input_ended_by_staged_rollback" {
+                self.staged_rollback_ended_inputs.contains(input_id)
+            }
+            guard "input_not_live" {
+                !self.input_phases.contains_key(input_id)
+                && !self.input_lane.contains_key(input_id)
+                && !self.input_recovery_lanes.contains_key(input_id)
+                && !self.input_run_associations.contains_key(input_id)
+            }
+            guard "not_the_refused_run_sweep" {
+                self.terminal_outcome != Some(TurnTerminalOutcome::Failed)
+                || self.terminal_cause_kind != Some(TurnTerminalCauseKind::RuntimeApplyFailure)
+                || self.last_runtime_apply_failure_cause != Some(RuntimeApplyFailureCause::RequestRefused)
+            }
+            update {}
+            to Idle
+        }
+
         // StageForRun: stage a queued input for a run. Removes the input
         // from its work lane - staged inputs are no longer "currently
         // queuable". `input_lane` is the singular ordered-membership authority.
@@ -27329,6 +27381,15 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_attempt_counts.get(input_id).get("value") >= self.max_stage_attempts
             }
             update {
+                // Record that this resolution ended the input, for the defer
+                // sweep that follows the failed batch: the record outlives
+                // the input's archive. A resolution for another run starts
+                // the record over.
+                if self.staged_rollback_ended_run != self.input_run_associations.get_cloned(input_id) {
+                    self.staged_rollback_ended_run = self.input_run_associations.get_cloned(input_id);
+                    self.staged_rollback_ended_inputs = EmptySet;
+                }
+                self.staged_rollback_ended_inputs.insert(input_id);
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);

@@ -35,6 +35,17 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- Rust API of `meerkat-runtime`, `meerkat-machine-schema` and `meerkat-machine-kernels`: the runtime machine (`MeerkatMachine`) records the inputs its own staged rollback resolution ended, and its defer sweep has an arm for them (see Fixed). `MeerkatMachineState` (meerkat-machine-schema `catalog::dsl::meerkat_machine` and meerkat-runtime `meerkat_machine::dsl`) and the kernel `generated::meerkat::State` gain the public fields `staged_rollback_ended_run: Option<RunId>` and `staged_rollback_ended_inputs` (a set of input ids), appended last. The kernel `generated::meerkat::TransitionId` gains five variants, appended last, so no existing variant's implicit discriminant moves:
+  - `DeferInputBehindBacklogEndedByStagedRollbackIdle`
+  - `DeferInputBehindBacklogEndedByStagedRollbackAttached`
+  - `DeferInputBehindBacklogEndedByStagedRollbackRunning`
+  - `DeferInputBehindBacklogEndedByStagedRollbackRetired`
+  - `DeferInputBehindBacklogEndedByStagedRollbackStopped`
+
+  Rust hosts only: a host that matches `TransitionId` exhaustively adds arms or a wildcard arm, and a struct literal of either state type names the two fields (one that ends with `..Default::default()` keeps compiling). No input, effect or outcome value changes, no wire form changes, and nothing new is stored: the two fields are facts of the running process.
+
 ### Added
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
@@ -64,6 +75,7 @@ them.
 
 ### Fixed
 
+- `meerkat-runtime`: on a session with a durable store, a turn that fails on every start no longer stops the session's runtime when another turn is waiting. After the third failed start the runtime ends the input (`max_attempts_exhausted`), as before. If another input had been accepted during that last start, the runtime then logged `failed to defer failed input batch behind backlog` (`DSL rejected DeferInputBehindBacklog: GuardRejected`) and stopped the session's executor: the waiting input was ended as `stopped` without running, and later inputs were refused with `Runtime not ready: stopped`. Now the waiting input runs, once, and the session keeps serving. The ended input is not started again, and its stored record and receipt are unchanged. A session without a durable store was not affected.
 - `meerkat-tools`: `skill_list_resources` no longer reports a skill the skill listing shows as not found. For such a skill, when no source returned a resource listing, the call failed with `skill not found: <source_uuid>/<skill_name>`, the answer for a key no source holds. Now, when the resource listing answers not found, the tool reads whether the skill listing shows the key (the listing `browse_skills` shows, for the key's source), and if it does the call fails with `The skill <source_uuid>/<skill_name> is listed, but no source returned a resource listing for it. This is not an empty listing. If load_skill is available, call it with this key to use the skill.` Unchanged: a key the skill listing does not show still answers `skill not found: <source_uuid>/<skill_name>`, whether no source holds it or the listing hides it from the caller (a skill whose required capability is unavailable, for one), so the new answer reveals no hidden skill; a successful resource listing, empty or not, is returned as before; the order in which sources are asked is unchanged; the tool error keeps its code (`execution_failed`). No public type, wire format, schema or SDK changes.
 
 ## [0.9.19] - 2026-11-26

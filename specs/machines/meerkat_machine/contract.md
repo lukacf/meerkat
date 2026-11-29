@@ -491,6 +491,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `peer_projection_epoch`: `u64`
 - `mob_overlay_epoch`: `u64`
 - `compaction_requested`: `Bool`
+- `staged_rollback_ended_run`: `Option<RunId>`
+- `staged_rollback_ended_inputs`: `Set<String>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -13399,6 +13401,56 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `refused_run_sweep`
   - `input_not_live`
+- To: `Stopped`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackIdle`
+- From: `Idle`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Idle`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackAttached`
+- From: `Attached`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Attached`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackRunning`
+- From: `Running`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Running`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackRetired`
+- From: `Retired`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
+- To: `Retired`
+
+### `DeferInputBehindBacklogEndedByStagedRollbackStopped`
+- From: `Stopped`
+- On: `DeferInputBehindBacklog`(input_id, cancelled_run_id)
+- Guards:
+  - `sweep_is_not_a_cancellations`
+  - `input_ended_by_staged_rollback`
+  - `input_not_live`
+  - `not_the_refused_run_sweep`
 - To: `Stopped`
 
 ### `StageForRunIdle`

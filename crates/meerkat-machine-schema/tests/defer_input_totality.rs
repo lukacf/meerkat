@@ -35,7 +35,21 @@
 //! terminal the machine holds, which is sound because each sweep directly
 //! follows its own run's persisted terminal, before any other run starts.
 //!
-//! This test pins all four arms: removing a no-op, absorbing corruption, or
+//! The machine's own staged rollback resolution can also end a member of
+//! the failed batch instead of returning it to a lane
+//! (`ResolveStagedRollbackMaxAttemptsExhausted`), and a persistent driver
+//! archives that input with its receipt before the defer sweep. The archive
+//! removes every per-input member, so no state the input once had can
+//! answer the sweep. The resolution therefore writes a record of its own,
+//! `staged_rollback_ended_inputs`, which the archive does not touch, and
+//! the `DeferInputBehindBacklogEndedByStagedRollback` no-op accepts an
+//! input only when that record names it, for a sweep that is not a
+//! cancellation's, and only when the input is absent from every live input
+//! index. Absence alone never answers: an untracked input the record does
+//! not name stays a loud rejection. The arm names the cause of a failed
+//! apply only to stay apart from the refused-run arm.
+//!
+//! This test pins all five arms: removing a no-op, absorbing corruption, or
 //! widening archived admission must remain a deliberate, reviewed change.
 
 use meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine;
@@ -165,6 +179,75 @@ fn assert_refused_run_guards(guards: &[Guard]) -> Result<(), IdentityError> {
     assert_absent_from_every_live_index(guards)
 }
 
+fn disjuncts(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::Or(terms) => terms.iter().flat_map(disjuncts).collect(),
+        _ => vec![expr],
+    }
+}
+
+/// The guards of the no-op for an input the staged rollback resolution
+/// ended: the sweep is not a cancellation's, the resolution's own record
+/// names the input, the input is absent from every live input index, and
+/// the run terminal is not a refused request (the refused-run arm answers
+/// that sweep, so the two never both match).
+fn assert_staged_rollback_guards(guards: &[Guard]) -> Result<(), IdentityError> {
+    let some_variant = |enum_name: &str, variant: &str| -> Result<Expr, IdentityError> {
+        Ok(Expr::Some(Box::new(Expr::NamedVariant {
+            enum_name: EnumTypeId::parse(enum_name)?,
+            variant: EnumVariantId::parse(variant)?,
+        })))
+    };
+    let required = [
+        Expr::Eq(
+            Box::new(Expr::Binding("cancelled_run_id".into())),
+            Box::new(Expr::None),
+        ),
+        Expr::Contains {
+            collection: Box::new(Expr::Field(FieldId::parse("staged_rollback_ended_inputs")?)),
+            value: Box::new(Expr::Binding("input_id".into())),
+        },
+    ];
+    for expected in required {
+        assert!(
+            guards
+                .iter()
+                .any(|guard| has_conjunct(&guard.expr, &expected)),
+            "deferral of an input the staged rollback resolution ended must require \
+             {expected:?}, got {guards:?}"
+        );
+    }
+    let not_refused = [
+        Expr::Neq(
+            Box::new(Expr::Field(FieldId::parse("terminal_outcome")?)),
+            Box::new(some_variant("TurnTerminalOutcome", "Failed")?),
+        ),
+        Expr::Neq(
+            Box::new(Expr::Field(FieldId::parse("terminal_cause_kind")?)),
+            Box::new(some_variant(
+                "TurnTerminalCauseKind",
+                "RuntimeApplyFailure",
+            )?),
+        ),
+        Expr::Neq(
+            Box::new(Expr::Field(FieldId::parse(
+                "last_runtime_apply_failure_cause",
+            )?)),
+            Box::new(some_variant("RuntimeApplyFailureCause", "RequestRefused")?),
+        ),
+    ];
+    assert!(
+        guards.iter().any(|guard| {
+            let terms = disjuncts(&guard.expr);
+            terms.len() == not_refused.len()
+                && not_refused.iter().all(|expected| terms.contains(&expected))
+        }),
+        "deferral of an input the staged rollback resolution ended must require that the run \
+         terminal is not a refused request, got {guards:?}"
+    );
+    assert_absent_from_every_live_index(guards)
+}
+
 #[test]
 fn defer_input_behind_backlog_is_total_over_resolved_members() -> Result<(), IdentityError> {
     let schema = dsl_meerkat_machine();
@@ -187,6 +270,7 @@ fn defer_input_behind_backlog_is_total_over_resolved_members() -> Result<(), Ide
                 format!("{DEFER_INPUT}AlreadyResolved{phase}"),
                 format!("{DEFER_INPUT}AlreadyArchived{phase}"),
                 format!("{DEFER_INPUT}EndedWithRefusedRun{phase}"),
+                format!("{DEFER_INPUT}EndedByStagedRollback{phase}"),
             ]
         })
         .collect();
@@ -195,8 +279,8 @@ fn defer_input_behind_backlog_is_total_over_resolved_members() -> Result<(), Ide
     assert_eq!(
         names, expected,
         "the DeferInputBehindBacklog input must have exactly the defer, \
-         already-resolved, exact-cancelled already-archived and \
-         ended-with-refused-run arms"
+         already-resolved, exact-cancelled already-archived, \
+         ended-with-refused-run and ended-by-staged-rollback arms"
     );
 
     for arm in arms {
@@ -223,6 +307,13 @@ fn defer_input_behind_backlog_is_total_over_resolved_members() -> Result<(), Ide
                 arm.updates.is_empty() && arm.emit.is_empty(),
                 "{name}: deferral of an input that ended with a refused run cannot mutate \
                  state or fabricate effects"
+            );
+        } else if name.contains("EndedByStagedRollback") {
+            assert_staged_rollback_guards(&arm.guards)?;
+            assert!(
+                arm.updates.is_empty() && arm.emit.is_empty(),
+                "{name}: deferral of an input the staged rollback resolution ended cannot \
+                 mutate state or fabricate effects"
             );
         } else if name.contains("AlreadyResolved") {
             assert!(

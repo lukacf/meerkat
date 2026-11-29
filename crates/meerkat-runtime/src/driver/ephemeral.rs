@@ -8787,6 +8787,92 @@ mod tests {
             .expect_err("an untracked input in the defer sweep is authority corruption");
     }
 
+    /// End `input_id` at the generated retry cap through the failed-run
+    /// rollback of `run_id`, as three failed starts do.
+    fn end_at_the_retry_cap(
+        driver: &mut EphemeralRuntimeDriver,
+        input_id: &InputId,
+        run_id: &RunId,
+    ) {
+        for _ in 0..3 {
+            driver
+                .machine_realize_stage_batch(std::slice::from_ref(input_id), run_id)
+                .unwrap();
+            driver
+                .rollback_staged(std::slice::from_ref(input_id))
+                .unwrap();
+        }
+        assert_eq!(
+            driver.input_phase(input_id),
+            Some(InputLifecycleState::Abandoned),
+            "retry policy must abandon the input at the generated cap"
+        );
+    }
+
+    /// The persistent form of the same class. A persistent driver archives
+    /// the input the retry cap ended, with its receipt, before the defer
+    /// sweep, and the archive removes every per-input member of the machine.
+    /// The machine answers the sweep from the record its own staged rollback
+    /// resolution wrote: the sweep is a no-op for that input, which is not
+    /// returned to tracking or to a lane. The record is the evidence, not
+    /// the absence: an untracked input it does not name is still refused in
+    /// the same state, and so is a cancellation's sweep of the recorded one.
+    #[tokio::test]
+    async fn defer_is_total_over_an_input_archived_after_the_retry_cap_ended_it() {
+        let mut driver =
+            EphemeralRuntimeDriver::new(LogicalRuntimeId::new("defer-archived-after-cap"));
+
+        let poison = prompt_input("poison");
+        let poison_id = poison.id().clone();
+        driver.accept_input(poison).await.unwrap();
+
+        let innocent = prompt_input("innocent");
+        let innocent_id = innocent.id().clone();
+        driver.accept_input(innocent).await.unwrap();
+
+        let run_id = RunId::new();
+        driver
+            .contract_begin_run_authority(run_id.clone())
+            .expect("runtime run authority should begin through generated DSL");
+        end_at_the_retry_cap(&mut driver, &poison_id, &run_id);
+        driver
+            .archive_terminal_inputs_after_durable_commit(std::slice::from_ref(&poison_id))
+            .expect("the ended input is archived as after its durable receipt");
+        assert_eq!(
+            driver.input_phase(&poison_id),
+            None,
+            "the archive removes the input from the machine's tracking"
+        );
+
+        driver
+            .defer_queued_inputs_behind_backlog(&[poison_id.clone(), innocent_id.clone()], None)
+            .expect(
+                "defer sweep must be total over a batch member the machine ended at the retry \
+                 cap and the driver archived",
+            );
+        assert_eq!(
+            driver.input_phase(&poison_id),
+            None,
+            "the no-op defer arm must not return an archived input to tracking"
+        );
+        assert!(
+            !driver.has_queued_input(&poison_id),
+            "the no-op defer arm must not return an archived input to a lane"
+        );
+        assert_eq!(driver.dsl_queue_lane(), vec![innocent_id]);
+
+        let unrecorded = InputId::new();
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&unrecorded), None)
+            .expect_err(
+                "an untracked input the staged rollback record does not name is still \
+                 authority corruption",
+            );
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&poison_id), Some(&run_id))
+            .expect_err("the record does not answer a cancellation's sweep");
+    }
+
     #[tokio::test]
     async fn authorized_batch_hydration_requires_exact_source() {
         let mut driver = EphemeralRuntimeDriver::new(LogicalRuntimeId::new("batch-source"));

@@ -19465,6 +19465,12 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResetStarterContinuationChain {
         pub input_id: String,
+        pub input_kind: AdmissionInputKind,
+        pub input_origin: AdmissionInputOriginKind,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperationStarterOutstanding {
+        pub operation_id: String,
     }
 }
 
@@ -19914,6 +19920,7 @@ pub enum Input {
     DeclareOperationStarterJob(inputs::DeclareOperationStarterJob),
     WithdrawOperationStarterJob(inputs::WithdrawOperationStarterJob),
     ResetStarterContinuationChain(inputs::ResetStarterContinuationChain),
+    ClassifyOperationStarterOutstanding(inputs::ClassifyOperationStarterOutstanding),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20530,6 +20537,9 @@ impl Input {
             Self::DeclareOperationStarterJob(_) => InputKind::DeclareOperationStarterJob,
             Self::WithdrawOperationStarterJob(_) => InputKind::WithdrawOperationStarterJob,
             Self::ResetStarterContinuationChain(_) => InputKind::ResetStarterContinuationChain,
+            Self::ClassifyOperationStarterOutstanding(_) => {
+                InputKind::ClassifyOperationStarterOutstanding
+            }
         }
     }
 }
@@ -20967,6 +20977,7 @@ pub enum InputKind {
     DeclareOperationStarterJob,
     WithdrawOperationStarterJob,
     ResetStarterContinuationChain,
+    ClassifyOperationStarterOutstanding,
 }
 
 pub mod signals {
@@ -22777,6 +22788,11 @@ pub mod effects {
         pub operation_id: String,
         pub continues: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperationStarterOutstandingClassified {
+        pub operation_id: String,
+        pub outstanding: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23061,6 +23077,7 @@ pub enum Effect {
     CompactionRequestConsumed(effects::CompactionRequestConsumed),
     QueuedInputAbandonResolved(effects::QueuedInputAbandonResolved),
     OperationStarterContinuationClassified(effects::OperationStarterContinuationClassified),
+    OperationStarterOutstandingClassified(effects::OperationStarterOutstandingClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -23332,6 +23349,7 @@ pub enum EffectKind {
     CompactionRequestConsumed,
     QueuedInputAbandonResolved,
     OperationStarterContinuationClassified,
+    OperationStarterOutstandingClassified,
 }
 
 pub mod command_capabilities {
@@ -26700,11 +26718,16 @@ pub enum TransitionId {
     ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle,
     ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached,
     ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning,
-    ClassifyOperationStarterContinuationIdle,
-    ClassifyOperationStarterContinuationAttached,
-    ClassifyOperationStarterContinuationRunning,
-    ClassifyOperationStarterContinuationRetired,
-    ClassifyOperationStarterContinuationStopped,
+    ClassifyOperationStarterContinuationContinuesIdle,
+    ClassifyOperationStarterContinuationContinuesAttached,
+    ClassifyOperationStarterContinuationContinuesRunning,
+    ClassifyOperationStarterContinuationContinuesRetired,
+    ClassifyOperationStarterContinuationContinuesStopped,
+    ClassifyOperationStarterContinuationDeclinesIdle,
+    ClassifyOperationStarterContinuationDeclinesAttached,
+    ClassifyOperationStarterContinuationDeclinesRunning,
+    ClassifyOperationStarterContinuationDeclinesRetired,
+    ClassifyOperationStarterContinuationDeclinesStopped,
     DeclareOperationStarterJobIdle,
     DeclareOperationStarterJobAttached,
     DeclareOperationStarterJobRunning,
@@ -26718,6 +26741,19 @@ pub enum TransitionId {
     ResetStarterContinuationChainIdle,
     ResetStarterContinuationChainAttached,
     ResetStarterContinuationChainRunning,
+    ResetStarterContinuationChainKeptIdle,
+    ResetStarterContinuationChainKeptAttached,
+    ResetStarterContinuationChainKeptRunning,
+    ClassifyOperationStarterOutstandingOwedIdle,
+    ClassifyOperationStarterOutstandingOwedAttached,
+    ClassifyOperationStarterOutstandingOwedRunning,
+    ClassifyOperationStarterOutstandingOwedRetired,
+    ClassifyOperationStarterOutstandingOwedStopped,
+    ClassifyOperationStarterOutstandingSettledIdle,
+    ClassifyOperationStarterOutstandingSettledAttached,
+    ClassifyOperationStarterOutstandingSettledRunning,
+    ClassifyOperationStarterOutstandingSettledRetired,
+    ClassifyOperationStarterOutstandingSettledStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

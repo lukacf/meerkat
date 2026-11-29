@@ -948,23 +948,6 @@ pub enum ContinuationKind {
     StarterJobEnded,
 }
 
-/// Whether admitting `input` resets the chain of job-end turns
-/// ([`ContinuationKind::StarterJobEnded`]): a prompt, peer message or request,
-/// external event or flow step whose typed origin is not the system. The
-/// machine counts the chain and applies the reset; this names the inputs that
-/// are someone else's word to the agent rather than the runtime's own.
-pub(crate) fn resets_starter_continuation_chain(input: &Input) -> bool {
-    let content_kind = matches!(
-        input.kind(),
-        crate::identifiers::InputKind::Prompt
-            | crate::identifiers::InputKind::PeerMessage
-            | crate::identifiers::InputKind::PeerRequest
-            | crate::identifiers::InputKind::ExternalEvent
-            | crate::identifiers::InputKind::FlowStep
-    );
-    content_kind && !matches!(input.header().source, InputOrigin::System)
-}
-
 /// Explicit continuation request that asks the runtime to keep draining
 /// ordinary work after a boundary-local event (for example, terminal peer
 /// responses injected into session state).
@@ -990,6 +973,11 @@ pub struct ContinuationInput {
     /// Optional runtime-owned turn append used to force a continuation turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_append: Option<ConversationAppend>,
+    /// Further runtime-owned turn appends, applied after `turn_append` in
+    /// order: the continuation of several ended jobs carries one record per
+    /// job. Empty unless `turn_append` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_turn_appends: Vec<ConversationAppend>,
 }
 
 impl ContinuationInput {
@@ -1023,36 +1011,46 @@ impl ContinuationInput {
             request_id: None,
             turn_tool_overlay: None,
             turn_append: None,
+            additional_turn_appends: Vec::new(),
         }
     }
 
-    /// Build the continuation that gives an idle session a turn for a
-    /// background job its own agent started.
+    /// Build the continuation that gives an idle session a turn for the
+    /// background jobs its own agent started.
     ///
-    /// `record` is the job's durable completion record (a `BackgroundJob`
-    /// notice whose block is `persisted`); it is the turn's content, so the
-    /// model's next request holds the job id, its terminal status and its
-    /// result. Like the ordinary detached wake
-    /// ([`Self::detached_background_op_completed`]) it is `Derived` and never
-    /// replayed after a restart; unlike it, it asks for the queue lane and
-    /// carries the kind [`ContinuationKind::StarterJobEnded`]: admission
-    /// makes it a queued content turn of its own, and past the chain bound
-    /// admits it with the policy and semantics of that ordinary wake.
-    pub fn starter_job_ended(record: meerkat_core::types::SystemNoticeMessage) -> Self {
+    /// `record` and `further_records` are the jobs' durable completion
+    /// records, one per ended job (each a `BackgroundJob` notice whose block
+    /// is `persisted`, as `SystemNoticeMessage::persisted_background_job`
+    /// builds it); they are the turn's content, in order, so the model's next
+    /// request holds each job's id, terminal status and result. Like the
+    /// ordinary detached wake ([`Self::detached_background_op_completed`]) it
+    /// is `Derived` and never replayed after a restart; unlike it, it asks
+    /// for the queue lane and carries the kind
+    /// [`ContinuationKind::StarterJobEnded`]: admission makes it a queued
+    /// content turn of its own, and past the chain bound admits it with the
+    /// policy and semantics of that ordinary wake.
+    pub fn starter_job_ended(
+        record: meerkat_core::types::SystemNoticeMessage,
+        further_records: Vec<meerkat_core::types::SystemNoticeMessage>,
+    ) -> Self {
+        fn append(record: meerkat_core::types::SystemNoticeMessage) -> ConversationAppend {
+            ConversationAppend {
+                runtime_source: None,
+                role: ConversationAppendRole::SystemNotice,
+                content: CoreRenderable::SystemNotice {
+                    kind: record.kind,
+                    body: record.body,
+                    blocks: record.blocks,
+                },
+                identity: None,
+            }
+        }
         let mut continuation = Self::detached_background_op_completed();
         continuation.reason = "starter_job_ended".to_string();
         continuation.continuation_kind = ContinuationKind::StarterJobEnded;
         continuation.handling_mode = HandlingMode::Queue;
-        continuation.turn_append = Some(ConversationAppend {
-            runtime_source: None,
-            role: ConversationAppendRole::SystemNotice,
-            content: CoreRenderable::SystemNotice {
-                kind: record.kind,
-                body: record.body,
-                blocks: record.blocks,
-            },
-            identity: None,
-        });
+        continuation.turn_append = Some(append(record));
+        continuation.additional_turn_appends = further_records.into_iter().map(append).collect();
         continuation
     }
 }
@@ -1622,6 +1620,7 @@ pub(crate) fn runtime_input_projection(
         append: input_to_append(input),
         additional_appends: match input {
             Input::Prompt(prompt) => prompt.typed_turn_appends.clone(),
+            Input::Continuation(continuation) => continuation.additional_turn_appends.clone(),
             _ => Vec::new(),
         },
     }
@@ -2535,6 +2534,7 @@ mod tests {
                 },
                 identity: None,
             }),
+            additional_turn_appends: Vec::new(),
         });
         let projection = runtime_input_projection_for_machine_batch(&input);
         assert_eq!(
@@ -3695,6 +3695,7 @@ mod tests {
             request_id: None,
             turn_tool_overlay: None,
             turn_append: None,
+            additional_turn_appends: Vec::new(),
         });
         assert_eq!(continuation.kind(), InputKind::Continuation);
 

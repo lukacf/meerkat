@@ -2865,10 +2865,10 @@ mod job_end_wakes_starter_rows {
         /// Start another background job (the chain row).
         StartAnotherJob,
         /// Use the job's RESULT: for a durable record it has not acted on,
-        /// anywhere in the request, write the result the record carries (the
-        /// last line of its detail) into the file named by the record's job
-        /// id. The argument of the call is the result itself, so the action
-        /// can only come from that job's record.
+        /// anywhere in the request, write the result the record carries (its
+        /// detail) into the file named by the record's job id. The argument
+        /// of the call is the result itself, so the action can only come
+        /// from that job's record.
         UseResult,
     }
 
@@ -2994,11 +2994,7 @@ mod job_end_wakes_starter_rows {
                         serde_json::json!({ "command": CHAINED_JOB, "background": true }),
                     ),
                     OnJobBlock::UseResult => {
-                        let result = block
-                            .detail
-                            .as_deref()
-                            .and_then(|detail| detail.lines().last())
-                            .unwrap_or_default();
+                        let result = block.detail.as_deref().unwrap_or_default();
                         (
                             call_id.clone(),
                             "shell",
@@ -4302,7 +4298,7 @@ mod job_end_wakes_starter_rows {
 
         assert!(woke, "the two ends started no run");
         assert_eq!(runs, 1, "the two ends did not start exactly one run");
-        let mut expected = vec![
+        let mut expected = [
             (first.clone(), "r12-first-result"),
             (second.clone(), "r12-second-result"),
         ];
@@ -4310,20 +4306,13 @@ mod job_end_wakes_starter_rows {
         assert_eq!(
             records
                 .iter()
-                .map(|block| (
-                    block.job_id.clone(),
-                    block.status,
-                    block
-                        .detail
-                        .as_deref()
-                        .and_then(|detail| detail.lines().last())
-                ))
+                .map(|block| (block.job_id.clone(), block.status, block.detail.as_deref()))
                 .collect::<Vec<_>>(),
             expected
                 .iter()
                 .map(|(job_id, result)| (job_id.clone(), JobEndStatus::Completed, Some(*result)))
                 .collect::<Vec<_>>(),
-            "the run does not carry one record per job, each with its own id and result"
+            "the run does not carry one record per job, each with its own id and bare result"
         );
         assert_eq!(
             used,

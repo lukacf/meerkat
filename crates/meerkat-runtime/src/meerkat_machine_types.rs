@@ -1581,10 +1581,15 @@ meerkat_machine_runtime_internal_inputs!(
         DeclareOperationStarterJob,
         WithdrawOperationStarterJob,
     ],
-    // The reset of the job-end turn chain, applied by the session's driver
-    // when it admits a content input whose origin is not the system.
+    // The reset of the job-end turn chain: the session's driver hands every
+    // admitted input's kind and origin, and the machine decides.
     InputQueueLifecycle => [
         ResetStarterContinuationChain,
+    ],
+    // Whether a job of the session's own agent is still owed its end's turn,
+    // asked by the operations registry of its own instance.
+    OperationLifecycle => [
+        ClassifyOperationStarterOutstanding,
     ],
 );
 

@@ -61,12 +61,14 @@ starts no turn of its own:
   request, the agent gets its turn for the job then.
 - A job the host started for the session, and a script monitor. A monitor's
   declared delivery decides how its signals arrive.
+- A job whose process could not be started. The `shell` call that asked for
+  it returns the failure, in the turn that made the call.
 - A job whose worker was lost, and a job that a rebuilt session or a
   restarted host finds again. Only an end that the job's own running attempt
   observed wakes the agent, and only in the session that started the job.
 - A cancellation that is only requested, and the cancellation of a job that
-  was not running. A running job's committed cancellation is the end that
-  wakes the agent.
+  was not running or whose worker was lost. A running job's committed
+  cancellation is the end that wakes the agent.
 
 This is a bounded behaviour, not automatic continuation without end: at most
 eight such turns in a row, then the ordinary notice. The count starts again

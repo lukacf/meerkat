@@ -322,9 +322,14 @@
 \* One witness and one seeded defect lie one machine step deeper (a later
 \* start withdrawn while its binding is paused; the completion of the later
 \* start that clears a mark it did not weigh): the runner makes those two
-\* runs at the given bound plus one. The runs whose violation lies nine
-\* states or more from the initial state are made under AuditQuietWorld
-\* (see there); every witness and seeded defect run takes one worker.
+\* runs at the given bound plus one. The runs whose violation lies eight
+\* states or more from the initial state and comes after an incomplete end
+\* are made under AuditQuietWorld (see there); every witness and seeded
+\* defect run takes one worker. Two families of arms are first taken at
+\* the deeper step (the completion that keeps another's mark, the
+\* withdrawal under the marker off Active), so the whole-space run never
+\* steps through them: the runner also checks every property of this
+\* module at the bound plus one inside AuditQuietWorld, which does.
 \*
 \* Scope limits: where a store reads the observations (one lock or one
 \* transaction with the start), the ledger's rows and what a reopen reads are
@@ -987,15 +992,18 @@ AuditSpec == AuditInit /\ [][AuditNext]_<<vars, auditVars>>
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
 
-\* A quieter world, for the runs whose violation lies nine states or more
-\* from the initial state (the runner names them; all of them come after
-\* an incomplete end): the clock stands, the ledger's epoch is never raised
+\* A quieter world, for the runs whose violation lies eight states or more
+\* from the initial state and comes after an incomplete end (the runner
+\* names them), and for one run of every property one machine step past
+\* the bound: the clock stands, the ledger's epoch is never raised
 \* and its row names this binding, the target never claims the item, the
 \* host's switch stays on once a record exists, no first record is
 \* unresolved and the binding is never superseded. A constraint only takes
 \* behaviors away: a state reached under it is reached without it, so a
 \* witness found under it is reached in the whole space and a seeded defect
-\* refused under it is refused there. The whole-space run never takes it.
+\* refused under it is refused there; a property that holds under it is
+\* shown only for the behaviors it leaves. The whole-space run at the
+\* bound never takes it.
 AuditQuietWorld ==
     /\ audit_clock = 1
     /\ audit_ledger_epoch = 1

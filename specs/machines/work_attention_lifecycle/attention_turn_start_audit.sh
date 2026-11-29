@@ -23,11 +23,13 @@
 # usage: attention_turn_start_audit.sh <max-steps> [--mutants]
 #          [--part space|witnesses|mutants] [extra tlc args...]
 #
-# With no --part it makes the whole-space run, then the witness runs and,
-# with --mutants, the seeded defects, in that order. --part space makes
-# only the whole-space run, --part witnesses only the witness runs and
-# --part mutants only the seeded defects, so the three can be made side by
-# side; every run is made by exactly one of the three parts.
+# With no --part it makes the two space runs (every audit property one
+# machine step past the bound inside the quiet world, then the whole space
+# at the bound), then the witness runs and, with --mutants, the seeded
+# defects, in that order. --part space makes only the two space runs,
+# --part witnesses only the witness runs and --part mutants only the seeded
+# defects, so the three can be made side by side; every run is made by
+# exactly one of the three parts.
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's step
@@ -47,7 +49,11 @@
 # Each defect is described where it is seeded. The least bound is 6. One
 # witness and one seeded defect lie one machine step deeper than the rest;
 # those two runs are made at the given bound plus one, and the whole-space
-# run stays at the given bound.
+# run stays at the given bound. Two families of arms (the completion that
+# keeps another's mark, the withdrawal under the marker in a binding that
+# is not Active) are first taken at that deeper step, so the whole-space
+# run never steps through them: the quiet-world space run, at the bound
+# plus one with every audit property and invariant, does.
 # A witness or mutant run uses one worker, so the violation TLC reports is
 # the shallowest one and its trace is whole (for a run listed in
 # narrow_runs: the shallowest in the quiet world, see there). Such a run
@@ -98,8 +104,8 @@ fi
 # given bound plus one; the whole-space run stays at the bound.
 deep_steps=$(( max_steps + 1 ))
 deep_witnesses=" StartWithdrawnWhilePausedIsPutBackWithoutItsMark "
-# The runs whose violation lies nine states or more from the initial state,
-# all of them after an incomplete end, are made in the quiet world the audit
+# The runs whose violation lies eight states or more from the initial state
+# and comes after an incomplete end are made in the quiet world the audit
 # module states (AuditQuietWorld: the clock stands, the ledger's epoch and
 # row stay, the target never claims the item, the switch stays on, no
 # first record is unresolved, the binding is never superseded). A
@@ -403,6 +409,23 @@ expect_violation() {
 }
 
 if [[ -z "${part}" || "${part}" == "space" ]]; then
+# First, because it is quick: every audit property and invariant one machine
+# step past the bound, in the quiet world. The completion that keeps
+# another's mark and the withdrawal under the marker off Active are first
+# taken at that step; this run steps through both.
+quiet_cfg="${work_dir}/safety-quiet.cfg"
+write_cfg "${quiet_cfg}" "" "${deep_steps}"
+replace_exact_line "  AuditStateConstraint" "  AuditStateConstraint
+  AuditQuietWorld" "${quiet_cfg}"
+run_tlc safety-quiet "${quiet_cfg}" "${model_dir}" "${safety_workers}" \
+  "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
+cat "${work_dir}/safety-quiet.log"
+record safety-quiet "$(grep -cF -- "Model checking completed. No error has been found." "${work_dir}/safety-quiet.log" || true) line(s) 'Model checking completed. No error has been found.'" "${tlc_status}"
+if [[ "${tlc_status}" != "0" ]] \
+  || ! grep -q "Model checking completed. No error has been found." "${work_dir}/safety-quiet.log"; then
+  echo "error: attention turn start audit failed in the quiet world (tlc exit ${tlc_status}, bound ${deep_steps})" >&2
+  exit 1
+fi
 safety_cfg="${work_dir}/safety.cfg"
 write_cfg "${safety_cfg}" ""
 run_tlc safety "${safety_cfg}" "${model_dir}" "${safety_workers}" \

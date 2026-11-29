@@ -9567,14 +9567,31 @@ impl MeerkatMachine {
                 let worker = crate::tokio::spawn(runtime_stop_coordinator_poll_scope(
                     coordinator_id,
                     async move {
-                        worker_machine
+                        let result = worker_machine
                             .run_owned_runtime_stop_cleanup(
                                 &worker_session_id,
                                 &worker_epoch_id,
                                 teardown_slot,
                                 work,
                             )
-                            .await
+                            .await;
+                        // The stop swept the runtime's inputs: that is the
+                        // end of the session for the peer records the
+                        // machine held marked, and no completion bridge is
+                        // left for such an input. What the stop made owed
+                        // is sent by its own cleanup, before any caller is
+                        // answered, so a caller that left at its grace
+                        // loses nothing. A failed cleanup sends nothing: its
+                        // retry, or the registration's next end, does.
+                        if result.is_ok() {
+                            worker_machine
+                                .send_owed_peer_end_answers_of_stopped_registration(
+                                    &worker_session_id,
+                                    &worker_epoch_id,
+                                )
+                                .await;
+                        }
+                        result
                     },
                 ));
                 crate::tokio::spawn(async move {

@@ -1451,11 +1451,15 @@ class CensusPhases(unittest.TestCase):
         self.ran = []
 
     @contextlib.contextmanager
-    def world(self, out, outputs, root):
+    def world(self, out, outputs, root, cargo=None):
         """The census with what it reads of the repository `root`, its
         packaging and its commands replaced, for a release list of the one
-        crate `demo`. `self.ran` holds the commands it starts."""
+        crate `demo`. `self.ran` holds the commands it starts and
+        `self.echoed` whether each was to print its output while it ran.
+        With `cargo`, the census runs that program as cargo through its own
+        `run`, and `outputs` is not read."""
         self.ran = ran = []
+        self.echoed = echoed = []
 
         def package(_root, _crates, _all_crates, _dirs, target, _allow_dirty, _env):
             unpacked = target / "ws" / "demo-0.9.12"
@@ -1463,10 +1467,11 @@ class CensusPhases(unittest.TestCase):
             (unpacked / "Cargo.toml").write_text(PHASED_PACKAGE)
             return {"demo": unpacked}
 
-        def command(cmd, cwd, env, log):
+        def command(cmd, cwd, env, log, echo=False):
             where = {out / "ws": "the unpacked workspace", root: "the repository"}.get(cwd, str(cwd))
             self.assertEqual(cmd[0], "cargo")
             ran.append((cmd[1:], where, pathlib.Path(env["CARGO_TARGET_DIR"]).relative_to(out).as_posix(), log.name))
+            echoed.append(echo)
             code, output = outputs[log.name]
             log.write_text(output)
             return code, output
@@ -1481,16 +1486,19 @@ class CensusPhases(unittest.TestCase):
             "package_and_unpack": package,
             "run": command,
         }
+        if cargo is not None:
+            replaced["cargo"] = lambda: str(cargo)
+            del replaced["run"]
         with contextlib.ExitStack() as stack:
             for name, replacement in replaced.items():
                 stack.enter_context(unittest.mock.patch.object(pcs, name, replacement))
             yield
 
-    def census(self, out, outputs, phase=None, crates=("demo",)):
+    def census(self, out, outputs, phase=None, crates=("demo",), cargo=None):
         """The census's own `census` in that world: (exit code, what it
         printed). `self.ran` holds the commands it started, also when it
         raises."""
-        with self.world(out, outputs, self.root), contextlib.redirect_stdout(io.StringIO()) as printed:
+        with self.world(out, outputs, self.root, cargo), contextlib.redirect_stdout(io.StringIO()) as printed:
             code = pcs.census(self.root, list(crates), out, "mirror", False, phase)
         return code, printed.getvalue()
 
@@ -1703,6 +1711,126 @@ class CensusPhases(unittest.TestCase):
                 self.assertEqual(self.ran, [])
                 self.assertFalse((self.tmp / "out").exists())
 
+    def test_a_phase_passes_its_commands_output_through_and_the_unphased_census_does_not(self):
+        self.census(self.tmp / "whole", phased_outputs())
+        self.assertEqual(self.echoed, [False, False, False, False])
+        for phase in pcs.CENSUS_PHASES:
+            self.census(self.tmp / "phased", phased_outputs(), phase)
+            self.assertEqual(self.echoed, [True], phase)
+
+    def test_passing_a_commands_output_through_changes_neither_what_it_returns_nor_its_log(self):
+        # Both streams, a carriage return, a line that reads like a workflow
+        # command, an empty line, a last line without a newline, a failure.
+        script = (
+            "import sys\n"
+            "def say(stream, text):\n"
+            "    stream.write(text)\n"
+            "    stream.flush()\n"
+            "say(sys.stderr, '   Compiling demo v0.9.12\\n')\n"
+            "say(sys.stdout, 'test tests::alpha ... ok\\r\\n::error::a line of the command\\n\\n')\n"
+            "say(sys.stderr, 'warning: unused\\n')\n"
+            "say(sys.stdout, 'the last line has no newline')\n"
+            "sys.exit(3)\n"
+        )
+        output = ("   Compiling demo v0.9.12\ntest tests::alpha ... ok\n::error::a line of the command\n\n"
+                  "warning: unused\nthe last line has no newline")
+        results = {}
+        for name, arguments in (("as before", {}), ("quiet", {"echo": False}), ("passed through", {"echo": True})):
+            log = self.tmp / f"{name}.log"
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                code, returned = pcs.run([sys.executable, "-c", script], self.tmp, dict(os.environ), log, **arguments)
+            results[name] = (code, returned, log.read_bytes(), printed.getvalue())
+        self.assertEqual(results["as before"], results["quiet"])
+        self.assertEqual(results["quiet"][:2], (3, output))
+        self.assertEqual(results["quiet"][3], "", "nothing is printed unless asked")
+        self.assertEqual(results["passed through"][:3], results["quiet"][:3], "the return and the log's bytes")
+        passed = results["passed through"][3].splitlines()
+        self.assertEqual(passed, [pcs.ECHO_PREFIX + line for line in output.split("\n")])
+        self.assertFalse([line for line in passed if line.startswith("::")], "no line can be read as a workflow command")
+
+    def stand_in_cargo(self):
+        """A program the census runs as cargo: it answers the census's four
+        commands for the crate `demo` on both streams, as cargo does, with a
+        carriage return, a line that reads like a workflow command and a last
+        line without a newline among its lines. Returns (its path, command
+        log -> the lines it writes)."""
+        test = ("     Running unittests src/lib.rs\ntest tests::alpha ... ok\n::error::a line of the command\n\n"
+                "warning: unused\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+        lines = {
+            "demo.naive.log": ["   Compiling demo v0.9.12", "    Finished `test` profile"],
+            "demo.test.log": test.split("\n"),
+            "demo.list-standalone.log": phased_listing("demo-0.9.12").splitlines(),
+            "demo.list-workspace.log": phased_listing("crates/demo").splitlines(),
+        }
+        path = self.tmp / "cargo-stand-in"
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            f"STANDALONE = {phased_listing('demo-0.9.12')!r}\n"
+            f"WORKSPACE = {phased_listing('crates/demo')!r}\n"
+            "arguments = sys.argv[1:]\n"
+            "def say(stream, text):\n"
+            "    stream.write(text)\n"
+            "    stream.flush()\n"
+            "if '--no-run' in arguments:\n"
+            "    say(sys.stderr, '   Compiling demo v0.9.12\\n')\n"
+            "    say(sys.stderr, '    Finished `test` profile\\n')\n"
+            "elif '--no-fail-fast' in arguments:\n"
+            "    say(sys.stderr, '     Running unittests src/lib.rs\\n')\n"
+            "    say(sys.stdout, 'test tests::alpha ... ok\\r\\n::error::a line of the command\\n\\n')\n"
+            "    say(sys.stderr, 'warning: unused\\n')\n"
+            "    say(sys.stdout, 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
+            "elif '--list' in arguments:\n"
+            "    say(sys.stdout, WORKSPACE if any('workspace-tests' in word for word in arguments) else STANDALONE)\n"
+            "else:\n"
+            "    sys.exit(2)\n"
+        )
+        path.chmod(0o755)
+        return path, lines
+
+    def test_the_phases_logs_parts_and_report_are_the_same_with_and_without_the_passing_through(self):
+        cargo, lines = self.stand_in_cargo()
+        out = self.tmp / "census"
+        run = pcs.run
+
+        def written():
+            """What the census left in `out`, which is then removed: the same
+            path again, so the logs' own lines about it are the same."""
+            kept = {path.relative_to(out).as_posix(): path.read_bytes()
+                    for directory in ("logs", "parts") if (out / directory).is_dir()
+                    for path in sorted((out / directory).iterdir())}
+            kept["census.json"] = (out / "census.json").read_bytes()
+            shutil.rmtree(out)
+            return kept
+
+        def phased():
+            results = [self.census(out, None, phase, cargo=cargo) for phase in pcs.CENSUS_PHASES]
+            return [code for code, _printed in results], "".join(printed for _code, printed in results), written()
+
+        with unittest.mock.patch.object(pcs, "run", lambda cmd, cwd, env, log, echo=False: run(cmd, cwd, env, log)):
+            quiet_codes, quiet_printed, quiet = phased()
+        codes, printed, passed = phased()
+        self.assertEqual((codes, quiet_codes), ([0, 0, 0, 0], [0, 0, 0, 0]))
+        # Every log, every part and the report: the same bytes.
+        self.assertEqual(passed, quiet)
+        self.assertEqual(sorted(passed), sorted(
+            ["census.json", *(f"logs/{log}" for log in lines), *(f"parts/demo.{phase}.json" for phase in pcs.CENSUS_PHASES)]))
+        self.assertEqual(json.loads(passed["census.json"])[0]["results"], [["ok", "2", "0", "0"]])
+        # What was passed through is every line of every command, in order,
+        # each behind the prefix; without it nothing of a command is printed.
+        self.assertEqual([line[len(pcs.ECHO_PREFIX):] for line in printed.splitlines() if line.startswith(pcs.ECHO_PREFIX)],
+                         [line for log in lines for line in lines[log]])
+        self.assertFalse([line for line in printed.splitlines() if line.startswith("::")])
+        self.assertNotIn(pcs.ECHO_PREFIX, quiet_printed)
+        self.assertEqual([line for line in printed.splitlines() if not line.startswith(pcs.ECHO_PREFIX)],
+                         quiet_printed.splitlines())
+        # The unphased census passes nothing through and writes the same
+        # logs and the same report.
+        code, whole_printed = self.census(out, None, cargo=cargo)
+        whole = written()
+        self.assertEqual((code, whole_printed), (0, f"  {'demo':<36}OK\n"))
+        self.assertEqual(whole, {name: content for name, content in passed.items() if not name.startswith("parts/")})
+
     def test_the_census_command_hands_the_phase_to_the_census(self):
         crates = ["first", "demo", "last"]
         self.assertEqual(census_starts(["--crate", "demo"], crates), (0, ["demo"], None))
@@ -1718,10 +1846,14 @@ class CensusJobPhases(unittest.TestCase):
     jobs' censuses run whole."""
 
     ISOLATE = "long"
+    # Each value beside its total: memory, swap, the disk, and the load
+    # beside the processor count.
     RESOURCES = re.compile(
         r"resources phase=(\S+) at=(start|running|end) utc=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ "
-        r"mem_available_mib=(\d+|unknown) swap_free_mib=(\d+|unknown) disk_free_mib=(\d+|unknown) "
-        r"load=(\d+\.\d\d,\d+\.\d\d,\d+\.\d\d|unknown)"
+        r"mem_available_mib=(\d+|unknown) mem_total_mib=(\d+|unknown) "
+        r"swap_free_mib=(\d+|unknown) swap_total_mib=(\d+|unknown) "
+        r"disk_free_mib=(\d+|unknown) disk_total_mib=(\d+|unknown) "
+        r"load=(\d+\.\d\d,\d+\.\d\d,\d+\.\d\d|unknown) cpus=(\d+|unknown)"
     )
 
     def crates(self):
@@ -1805,12 +1937,15 @@ class CensusJobPhases(unittest.TestCase):
             self.assertEqual(pcj.main(["plan", "--partitions", "8", "--isolate", workflow_census_jobs()[2]]), 0)
         self.assertEqual(printed.getvalue().splitlines()[-1], lines[-1])
 
-    def phase_prints(self, out, phase="test"):
+    def phase_prints(self, out, phase="test", during=None):
         """What the isolated job prints for a phase whose census runs until
-        a resource line has been printed while it ran."""
+        a resource line has been printed while it ran. `during` is called in
+        the census, before it waits."""
         printed = io.StringIO()
 
         def census(_command):
+            if during is not None:
+                during()
             deadline = time.monotonic() + 30
             while " at=running " not in printed.getvalue() and time.monotonic() < deadline:
                 time.sleep(0.005)
@@ -1822,6 +1957,18 @@ class CensusJobPhases(unittest.TestCase):
             code = pcj.run(self.crates(), pcj.ISOLATED, 8, self.ISOLATE, out, phase, pcs.CENSUS_PHASES)
         self.assertEqual(code, 7, "the census's exit code is the step's")
         return printed.getvalue().splitlines()
+
+    def kept_while_running(self, log, earlier=0):
+        """The kept file's lines once it holds, after its first `earlier`
+        lines, a line printed while the phase ran: read while the phase
+        still runs."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            lines = log.read_text().splitlines() if log.is_file() else []
+            if any(" at=running " in line for line in lines[earlier:]):
+                return lines
+            time.sleep(0.005)
+        return []
 
     def test_a_phase_prints_the_runners_resources_at_its_start_every_interval_and_at_its_end(self):
         self.assertEqual(pcj.RESOURCE_INTERVAL_SECONDS, 60.0)
@@ -1838,17 +1985,48 @@ class CensusJobPhases(unittest.TestCase):
         self.assertEqual(set(at[1:-1]), {"running"})
         if pathlib.Path("/proc/meminfo").is_file():
             self.assertFalse([line for line in lines[1:] if "unknown" in line], "every value is read on Linux")
+            for reading in readings:
+                available, total, swap_free, swap_total, disk_free, disk_total = (int(reading.group(n)) for n in range(3, 9))
+                self.assertLessEqual(available, total)
+                self.assertLessEqual(swap_free, swap_total)
+                self.assertLessEqual(disk_free, disk_total)
+                self.assertGreaterEqual(int(reading.group(10)), 1)
         # No census directory yet: the lines are printed, and nothing is made.
         self.assertFalse((out / "census").exists())
 
-    def test_a_phases_resource_lines_are_kept_with_the_logs_the_upload_takes(self):
+    def test_a_phases_resource_lines_are_kept_as_they_are_printed_with_the_logs_the_upload_takes(self):
         out = pathlib.Path(tempfile.mkdtemp(prefix="census-resources-"))
         self.addCleanup(shutil.rmtree, out)
-        (out / "logs").mkdir()
-        first = self.phase_prints(out, "naive-build")[1:]
-        self.assertEqual((out / "logs" / "resources.log").read_text().splitlines(), first)
-        second = self.phase_prints(out, "test")[1:]
-        self.assertEqual((out / "logs" / "resources.log").read_text().splitlines(), first + second)
+        log = out / "logs" / "resources.log"
+        seen = []
+
+        def census_makes_the_logs_directory():
+            # As the first phase's census does, after the phase's first line.
+            (out / "logs").mkdir()
+            seen.append(self.kept_while_running(log))
+
+        first = self.phase_prints(out, "naive-build", census_makes_the_logs_directory)[1:]
+        # While the phase ran the file held its lines so far, the first one
+        # (printed before the directory existed) included, and no end line:
+        # a phase that never ends leaves them.
+        self.assertGreaterEqual(len(seen[0]), 2)
+        self.assertEqual(seen[0], first[: len(seen[0])])
+        self.assertIn(" at=start ", seen[0][0])
+        self.assertFalse([line for line in seen[0] if " at=end " in line])
+        self.assertEqual(log.read_text().splitlines(), first)
+        second = self.phase_prints(out, "test", lambda: seen.append(self.kept_while_running(log, len(first))))[1:]
+        self.assertEqual(seen[1], (first + second)[: len(seen[1])])
+        self.assertGreater(len(seen[1]), len(first))
+        self.assertFalse([line for line in seen[1][len(first):] if " at=end " in line])
+        self.assertEqual(log.read_text().splitlines(), first + second)
+
+    def test_a_resource_line_that_cannot_be_kept_does_not_fail_the_phase(self):
+        out = pathlib.Path(tempfile.mkdtemp(prefix="census-resources-"))
+        self.addCleanup(shutil.rmtree, out)
+        (out / "logs" / "resources.log").mkdir(parents=True)
+        lines = self.phase_prints(out)
+        self.assertTrue(all(self.RESOURCES.fullmatch(line) for line in lines[1:]), lines)
+        self.assertEqual(list((out / "logs" / "resources.log").iterdir()), [])
 
     def test_a_census_that_runs_whole_prints_no_resource_line(self):
         with unittest.mock.patch.object(pcj, "start_census", return_value=0), \

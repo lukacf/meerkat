@@ -35,13 +35,15 @@ scripts/release-rust-crates.sh lists.
       in that order with the same DIR, run the commands the census of NAME
       runs, in its order. Each writes its part to DIR/parts; the last reads
       the parts and writes the census.json the unphased census of NAME
-      writes, so that file exists only when every part does. A phase exits 1
-      when its command fails, after writing its part (which records the exit
-      code); the later phases still run, as the unphased census runs its
-      later commands, and the last phase's exit code is the census's: 1 when
-      the row has any problem. A phase whose earlier parts are missing or
-      unreadable, or whose own part exists, is a usage error before its
-      command runs.
+      writes, so that file exists only when every part does. A phase prints
+      its command's output as it arrives, each line behind `  | `, and
+      writes it to the command's log as the unphased census does. A phase
+      exits 1 when its command fails, after writing its part (which records
+      the exit code); the later phases still run, as the unphased census
+      runs its later commands, and the last phase's exit code is the
+      census's: 1 when the row has any problem. A phase whose earlier parts
+      are missing or unreadable, or whose own part exists, is a usage error
+      before its command runs.
 
   published_crates_standalone.py guard [--crate NAME ...]
 
@@ -1160,10 +1162,32 @@ def parity(entry: dict, workspace: dict[str, set[str]], standalone: dict[str, se
     return problems
 
 
-def run(cmd: list[str], cwd: pathlib.Path, env: dict[str, str], log: pathlib.Path) -> tuple[int, str]:
-    proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    log.write_text(f"$ {' '.join(cmd)}\n# cwd {cwd}\n{proc.stdout}\n# rc {proc.returncode}\n")
-    return proc.returncode, proc.stdout
+# What a command's line is printed behind when it is passed through to the
+# caller's own output: it marks the line as the command's, and no line of a
+# command starts the way a workflow command does (`::`).
+ECHO_PREFIX = "  | "
+
+
+def run(cmd: list[str], cwd: pathlib.Path, env: dict[str, str], log: pathlib.Path,
+        echo: bool = False) -> tuple[int, str]:
+    """Run `cmd`, write its output (standard output and error, as one stream)
+    and exit code to `log`, and return both. With `echo` each line is also
+    printed as it arrives, behind ECHO_PREFIX: the same command, the same
+    pipe, the same log and the same return, with the output visible while
+    the command still runs."""
+    if echo:
+        lines = []
+        with subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True) as proc:
+            for line in proc.stdout:
+                lines.append(line)
+                print(ECHO_PREFIX + line.rstrip("\n"), flush=True)
+        code, output = proc.returncode, "".join(lines)
+    else:
+        proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        code, output = proc.returncode, proc.stdout
+    log.write_text(f"$ {' '.join(cmd)}\n# cwd {cwd}\n{output}\n# rc {code}\n")
+    return code, output
 
 
 def build_env(stack: str, target_dir: pathlib.Path, rust_toolchain: str | None) -> dict[str, str]:
@@ -1349,26 +1373,28 @@ CENSUS_PART_MEMBERS = {
 
 def census_phase(phase: str, crate: str, features: list[str], workspace_features: list[str], root: pathlib.Path,
                  ws: pathlib.Path, logs: pathlib.Path, standalone_env: dict[str, str],
-                 workspace_env: dict[str, str]) -> dict:
+                 workspace_env: dict[str, str], echo: bool = False) -> dict:
     """Run the census command `phase` names for `crate` and return its part:
-    the exit code and what the row reads of the output."""
+    the exit code and what the row reads of the output. With `echo` the
+    command's output is also printed while it runs (`run`)."""
     feature_args = ["--features", ",".join(features)] if features else []
     if phase == "naive-build":
-        rc, _ = run([cargo(), "test", "-p", crate, "--no-run"], ws, standalone_env, logs / f"{crate}.naive.log")
+        rc, _ = run([cargo(), "test", "-p", crate, "--no-run"], ws, standalone_env, logs / f"{crate}.naive.log",
+                    echo=echo)
         return {"rc": rc}
     if phase == "test":
         rc, output = run([cargo(), "test", "-p", crate, *feature_args, "--no-fail-fast"], ws, standalone_env,
-                         logs / f"{crate}.test.log")
+                         logs / f"{crate}.test.log", echo=echo)
         results = re.findall(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", output)
         return {"rc": rc, "results": results}
     if phase == "list-standalone":
         rc, output = run([cargo(), "test", "-p", crate, *feature_args, "--", "--list", "--format", "terse"],
-                         ws, standalone_env, logs / f"{crate}.list-standalone.log")
+                         ws, standalone_env, logs / f"{crate}.list-standalone.log", echo=echo)
         return {"rc": rc, "listing": output}
     if phase == "list-workspace":
         workspace_feature_args = ["--features", ",".join(workspace_features)] if workspace_features else []
         rc, output = run([cargo(), "test", "-p", crate, *workspace_feature_args, "--", "--list", "--format", "terse"],
-                         root, workspace_env, logs / f"{crate}.list-workspace.log")
+                         root, workspace_env, logs / f"{crate}.list-workspace.log", echo=echo)
         return {"rc": rc, "listing": output}
     raise UsageError(f"--phase must be one of {', '.join(CENSUS_PHASES)}, got {phase!r}")
 
@@ -1484,7 +1510,12 @@ def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str,
         if phase is None:
             parts = {name: census_phase(name, *shared) for name in CENSUS_PHASES}
         else:
-            part = census_phase(phase, *shared)
+            # A phase runs for hours in a step of its own: its command's
+            # output goes to the step's log as it arrives, so a step that
+            # never ends still shows how far its command came. The command,
+            # its log and its part are the ones of a census that prints
+            # nothing while it runs.
+            part = census_phase(phase, *shared, echo=True)
             if phase == CENSUS_PHASES[0]:
                 part["package"] = packages[crate]
             write_census_part(out, crate, phase, part)

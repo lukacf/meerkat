@@ -27,9 +27,11 @@ leaves every other crate in the job the census's own stride puts it in:
       so a runner lost under a later phase leaves the earlier phases'
       results. The phases together run the commands the unphased job runs
       and the last writes the same census.json. It also prints one line of
-      the runner's free memory, free disk and load when the phase starts,
-      every minute while it runs and when it ends, and appends the phase's
-      lines to DIR/logs/resources.log. Only the isolated job has phases.
+      the runner's free memory, free disk and load, each beside its total,
+      when the phase starts, every minute while it runs and when it ends,
+      and appends each line to DIR/logs/resources.log as it is printed. The
+      phase's command prints its output into the step's log as it arrives
+      (the census's `--phase` does that). Only the isolated job has phases.
 
   published_crates_standalone_jobs.py plan --partitions N --isolate NAME
       Print every job's crates, one job per line, and then the phases of
@@ -148,45 +150,62 @@ def start_census(command: list[str]) -> int:
 
 
 def resource_reading(out: pathlib.Path) -> str:
-    """The runner's resources now, as `name=value` words: the memory and swap
-    the kernel reports available, the free space of the file system that
-    holds `out` (the census's builds are written there), and the load
-    averages. A value this cannot read is `unknown`."""
+    """The runner's resources now, as `name=value` words, each value beside
+    its total: the memory and swap the kernel reports available and their
+    sizes, the free space and the size of the file system that holds `out`
+    (the census's builds are written there), and the load averages with the
+    processor count. A value this cannot read is `unknown`."""
     try:
         meminfo = pathlib.Path("/proc/meminfo").read_text()
     except OSError:
         meminfo = ""
     words = []
-    for word, name in (("mem_available_mib", "MemAvailable"), ("swap_free_mib", "SwapFree")):
+    for word, name in (("mem_available_mib", "MemAvailable"), ("mem_total_mib", "MemTotal"),
+                       ("swap_free_mib", "SwapFree"), ("swap_total_mib", "SwapTotal")):
         match = re.search(rf"^{name}:\s+(\d+) kB$", meminfo, re.M)
         words.append(f"{word}={int(match.group(1)) // 1024 if match else 'unknown'}")
     try:
         existing = next(path for path in (out, *out.parents) if path.exists())
-        words.append(f"disk_free_mib={shutil.disk_usage(existing).free // (1024 * 1024)}")
+        disk = shutil.disk_usage(existing)
+        words += [f"disk_free_mib={disk.free // (1024 * 1024)}", f"disk_total_mib={disk.total // (1024 * 1024)}"]
     except (OSError, StopIteration):
-        words.append("disk_free_mib=unknown")
+        words += ["disk_free_mib=unknown", "disk_total_mib=unknown"]
     try:
         words.append("load=" + ",".join(f"{value:.2f}" for value in os.getloadavg()))
     except OSError:
         words.append("load=unknown")
+    words.append(f"cpus={os.cpu_count() or 'unknown'}")
     return " ".join(words)
 
 
 @contextlib.contextmanager
 def resource_readings(phase: str, out: pathlib.Path, interval: float):
     """Print one resource line when the phase starts, one every `interval`
-    seconds while it runs and one when it ends, and then append the phase's
-    lines to out/logs/resources.log when the census made that directory: the
-    job log shows them as they happen, and the phase's upload keeps them.
-    (scripts/ci-resource-readings.sh, Meta CI's sampler, prints into a step's
-    log only; a lost runner's log is not always kept, the earlier phases'
-    uploads are.) Readings only: no cause is claimed from them."""
+    seconds while it runs and one when it ends, and append each to
+    out/logs/resources.log as it is printed: the job log shows the lines as
+    they happen, and the file holds every line printed so far, so the upload
+    after a phase that failed or was stopped has them too. The census makes
+    that directory in its first phase: a line printed before it exists is
+    written with the next one. (scripts/ci-resource-readings.sh, Meta CI's
+    sampler, prints into a step's log only; a lost runner's log is not
+    always kept, the earlier phases' uploads are.) Readings only: no cause
+    is claimed from them, and a line that cannot be written is not an error
+    of the phase."""
     lines: list[str] = []
+    kept = 0
 
     def emit(at: str) -> None:
+        nonlocal kept
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         lines.append(f"resources phase={phase} at={at} utc={now} {resource_reading(out)}")
         print(lines[-1], flush=True)
+        try:
+            if (out / "logs").is_dir():
+                with (out / "logs" / "resources.log").open("a") as log:
+                    log.write("".join(f"{line}\n" for line in lines[kept:]))
+                kept = len(lines)
+        except OSError:
+            pass
 
     stop = threading.Event()
 
@@ -203,10 +222,6 @@ def resource_readings(phase: str, out: pathlib.Path, interval: float):
         stop.set()
         sampler.join()
         emit("end")
-        logs = out / "logs"
-        if logs.is_dir():
-            with (logs / "resources.log").open("a") as kept:
-                kept.write("\n".join(lines) + "\n")
 
 
 def run(crates: list[str], job: str, partitions: int, isolate: str, out: pathlib.Path,

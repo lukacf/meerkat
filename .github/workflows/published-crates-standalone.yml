@@ -106,9 +106,17 @@ jobs:
       # each. The check runs for hours, and a lost runner leaves no report:
       # with a step and an upload per command, the commands that finished
       # keep their exit codes and logs, and the job's steps show which
-      # command was running. Each phase prints the runner's
-      # free memory, free disk and load at its start, every minute and at its
-      # end, and the upload after it holds those lines (logs/resources.log).
+      # command was running. Each phase prints its command's output into the
+      # step's log as it arrives, and one line of the runner's free memory,
+      # free disk and load (each beside its total) at its start, every
+      # minute and at its end. Each of those lines is appended to
+      # logs/resources.log as it is printed, so the upload after a phase
+      # holds the lines printed up to then, also when the phase failed or
+      # was stopped. A lost runner uploads nothing more: what stays of its
+      # phase is whatever of the step's log was kept, and the earlier
+      # phases' uploads. The lines are the jobs script's own and not
+      # scripts/ci-resource-readings.sh's, which prints into the step's log
+      # only and has no load, no line at a phase's end and no kept file.
       # The four phases run the commands the one-step census runs and the
       # last writes the same census.json, which exists only when every part
       # does. A phase fails when its command fails, so the job fails as it

@@ -30,9 +30,19 @@
 //!   with the job's durable record in its first request; the turn's own tool
 //!   call is authorized by the host's operation owner like any other;
 //! - the host withdrew the starter's work between the start and the end:
-//!   no turn; the job's notice rides the next governed prompt;
+//!   the host is asked and denies, no turn; the job's notice rides the next
+//!   governed prompt;
 //! - the session's destination was superseded between the start and the
-//!   end: no turn; the notice rides the next governed prompt.
+//!   end: the runtime refuses before any owner is asked, no turn; the notice
+//!   rides the next governed prompt;
+//! - a chain of such turns stops at eight: the ninth end is not handed over
+//!   and rides the next governed prompt, which lets a job end start a turn
+//!   again;
+//! - an end committed before a restart (the first life arms no delivery
+//!   owner, so nothing drains it) is refused for good in the next life,
+//!   whose registration did not start the job: no turn, the host is not
+//!   asked, and the notice rides the next governed prompt once the session's
+//!   shell is used.
 #![cfg(all(
     feature = "session-store",
     feature = "local-authorization",
@@ -55,9 +65,9 @@ use meerkat::surface::{
     PersistentRuntimeExecutor, SessionServiceDeliveryHost, build_runtime_backed_service,
 };
 use meerkat::{
-    AgentFactory, DetachedJobService, DiskStorageProvider, FactoryAgentBuilder,
-    PersistentSessionService, RuntimeDeliveryOwner, RuntimeDeliveryOwnerHandle,
-    RuntimeDeliveryPass,
+    AgentFactory, ContinuationKey, ContinuationOwner, ContinuationOwnerService, DetachedJobService,
+    DiskStorageProvider, FactoryAgentBuilder, PersistentSessionService, RuntimeDeliveryOwner,
+    RuntimeDeliveryOwnerHandle, RuntimeDeliveryPass, SessionAddressResolver,
 };
 use meerkat_authorization::clock::HostAuthorizationClock;
 use meerkat_authorization::grant_policy::{
@@ -133,6 +143,9 @@ const MODEL: &str = "claude-sonnet-4-5";
 const ENDPOINT: &str = "https://governed-host-job-end.invalid/messages";
 /// The tools the host's operation owner permits the agent.
 const PERMITTED_TOOLS: [&str; 2] = ["shell", "shell_job_status"];
+/// The job the chain row's stand-in starts from a durable record. It
+/// outlasts the turn that starts it, so its end finds the agent idle.
+const CHAINED_JOB: &str = "sleep 0.4; printf chained";
 
 type JobEndStatus = meerkat_core::event::BackgroundJobTerminalStatus;
 
@@ -282,6 +295,9 @@ struct Asked {
     /// Every retained resume the host was asked to authenticate: the run it
     /// names.
     retained_resumes: Vec<String>,
+    /// How many times the invocation policy was asked to admit an original
+    /// (the runtime authenticates one admission more than once).
+    invocations: usize,
 }
 
 /// The trusted host's owners of the governed realm: the custody of
@@ -321,6 +337,10 @@ impl Host {
 
     fn tools_asked(&self) -> Vec<(String, String)> {
         self.asked.lock().expect("asked").tools.clone()
+    }
+
+    fn invocations_asked(&self) -> usize {
+        self.asked.lock().expect("asked").invocations
     }
 
     fn retained_resumes_asked(&self) -> Vec<String> {
@@ -398,6 +418,7 @@ impl ScopedMandateOwner for Host {
         ingress: &NativeIngressContext,
         association: &InputAuthorityAssociation,
     ) -> Result<(), NativeAdmissionError> {
+        self.asked.lock().expect("asked").invocations += 1;
         if ingress.requester() != &principal("requester") || !Self::invocable(association) {
             return Err(NativeAdmissionError::Refused(denied()));
         }
@@ -573,6 +594,9 @@ struct StandIn {
     queue: Mutex<VecDeque<ScriptedCall>>,
     requests: Mutex<Vec<Vec<Message>>>,
     acted: Mutex<Vec<Acted>>,
+    /// With a durable record and nothing queued, start another background
+    /// job instead of reading the ended job's status (the chain row).
+    chains: AtomicBool,
     unauthorized: AtomicUsize,
 }
 
@@ -582,6 +606,7 @@ impl StandIn {
             queue: Mutex::default(),
             requests: Mutex::default(),
             acted: Mutex::default(),
+            chains: AtomicBool::new(false),
             unauthorized: AtomicUsize::new(0),
         })
     }
@@ -614,13 +639,17 @@ impl StandIn {
             .find_map(|messages| answer_in(messages, call_id))
     }
 
-    /// How many of the requests so far hold a durable job record.
-    fn requests_with_a_durable_record(&self) -> usize {
+    /// How many of the requests so far hold a durable record of `job_id`.
+    fn requests_with_a_durable_record_of(&self, job_id: &str) -> usize {
         self.requests
             .lock()
             .expect("requests")
             .iter()
-            .filter(|messages| job_blocks(messages).iter().any(|block| block.persisted))
+            .filter(|messages| {
+                job_blocks(messages)
+                    .iter()
+                    .any(|block| block.persisted && block.job_id == job_id)
+            })
             .count()
     }
 
@@ -638,11 +667,19 @@ impl StandIn {
                 .filter(|block| block.persisted)
                 .find(|block| acted.iter().all(|done| done.block.job_id != block.job_id))?;
             let call_id = format!("stand_in_act_{}", acted.len());
-            let call = (
-                call_id.clone(),
-                "shell_job_status",
-                json!({ "job_id": block.job_id }),
-            );
+            let call = if self.chains.load(Ordering::SeqCst) {
+                (
+                    call_id.clone(),
+                    "shell",
+                    json!({ "command": CHAINED_JOB, "background": true }),
+                )
+            } else {
+                (
+                    call_id.clone(),
+                    "shell_job_status",
+                    json!({ "job_id": block.job_id }),
+                )
+            };
             acted.push(Acted {
                 request: index,
                 block,
@@ -822,12 +859,49 @@ fn provision_grants(paths: &RealmPaths) -> (GrantLineageRef, GrantLineageRef) {
     (controller, operation)
 }
 
+/// The realm on disk and its grants, provisioned once. A row opens it once,
+/// or again after it ended a composition (a restart).
+struct Provisioned {
+    temp: tempfile::TempDir,
+    controller_grant: GrantLineageRef,
+    operation_grant: GrantLineageRef,
+}
+
+impl Provisioned {
+    /// The realm is materialized, its grant owner provisioned beside it and
+    /// released.
+    async fn new() -> Arc<Self> {
+        let temp = tempfile::tempdir().expect("state root");
+        drop(open_realm(temp.path(), RealmGovernance::Ungoverned).await);
+        let paths = meerkat_store::realm_paths_in(temp.path(), REALM);
+        let (controller_grant, operation_grant) = provision_grants(&paths);
+        Arc::new(Self {
+            temp,
+            controller_grant,
+            operation_grant,
+        })
+    }
+}
+
+/// Which life of the realm a composition is.
+enum Life {
+    /// The first: a new session. `delivery` arms the host's delivery owner.
+    First { delivery: bool },
+    /// After a restart: the stored session `session_id` is built again, the
+    /// host's delivery owner is armed, and the row's prompts are numbered
+    /// after the `prompts` the earlier life bound.
+    Restarted {
+        session_id: SessionId,
+        prompts: usize,
+    },
+}
+
 /// One process's composition of the governed realm with the host's own
 /// owners, and its one session.
 struct Governed {
     row: &'static str,
     started: Instant,
-    temp: tempfile::TempDir,
+    realm: Arc<Provisioned>,
     host: Arc<Host>,
     stand_in: Arc<StandIn>,
     machine: Arc<MeerkatMachine>,
@@ -840,9 +914,10 @@ struct Governed {
     events: Events,
     /// How many prompts the row bound: each is an original of its own.
     prompts: AtomicUsize,
-    /// The host's delivery owner and its passes.
-    _delivery: RuntimeDeliveryOwnerHandle,
-    delivery_passes: tokio::sync::watch::Receiver<RuntimeDeliveryPass>,
+    /// The host's delivery owner and its passes, when this life arms one.
+    _delivery: Option<RuntimeDeliveryOwnerHandle>,
+    delivery_passes: Option<tokio::sync::watch::Receiver<RuntimeDeliveryPass>>,
+    continuations: ContinuationOwnerService,
 }
 
 async fn open_realm(root: &Path, governance: RealmGovernance) -> meerkat::PersistenceBundle {
@@ -861,20 +936,35 @@ async fn open_realm(root: &Path, governance: RealmGovernance) -> meerkat::Persis
 }
 
 impl Governed {
+    /// A newly provisioned realm, opened governed with the host's owners and
+    /// its delivery owner armed.
     async fn open(row: &'static str) -> Self {
+        Self::open_life(
+            row,
+            Provisioned::new().await,
+            Life::First { delivery: true },
+        )
+        .await
+    }
+
+    /// One life of the provisioned realm: opened governed with the host's
+    /// owners, composed, with its session built.
+    async fn open_life(row: &'static str, realm: Arc<Provisioned>, life: Life) -> Self {
         let started = Instant::now();
         println!(
-            "OBS {row} row started at {} (UTC wall clock); every later time is milliseconds from here",
+            "OBS {row} a life of the realm started at {} (UTC wall clock); every later time of this life is milliseconds from here",
             chrono::Utc::now().to_rfc3339()
         );
-        let temp = tempfile::tempdir().expect("state root");
-        let root = temp.path();
-        // The realm is materialized, its grant owner provisioned beside it
-        // and released, then the realm is opened governed with the host's
-        // owners.
-        drop(open_realm(root, RealmGovernance::Ungoverned).await);
-        let paths = meerkat_store::realm_paths_in(root, REALM);
-        let (controller_grant, operation_grant) = provision_grants(&paths);
+        let root = realm.temp.path();
+        let controller_grant = realm.controller_grant.clone();
+        let operation_grant = realm.operation_grant.clone();
+        let (arm_delivery, stored_session, prompts_before) = match life {
+            Life::First { delivery } => (delivery, None, 0),
+            Life::Restarted {
+                session_id,
+                prompts,
+            } => (true, Some(session_id), prompts),
+        };
         let host = Host::new();
         *host.basis.lock().expect("basis") = Some(WorkAuthorityBasis::GrantLineage {
             lineage: vec![operation_grant.clone()],
@@ -923,16 +1013,38 @@ impl Governed {
             DetachedJobService::new(job_store.clone()),
             Some(REALM.to_string()),
         );
-        let delivery = RuntimeDeliveryOwner::new(job_store, delivery_inbox)
-            .with_attachment_commits(machine.subscribe_attachment_commits())
-            .with_run_settlements(machine.subscribe_run_settlements())
-            .arm(Arc::new(delivery_host))
-            .expect("arm the host's delivery owner");
-        let delivery_passes = delivery.subscribe_passes();
+        // The reader of a committed continuation's status, over the same
+        // inbox the runtime's carrier commits a job's end to.
+        let continuations = ContinuationOwnerService::new(
+            delivery_inbox.clone(),
+            Arc::new(SessionAddressResolver),
+            Arc::clone(&machine),
+        );
+        let delivery = arm_delivery.then(|| {
+            RuntimeDeliveryOwner::new(job_store, delivery_inbox)
+                .with_attachment_commits(machine.subscribe_attachment_commits())
+                .with_run_settlements(machine.subscribe_run_settlements())
+                .arm(Arc::new(delivery_host))
+                .expect("arm the host's delivery owner")
+        });
+        let delivery_passes = delivery
+            .as_ref()
+            .map(RuntimeDeliveryOwnerHandle::subscribe_passes);
 
         // The session, prepared as a governed host prepares it: bindings,
-        // the session built on them, its executor, its pinned controller.
-        let seed = Session::new();
+        // the session built on them, its executor, its pinned controller. A
+        // restarted life builds the stored session again.
+        let (seed, intent) = match &stored_session {
+            None => (Session::new(), meerkat_core::SessionBuildIntent::Mint),
+            Some(session_id) => (
+                service
+                    .load_authoritative_session(session_id)
+                    .await
+                    .expect("load the stored session")
+                    .expect("the store holds the session"),
+                meerkat_core::SessionBuildIntent::Resume,
+            ),
+        };
         let session_id = seed.id().clone();
         let bindings = machine
             .prepare_bindings(session_id.clone())
@@ -950,7 +1062,7 @@ impl Governed {
                 deferred_prompt_policy: DeferredPromptPolicy::Discard,
                 build: Some(SessionBuildOptions {
                     resume_session: Some(seed),
-                    resume_session_intent: meerkat_core::SessionBuildIntent::Mint,
+                    resume_session_intent: intent,
                     runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
                     ..Default::default()
                 }),
@@ -1026,13 +1138,18 @@ impl Governed {
             .expect("open the session's event channel");
         let events = Events::read(stream, started);
         println!(
-            "OBS {row} governed session {session_id} built at +{} ms; its event channel is read",
-            started.elapsed().as_millis()
+            "OBS {row} governed session {session_id} built at +{} ms ({}); its event channel is read; the host's delivery owner is armed: {arm_delivery}",
+            started.elapsed().as_millis(),
+            if stored_session.is_some() {
+                "the stored session, built again"
+            } else {
+                "a new session"
+            }
         );
         Self {
             row,
             started,
-            temp,
+            realm,
             host,
             stand_in,
             machine,
@@ -1043,14 +1160,51 @@ impl Governed {
             operation_grant,
             target: Mutex::new(target),
             events,
-            prompts: AtomicUsize::new(0),
+            prompts: AtomicUsize::new(prompts_before),
             _delivery: delivery,
             delivery_passes,
+            continuations,
         }
     }
 
     fn now(&self) -> u128 {
         self.started.elapsed().as_millis()
+    }
+
+    /// The realm's directory on disk: where a row keeps its marker files.
+    fn dir(&self) -> &Path {
+        self.realm.temp.path()
+    }
+
+    /// The last pass of the host's delivery owner, as text.
+    fn last_delivery_pass(&self) -> String {
+        self.delivery_passes.as_ref().map_or_else(
+            || "NO DELIVERY OWNER ARMED".to_string(),
+            |passes| format!("{:?}", passes.borrow().clone()),
+        )
+    }
+
+    /// Ends this life as a process exit does: the session's registration
+    /// torn down, its live actor discarded, the composition dropped, and the
+    /// realm's machine (with the grant owner it holds) released. The session
+    /// and how many prompts this life bound, for the next life.
+    async fn end_life(self) -> (SessionId, usize) {
+        let row = self.row;
+        self.close().await;
+        let machine = Arc::downgrade(&self.machine);
+        let session_id = self.session_id.clone();
+        let prompts = self.prompts.load(Ordering::SeqCst);
+        drop(self);
+        let released = tokio::time::timeout(TURN_BOUND, async {
+            while machine.upgrade().is_some() {
+                tokio::time::sleep(SAMPLE).await;
+            }
+        })
+        .await
+        .is_ok();
+        println!("OBS {row} the life ended; the realm's machine was released: {released}");
+        assert!(released, "the ended life's machine was not released");
+        (session_id, prompts)
     }
 
     /// The session's destination moves to its next generation: the host
@@ -1081,6 +1235,7 @@ impl Governed {
     /// bound to its final input with `bind_scoped_original`, admitted
     /// through the ordinary accept; the outcome as text.
     async fn prompt(&self, text: &str) -> String {
+        let invocations_before = self.host.invocations_asked();
         let row = self.row;
         let asked = self.now();
         let work = format!("work-{}", self.prompts.fetch_add(1, Ordering::SeqCst) + 1);
@@ -1146,9 +1301,10 @@ impl Governed {
             },
         };
         println!(
-            "OBS {row} governed prompt {text:?} ({work}): asked at +{asked} ms, returned at +{} ms: {outcome}; model requests so far {}",
+            "OBS {row} governed prompt {text:?} ({work}): asked at +{asked} ms, returned at +{} ms: {outcome}; model requests so far {}; the host's invocation policy was asked {} times for this one admission",
             self.now(),
-            self.stand_in.calls()
+            self.stand_in.calls(),
+            self.host.invocations_asked() - invocations_before
         );
         outcome
     }
@@ -1183,6 +1339,33 @@ impl Governed {
             "the host permits the shell, and the agent's own start was refused: the rig has no authorized starter"
         );
         job_id_in(&answer.text_content()).expect("the start call's answer names no job id")
+    }
+
+    /// The status of the continuation the runtime's carrier commits for the
+    /// end of `job_id` (owed to this session under `shell:{job_id}`), by its
+    /// kind: `NotCommitted`, `Pending`, `Applied`, `Stranded` or `Refused`
+    /// with its reason.
+    async fn job_end_continuation(&self, job_id: &str) -> String {
+        use meerkat::ContinuationStatus as Status;
+        let status = self
+            .continuations
+            .continuation_status(
+                &ContinuationOwner::Session {
+                    session_id: self.session_id.clone(),
+                },
+                &ContinuationKey::new(format!("shell:{job_id}")).expect("continuation key"),
+            )
+            .await;
+        match status {
+            Ok(Status::NotCommitted) => "NotCommitted".to_string(),
+            Ok(Status::Pending { admitted, .. }) => {
+                format!("Pending (admitted: {})", admitted.is_some())
+            }
+            Ok(Status::Applied { .. }) => "Applied".to_string(),
+            Ok(Status::Stranded { cause, .. }) => format!("Stranded ({cause:?})"),
+            Ok(Status::Refused { reason, .. }) => format!("Refused ({reason:?})"),
+            Err(error) => format!("UNREADABLE: {error}"),
+        }
     }
 
     /// Whether the session runs a turn now, by the service's own read.
@@ -1239,7 +1422,7 @@ async fn an_authorized_governed_starters_job_end_starts_one_governed_turn_under_
 {
     let realm = Governed::open("A1").await;
     let row = realm.row;
-    let release = realm.temp.path().join("RELEASE");
+    let release = realm.dir().join("RELEASE");
     let job_id = realm
         .start_job("a1_start", &held_job(&release, "a1-result-token"))
         .await;
@@ -1279,8 +1462,9 @@ async fn an_authorized_governed_starters_job_end_starts_one_governed_turn_under_
         "OBS {row} after the release (+{released_at} ms): woke={woke}; new model requests {new_requests}; runs started {runs_started}, completed {runs_completed}; retained resumes the host was asked: {resumes:?}; durable records in the new run's first request: {records:?}"
     );
     println!(
-        "OBS {row} the host's delivery owner's last pass: {:?}",
-        realm.delivery_passes.borrow().clone()
+        "OBS {row} the host's delivery owner's last pass: {}; the job end's continuation: {}",
+        realm.last_delivery_pass(),
+        realm.job_end_continuation(&job_id).await
     );
     println!(
         "OBS {row} the stand-in's acts: {acted:?}; tool calls the host's operation owner was asked in the new turn: {tools_in_the_turn:?}; the status call's answer: {}; requests without controller authorization {}; events: {}",
@@ -1365,20 +1549,72 @@ impl Governed {
     }
 
     /// The next governed prompt after an end that started no turn: the
-    /// job's notice rides its first request, not persisted.
-    async fn notice_rides_the_next_prompt(&self, job_id: &str, token: &str) {
+    /// job's ordinary notice rides that turn once, not persisted, and no
+    /// request ever holds a durable record of the job. With `shell_first`
+    /// the agent makes one permitted `shell_job_status` call in that turn
+    /// (a session built again learns of an ended job when its shell is
+    /// first used), and the notice may ride any request of the turn; without
+    /// it the notice rides the turn's first request.
+    async fn notice_rides_the_next_prompt(&self, job_id: &str, token: &str, shell_first: bool) {
         let row = self.row;
+        if shell_first {
+            self.stand_in.push(
+                "next_prompt_status",
+                "shell_job_status",
+                json!({ "job_id": job_id }),
+            );
+        }
         let first_request = self.stand_in.calls();
         let prompt_from = self.now();
         let outcome = self.prompt("what happened?").await;
-        let notices = job_blocks(&self.stand_in.request(first_request).unwrap_or_default());
         let requests_after_turn = self.stand_in.calls();
+        // The requests of the turn whose new part tells the job's end: a
+        // block that carries the job's result and names the job. After a
+        // restart the session's shell learns of the ended job again and its
+        // notice names the job's operation, not the id of the start receipt,
+        // so there the row knows the block by the result alone.
+        let told: Vec<(usize, Vec<JobBlock>)> = (first_request..requests_after_turn)
+            .filter_map(|index| {
+                let messages = self.stand_in.request(index)?;
+                let blocks: Vec<JobBlock> = job_blocks(new_part(&messages))
+                    .into_iter()
+                    .filter(|block| {
+                        block
+                            .detail
+                            .as_deref()
+                            .is_some_and(|detail| detail.contains(token))
+                            && (shell_first || block.job_id == job_id)
+                    })
+                    .collect();
+                (!blocks.is_empty()).then_some((index, blocks))
+            })
+            .collect();
         tokio::time::sleep(QUIET_WINDOW).await;
         let unasked = self.stand_in.calls() - requests_after_turn;
+        let every_block: Vec<(usize, Vec<JobBlock>)> = (first_request..requests_after_turn)
+            .map(|index| {
+                (
+                    index,
+                    job_blocks(&self.stand_in.request(index).unwrap_or_default()),
+                )
+            })
+            .collect();
         println!(
-            "OBS {row} the next governed prompt {outcome}; job blocks in its first request: {notices:?}; runs started since the prompt {}; model requests after the turn {unasked}; requests holding a durable job record {}; requests without controller authorization {}",
+            "OBS {row} the next governed prompt's turn: every job block of each of its requests: {every_block:?}; its shell_job_status call's answer: {}; events: {}",
+            self.stand_in.answer("next_prompt_status").map_or(
+                "NOT MADE".to_string(),
+                |answer| format!(
+                    "is_error={} {}",
+                    answer.is_error,
+                    clip(&answer.text_content())
+                )
+            ),
+            self.events.line(prompt_from)
+        );
+        println!(
+            "OBS {row} the next governed prompt {outcome}; requests of its turn ({first_request}..{requests_after_turn}) whose new part names the job: {told:?}; runs started since the prompt {}; model requests after the turn {unasked}; requests holding a durable record of the job {}; requests without controller authorization {}",
             self.events.named("run_started", prompt_from),
-            self.stand_in.requests_with_a_durable_record(),
+            self.stand_in.requests_with_a_durable_record_of(job_id),
             self.stand_in.unauthorized.load(Ordering::SeqCst)
         );
         assert_eq!(
@@ -1386,25 +1622,29 @@ impl Governed {
             "the next governed prompt did not complete"
         );
         assert_eq!(
-            notices
-                .iter()
-                .filter(|block| block.job_id == job_id
-                    && block
-                        .detail
-                        .as_deref()
-                        .is_some_and(|detail| detail.contains(token)))
-                .count(),
+            told.len(),
             1,
-            "the next governed turn's first request does not hold the job's notice once"
+            "the next governed turn does not hold the job's notice in exactly one request"
         );
+        if !shell_first {
+            assert_eq!(
+                told[0].0, first_request,
+                "the job's notice does not ride the turn's first request"
+            );
+        }
+        assert_eq!(told[0].1.len(), 1, "the request names the job twice");
         assert!(
-            notices.iter().all(|block| !block.persisted),
-            "the wake's durable record reached a governed request"
+            !told[0].1[0].persisted
+                && told[0].1[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains(token)),
+            "the job's end did not ride the turn as the ordinary notice with its result"
         );
         assert_eq!(
-            self.stand_in.requests_with_a_durable_record(),
+            self.stand_in.requests_with_a_durable_record_of(job_id),
             0,
-            "a governed request held a wake's durable record"
+            "a governed request held a durable record of the job"
         );
         assert_eq!(
             self.events.named("run_started", prompt_from),
@@ -1425,7 +1665,7 @@ async fn a_starter_whose_work_the_host_withdrew_gets_no_turn_and_the_notice_ride
 {
     let realm = Governed::open("A2").await;
     let row = realm.row;
-    let release = realm.temp.path().join("RELEASE");
+    let release = realm.dir().join("RELEASE");
     let job_id = realm
         .start_job("a2_start", &held_job(&release, "a2-result-token"))
         .await;
@@ -1440,12 +1680,13 @@ async fn a_starter_whose_work_the_host_withdrew_gets_no_turn_and_the_notice_ride
     let ended_at = realm.now();
     std::fs::write(&release, b"go").expect("release the job");
     let seen = realm.watch_for_no_turn(requests_idle, ended_at).await;
+    let resumes = realm.host.retained_resumes_asked();
+    let continuation = realm.job_end_continuation(&job_id).await;
     println!(
-        "OBS {row} job {job_id}: the host withdrew the starter's work, then the job ended at +{ended_at} ms; in {} ms after it: model requests {}, runs started {}; retained resumes the host was asked: {:?}; events: {}",
+        "OBS {row} job {job_id}: the host withdrew the starter's work, then the job ended at +{ended_at} ms; in {} ms after it: model requests {}, runs started {}; retained resumes the host was asked: {resumes:?}; the job end's continuation: {continuation}; events: {}",
         (QUIET_WINDOW * 2).as_millis(),
         seen.asked_the_model,
         seen.runs_started,
-        realm.host.retained_resumes_asked(),
         realm.events.line(ended_at)
     );
     assert_eq!(
@@ -1456,8 +1697,16 @@ async fn a_starter_whose_work_the_host_withdrew_gets_no_turn_and_the_notice_ride
         seen.runs_started, 0,
         "a job end started a run for a starter whose work the host withdrew"
     );
+    assert!(
+        !resumes.is_empty(),
+        "the host was not asked for the retained resume it denies: no turn started for another reason, and the row shows nothing"
+    );
+    assert!(
+        continuation.starts_with("Refused"),
+        "the denied resume's continuation was not settled as refused: {continuation}"
+    );
     realm
-        .notice_rides_the_next_prompt(&job_id, "a2-result-token")
+        .notice_rides_the_next_prompt(&job_id, "a2-result-token", false)
         .await;
     realm.close().await;
 }
@@ -1467,7 +1716,7 @@ async fn a_starter_whose_destination_was_superseded_gets_no_turn_and_the_notice_
  {
     let realm = Governed::open("A3").await;
     let row = realm.row;
-    let release = realm.temp.path().join("RELEASE");
+    let release = realm.dir().join("RELEASE");
     let job_id = realm
         .start_job("a3_start", &held_job(&release, "a3-result-token"))
         .await;
@@ -1480,12 +1729,18 @@ async fn a_starter_whose_destination_was_superseded_gets_no_turn_and_the_notice_
     let ended_at = realm.now();
     std::fs::write(&release, b"go").expect("release the job");
     let seen = realm.watch_for_no_turn(requests_idle, ended_at).await;
+    let resumes_since: Vec<String> = realm
+        .host
+        .retained_resumes_asked()
+        .into_iter()
+        .skip(resumes_before)
+        .collect();
+    let continuation = realm.job_end_continuation(&job_id).await;
     println!(
-        "OBS {row} job {job_id}: the destination was superseded, then the job ended at +{ended_at} ms; in {} ms after it: model requests {}, runs started {}; retained resumes the host was asked since: {:?}; events: {}",
+        "OBS {row} job {job_id}: the destination was superseded, then the job ended at +{ended_at} ms; in {} ms after it: model requests {}, runs started {}; retained resumes the host was asked since: {resumes_since:?}; the job end's continuation: {continuation}; events: {}",
         (QUIET_WINDOW * 2).as_millis(),
         seen.asked_the_model,
         seen.runs_started,
-        &realm.host.retained_resumes_asked()[resumes_before..],
         realm.events.line(ended_at)
     );
     assert_eq!(
@@ -1496,8 +1751,240 @@ async fn a_starter_whose_destination_was_superseded_gets_no_turn_and_the_notice_
         seen.runs_started, 0,
         "a job end started a run for a starter whose destination was superseded"
     );
+    assert!(
+        resumes_since.is_empty(),
+        "the host was asked for a resume whose destination was superseded: the runtime refuses it before any owner"
+    );
+    assert!(
+        continuation.starts_with("Refused"),
+        "the superseded resume's continuation was not settled as refused: {continuation}"
+    );
     realm
-        .notice_rides_the_next_prompt(&job_id, "a3-result-token")
+        .notice_rides_the_next_prompt(&job_id, "a3-result-token", false)
         .await;
     realm.close().await;
+}
+
+impl Governed {
+    /// Reads the job end's continuation until `settled` says so, within
+    /// `bound`; the last status read.
+    async fn job_end_continuation_within(
+        &self,
+        job_id: &str,
+        bound: Duration,
+        settled: impl Fn(&str) -> bool,
+    ) -> String {
+        let deadline = Instant::now() + bound;
+        loop {
+            let status = self.job_end_continuation(job_id).await;
+            if settled(&status) || Instant::now() >= deadline {
+                return status;
+            }
+            tokio::time::sleep(SAMPLE).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_governed_chain_of_job_end_turns_stops_at_eight_and_a_prompt_reopens_it() {
+    let realm = Governed::open("A4").await;
+    let row = realm.row;
+    // Every job-end turn starts another job with the agent's own governed
+    // shell call: an agent that never stops by itself.
+    realm.stand_in.chains.store(true, Ordering::SeqCst);
+    let from = realm.now();
+    let first_job = realm.start_job("a4_start", CHAINED_JOB).await;
+
+    // The chain runs until an end starts no run: watch until the count of
+    // runs has not moved for twice the quiet window.
+    let mut runs = realm.events.named("run_started", from);
+    let mut quiet_since = Instant::now();
+    let deadline = Instant::now() + Duration::from_mins(3);
+    while quiet_since.elapsed() < QUIET_WINDOW * 2 && Instant::now() < deadline {
+        tokio::time::sleep(SAMPLE).await;
+        let now = realm.events.named("run_started", from);
+        if now != runs {
+            runs = now;
+            quiet_since = Instant::now();
+        }
+    }
+    let acted = realm.stand_in.acted();
+    // The jobs in order: the first, then the one each job-end turn started.
+    let mut jobs = vec![first_job];
+    for act in &acted {
+        let answer = realm
+            .stand_in
+            .answer(&act.call_id)
+            .expect("a chained start call was not answered");
+        jobs.push(job_id_in(&answer.text_content()).expect("a chained start names no job id"));
+    }
+    let mut continuations = Vec::new();
+    for job in &jobs {
+        continuations.push(realm.job_end_continuation(job).await);
+    }
+    let resumed_runs: std::collections::BTreeSet<String> =
+        realm.host.retained_resumes_asked().into_iter().collect();
+    println!(
+        "OBS {row} the chain stopped at +{} ms: runs started {runs} (the start turn and {} for job ends); jobs the stand-in started from a durable record {}; the job ends' continuations in order: {continuations:?}; distinct runs the host was asked to resume: {}; the delivery owner's last pass: {}; events: {}",
+        realm.now(),
+        runs.saturating_sub(1),
+        acted.len(),
+        resumed_runs.len(),
+        realm.last_delivery_pass(),
+        realm.events.line(from)
+    );
+
+    assert_eq!(
+        runs, 9,
+        "the start turn and exactly eight governed turns for job ends, then none"
+    );
+    assert_eq!(
+        acted.len(),
+        8,
+        "each of the eight turns started one more job"
+    );
+    assert_eq!(jobs.len(), 9);
+    assert!(
+        continuations[..8].iter().all(|status| status == "Applied"),
+        "the first eight ends were not each admitted as a retained resume"
+    );
+    assert_eq!(
+        continuations[8], "NotCommitted",
+        "the ninth end was handed over past the chain bound"
+    );
+    assert_eq!(
+        resumed_runs.len(),
+        8,
+        "the host was not asked for exactly eight runs' retained work"
+    );
+    for (act, job) in acted.iter().zip(&jobs) {
+        assert_eq!(
+            &act.block.job_id, job,
+            "a job-end turn carried another job's record than the one that ended"
+        );
+    }
+
+    // The ninth end rides the next governed prompt as the ordinary notice;
+    // that prompt lets a job end start a turn again.
+    realm.stand_in.chains.store(false, Ordering::SeqCst);
+    realm
+        .notice_rides_the_next_prompt(&jobs[8], "chained", false)
+        .await;
+    let again_from = realm.now();
+    let again = realm
+        .start_job("a4_again", "sleep 0.4; printf after-the-prompt")
+        .await;
+    let requests_idle = realm.stand_in.calls();
+    let woke_again = realm.request_after(requests_idle, JOB_END_BOUND).await;
+    tokio::time::sleep(QUIET_WINDOW).await;
+    let again_continuation = realm.job_end_continuation(&again).await;
+    let runs_again = realm.events.named("run_started", again_from);
+    println!(
+        "OBS {row} after the governed prompts: job {again}; its end woke the agent: {woke_again}; runs started since its start turn began {runs_again}; its continuation: {again_continuation}; durable records in the new run's first request: {:?}",
+        realm.records_in_new_part(requests_idle)
+    );
+    assert!(
+        woke_again,
+        "after an admitted governed prompt a job's end did not start a turn again"
+    );
+    assert_eq!(
+        runs_again, 2,
+        "the start turn and one governed turn for the job it started"
+    );
+    assert_eq!(again_continuation, "Applied");
+    assert_eq!(
+        realm.stand_in.unauthorized.load(Ordering::SeqCst),
+        0,
+        "a request reached the controller without its authorization"
+    );
+    realm.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_end_committed_before_a_restart_is_refused_for_good_and_rides_the_next_prompt() {
+    let provisioned = Provisioned::new().await;
+    // The first life arms no delivery owner: the end's continuation is
+    // committed and nothing drains it, as when the host stops in between.
+    let first = Governed::open_life(
+        "A5",
+        Arc::clone(&provisioned),
+        Life::First { delivery: false },
+    )
+    .await;
+    let row = first.row;
+    let release = first.dir().join("RELEASE");
+    let job_id = first
+        .start_job("a5_start", &held_job(&release, "a5-result-token"))
+        .await;
+    let requests_idle = first.stand_in.calls();
+    let ended_at = first.now();
+    std::fs::write(&release, b"go").expect("release the job");
+    let committed = first
+        .job_end_continuation_within(&job_id, JOB_END_BOUND, |status| {
+            status.starts_with("Pending")
+        })
+        .await;
+    let seen = first.watch_for_no_turn(requests_idle, ended_at).await;
+    let asked_in_the_first_life = first.host.retained_resumes_asked();
+    println!(
+        "OBS {row} first life, no delivery owner: job {job_id} ended at +{ended_at} ms; its continuation: {committed}; in {} ms after it: model requests {}, runs started {}; retained resumes the host was asked: {asked_in_the_first_life:?}",
+        (QUIET_WINDOW * 2).as_millis(),
+        seen.asked_the_model,
+        seen.runs_started
+    );
+    assert!(
+        committed.starts_with("Pending"),
+        "the end's continuation was not committed before the restart: {committed}"
+    );
+    assert_eq!(
+        (seen.asked_the_model, seen.runs_started),
+        (0, 0),
+        "a turn started with no delivery owner armed"
+    );
+    let (session_id, prompts) = first.end_life().await;
+
+    // The second life: the realm opened again, the stored session built
+    // again, the host's delivery owner armed. The recovered registration
+    // holds no starter fact, so the committed row is refused for good.
+    let second = Governed::open_life(
+        "A5",
+        provisioned,
+        Life::Restarted {
+            session_id,
+            prompts,
+        },
+    )
+    .await;
+    let settled = second
+        .job_end_continuation_within(&job_id, JOB_END_BOUND, |status| {
+            status.starts_with("Refused")
+        })
+        .await;
+    let seen = second.watch_for_no_turn(0, 0).await;
+    let asked_in_the_second_life = second.host.retained_resumes_asked();
+    println!(
+        "OBS {row} second life, delivery owner armed: the job end's continuation: {settled}; in {} ms: model requests {}, runs started {}; retained resumes the host was asked: {asked_in_the_second_life:?}; the delivery owner's last pass: {}; events: {}",
+        (QUIET_WINDOW * 2).as_millis(),
+        seen.asked_the_model,
+        seen.runs_started,
+        second.last_delivery_pass(),
+        second.events.line(0)
+    );
+    assert!(
+        settled.starts_with("Refused"),
+        "the row committed before the restart was not refused for good: {settled}"
+    );
+    assert_eq!(
+        (seen.asked_the_model, seen.runs_started),
+        (0, 0),
+        "a job end committed before a restart started a turn after it"
+    );
+    assert!(
+        asked_in_the_second_life.is_empty(),
+        "the host was asked to resume work for a registration that did not start the job"
+    );
+    second
+        .notice_rides_the_next_prompt(&job_id, "a5-result-token", true)
+        .await;
+    second.close().await;
 }

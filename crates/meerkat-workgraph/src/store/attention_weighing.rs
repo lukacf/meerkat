@@ -1628,18 +1628,21 @@ pub(crate) struct AttentionReconciliationReceipt {
     pub(crate) item_revision: u64,
     /// The count of the attempt that was reconciled.
     pub(crate) starts: u64,
-    /// The record's value before the act. An act that acknowledged an
-    /// incomplete end on a record that had moved on left that value as it
-    /// was and baselined nothing: `item_revision` is then the fence only.
+    /// The record's value before the act.
     pub(crate) reconciled_from: attention_dsl::AttentionWeighingRecord,
     /// The count of the start whose incomplete end this act acknowledged;
-    /// 0 when it acknowledged none. With `reconciled_from` "ended
-    /// incomplete" the act also baselined the record; with any other
-    /// value it cleared the marker only. Acknowledged is not safe: the
-    /// receipt says who saw the end, never what the run did.
+    /// 0 when it acknowledged none. An acknowledging act baselines the
+    /// record at `item_revision`, unless a write by a named writer was
+    /// marked when it was taken: then the mark is kept, the record is
+    /// left behind its item and `item_revision` is the fence only.
+    /// Acknowledged is not safe: the receipt says who saw the end, never
+    /// what the run did.
     pub(crate) acknowledged_incomplete_end_starts: u64,
     pub(crate) principal: String,
     pub(crate) reason: String,
+    /// When the act was made: the clock reading the store took for it,
+    /// which the durable store writes beside the receipt.
+    pub(crate) at: DateTime<Utc>,
 }
 
 fn reconcile_input(
@@ -1792,6 +1795,7 @@ fn record_awaiting(
 fn reconcile_in(
     scene: &WeighingScene,
     reconciliation: &AttentionReconciliation,
+    now: DateTime<Utc>,
 ) -> Result<(AttentionWeighing, AttentionReconciliationReceipt), AttentionLedgerError> {
     if reconciliation.principal.trim().is_empty() {
         return Err(WorkGraphError::InvalidInput(
@@ -1844,6 +1848,7 @@ fn reconcile_in(
             acknowledged_incomplete_end_starts,
             principal: reconciliation.principal.clone(),
             reason: reconciliation.reason.clone(),
+            at: now,
         },
     ))
 }
@@ -2693,7 +2698,7 @@ impl MemoryWorkGraphState {
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
         self.resolution_needs_the_witness()?;
         let scene = scene.with_continuity(self.observe_continuity())?;
-        let (reconciled, receipt) = reconcile_in(&scene, reconciliation)?;
+        let (reconciled, receipt) = reconcile_in(&scene, reconciliation, now)?;
         self.attention_resolution_intended()?;
         self.attention_weighing.insert(
             key,
@@ -3811,7 +3816,6 @@ fn write_reconciliation_receipt(
     realm_id: &str,
     namespace: &WorkNamespace,
     receipt: &AttentionReconciliationReceipt,
-    now: DateTime<Utc>,
 ) -> Result<(), AttentionLedgerError> {
     let row =
         select_ledger_row(conn, realm_id, namespace, &receipt.binding_id)?.ok_or_else(|| {
@@ -3838,7 +3842,7 @@ fn write_reconciliation_receipt(
             ledger_number(receipt.acknowledged_incomplete_end_starts)?,
             receipt.principal,
             receipt.reason,
-            now.to_rfc3339(),
+            receipt.at.to_rfc3339(),
         ],
     )
     .map_err(ledger_store_error)?;
@@ -4989,11 +4993,11 @@ impl SqliteWorkGraphStore {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(ledger_store_error)?;
                 let answer = weigh_in_transaction(&tx, &call, &mut movement, |scene| {
-                    let (reconciled, receipt) = reconcile_in(scene, reconciliation)?;
+                    let (reconciled, receipt) = reconcile_in(scene, reconciliation, now)?;
                     Ok(((reconciled, receipt), Some(reconciled)))
                 })
                 .and_then(|(reconciled, receipt)| {
-                    write_reconciliation_receipt(&tx, realm_id, namespace, &receipt, now)?;
+                    write_reconciliation_receipt(&tx, realm_id, namespace, &receipt)?;
                     Ok(reconciled)
                 });
                 Ok(end_weighing(tx, witness, &mut movement, answer))
@@ -5044,7 +5048,7 @@ impl SqliteWorkGraphStore {
             let mut statement = conn
                 .prepare(
                     "SELECT binding_id, item_id, item_revision, starts, reconciled_from,
-                            acknowledged_incomplete_end_starts, principal, reason
+                            acknowledged_incomplete_end_starts, principal, reason, at_utc
                      FROM workgraph_attention_weighing_reconciliation ORDER BY rowid ASC",
                 )
                 .map_err(ledger_store_error)?;
@@ -5059,6 +5063,7 @@ impl SqliteWorkGraphStore {
                         row.get::<_, i64>(5)?,
                         row.get::<_, String>(6)?,
                         row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
                     ))
                 })
                 .map_err(ledger_store_error)?;
@@ -5073,7 +5078,13 @@ impl SqliteWorkGraphStore {
                     acknowledged_incomplete_end_starts,
                     principal,
                     reason,
+                    at_utc,
                 ) = row.map_err(ledger_store_error)?;
+                // A receipt whose time cannot be read is a store error,
+                // never a receipt without a time.
+                let at = DateTime::parse_from_rfc3339(&at_utc)
+                    .map_err(ledger_store_error)?
+                    .with_timezone(&Utc);
                 receipts.push(AttentionReconciliationReceipt {
                     binding_id,
                     item_id,
@@ -5086,6 +5097,7 @@ impl SqliteWorkGraphStore {
                     .map_err(ledger_store_error)?,
                     principal,
                     reason,
+                    at,
                 });
             }
             Ok(Ok(receipts))
@@ -8896,7 +8908,7 @@ pub(super) mod tests {
             }
         );
         assert_eq!(
-            scene.store.attention_reconciliations().await,
+            timeless(scene.store.attention_reconciliations().await),
             vec![AttentionReconciliationReceipt {
                 acknowledged_incomplete_end_starts: 1,
                 ..receipt(&scene.binding, moved_to, 2, Record::Weighed)
@@ -9348,6 +9360,123 @@ pub(super) mod tests {
         let again = scene.store.start_attention_ledger_for_an_opted_in_host();
         assert!(matches!(again, Ok(Outcome::Taken)), "{again:?}");
         assert_eq!(ledger_version(&scene), 2);
+    }
+
+    /// A RECEIPT KEEPS THE TIME OF ITS ACT. The durable store's receipt
+    /// holds the clock reading the reconciliation was made with and reads
+    /// it back from the file, across a reopen; the memory store's receipt
+    /// holds the store's clock at the act.
+    #[tokio::test]
+    async fn attention_reconciliation_receipt_keeps_the_time_of_its_act() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("a receipt with its time").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let at = Utc::now() + Duration::seconds(7);
+        scene
+            .store
+            .reconcile_attention_weighing_at(
+                &binding.work_ref.realm_id,
+                &binding.work_ref.namespace,
+                &binding.binding_id,
+                &reconciliation(&binding, &item, 1),
+                at,
+            )
+            .expect("the reconciliation");
+        let stored = scene
+            .store
+            .attention_reconciliations()
+            .expect("the receipts' read");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].at, at, "the act's time, read back from the file");
+        let scene = scene.reopen();
+        let stored = scene
+            .store
+            .attention_reconciliations()
+            .expect("the receipts' read");
+        assert_eq!(stored[0].at, at, "and after a reopen");
+
+        let scene = Scene::new("a receipt with its time in memory").await;
+        let now = Utc::now();
+        scene.mark_at(now).await;
+        assert_eq!(
+            scene.decide_at(scene.item.revision, 0, now).await,
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        let before = Utc::now();
+        scene
+            .store
+            .reconcile_attention_weighing(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                &scene.binding.binding_id,
+                &reconciliation(&scene.binding, &scene.item, 1),
+            )
+            .await
+            .expect("the reconciliation");
+        let after = Utc::now();
+        let stored = scene.store.attention_reconciliations().await;
+        assert_eq!(stored.len(), 1);
+        assert!(
+            before <= stored[0].at && stored[0].at <= after,
+            "the store's clock at the act: {before} <= {} <= {after}",
+            stored[0].at
+        );
+    }
+
+    /// A STOPPED BINDING. The goal is closed while its turn runs: the
+    /// binding stops with its record started, and it takes no incomplete
+    /// end; the record stays started and is the operator's. A binding
+    /// stopped after its end was recorded keeps the marker, and the
+    /// acknowledgment is taken on it.
+    #[tokio::test]
+    async fn attention_incomplete_end_and_acknowledgment_on_a_stopped_binding() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        async fn close(
+            scene: &Durable,
+            binding: &WorkAttentionBinding,
+            item: &WorkItem,
+        ) -> (WorkItem, WorkAttentionBinding) {
+            let closed = scene
+                .service
+                .goal_request_close(crate::GoalRequestCloseRequest {
+                    binding_id: binding.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: item.revision,
+                    status: crate::GoalTerminalStatus::Completed,
+                })
+                .await
+                .expect("close the goal");
+            assert_eq!(closed.attention.status, crate::WorkAttentionStatus::Stopped);
+            (closed.item, closed.attention)
+        }
+
+        // Stopped while its turn runs.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("closed while its turn runs").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let started_at = item.revision;
+        let (_, stopped) = close(&scene, &binding, &item).await;
+        let started = scene.row(&stopped).expect("row");
+        assert_eq!(started.weighing.record, Record::Started);
+        assert!(
+            end_refused(&scene, &stopped, &incomplete_end(started_at, 0)),
+            "a stopped binding: the end is refused"
+        );
+        assert_eq!(scene.row(&stopped), Some(started));
+
+        // Stopped after its end was recorded.
+        let (item, binding) = scene.goal("closed after its turn ended incomplete").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let ended = end_turn(&scene, &binding, &incomplete_end(item.revision, 0)).expect("the end");
+        let (item, stopped) = close(&scene, &binding, &item).await;
+        assert_eq!(scene.row(&stopped).map(|row| row.weighing), Some(ended));
+        let acknowledged = reconcile(&scene, &stopped, &acknowledgment(&stopped, &item, 1))
+            .expect("the acknowledgment on a stopped binding");
+        assert_eq!(acknowledged.record, Record::Baselined);
+        assert_eq!(acknowledged.weighed_item_revision, item.revision);
+        assert_eq!(acknowledged.incomplete_end_starts, 0);
     }
 
     /// The binding as it is stored now.
@@ -10377,11 +10506,27 @@ pub(super) mod tests {
         )
     }
 
+    /// The durable store's receipts with their times set to one fixed
+    /// instant, so a row compares what an act left without its clock.
     fn receipts(scene: &Durable) -> Vec<AttentionReconciliationReceipt> {
-        scene
-            .store
-            .attention_reconciliations()
-            .expect("the receipts' read")
+        timeless(
+            scene
+                .store
+                .attention_reconciliations()
+                .expect("the receipts' read"),
+        )
+    }
+
+    fn timeless(
+        receipts: Vec<AttentionReconciliationReceipt>,
+    ) -> Vec<AttentionReconciliationReceipt> {
+        receipts
+            .into_iter()
+            .map(|receipt| AttentionReconciliationReceipt {
+                at: DateTime::<Utc>::UNIX_EPOCH,
+                ..receipt
+            })
+            .collect()
     }
 
     /// The receipt the helper `reconciliation` leaves for `binding`.
@@ -10400,6 +10545,7 @@ pub(super) mod tests {
             acknowledged_incomplete_end_starts: 0,
             principal: "operator".to_string(),
             reason: "the row reconciles the attempt".to_string(),
+            at: DateTime::<Utc>::UNIX_EPOCH,
         }
     }
 
@@ -10766,7 +10912,7 @@ pub(super) mod tests {
         assert_eq!(reconciled.weighed_item_revision, scene.item.revision);
         assert_eq!(reconciled.starts, 1);
         assert_eq!(
-            scene.store.attention_reconciliations().await,
+            timeless(scene.store.attention_reconciliations().await),
             vec![receipt(
                 &scene.binding,
                 scene.item.revision,

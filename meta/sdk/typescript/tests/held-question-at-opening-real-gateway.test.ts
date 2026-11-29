@@ -54,6 +54,15 @@
  *            META_SDK_HELD_QUESTION_STATE=<that directory> \
  *            npx tsx --test tests/held-question-at-opening-real-gateway.test.ts
  *
+ * `scripts/run-sdk-held-question-rows.sh` (`make
+ * test-sdk-held-question-rows`, from `meta`) does the three steps for both
+ * SDKs, each on a seeded directory of its own under one temporary parent
+ * that it removes, prints how many rows ran and how many were skipped, and
+ * fails unless every row ran. Meta CI runs it in the `rust-integration`
+ * shard that builds the seed step's test target. The SDK's ordinary suite
+ * names no seeded directory and skips these rows with their reason; a seeded
+ * directory named without a gateway is not a skip but a failure.
+ *
  * The rows run in the order of this file, and the last one ends the set: a
  * seeded directory serves ONE run of this file. The last row leaves a
  * marker file beside the directory (the directory's name with the suffix
@@ -161,14 +170,18 @@ function isExecutableFile(path: string): boolean {
 
 /**
  * Why the rows are skipped, or `false` when they run. A row is skipped only
- * for a variable that is NOT SET. A gateway variable that is set and names
- * no executable file is not a reason to skip: the row runs and fails
- * (`theGatewayIsExecutable`), as it does for a seeded directory that was
- * supplied and is wrong.
+ * while NO seeded directory is named: with neither variable set, or with a
+ * gateway and no seeded directory. A seeded directory that is named is a
+ * request to run the rows, so nothing supplied with it is a reason to skip:
+ * the row runs and fails for a gateway variable that is not set or names no
+ * executable file (`theGatewayIsExecutable`), as it does for a seeded
+ * directory that was supplied and is wrong. A set gateway variable that
+ * names no executable file fails the row with no seeded directory too.
  */
 function whySkipped(): string | false {
+  if (seededState) return false;
   if (!gatewayBin) return `META_RPC_GATEWAY_BIN is not set: ${NEEDS}`;
-  if (isExecutableFile(gatewayBin) && !seededState) {
+  if (isExecutableFile(gatewayBin)) {
     return `META_SDK_HELD_QUESTION_STATE is not set: ${NEEDS}`;
   }
   return false;
@@ -176,8 +189,16 @@ function whySkipped(): string | false {
 
 const skip = whySkipped();
 
-/** Fail the row for a gateway path that was supplied and is wrong. */
+/**
+ * Fail the row for a gateway that was not supplied with a seeded directory,
+ * or that was supplied and is wrong.
+ */
 function theGatewayIsExecutable(): void {
+  assert.ok(
+    gatewayBin,
+    "META_SDK_HELD_QUESTION_STATE names a seeded directory and " +
+      `META_RPC_GATEWAY_BIN is not set: ${NEEDS}`,
+  );
   assert.ok(
     isExecutableFile(gatewayBin),
     `META_RPC_GATEWAY_BIN names no executable file: ${gatewayBin}`,

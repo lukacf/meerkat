@@ -611,10 +611,10 @@ AuditWithdraw ==
     /\ \E withdrawn \in AuditItemRevisions :
          \E offered \in AuditOfferedCounts :
            \E continuity \in AuditContinuities :
-             /\ \/ WithdrawTurnStartActive(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ WithdrawTurnStartPaused(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ WithdrawTurnStartSuperseded(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ WithdrawTurnStartStopped(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+             /\ \/ WithdrawTurnStartActive(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+                \/ WithdrawTurnStartPaused(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+                \/ WithdrawTurnStartSuperseded(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+                \/ WithdrawTurnStartStopped(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
              /\ audit_withdrawn_revision' = withdrawn
              /\ audit_withdrawal_offered' = offered
              /\ audit_resolution_continuity' = continuity

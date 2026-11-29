@@ -295,6 +295,90 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AcknowledgeIncompleteEndStopped`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedKeepingAnothersMarkActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedKeepingAnothersMarkPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedKeepingAnothersMarkSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedKeepingAnothersMarkStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteWhileTheMarkerStands`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingClosedWhileTheMarkerStands`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ClassifyWeighingOwedWhileTheMarkerStands`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnStartWhileTheMarkerStands`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartRestoringTheMark`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartUnderTheMarker`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartUnderTheMarkerNotActivePaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartUnderTheMarkerNotActiveSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WithdrawTurnStartUnderTheMarkerNotActiveStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedNeverStagedRestoringTheMark`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedNeverStagedUnderTheMarker`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnEndedIncompleteOverItsOwnMark`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndKeepingAnothersMarkActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndKeepingAnothersMarkPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndKeepingAnothersMarkStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndAwaitsTheLaterStartActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndAwaitsTheLaterStartPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `AcknowledgeIncompleteEndAwaitsTheLaterStartStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 
 ### Effects
 - `AttentionPaused`
@@ -339,6 +423,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AttentionIncompleteEndAcknowledged`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `AttentionIncompleteEndAcknowledgmentDeferred`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 
 ### Invariants
 - `live_has_no_terminal_time`
@@ -362,10 +449,16 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `incomplete_end_names_a_counted_start`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
-- `ended_incomplete_stands_at_its_own_start`
+- `ended_incomplete_carries_its_marker`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 - `anothers_write_is_marked_only_past_a_start`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `only_a_start_under_the_marker_remembers_what_it_was_made_over`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `a_start_under_the_marker_remembers_what_it_was_made_over`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
 

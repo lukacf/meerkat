@@ -785,6 +785,8 @@ pub struct State {
     pub started_claimed_at_utc_ms: u64,
     pub incomplete_end_starts: u64,
     pub marked_item_revision: u64,
+    pub started_over_record: AttentionWeighingRecord,
+    pub started_over_item_revision: u64,
 }
 impl Default for State {
     fn default() -> Self {
@@ -915,6 +917,10 @@ pub mod inputs {
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ReconcileAttentionWeighing {
@@ -968,6 +974,10 @@ pub mod inputs {
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
+        pub claimed_at_utc_ms: u64,
+        pub lease_expires_at_utc_ms: u64,
+        pub now_utc_ms: u64,
+        pub claim_held_elsewhere: bool,
     }
 }
 
@@ -1110,6 +1120,10 @@ pub mod effects {
     pub struct AttentionIncompleteEndAcknowledged {
         pub starts: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AttentionIncompleteEndAcknowledgmentDeferred {
+        pub outstanding_starts: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1128,6 +1142,9 @@ pub enum Effect {
     AttentionContinuityObserved(effects::AttentionContinuityObserved),
     AttentionAnothersWriteMarked(effects::AttentionAnothersWriteMarked),
     AttentionIncompleteEndAcknowledged(effects::AttentionIncompleteEndAcknowledged),
+    AttentionIncompleteEndAcknowledgmentDeferred(
+        effects::AttentionIncompleteEndAcknowledgmentDeferred,
+    ),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -1145,6 +1162,7 @@ pub enum EffectKind {
     AttentionContinuityObserved,
     AttentionAnothersWriteMarked,
     AttentionIncompleteEndAcknowledged,
+    AttentionIncompleteEndAcknowledgmentDeferred,
 }
 
 #[allow(non_camel_case_types)]
@@ -1243,6 +1261,34 @@ pub enum TransitionId {
     AcknowledgeIncompleteEndPaused,
     AcknowledgeIncompleteEndSuperseded,
     AcknowledgeIncompleteEndStopped,
+    TurnCompletedKeepingAnothersMarkActive,
+    TurnCompletedKeepingAnothersMarkPaused,
+    TurnCompletedKeepingAnothersMarkSuperseded,
+    TurnCompletedKeepingAnothersMarkStopped,
+    MarkAnothersWriteWhileTheMarkerStands,
+    ClassifyWeighingClosedWhileTheMarkerStands,
+    ClassifyWeighingOwedWhileTheMarkerStands,
+    TurnStartWhileTheMarkerStands,
+    WithdrawTurnStartRestoringTheMark,
+    WithdrawTurnStartUnderTheMarker,
+    WithdrawTurnStartUnderTheMarkerNotActivePaused,
+    WithdrawTurnStartUnderTheMarkerNotActiveSuperseded,
+    WithdrawTurnStartUnderTheMarkerNotActiveStopped,
+    TurnEndedNeverStagedRestoringTheMark,
+    TurnEndedNeverStagedUnderTheMarker,
+    TurnEndedIncompleteOverItsOwnMark,
+    ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive,
+    ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused,
+    ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded,
+    ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped,
+    AcknowledgeIncompleteEndKeepingAnothersMarkActive,
+    AcknowledgeIncompleteEndKeepingAnothersMarkPaused,
+    AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded,
+    AcknowledgeIncompleteEndKeepingAnothersMarkStopped,
+    AcknowledgeIncompleteEndAwaitsTheLaterStartActive,
+    AcknowledgeIncompleteEndAwaitsTheLaterStartPaused,
+    AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded,
+    AcknowledgeIncompleteEndAwaitsTheLaterStartStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1326,5 +1372,7 @@ pub fn initial_state() -> State {
         started_claimed_at_utc_ms: 0,
         incomplete_end_starts: 0,
         marked_item_revision: 0,
+        started_over_record: AttentionWeighingRecord::NoRecord,
+        started_over_item_revision: 0,
     }
 }

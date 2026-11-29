@@ -194,29 +194,44 @@ Reconciling first does not work: a closed ledger takes no reconciliation.
 ### A Turn Cut By A Stop Or A Kill
 
 A host that is stopped or killed while an attention turn is running leaves
-that turn's start on record. After the restart the turn is not run again and
-its old request is not sent again: what the run did before it was cut is not
-known. Once the runtime's receipt says how the turn's input ended, the
-ledger records the end:
+that turn's start on record in the attention weighing ledger. What the run
+did before it was cut is not known, and the ledger never reads it as done.
+
+This section describes the ledger's part: what a record reads once the
+ledger is told how the turn's input ended, and what may start after that.
+Telling the ledger is the part of the host's runtime. In this line nothing
+calls the ledger's entry for an end yet, and what a restarted runtime does
+with the cut turn's input (whether it is run again, sent again or resumed)
+is not the ledger's and is not described here.
+
+For an end it is told of, the ledger's rows show:
 
 - A request was staged at least once: the record reads "ended incomplete".
-  Nothing starts for that binding until somebody other than the goal's own
-  pursuers writes the item while a host is running, which starts one new
-  turn, or until an operator reconciles the record.
+  The ledger starts nothing for that binding until a write by a named
+  writer other than the goal's own pursuers is marked for it (a member, or
+  the host's operator), which owes one new turn, or until an operator
+  reconciles the record.
 - No request was ever staged, and the receipt says so: the attempt started
   nothing, and the turn is owed again.
+- No receipt, or a receipt of another input: nothing is recorded and the
+  record stays started. If a receipt never comes, only a reconciliation
+  opens it.
 
-The cost is availability. A deploy, a stop or a crash that lands inside an
-attention turn stalls that goal until somebody acts, and a goal nobody else
-writes waits for an operator. That holds wherever in the turn the stop
-lands: a turn that was cut is not resumed, whether or not it had committed
-a round. A write made while no host was running is not attributed to
-anybody and starts no turn. Until the receipt can be read the record stays
-started; if it never can, only a reconciliation opens it.
+The rows hand the ledger the receipt's facts directly: no row cuts a real
+model request, and none hands a turn over.
 
-Not shown yet: what the record reads for a turn that had committed one or
-more rounds before it was cut. The two cases above are shown for a turn cut
-inside its first model request.
+One limit follows from how the first two cases are told apart: the ledger
+reads the count of stage attempts and nothing else. A turn the runtime
+ended as never executed after one counted stage attempt is read as ended
+with unknown effects: closed until a named write or the acknowledgment.
+
+The cost is availability. Once the runtime reports such ends, a deploy, a
+stop or a crash that lands inside an attention turn after a request was
+staged closes that goal until a named writer other than its pursuers
+writes the item or an operator acts, and a goal nobody else writes waits
+for an operator. A write whose commit names no writer (one made through a
+path that sets no origin, or while no host was running) is attributed to
+nobody and starts no turn.
 
 A host's own start has a smaller cost of the same kind. A host that opted
 in asks the ledger at every start whether its witness carries it. When the
@@ -226,13 +241,38 @@ the witness holds a start it was told of and has not settled, or when the
 witness cannot say whether it holds one. Behind a writer that keeps the
 lock longer than the store waits, that start fails.
 
-An operator has three choices for such a record: wait for the next write by
-another; write the item, which is a new instruction; or reconcile the named
-record, which settles it at the item's revision. The record keeps a marker
-of the incomplete end through a later turn and through that reconciliation.
-Only a reconciliation that says it acknowledges the end clears the marker,
-and an acknowledgment records who saw the end, never that its effects are
-known or safe.
+The record keeps a marker of the incomplete end until an operator
+acknowledges it: through a reconciliation of the named record, which
+settles it at the item's revision, and through a later turn. While the
+marker stands the ledger stays as cautious as it was at the end itself. A
+record that was reconciled or weighed since still opens only for a write
+by a named writer other than its pursuers; a write nobody is named for,
+and a write made before the record was settled, owe nothing. No turn is
+started without such a named write: a turn that was started for one and
+proved to have started nothing (its hand-over was refused, or its receipt
+shows that no request was staged) puts the record back where it stood, and
+the named write owes its one turn again only while the binding is active
+and the claim the turn was started under still stands. Otherwise the record
+waits for a new named write.
+
+Only a reconciliation that says it acknowledges the end clears the marker.
+It settles the record at the item's revision, so nothing written before it
+and named for nobody owes a turn, and from then on the ordinary rule holds
+again: a write past the revision the record stands at owes one. A write by
+a named writer that is marked when the end is acknowledged stays owed: one
+turn starts for it. The acknowledgment is refused while a later turn of
+that binding is outstanding, and the refusal says so. An acknowledgment
+records who saw the end, never that its effects are known or safe.
+
+An operator therefore has three choices for such a record: wait for the
+next write by a named writer other than the pursuers; write the item
+through a door that names the operator as the writer, which is a new
+instruction; or reconcile the named record, and acknowledge the end when
+the ordinary rule should hold again.
+
+A store file whose ledger was written by an earlier build is migrated
+once, at the start of a host that opted in. A build that does not know a
+ledger's version neither reads nor writes it, and says so.
 
 ## Surfaces
 

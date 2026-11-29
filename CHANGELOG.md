@@ -47,9 +47,10 @@ them.
   with a struct literal adds the fields; an exhaustive `match` over one of the
   enums adds arms.
   - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::State`
-    gains seven fields: `weighing_record`, `weighed_item_revision`,
+    gains nine fields: `weighing_record`, `weighed_item_revision`,
     `bound_claimed_at_utc_ms`, `weighing_starts`, `started_claimed_at_utc_ms`,
-    `incomplete_end_starts` and `marked_item_revision`.
+    `incomplete_end_starts`, `marked_item_revision`, `started_over_record` and
+    `started_over_item_revision`.
   - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::Input` and
     `generated::work_attention_lifecycle::InputKind` each gain twelve variants:
     `ClassifyAttentionWeighing`, `MarkAttentionUnweighed`,
@@ -59,12 +60,13 @@ them.
     `ReconcileAttentionWeighing`, `ClassifyAttentionAttempt`,
     `ObserveAttentionContinuity` and `RecordAttentionTurnEnded`.
   - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::Effect` and
-    `generated::work_attention_lifecycle::EffectKind` each gain eight variants:
+    `generated::work_attention_lifecycle::EffectKind` each gain nine variants:
     `AttentionWeighingClassified`, `AttentionWeighingRecorded`,
     `AttentionClaimBound`, `AttentionWeighingReconciled`,
     `AttentionAttemptClassified`, `AttentionContinuityObserved`,
-    `AttentionAnothersWriteMarked` and `AttentionIncompleteEndAcknowledged`.
-  - `meerkat-machine-kernels` adds 77 variants to
+    `AttentionAnothersWriteMarked`, `AttentionIncompleteEndAcknowledged` and
+    `AttentionIncompleteEndAcknowledgmentDeferred`.
+  - `meerkat-machine-kernels` adds 105 variants to
     `generated::work_attention_lifecycle::TransitionId`:
     `ClassifyWeighingOptedOut`, `ClassifyWeighingContinuityNotCarried`,
     `ClassifyWeighingNoRecord`, `ClassifyWeighingUntrusted`,
@@ -106,15 +108,47 @@ them.
     `ReconcileAcknowledgingIncompleteEndSuperseded`,
     `ReconcileAcknowledgingIncompleteEndStopped`,
     `AcknowledgeIncompleteEndActive`, `AcknowledgeIncompleteEndPaused`,
-    `AcknowledgeIncompleteEndSuperseded` and `AcknowledgeIncompleteEndStopped`.
+    `AcknowledgeIncompleteEndSuperseded`, `AcknowledgeIncompleteEndStopped`,
+    `TurnCompletedKeepingAnothersMarkActive`,
+    `TurnCompletedKeepingAnothersMarkPaused`,
+    `TurnCompletedKeepingAnothersMarkSuperseded`,
+    `TurnCompletedKeepingAnothersMarkStopped`,
+    `MarkAnothersWriteWhileTheMarkerStands`,
+    `ClassifyWeighingClosedWhileTheMarkerStands`,
+    `ClassifyWeighingOwedWhileTheMarkerStands`, `TurnStartWhileTheMarkerStands`,
+    `WithdrawTurnStartRestoringTheMark`, `WithdrawTurnStartUnderTheMarker`,
+    `WithdrawTurnStartUnderTheMarkerNotActivePaused`,
+    `WithdrawTurnStartUnderTheMarkerNotActiveSuperseded`,
+    `WithdrawTurnStartUnderTheMarkerNotActiveStopped`,
+    `TurnEndedNeverStagedRestoringTheMark`,
+    `TurnEndedNeverStagedUnderTheMarker`, `TurnEndedIncompleteOverItsOwnMark`,
+    `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive`,
+    `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused`,
+    `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded`,
+    `ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped`,
+    `AcknowledgeIncompleteEndKeepingAnothersMarkActive`,
+    `AcknowledgeIncompleteEndKeepingAnothersMarkPaused`,
+    `AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded`,
+    `AcknowledgeIncompleteEndKeepingAnothersMarkStopped`,
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartActive`,
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartPaused`,
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded` and
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartStopped`.
   - `meerkat-machine-schema`: in `catalog::dsl::work_attention_lifecycle`,
-    `WorkAttentionLifecycleMachineState` gains the same seven fields,
+    `WorkAttentionLifecycleMachineState` gains the same nine fields,
     `WorkAttentionLifecycleInput` and `WorkAttentionLifecycleInputVariant` the
     same twelve variants, and `WorkAttentionLifecycleEffect` and
-    `WorkAttentionLifecycleEffectVariant` the same eight.
+    `WorkAttentionLifecycleEffectVariant` the same nine.
 
 ### Added
 
+- `meerkat-machine-schema`: the work attention lifecycle's catalog has two new
+  enums, `AttentionRunTerminal` (how the run of a started attention turn ended,
+  as the runtime's receipt says it) and `AttentionWriteAttribution` (whether the
+  write a mark is sent for names its writer), and `AttentionWeighingRecord` and
+  `AttentionWeighingVerdict` have the value `EndedIncomplete`: a start whose
+  run ended without completing after a request was staged, with effects
+  unknown.
 - `meerkat-workgraph`: `AttentionLedgerHostStartOutcome` has the variant
   `TakenAttentionTurnsClosed { reason }`, and its reason is the public enum
   `AttentionTurnsClosed` (`LedgerExistsClosed`,

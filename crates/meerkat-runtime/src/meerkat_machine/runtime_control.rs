@@ -15653,6 +15653,16 @@ impl MeerkatMachine {
     /// report of an earlier entry's replay to a new entry of the session).
     /// Then the custody leaves this process's outstanding set, whatever the
     /// machine answered: the replay has ended.
+    ///
+    /// An end that is refused is not retried, because no later report could
+    /// be accepted by the same authority. The session's mutation gate
+    /// refuses only an entry whose durability degraded, and such an entry
+    /// has no way back to ready: it keeps its authority, with the channel
+    /// still in the running set, until its registration is replaced by an
+    /// entry whose recovered authority holds no replay. Until then the read
+    /// answers it as degraded. The session apply refuses only an entry that
+    /// is draining for its unregister, and the machine only one that is
+    /// destroyed or holds no such replay.
     pub(super) async fn end_live_close_replay(
         &self,
         session_id: &SessionId,

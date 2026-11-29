@@ -2282,6 +2282,72 @@ mod live_close_replay {
         );
     }
 
+    /// The entry's durability degrades between the begin and the end: the
+    /// session's mutation gate refuses the end, and nothing reports again.
+    /// The entry then reads degraded and "running" together, never quiet,
+    /// while the custody has left the process's count (the replay itself
+    /// ended). It does not stay that way for good: a degraded entry serves
+    /// nothing until its registration is replaced, and the entry that
+    /// replaces it holds no replay.
+    #[tokio::test]
+    async fn an_end_refused_on_a_degraded_entry_lasts_until_the_registration_is_replaced() {
+        const CHANNEL: &str = "channel-replay-degraded-end";
+        let store: Arc<dyn crate::store::RuntimeStore> =
+            Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let blob_store: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(meerkat_store::MemoryBlobStore::new());
+        let machine =
+            Arc::new(MeerkatMachine::persistent(store, blob_store).expect("persistent runtime"));
+        let (session_id, comms) = registered_with_drain(&machine).await;
+        assert!(resolve_live_open(&machine, &session_id, CHANNEL).await);
+        let custody = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        assert!(custody.is_recorded(), "{custody:?}");
+        record_live_close(&machine, &session_id, CHANNEL).await;
+
+        let health = entry_parts(&machine, &session_id)
+            .await
+            .health
+            .expect("a persistent session has a durability health");
+        assert!(health.mark_reload_required("replay_row", "the row degrades the session"));
+
+        custody.finish().await;
+        let refused = read(&machine, &session_id, &comms);
+        assert!(refused.degraded, "{refused:#?}");
+        assert_eq!(
+            refused.live_close_replay,
+            SessionLiveCloseReplay::Running,
+            "the gate refused the end: the authority still holds the channel as running"
+        );
+        assert!(!refused.is_quiet());
+        assert!(
+            !machine.session_live_close_replay_outstanding(&session_id),
+            "the replay has ended: its custody left the process's count"
+        );
+
+        // The registration is replaced the way a degraded one is: its shell
+        // is discarded and a cold registration recovered from durable facts
+        // takes its place.
+        assert_eq!(
+            machine
+                .recover_or_discard_reload_required_registration_if_current(&refused.registration)
+                .await
+                .expect("the degraded registration is discarded"),
+            ReloadRequiredRegistrationDisposition::Discarded
+        );
+        let comms = attach_drain(&machine, &session_id).await;
+        let replaced = read(&machine, &session_id, &comms);
+        assert_ne!(replaced.registration, refused.registration);
+        assert!(!replaced.degraded, "{replaced:#?}");
+        assert_eq!(
+            replaced.live_close_replay,
+            SessionLiveCloseReplay::NeverOpened,
+            "the replacing entry's recovered authority holds no replay: {replaced:#?}"
+        );
+        assert!(replaced.is_quiet(), "{replaced:#?}");
+    }
+
     /// A custody outstanding for one session says nothing of another.
     #[tokio::test]
     async fn a_custody_is_counted_for_its_own_session_only() {

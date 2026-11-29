@@ -323,10 +323,18 @@ pub struct StandingMemberOperation {
 /// then a running replay, then how the replay of the channel admitted last
 /// ended.
 ///
-/// The value says nothing of a durability-degraded entry: there the begin
-/// and the end are refused by the session's mutation gate, and the read is
-/// not quiet for its own reason
-/// ([`SessionQuiescence::degraded`]).
+/// On a durability-degraded entry the begin and the end are refused by the
+/// session's mutation gate, and the read is not quiet for its own reason
+/// ([`SessionQuiescence::degraded`]). An end refused there leaves the
+/// entry's authority holding the channel as running, and nothing reports
+/// again: such an entry reads `Running` and degraded together for the rest
+/// of its life. That is not a session that stays busy for good. A degraded
+/// entry never becomes ready again; it serves nothing until its registration
+/// is replaced, and the entry that replaces it starts from an authority
+/// recovered from durable facts, which hold no replay. The custody of the
+/// refused end still leaves the process's count: the replay itself has
+/// ended. The same holds for an entry that refuses the end because it is
+/// draining for its unregister or destroyed: it is on its way out.
 ///
 /// Provisional: an observation-only read for a host's idle observation. Not a
 /// stable contract; it may change or be removed in any release.

@@ -265,9 +265,16 @@ impl MeerkatMachine {
     /// [`Self::session_quiescence`] (a session with no entry and no comms
     /// runtime to pass): [`Self::session_work_state`] answers from durable
     /// work and does not see a custody. While this is true the session's
-    /// live work is not settled. A custody is begun only by the close of a
-    /// channel bound on a registered entry, so for a session that stays
-    /// without an entry the answer only ever goes from true to false.
+    /// live work is not settled.
+    ///
+    /// For a session without an entry the answer goes from true to false
+    /// when the replay an earlier entry's close detached ends. It can also
+    /// turn true for a moment: a close that was under way when the entry
+    /// went away enters its custody with no entry to record it on, finds no
+    /// close to record, replays nothing and ends the custody as it fails.
+    /// No replay begins for a session that has no entry. So read it at each
+    /// observation, and take a true as "not settled now", not as a replay
+    /// that must be running.
     ///
     /// Custodies exist only with the `live` feature: without it this is
     /// always false.

@@ -11226,6 +11226,163 @@ struct LiveAssistantOutputRetirementHolds {
     retirement_requested: bool,
 }
 
+/// Custody of the replay one live channel's close detaches: the one reporter
+/// of its end to the session machine.
+///
+/// [`MeerkatMachine::begin_live_close_replay`] hands it out before the close
+/// is recorded. Whoever holds it owns the rows the close left to replay, or
+/// knows there are none, and ends it exactly once:
+///
+/// - [`Self::finish`] when the replay ran to its end (also at once, when
+///   the close detached nothing): the machine keeps `Clean`, or
+///   `RowsUnrecorded` after [`Self::mark_row_unrecorded`];
+/// - [`Self::finish_interrupted`] when the close's realization failed after
+///   the close was recorded;
+/// - its drop, when the holder went away without either (its task was
+///   cancelled or panicked): the end is reported as `Interrupted` from the
+///   process's cleanup runtime, so a replay that stopped running never reads
+///   as running for good.
+///
+/// Not clonable: one begin, one end. A custody the machine did not record
+/// reports nothing.
+#[cfg(feature = "live")]
+#[must_use = "dropping the custody unfinished reports the replay as interrupted"]
+pub struct LiveCloseReplayCustody {
+    machine: MeerkatMachine,
+    session_id: SessionId,
+    channel_id: meerkat_core::LiveChannelId,
+    /// The cleanup runtime the drop reports on. `Some` exactly while the
+    /// machine holds this replay as running and no end was reported.
+    owes_end: Option<MachineCleanupTaskSpawner>,
+    rows_unrecorded: bool,
+}
+
+#[cfg(feature = "live")]
+impl std::fmt::Debug for LiveCloseReplayCustody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveCloseReplayCustody")
+            .field("session_id", &self.session_id)
+            .field("channel_id", &self.channel_id)
+            .field("recorded", &self.owes_end.is_some())
+            .field("rows_unrecorded", &self.rows_unrecorded)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "live")]
+impl LiveCloseReplayCustody {
+    fn recorded(
+        machine: &MeerkatMachine,
+        session_id: &SessionId,
+        channel_id: &meerkat_core::LiveChannelId,
+        cleanup: MachineCleanupTaskSpawner,
+    ) -> Self {
+        Self {
+            machine: machine.clone(),
+            session_id: session_id.clone(),
+            channel_id: channel_id.clone(),
+            owes_end: Some(cleanup),
+            rows_unrecorded: false,
+        }
+    }
+
+    fn unrecorded(
+        machine: &MeerkatMachine,
+        session_id: &SessionId,
+        channel_id: &meerkat_core::LiveChannelId,
+    ) -> Self {
+        Self {
+            machine: machine.clone(),
+            session_id: session_id.clone(),
+            channel_id: channel_id.clone(),
+            owes_end: None,
+            rows_unrecorded: false,
+        }
+    }
+
+    /// Whether the machine holds this replay as running: it recorded the
+    /// begin and no end was reported yet.
+    #[must_use]
+    pub fn is_recorded(&self) -> bool {
+        self.owes_end.is_some()
+    }
+
+    /// The session refused a row of this replay: it is not in the
+    /// transcript. The replay goes on; its end is no longer clean.
+    pub fn mark_row_unrecorded(&mut self) {
+        self.rows_unrecorded = true;
+    }
+
+    /// The replay ran to its end, or the close detached nothing.
+    pub async fn finish(mut self) {
+        let outcome = if self.rows_unrecorded {
+            dsl::LiveCloseReplayOutcome::RowsUnrecorded
+        } else {
+            dsl::LiveCloseReplayOutcome::Clean
+        };
+        self.report_end(outcome).await;
+    }
+
+    /// The close's realization failed after the close was recorded: what it
+    /// would have replayed stays where it was.
+    pub async fn finish_interrupted(mut self) {
+        self.report_end(dsl::LiveCloseReplayOutcome::Interrupted)
+            .await;
+    }
+
+    /// Report the end to the machine. The custody owes its end until the
+    /// machine answered: a holder cancelled inside this wait still reports
+    /// from its drop, and the machine refuses whichever report comes second.
+    async fn report_end(&mut self, outcome: dsl::LiveCloseReplayOutcome) {
+        if self.owes_end.is_none() {
+            return;
+        }
+        let ended = self
+            .machine
+            .end_live_close_replay(&self.session_id, &self.channel_id, outcome)
+            .await;
+        self.owes_end = None;
+        if let Err(error) = ended {
+            tracing::warn!(
+                session_id = %self.session_id,
+                channel_id = %self.channel_id,
+                ?outcome,
+                %error,
+                "the end of a live close's replay could not be recorded in the machine"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "live")]
+impl Drop for LiveCloseReplayCustody {
+    fn drop(&mut self) {
+        let Some(cleanup) = self.owes_end.take() else {
+            return;
+        };
+        let machine = self.machine.clone();
+        let session_id = self.session_id.clone();
+        let channel_id = self.channel_id.clone();
+        drop(cleanup.spawn(async move {
+            if let Err(error) = machine
+                .end_live_close_replay(
+                    &session_id,
+                    &channel_id,
+                    dsl::LiveCloseReplayOutcome::Interrupted,
+                )
+                .await
+            {
+                tracing::warn!(
+                    %session_id,
+                    %channel_id,
+                    %error,
+                    "the interrupted end of a live close's replay could not be recorded in the machine"
+                );
+            }
+        }));
+    }
+}
+
 /// Opaque custody proving one exact provider binding is still current while
 /// its public observation is written and flushed.
 ///

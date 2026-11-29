@@ -20,7 +20,7 @@ use super::{MeerkatMachine, RuntimeSessionRegistrationWitness, dsl};
 use crate::driver::EphemeralRuntimeDriver;
 use crate::input_state::{InputLifecycleState, InputTerminalOutcome};
 use crate::session_quiescence::{
-    SessionQuiescence, SessionQuiescenceRead, SessionQuiescenceUnavailable,
+    SessionLiveCloseReplay, SessionQuiescence, SessionQuiescenceRead, SessionQuiescenceUnavailable,
 };
 use meerkat_core::lifecycle::InputId;
 use meerkat_core::types::SessionId;
@@ -40,6 +40,7 @@ struct SampledAuthority {
     live_channel_open: bool,
     live_close_settlement_deferred: bool,
     live_opens_admitted: u64,
+    live_close_replay: SessionLiveCloseReplay,
     input_phases: Vec<SampledInputPhase>,
 }
 
@@ -63,9 +64,9 @@ impl MeerkatMachine {
     /// say nothing about that inbox.
     ///
     /// The phase, the current run, the active inputs, the live channel, the
-    /// deferred live-close settlement, the count of live opens admitted and
-    /// the generation are sampled inside ONE hold of the session authority's
-    /// lock, the lock every bump of the generation is made under. So two
+    /// deferred live-close settlement, the count of live opens admitted, the
+    /// replay a close detaches and the generation are sampled inside ONE hold
+    /// of the session authority's lock, the lock every bump of the generation is made under. So two
     /// answers with the same registration and the same generation describe
     /// one unchanged session. Compare the generations of two reads; a single
     /// quiet answer proves nothing about the time around it.
@@ -118,6 +119,9 @@ impl MeerkatMachine {
                         ),
                     })
                     .collect::<Vec<_>>();
+                // Bumped inside a hold of this same lock, at the
+                // admission's apply.
+                let live_opens_admitted = entry.live_opens_admitted.load();
                 SampledAuthority {
                     generation: entry.quiescence.load(),
                     run_in_flight: state.current_run_id.is_some()
@@ -131,9 +135,16 @@ impl MeerkatMachine {
                     live_close_settlement_deferred: !state
                         .live_close_settlement_deferred_channels
                         .is_empty(),
-                    // Bumped inside a hold of this same lock, at the
-                    // admission's apply.
-                    live_opens_admitted: entry.live_opens_admitted.load(),
+                    live_opens_admitted,
+                    // The session authority's own facts of the replay a
+                    // close detaches: the channels whose replay has not
+                    // ended and how the last one ended. Both are written
+                    // through the counted session apply.
+                    live_close_replay: SessionLiveCloseReplay::sample(
+                        state,
+                        &session_key,
+                        live_opens_admitted,
+                    ),
                     input_phases,
                 }
             };
@@ -223,6 +234,7 @@ impl MeerkatMachine {
             live_channel_open: sampled.authority.live_channel_open,
             live_close_settlement_deferred: sampled.authority.live_close_settlement_deferred,
             live_opens_admitted: sampled.authority.live_opens_admitted,
+            live_close_replay: sampled.authority.live_close_replay,
             operations_open: sampled.operations.open,
             standing_member_operations: sampled.operations.standing_members,
             drain_item_in_hand: sampled.drain_item_in_hand,

@@ -365,6 +365,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_close_observation_sequence_by_channel`: `Map<String, u64>`
 - `live_close_status_by_channel`: `Map<String, LiveClosePublicStatus>`
 - `live_close_settlement_deferred_channels`: `Set<String>`
+- `live_close_replay_running_channels`: `Set<String>`
+- `live_close_replay_last_outcome`: `Option<LiveCloseReplayOutcome>`
 - `live_command_result_sequence`: `u64`
 - `live_command_acceptance_sequence_by_channel`: `Map<String, u64>`
 - `live_command_kind_by_channel`: `Map<String, LiveCommandPublicKind>`
@@ -811,6 +813,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecordLiveCloseClosed`(session_id: String, channel_id: String, close_observation_sequence: u64)
 - `DeferLiveCloseSettlement`(session_id: String, channel_id: String)
 - `ResolveLiveCloseSettlement`(session_id: String, channel_id: String)
+- `BeginLiveCloseReplay`(session_id: String, channel_id: String)
+- `EndLiveCloseReplay`(session_id: String, channel_id: String, outcome: LiveCloseReplayOutcome)
 - `RecordLiveCommandAccepted`(channel_id: String, command: LiveCommandPublicKind, command_acceptance_sequence: u64)
 - `RecordLiveCommandRejected`(channel_id: String, command: LiveCommandPublicKind, rejection: LiveCommandRejectionReason)
 - `RecordLiveChannelRequestRejected`(channel_id: String, request: LiveChannelRequestPublicKind, rejection: LiveChannelRequestRejectionReason)
@@ -1107,6 +1111,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `LiveConsequentialEffectAuthorized`(channel_id: String, interaction_id: String, operation_id: OperationId, authority_id: String)
 - `LiveCloseSettlementDeferred`(session_id: String, channel_id: String)
 - `LiveCloseSettlementResolved`(session_id: String, channel_id: String)
+- `LiveCloseReplayBegun`(session_id: String, channel_id: String)
+- `LiveCloseReplayEnded`(session_id: String, channel_id: String, outcome: LiveCloseReplayOutcome)
 - `LiveDelegationRequeued`(channel_id: String, interaction_id: String, operation_id: OperationId)
 - `LiveDelegationQueuedCancelled`(channel_id: String, interaction_id: String, operation_id: OperationId)
 - `LiveDelegationNarrationAuthorized`(channel_id: String, interaction_id: String, operation_id: OperationId, provider_turn_correlation: String, kind: LiveDelegationNarrationKind)
@@ -21018,6 +21024,106 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_id_present`
   - `settlement_is_deferred`
 - Emits: `LiveCloseSettlementResolved`
+- To: `Stopped`
+
+### `BeginLiveCloseReplayIdle`
+- From: `Idle`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Idle`
+
+### `BeginLiveCloseReplayAttached`
+- From: `Attached`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Attached`
+
+### `BeginLiveCloseReplayRunning`
+- From: `Running`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Running`
+
+### `BeginLiveCloseReplayRetired`
+- From: `Retired`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Retired`
+
+### `BeginLiveCloseReplayStopped`
+- From: `Stopped`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Stopped`
+
+### `EndLiveCloseReplayIdle`
+- From: `Idle`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+- Emits: `LiveCloseReplayEnded`
+- To: `Idle`
+
+### `EndLiveCloseReplayAttached`
+- From: `Attached`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+- Emits: `LiveCloseReplayEnded`
+- To: `Attached`
+
+### `EndLiveCloseReplayRunning`
+- From: `Running`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+- Emits: `LiveCloseReplayEnded`
+- To: `Running`
+
+### `EndLiveCloseReplayRetired`
+- From: `Retired`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+- Emits: `LiveCloseReplayEnded`
+- To: `Retired`
+
+### `EndLiveCloseReplayStopped`
+- From: `Stopped`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+- Emits: `LiveCloseReplayEnded`
 - To: `Stopped`
 
 ### `RecordLiveCommandAcceptedIdle`

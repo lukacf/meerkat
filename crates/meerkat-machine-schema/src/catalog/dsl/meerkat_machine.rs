@@ -1477,6 +1477,25 @@ pub enum LiveClosePublicStatus {
     Closed,
 }
 
+/// How the replay a live channel's close detached ended. A close can leave
+/// rows the member's held turn boundary deferred; the close's host realization
+/// replays them on a task of its own after the close result is recorded. The
+/// owner of that task reports its end here, once per replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum LiveCloseReplayOutcome {
+    /// Every row the replay held was applied, or the close detached none.
+    #[default]
+    Clean,
+    /// The replay ran to its end, and the session refused at least one row:
+    /// that row is not in the transcript.
+    RowsUnrecorded,
+    /// The replay's owner went away before it reported an end (its task was
+    /// cancelled or panicked, or the close's realization failed after the
+    /// close was recorded). Nothing of it runs any more; whether every row
+    /// landed is not known.
+    Interrupted,
+}
+
 /// Closed classifier for live adapter commands whose queue acceptance backs a
 /// public RPC result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -4564,6 +4583,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             // was deferred past a running member turn; cleared when the
             // owner settles the playback row at the turn boundary.
             live_close_settlement_deferred_channels: Set<String>,
+            // Channels whose close detached a replay of deferred rows that
+            // has not ended yet. A channel enters while it is still bound,
+            // before its close is recorded, and leaves when the replay's
+            // owner reports the end, once.
+            live_close_replay_running_channels: Set<String>,
+            // How the replay that ended last ended. Cleared by an admitted
+            // open: from then on it speaks of that channel's close only.
+            live_close_replay_last_outcome: Option<Enum<LiveCloseReplayOutcome>>,
             live_command_result_sequence: u64,
             live_command_acceptance_sequence_by_channel: Map<String, u64>,
             live_command_kind_by_channel: Map<String, Enum<LiveCommandPublicKind>>,
@@ -5261,6 +5288,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             live_close_observation_sequence_by_channel = EmptyMap,
             live_close_status_by_channel = EmptyMap,
             live_close_settlement_deferred_channels = EmptySet,
+            live_close_replay_running_channels = EmptySet,
+            live_close_replay_last_outcome = None,
             live_command_result_sequence = 0,
             live_command_acceptance_sequence_by_channel = EmptyMap,
             live_command_kind_by_channel = EmptyMap,
@@ -6993,6 +7022,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             RecordLiveCloseClosed { session_id: String, channel_id: String, close_observation_sequence: u64 },
             DeferLiveCloseSettlement { session_id: String, channel_id: String },
             ResolveLiveCloseSettlement { session_id: String, channel_id: String },
+            BeginLiveCloseReplay { session_id: String, channel_id: String },
+            EndLiveCloseReplay {
+                session_id: String,
+                channel_id: String,
+                outcome: Enum<LiveCloseReplayOutcome>,
+            },
             RecordLiveCommandAccepted {
                 channel_id: String,
                 command: Enum<LiveCommandPublicKind>,
@@ -8341,6 +8376,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             },
             LiveCloseSettlementDeferred { session_id: String, channel_id: String },
             LiveCloseSettlementResolved { session_id: String, channel_id: String },
+            LiveCloseReplayBegun { session_id: String, channel_id: String },
+            LiveCloseReplayEnded {
+                session_id: String,
+                channel_id: String,
+                outcome: Enum<LiveCloseReplayOutcome>,
+            },
             LiveDelegationRequeued {
                 channel_id: String,
                 interaction_id: String,
@@ -9199,6 +9240,8 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition LiveDelegationRequeued => local seam OwnerRealizationOnly,
         disposition LiveCloseSettlementDeferred => local seam OwnerRealizationOnly,
         disposition LiveCloseSettlementResolved => local seam OwnerRealizationOnly,
+        disposition LiveCloseReplayBegun => local seam OwnerRealizationOnly,
+        disposition LiveCloseReplayEnded => local seam OwnerRealizationOnly,
         disposition LiveDelegationQueuedCancelled => local seam OwnerRealizationOnly,
         disposition LiveDelegationNarrationAuthorized => external seam OwnerRealizationOnly,
         disposition LiveDelegationSteerAuthorized => external seam OwnerRealizationOnly,
@@ -29809,6 +29852,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.live_active_channel_by_session.insert(session_id, channel_id);
                 self.live_channel_session_by_channel.insert(channel_id, session_id);
                 self.live_channel_identity_by_channel.insert(channel_id, llm_identity);
+                // A new channel: the outcome of an earlier close's replay is
+                // history from here on. A replay still running stays in the
+                // running set and reports its own end.
+                self.live_close_replay_last_outcome = None;
                 if member_turn_reasoning != None {
                     self.live_member_turn_reasoning_by_channel.insert(
                         channel_id,
@@ -36458,6 +36505,56 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit LiveCloseSettlementResolved {
                 session_id: session_id,
                 channel_id: channel_id
+            }
+        }
+
+        // A close can detach a replay of rows the member's held turn
+        // boundary deferred: it runs on a task of its own after the close
+        // result is recorded, with no bound on its wait. The close's host
+        // realization records that debt here while the channel is still
+        // bound, before the close is recorded, so no instant shows the
+        // channel closed with a replay to come and no record of it. A
+        // close that detaches nothing ends the replay at once.
+        transition BeginLiveCloseReplay {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input BeginLiveCloseReplay { session_id, channel_id }
+            guard "session_id_present" { session_id != "" }
+            guard "channel_id_present" { channel_id != "" }
+            guard "channel_is_bound_to_session" {
+                self.live_channel_session_by_channel.get_cloned(channel_id) == Some(session_id)
+            }
+            guard "replay_not_running" {
+                !self.live_close_replay_running_channels.contains(channel_id)
+            }
+            update {
+                self.live_close_replay_running_channels.insert(channel_id);
+            }
+            to Idle
+            emit LiveCloseReplayBegun {
+                session_id: session_id,
+                channel_id: channel_id
+            }
+        }
+
+        // The owner of a close's replay reports its end, once: the channel
+        // leaves the running set and the outcome is kept. An end is an end
+        // whatever the outcome; a second report for the channel is refused.
+        transition EndLiveCloseReplay {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input EndLiveCloseReplay { session_id, channel_id, outcome }
+            guard "session_id_present" { session_id != "" }
+            guard "replay_is_running" {
+                self.live_close_replay_running_channels.contains(channel_id)
+            }
+            update {
+                self.live_close_replay_running_channels.remove(channel_id);
+                self.live_close_replay_last_outcome = Some(outcome);
+            }
+            to Idle
+            emit LiveCloseReplayEnded {
+                session_id: session_id,
+                channel_id: channel_id,
+                outcome: outcome
             }
         }
 

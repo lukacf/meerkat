@@ -1705,3 +1705,448 @@ async fn a_session_with_a_seated_member_reads_quiet_and_names_the_member() {
     assert!(retired.is_quiet());
     assert_eq!(retired.generation, retiring.generation + 2);
 }
+
+// ---------------------------------------------------------------------------
+// The replay a live channel's close detaches
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "live")]
+mod live_close_replay {
+    use super::*;
+    use crate::session_quiescence::{SessionLiveCloseReplay, SessionLiveCloseReplayEnd};
+
+    fn channel(name: &str) -> meerkat_live::LiveChannelId {
+        meerkat_live::LiveChannelId::new(name)
+    }
+
+    fn read(
+        machine: &MeerkatMachine,
+        session_id: &SessionId,
+        comms: &Arc<dyn CommsRuntime>,
+    ) -> SessionQuiescence {
+        registered(machine.session_quiescence(session_id, comms))
+    }
+
+    /// The read once no replay is running any more. An end reported from a
+    /// custody's drop is applied on the process's cleanup runtime: the row
+    /// waits for the machine's own commit signal, never for a time.
+    async fn read_once_no_replay_runs(
+        machine: &MeerkatMachine,
+        session_id: &SessionId,
+        comms: &Arc<dyn CommsRuntime>,
+    ) -> SessionQuiescence {
+        let mut commits = machine
+            .subscribe_session_machine_commits(session_id)
+            .await
+            .expect("the session is registered");
+        loop {
+            let now = read(machine, session_id, comms);
+            if now.live_close_replay != SessionLiveCloseReplay::Running {
+                return now;
+            }
+            tokio::time::timeout(Duration::from_secs(30), commits.changed())
+                .await
+                .expect("the dropped custody's end is applied")
+                .expect("the entry stays registered");
+        }
+    }
+
+    /// Open, begin, close, end: the read shows "never opened", "channel
+    /// open" (also once the replay is recorded), "running" from the close to
+    /// the end, and "ended cleanly" after. Running makes the read not quiet
+    /// with every other fact down; the ended replay is history. Every step
+    /// moves the generation, and two reads in a row change nothing.
+    #[tokio::test]
+    async fn open_close_and_the_replays_end_read_never_open_running_and_ended_cleanly() {
+        const CHANNEL: &str = "channel-replay-clean";
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, comms) = registered_with_drain(&machine).await;
+
+        let never = read(&machine, &session_id, &comms);
+        assert_eq!(
+            never.live_close_replay,
+            SessionLiveCloseReplay::NeverOpened,
+            "{never:#?}"
+        );
+        assert!(never.is_quiet());
+
+        assert!(resolve_live_open(&machine, &session_id, CHANNEL).await);
+        let open = read(&machine, &session_id, &comms);
+        assert_eq!(open.live_close_replay, SessionLiveCloseReplay::ChannelOpen);
+        assert!(open.generation > never.generation);
+
+        let custody = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        assert!(custody.is_recorded(), "the channel is bound: {custody:?}");
+        let begun = read(&machine, &session_id, &comms);
+        assert_eq!(
+            begun.live_close_replay,
+            SessionLiveCloseReplay::ChannelOpen,
+            "the open channel is read first: {begun:#?}"
+        );
+        assert!(
+            begun.generation > open.generation,
+            "the begin went through a counted door"
+        );
+
+        record_live_close(&machine, &session_id, CHANNEL).await;
+        let running = read(&machine, &session_id, &comms);
+        assert_eq!(
+            running.live_close_replay,
+            SessionLiveCloseReplay::Running,
+            "{running:#?}"
+        );
+        assert!(!running.live_channel_open && !running.live_close_settlement_deferred);
+        assert!(
+            !running.is_quiet(),
+            "a running replay is unfinished work of the session: {running:#?}"
+        );
+        // A read changes nothing: the next one is the same answer.
+        assert_eq!(read(&machine, &session_id, &comms), running);
+
+        custody.finish().await;
+        let ended = read(&machine, &session_id, &comms);
+        assert_eq!(
+            ended.live_close_replay,
+            SessionLiveCloseReplay::EndedCleanly,
+            "{ended:#?}"
+        );
+        assert!(ended.is_quiet(), "an ended replay is history: {ended:#?}");
+        assert!(
+            ended.generation > running.generation,
+            "the end went through a counted door"
+        );
+        assert_eq!(ended.live_opens_admitted, 1);
+        assert_eq!(read(&machine, &session_id, &comms), ended);
+    }
+
+    /// A replay whose rows the session refused ends with a value of its own.
+    /// It has ended: the read is quiet, and it does not read as clean.
+    #[tokio::test]
+    async fn a_replay_with_a_refused_row_ends_as_rows_unrecorded() {
+        const CHANNEL: &str = "channel-replay-refused-row";
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, comms) = registered_with_drain(&machine).await;
+        assert!(resolve_live_open(&machine, &session_id, CHANNEL).await);
+        let mut custody = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        record_live_close(&machine, &session_id, CHANNEL).await;
+        custody.mark_row_unrecorded();
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::Running,
+            "a refused row does not end the replay"
+        );
+        custody.finish().await;
+        let ended = read(&machine, &session_id, &comms);
+        assert_eq!(
+            ended.live_close_replay,
+            SessionLiveCloseReplay::EndedOtherwise(SessionLiveCloseReplayEnd::RowsUnrecorded),
+            "{ended:#?}"
+        );
+        assert!(ended.is_quiet(), "{ended:#?}");
+    }
+
+    /// A custody that goes away without reporting an end (its task was
+    /// cancelled or panicked) still ends the replay, as interrupted: it
+    /// never reads as running for good.
+    #[tokio::test]
+    async fn a_dropped_custody_ends_the_replay_as_interrupted() {
+        const CHANNEL: &str = "channel-replay-dropped";
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, comms) = registered_with_drain(&machine).await;
+        assert!(resolve_live_open(&machine, &session_id, CHANNEL).await);
+        let custody = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        record_live_close(&machine, &session_id, CHANNEL).await;
+
+        // The replay's task is aborted while it waits with the custody.
+        let (holding_tx, holding_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _custody = custody;
+            let _ = holding_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        holding_rx.await.expect("the task holds the custody");
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::Running
+        );
+        task.abort();
+        assert!(task.await.is_err_and(|error| error.is_cancelled()));
+
+        let ended = read_once_no_replay_runs(&machine, &session_id, &comms).await;
+        assert_eq!(
+            ended.live_close_replay,
+            SessionLiveCloseReplay::EndedOtherwise(SessionLiveCloseReplayEnd::Interrupted),
+            "{ended:#?}"
+        );
+    }
+
+    /// The close's realization failed after the close was recorded: the
+    /// holder reports the interruption itself.
+    #[tokio::test]
+    async fn a_custody_finished_as_interrupted_reads_interrupted() {
+        const CHANNEL: &str = "channel-replay-interrupted";
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, comms) = registered_with_drain(&machine).await;
+        assert!(resolve_live_open(&machine, &session_id, CHANNEL).await);
+        let custody = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        record_live_close(&machine, &session_id, CHANNEL).await;
+        custody.finish_interrupted().await;
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::EndedOtherwise(SessionLiveCloseReplayEnd::Interrupted)
+        );
+    }
+
+    /// Two opens and closes in sequence: the fact follows the last close. A
+    /// reopen after a settled close reads "channel open" again, and the
+    /// outcome of the earlier close's replay is history from the open on: a
+    /// channel that then goes away on a path that detaches no replay reads
+    /// "none begun", not the earlier outcome.
+    #[tokio::test]
+    async fn the_fact_follows_the_last_close() {
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, comms) = registered_with_drain(&machine).await;
+
+        assert!(resolve_live_open(&machine, &session_id, "channel-first").await);
+        let mut first = machine
+            .begin_live_close_replay(&session_id, &channel("channel-first"))
+            .await;
+        record_live_close(&machine, &session_id, "channel-first").await;
+        first.mark_row_unrecorded();
+        first.finish().await;
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::EndedOtherwise(SessionLiveCloseReplayEnd::RowsUnrecorded)
+        );
+
+        assert!(resolve_live_open(&machine, &session_id, "channel-second").await);
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::ChannelOpen,
+            "a reopen after a settled close"
+        );
+        let second = machine
+            .begin_live_close_replay(&session_id, &channel("channel-second"))
+            .await;
+        assert!(second.is_recorded());
+        record_live_close(&machine, &session_id, "channel-second").await;
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::Running
+        );
+        second.finish().await;
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::EndedCleanly,
+            "the second close's replay ended cleanly; the first one's outcome is gone"
+        );
+
+        // A third channel that goes away with no replay begun for it.
+        assert!(resolve_live_open(&machine, &session_id, "channel-third").await);
+        record_live_close(&machine, &session_id, "channel-third").await;
+        let third = read(&machine, &session_id, &comms);
+        assert_eq!(
+            third.live_close_replay,
+            SessionLiveCloseReplay::NoneBegun,
+            "{third:#?}"
+        );
+        assert!(third.is_quiet());
+        assert_eq!(third.live_opens_admitted, 3);
+    }
+
+    /// The replay of an earlier close that is still running keeps the read
+    /// at "running" through a later channel's whole life, also after that
+    /// channel's own replay ended cleanly.
+    #[tokio::test]
+    async fn an_earlier_closes_running_replay_is_not_hidden_by_a_later_clean_one() {
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, comms) = registered_with_drain(&machine).await;
+
+        assert!(resolve_live_open(&machine, &session_id, "channel-early").await);
+        let mut early = machine
+            .begin_live_close_replay(&session_id, &channel("channel-early"))
+            .await;
+        record_live_close(&machine, &session_id, "channel-early").await;
+
+        assert!(resolve_live_open(&machine, &session_id, "channel-late").await);
+        let late = machine
+            .begin_live_close_replay(&session_id, &channel("channel-late"))
+            .await;
+        assert!(late.is_recorded());
+        record_live_close(&machine, &session_id, "channel-late").await;
+        late.finish().await;
+        let still = read(&machine, &session_id, &comms);
+        assert_eq!(
+            still.live_close_replay,
+            SessionLiveCloseReplay::Running,
+            "the early close's replay has not ended: {still:#?}"
+        );
+        assert!(!still.is_quiet());
+
+        early.mark_row_unrecorded();
+        early.finish().await;
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::EndedOtherwise(SessionLiveCloseReplayEnd::RowsUnrecorded),
+            "the replay that ended last"
+        );
+    }
+
+    /// The machine records a replay only while its channel is still bound:
+    /// a begin after the close is refused, the custody reports nothing, and
+    /// the read does not show a replay nobody recorded in time.
+    #[tokio::test]
+    async fn a_begin_after_the_close_records_nothing() {
+        const CHANNEL: &str = "channel-replay-late-begin";
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, comms) = registered_with_drain(&machine).await;
+
+        let unbound = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        assert!(!unbound.is_recorded(), "no channel is bound: {unbound:?}");
+        unbound.finish().await;
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::NeverOpened
+        );
+
+        assert!(resolve_live_open(&machine, &session_id, CHANNEL).await);
+        record_live_close(&machine, &session_id, CHANNEL).await;
+        let late = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        assert!(!late.is_recorded(), "the channel is closed: {late:?}");
+        let closed = read(&machine, &session_id, &comms);
+        assert_eq!(
+            closed.live_close_replay,
+            SessionLiveCloseReplay::NoneBegun,
+            "{closed:#?}"
+        );
+        late.finish_interrupted().await;
+        drop(
+            machine
+                .begin_live_close_replay(&session_id, &channel(CHANNEL))
+                .await,
+        );
+        let after = read(&machine, &session_id, &comms);
+        assert_eq!(
+            (after.live_close_replay, after.is_quiet()),
+            (closed.live_close_replay, closed.is_quiet()),
+            "a custody the machine did not record reports nothing, however it ends"
+        );
+    }
+
+    /// One begin, one end. A second begin for a channel whose replay is
+    /// running is refused and its custody ends nothing; a second end for a
+    /// channel whose replay has ended is refused and changes nothing.
+    #[tokio::test]
+    async fn a_replay_is_begun_once_and_ended_once() {
+        const CHANNEL: &str = "channel-replay-once";
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, comms) = registered_with_drain(&machine).await;
+        assert!(resolve_live_open(&machine, &session_id, CHANNEL).await);
+        let custody = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        let second = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        assert!(custody.is_recorded() && !second.is_recorded());
+        record_live_close(&machine, &session_id, CHANNEL).await;
+        second.finish().await;
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::Running,
+            "the refused begin's custody does not end the recorded replay"
+        );
+
+        custody.finish().await;
+        let ended = read(&machine, &session_id, &comms);
+        assert_eq!(
+            ended.live_close_replay,
+            SessionLiveCloseReplay::EndedCleanly
+        );
+
+        let again = machine
+            .apply_session_dsl_input(
+                &session_id,
+                dsl::MeerkatMachineInput::EndLiveCloseReplay {
+                    session_id: session_id.to_string(),
+                    channel_id: CHANNEL.to_string(),
+                    outcome: dsl::LiveCloseReplayOutcome::Interrupted,
+                },
+                "EndLiveCloseReplay",
+            )
+            .await;
+        assert!(again.is_err(), "the replay has ended: {again:?}");
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::EndedCleanly,
+            "a refused second end leaves the first outcome"
+        );
+    }
+
+    /// A recycle of the driver keeps the fact (the entry and its authority
+    /// stay). A new entry of the session reads "never opened": the replay of
+    /// the earlier incarnation belongs to no entry any more, and its end,
+    /// reported late, changes nothing of the new entry.
+    #[tokio::test]
+    async fn a_recycle_keeps_the_fact_and_a_new_entry_starts_without_it() {
+        const CHANNEL: &str = "channel-replay-entry";
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, comms) = registered_with_drain(&machine).await;
+        assert!(resolve_live_open(&machine, &session_id, CHANNEL).await);
+        let custody = machine
+            .begin_live_close_replay(&session_id, &channel(CHANNEL))
+            .await;
+        record_live_close(&machine, &session_id, CHANNEL).await;
+        let running = read(&machine, &session_id, &comms);
+        assert_eq!(running.live_close_replay, SessionLiveCloseReplay::Running);
+
+        let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+        crate::traits::RuntimeControlPlane::recycle(machine.as_ref(), &runtime_id)
+            .await
+            .expect("the session recycles");
+        let recycled = read(&machine, &session_id, &comms);
+        assert_eq!(recycled.registration, running.registration);
+        assert_eq!(
+            recycled.live_close_replay,
+            SessionLiveCloseReplay::Running,
+            "a recycled driver keeps the machine's fact: {recycled:#?}"
+        );
+
+        machine
+            .unregister_session(&session_id)
+            .await
+            .expect("unregister the session");
+        machine
+            .register_session(session_id.clone())
+            .await
+            .expect("register the session again");
+        let comms = attach_drain(&machine, &session_id).await;
+        let again = read(&machine, &session_id, &comms);
+        assert_ne!(again.registration, running.registration);
+        assert_eq!(
+            again.live_close_replay,
+            SessionLiveCloseReplay::NeverOpened,
+            "{again:#?}"
+        );
+
+        // The earlier incarnation's replay ends now.
+        custody.finish().await;
+        assert_eq!(
+            read(&machine, &session_id, &comms).live_close_replay,
+            SessionLiveCloseReplay::NeverOpened,
+            "the new entry's machine holds no such replay"
+        );
+    }
+}

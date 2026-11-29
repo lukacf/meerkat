@@ -5780,6 +5780,36 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveLiveCloseSettlementStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `BeginLiveCloseReplayIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `RecordLiveCommandAcceptedIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -9179,6 +9209,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `LiveCloseSettlementResolved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `LiveCloseReplayBegun`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `LiveCloseReplayEnded`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `LiveDelegationRequeued`

@@ -15488,6 +15488,138 @@ impl MeerkatMachine {
     }
 
     #[cfg(feature = "live")]
+    /// Record, before `channel_id`'s close is recorded, that the close's
+    /// host realization may replay deferred rows on this session after it,
+    /// and take the custody that reports the replay's end.
+    ///
+    /// The machine admits the record only while the channel is still bound
+    /// to the session, so no instant shows the channel closed with a replay
+    /// to come and no record of it. The custody is always returned: one the
+    /// machine refused (the channel is not bound, a replay of it is already
+    /// running, the session is gone or degraded, or no cleanup runtime could
+    /// be had) records nothing and reports nothing, and
+    /// [`LiveCloseReplayCustody::is_recorded`] says so.
+    ///
+    /// Every close that can detach a replay takes one and ends it: at once
+    /// when the close detached nothing, at the replay's end otherwise.
+    pub async fn begin_live_close_replay(
+        &self,
+        session_id: &SessionId,
+        channel_id: &meerkat_live::LiveChannelId,
+    ) -> LiveCloseReplayCustody {
+        // The custody ends the replay from its drop too, on the process's
+        // cleanup runtime: acquired before the machine records anything, so
+        // a recorded replay can always report its end.
+        let cleanup = match MachineCleanupTaskSpawner::acquire() {
+            Ok(cleanup) => cleanup,
+            Err(error) => {
+                tracing::warn!(
+                    %session_id,
+                    %channel_id,
+                    %error,
+                    "the replay of a live channel's close is not recorded: no cleanup runtime"
+                );
+                return LiveCloseReplayCustody::unrecorded(self, session_id, channel_id);
+            }
+        };
+        let begun = async {
+            let _mutation_guard = self
+                .lock_current_durability_ready_session_mutation_gate(session_id)
+                .await?;
+            self.apply_session_dsl_input(
+                session_id,
+                crate::meerkat_machine::dsl::MeerkatMachineInput::BeginLiveCloseReplay {
+                    session_id: session_id.to_string(),
+                    channel_id: channel_id.to_string(),
+                },
+                "BeginLiveCloseReplay",
+            )
+            .await
+            .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })
+        }
+        .await;
+        match begun {
+            Ok(_) => LiveCloseReplayCustody::recorded(self, session_id, channel_id, cleanup),
+            Err(error) => {
+                tracing::debug!(
+                    %session_id,
+                    %channel_id,
+                    %error,
+                    "the replay of a live channel's close is not recorded"
+                );
+                LiveCloseReplayCustody::unrecorded(self, session_id, channel_id)
+            }
+        }
+    }
+
+    /// A custody the machine holds no replay for, for a row that drives a
+    /// close's deferred settlement on a fixture that closed its channel
+    /// without the shipped close (test support). It reports nothing; no
+    /// input is applied and no gate is taken to make it.
+    #[cfg(all(feature = "live", any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    pub fn __unrecorded_live_close_replay_custody_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &meerkat_live::LiveChannelId,
+    ) -> LiveCloseReplayCustody {
+        LiveCloseReplayCustody::unrecorded(self, session_id, channel_id)
+    }
+
+    #[cfg(feature = "live")]
+    /// The one writer of a close replay's end: `channel_id` leaves the
+    /// machine's set of running replays and `outcome` is kept as the last
+    /// one. Only [`LiveCloseReplayCustody`] calls it, once per custody it
+    /// recorded; the machine refuses an end for a channel whose replay is
+    /// not running.
+    pub(super) async fn end_live_close_replay(
+        &self,
+        session_id: &SessionId,
+        channel_id: &meerkat_core::LiveChannelId,
+        outcome: crate::meerkat_machine::dsl::LiveCloseReplayOutcome,
+    ) -> Result<(), RuntimeDriverError> {
+        let _mutation_guard = self
+            .lock_current_durability_ready_session_mutation_gate(session_id)
+            .await?;
+        self.apply_session_dsl_input(
+            session_id,
+            crate::meerkat_machine::dsl::MeerkatMachineInput::EndLiveCloseReplay {
+                session_id: session_id.to_string(),
+                channel_id: channel_id.to_string(),
+                outcome,
+            },
+            "EndLiveCloseReplay",
+        )
+        .await
+        .map(|_| ())
+        .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })
+    }
+
+    #[cfg(feature = "live")]
+    /// What the session's authority holds of the replay a live channel's
+    /// close detaches, or `None` when the session has no runtime entry. The
+    /// value [`Self::session_quiescence`] answers as `live_close_replay`,
+    /// for a caller that may wait for the session map and holds no comms
+    /// runtime to pass. It changes nothing.
+    #[doc(hidden)]
+    pub async fn session_live_close_replay(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<crate::session_quiescence::SessionLiveCloseReplay> {
+        let sessions = self.sessions.read().await;
+        let entry = sessions.get(session_id)?;
+        let authority = entry
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(crate::session_quiescence::SessionLiveCloseReplay::sample(
+            authority.state(),
+            &session_id.to_string(),
+            entry.live_opens_admitted.load(),
+        ))
+    }
+
+    #[cfg(feature = "live")]
     /// Closed channels of `session_id` whose playback settlement is still
     /// deferred.
     pub async fn live_close_settlement_deferred_channels(

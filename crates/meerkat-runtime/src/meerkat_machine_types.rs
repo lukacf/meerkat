@@ -1222,6 +1222,8 @@ meerkat_machine_runtime_internal_inputs!(
         RecordLiveCloseClosed,
         DeferLiveCloseSettlement,
         ResolveLiveCloseSettlement,
+        BeginLiveCloseReplay,
+        EndLiveCloseReplay,
         RecordLiveCommandAccepted,
         RecordLiveCommandRejected,
         RecordLiveRefreshQueued,

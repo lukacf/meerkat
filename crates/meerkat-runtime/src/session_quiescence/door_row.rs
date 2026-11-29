@@ -79,9 +79,10 @@ const RUN_TRIGGERS: &[&str] = &[
 
 /// Inputs whose transitions write a fact the quiescence read samples besides
 /// the run and the phase: `input_phases`, `input_terminal_kind` (the active
-/// inputs), `live_active_channel_by_session` (the open live channel) and
+/// inputs), `live_active_channel_by_session` (the open live channel),
 /// `live_close_settlement_deferred_channels` (the deferred live-close
-/// settlement).
+/// settlement), and `live_close_replay_running_channels` with
+/// `live_close_replay_last_outcome` (the replay a close detaches).
 /// Read from the `update` blocks of the session machine's DSL
 /// (`crates/meerkat-machine-schema/src/catalog/dsl/meerkat_machine.rs`). A
 /// line that applies one of these statically is a counted line, never a
@@ -113,6 +114,11 @@ const SAMPLED_FACT_WRITERS: &[&str] = &[
     // settlement).
     "DeferLiveCloseSettlement",
     "ResolveLiveCloseSettlement",
+    // `live_close_replay_running_channels` and
+    // `live_close_replay_last_outcome` (the replay a close detaches).
+    // `ResolveLiveOpenAdmission`, above, clears the last outcome.
+    "BeginLiveCloseReplay",
+    "EndLiveCloseReplay",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

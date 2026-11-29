@@ -2490,6 +2490,25 @@ pub enum LiveClosePublicStatus {
     Closed,
 }
 
+/// How the replay a live channel's close detached ended. A close can leave
+/// rows the member's held turn boundary deferred; the close's host realization
+/// replays them on a task of its own after the close result is recorded. The
+/// owner of that task reports its end here, once per replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum LiveCloseReplayOutcome {
+    /// Every row the replay held was applied, or the close detached none.
+    #[default]
+    Clean,
+    /// The replay ran to its end, and the session refused at least one row:
+    /// that row is not in the transcript.
+    RowsUnrecorded,
+    /// The replay's owner went away before it reported an end (its task was
+    /// cancelled or panicked, or the close's realization failed after the
+    /// close was recorded). Nothing of it runs any more; whether every row
+    /// landed is not known.
+    Interrupted,
+}
+
 /// Closed classifier for live adapter commands whose queue acceptance backs a
 /// public RPC result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

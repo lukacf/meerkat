@@ -232,6 +232,100 @@ pub struct StandingMemberOperation {
     pub source: Option<meerkat_core::ops_lifecycle::OperationSource>,
 }
 
+/// What a registered session's authority holds of the replay a live
+/// channel's close detaches (see [`SessionQuiescence::live_close_replay`]).
+///
+/// A close can leave rows the member's held turn boundary deferred. The
+/// close's host realization replays them after the close is recorded, on a
+/// task of its own, with no bound on its wait. The session machine holds that
+/// replay as a fact: begun while the channel is still bound, before the close
+/// is recorded (`BeginLiveCloseReplay`), and ended once by the replay's owner
+/// (`EndLiveCloseReplay`), whatever the way it ended.
+///
+/// The values are ordered as the read decides them: an open channel first,
+/// then a running replay, then how the last one ended.
+///
+/// Provisional: an observation-only read for a host's idle observation. Not a
+/// stable contract; it may change or be removed in any release.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLiveCloseReplay {
+    /// No live open was ever admitted for this entry incarnation, and its
+    /// authority holds no replay. A new entry of a session (a restart, a
+    /// registration anew) reads this: the replay of an earlier incarnation
+    /// held its rows in memory only and belongs to no entry any more.
+    NeverOpened,
+    /// A live channel is open now ([`SessionQuiescence::live_channel_open`]).
+    /// A replay of an earlier close may still be running beside it; it is
+    /// read again once the channel is closed.
+    ChannelOpen,
+    /// No channel is open, and the replay of at least one close has not
+    /// ended: rows of a closed channel are still to be written on this
+    /// session.
+    Running,
+    /// No channel is open, no replay is running, and no replay has ended
+    /// since the last admitted open: the channel went away on a path that
+    /// detaches no replay (the provider's own close, a failed open).
+    NoneBegun,
+    /// No channel is open, no replay is running, and the replay that ended
+    /// last ended cleanly: every row it held was applied, or its close
+    /// detached none.
+    EndedCleanly,
+    /// No channel is open, no replay is running, and the replay that ended
+    /// last did not end cleanly. Nothing of it runs any more.
+    EndedOtherwise(SessionLiveCloseReplayEnd),
+}
+
+/// How a close's replay ended when it did not end cleanly.
+///
+/// Provisional: an observation-only read for a host's idle observation. Not a
+/// stable contract; it may change or be removed in any release.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLiveCloseReplayEnd {
+    /// The replay ran to its end and the session refused at least one row:
+    /// that row is not in the transcript (a runtime notice names it).
+    RowsUnrecorded,
+    /// The replay's owner went away before it reported an end: its task was
+    /// cancelled or panicked, or the close's realization failed after the
+    /// close was recorded. Whether every row landed is not known.
+    Interrupted,
+}
+
+impl SessionLiveCloseReplay {
+    /// The value for one sample of the session authority's state. `state` is
+    /// read inside the hold of the authority's lock; `live_opens_admitted` is
+    /// the entry's count, sampled in the same hold.
+    pub(crate) fn sample(
+        state: &mm_dsl::MeerkatMachineState,
+        session_key: &str,
+        live_opens_admitted: u64,
+    ) -> Self {
+        if state
+            .live_active_channel_by_session
+            .contains_key(session_key)
+        {
+            return Self::ChannelOpen;
+        }
+        if !state.live_close_replay_running_channels.is_empty() {
+            return Self::Running;
+        }
+        match state.live_close_replay_last_outcome {
+            Some(mm_dsl::LiveCloseReplayOutcome::Clean) => Self::EndedCleanly,
+            Some(mm_dsl::LiveCloseReplayOutcome::RowsUnrecorded) => {
+                Self::EndedOtherwise(SessionLiveCloseReplayEnd::RowsUnrecorded)
+            }
+            Some(mm_dsl::LiveCloseReplayOutcome::Interrupted) => {
+                Self::EndedOtherwise(SessionLiveCloseReplayEnd::Interrupted)
+            }
+            None if live_opens_admitted == 0 => Self::NeverOpened,
+            None => Self::NoneBegun,
+        }
+    }
+}
+
 /// The quiescence evidence of one registered session, read at one instant
 /// without waiting.
 ///
@@ -265,11 +359,18 @@ pub struct SessionQuiescence {
     pub live_close_settlement_deferred: bool,
     /// How many live opens were admitted for this entry incarnation, ever:
     /// forward-only, not lowered by a close, zero for a new entry. It does
-    /// NOT make [`Self::is_quiet`] false. A live channel's close leaves work
-    /// this read cannot see (a detached replay of rows), so a caller that
-    /// must not say "idle" for a session that ever had a live channel turns
-    /// "greater than zero" into its own unknown cause.
+    /// NOT make [`Self::is_quiet`] false. The work a live channel's close
+    /// detaches (a replay of rows) is read as [`Self::live_close_replay`].
     pub live_opens_admitted: u64,
+    /// The replay a live channel's close detaches, as the session authority
+    /// holds it, sampled in the same hold of the authority's lock as the
+    /// facts above. [`SessionLiveCloseReplay::Running`] makes
+    /// [`Self::is_quiet`] false: rows of a closed channel are still to be
+    /// written on this session. An ended replay is history and does not; a
+    /// caller that must not say "idle" after a replay that did not end
+    /// cleanly turns [`SessionLiveCloseReplay::EndedOtherwise`] into a cause
+    /// of its own.
+    pub live_close_replay: SessionLiveCloseReplay,
     /// Operations in a status that is not terminal (`Provisioning`,
     /// `Running`, `Retiring`), except an operation of kind `MobMemberChild`
     /// in `Running`: that is a seated member, listed in
@@ -299,11 +400,11 @@ pub struct SessionQuiescence {
 }
 
 impl SessionQuiescence {
-    /// Whether nothing is unfinished: every count of unfinished work zero
-    /// and every flag down. `live_opens_admitted` is history, not unfinished
-    /// work, and does not enter; neither do the seated members of
-    /// `standing_member_operations`. It says nothing about the session's
-    /// inbox, which is not this read's.
+    /// Whether nothing is unfinished: every count of unfinished work zero,
+    /// every flag down and no close's replay running. `live_opens_admitted`
+    /// and an ended replay are history, not unfinished work, and do not
+    /// enter; neither do the seated members of `standing_member_operations`.
+    /// It says nothing about the session's inbox, which is not this read's.
     ///
     /// Provisional: an observation-only read for a host's idle observation.
     /// Not a stable contract; it may change or be removed in any release.
@@ -314,6 +415,7 @@ impl SessionQuiescence {
             && !self.run_in_flight
             && !self.live_channel_open
             && !self.live_close_settlement_deferred
+            && self.live_close_replay != SessionLiveCloseReplay::Running
             && self.operations_open == 0
             && !self.drain_item_in_hand
             && !self.degraded

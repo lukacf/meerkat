@@ -12,7 +12,15 @@ CLI and network. This check needs neither: the recorded hashes are in the lock
 file, so staleness of the workspace-file inputs is decidable offline, which is
 what makes it runnable on every push and in the release preflight.
 
-Usage: check_bazel_module_lock_inputs.py REPO_ROOT [MODULE_LOCK_PATH]
+It also reads MODULE.bazel: every crate repository declared there
+(`crate.from_cargo`, `crate.from_specs`) must name a Cargo lockfile, and the
+module lock must record that file. A repository without one resolves its
+transitive crates from the registry as it stands on every evaluation of the
+extension, so any module lock refresh would carry unrelated crate upgrades;
+that is how the Bazel-only `meerkat_live_crates` set drifted before it got
+tools/bazel/meerkat_live_crates.Cargo.lock.
+
+Usage: check_bazel_module_lock_inputs.py REPO_ROOT [MODULE_LOCK_PATH [MODULE_BAZEL_PATH]]
 """
 
 from __future__ import annotations
@@ -20,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
+import re
 import sys
 
 try:
@@ -28,6 +37,50 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only on Python < 3.1
     import tomli as tomllib
 
 MAIN_REPO_FILE_PREFIX = "FILE:@@//"
+
+CRATE_REPOSITORY_CALL = re.compile(
+    r"^crate\.(from_cargo|from_specs)\(\n(.*?)^\)", re.MULTILINE | re.DOTALL
+)
+NAME_ATTRIBUTE = re.compile(r'^\s*name = "([^"]+)",', re.MULTILINE)
+CARGO_LOCKFILE_ATTRIBUTE = re.compile(r'^\s*cargo_lockfile = "([^"]*)",', re.MULTILINE)
+MAIN_REPO_LABEL = re.compile(r"^//([^:@]*):([^:@]+)$")
+
+
+def crate_repository_lockfiles(module_text: str) -> tuple[dict[str, str], list[str]]:
+    """Read MODULE.bazel's crate repositories.
+
+    Returns (repository name -> repo-relative Cargo lockfile path, errors).
+    """
+
+    lockfiles: dict[str, str] = {}
+    errors: list[str] = []
+    for match in CRATE_REPOSITORY_CALL.finditer(module_text):
+        tag, body = match.group(1), match.group(2)
+        name_match = NAME_ATTRIBUTE.search(body)
+        # rules_rust names an unnamed repository `crates`.
+        name = name_match.group(1) if name_match else "crates"
+        lock_match = CARGO_LOCKFILE_ATTRIBUTE.search(body)
+        if lock_match is None:
+            errors.append(
+                f"MODULE.bazel: crate repository `{name}` (crate.{tag}) names no cargo_lockfile; "
+                "every evaluation would resolve its crates from the registry as it stands"
+            )
+            continue
+        label = MAIN_REPO_LABEL.match(lock_match.group(1))
+        if label is None:
+            errors.append(
+                f"MODULE.bazel: crate repository `{name}` cargo_lockfile "
+                f"{lock_match.group(1)!r} is not a //package:file label of this repository"
+            )
+            continue
+        package, file_name = label.group(1), label.group(2)
+        lockfiles[name] = f"{package}/{file_name}" if package else file_name
+    if not lockfiles and not errors:
+        errors.append(
+            "MODULE.bazel: declares no crate repository (crate.from_cargo / crate.from_specs); "
+            "this check can no longer see an unlocked one"
+        )
+    return lockfiles, errors
 
 
 def recorded_main_repo_files(lock: dict) -> dict[str, str]:
@@ -65,15 +118,17 @@ def workspace_input_files(root: pathlib.Path) -> list[str]:
 
 
 def main() -> int:
-    if len(sys.argv) not in (2, 3):
+    if len(sys.argv) not in (2, 3, 4):
         print(
-            "Usage: check_bazel_module_lock_inputs.py REPO_ROOT [MODULE_LOCK_PATH]",
+            "Usage: check_bazel_module_lock_inputs.py REPO_ROOT "
+            "[MODULE_LOCK_PATH [MODULE_BAZEL_PATH]]",
             file=sys.stderr,
         )
         return 2
 
     root = pathlib.Path(sys.argv[1])
-    lock_path = pathlib.Path(sys.argv[2]) if len(sys.argv) == 3 else root / "MODULE.bazel.lock"
+    lock_path = pathlib.Path(sys.argv[2]) if len(sys.argv) >= 3 else root / "MODULE.bazel.lock"
+    module_path = pathlib.Path(sys.argv[3]) if len(sys.argv) == 4 else root / "MODULE.bazel"
 
     try:
         lock = json.loads(lock_path.read_text())
@@ -83,6 +138,13 @@ def main() -> int:
     except json.JSONDecodeError as error:
         print(f"{lock_path}: module lockfile is not valid JSON: {error}", file=sys.stderr)
         return 1
+
+    try:
+        module_text = module_path.read_text()
+    except FileNotFoundError:
+        print(f"{module_path}: module file is missing", file=sys.stderr)
+        return 1
+    crate_lockfiles, unlocked = crate_repository_lockfiles(module_text)
 
     recorded = recorded_main_repo_files(lock)
     if not recorded:
@@ -106,17 +168,35 @@ def main() -> int:
             stale.append(f"{relative_path}: recorded {digest[:12]}, on disk {actual[:12]}")
 
     missing = [path for path in workspace_input_files(root) if path not in recorded]
+    unrecorded_locks = [
+        f"{path}: Cargo lockfile of crate repository `{name}` is not recorded as an extension input"
+        for name, path in sorted(crate_lockfiles.items())
+        if path not in recorded and path not in missing
+    ]
 
-    if stale or missing:
+    if unlocked:
+        print(f"{module_path} leaves a crate repository without a Cargo lockfile:", file=sys.stderr)
+        for error in unlocked:
+            print(f"  - {error}", file=sys.stderr)
+        print("", file=sys.stderr)
+        print("Give it one (cargo_lockfile = \"//package:file\"), as meerkat_live_crates has in", file=sys.stderr)
+        print("tools/bazel/meerkat_live_crates.Cargo.lock, then: make buildbuddy-lock-update", file=sys.stderr)
+
+    if stale or missing or unrecorded_locks:
         print(f"{lock_path} is out of date:", file=sys.stderr)
         for error in stale:
             print(f"  - {error}", file=sys.stderr)
         for path in missing:
             print(f"  - {path}: workspace file is not recorded as an extension input", file=sys.stderr)
+        for error in unrecorded_locks:
+            print(f"  - {error}", file=sys.stderr)
         print("", file=sys.stderr)
         print("Refresh with: make buildbuddy-lock-update", file=sys.stderr)
-        print("Then stage MODULE.bazel.lock. Bazel refuses stale module locks in", file=sys.stderr)
+        print("Then stage MODULE.bazel.lock (and tools/bazel/meerkat_live_crates.Cargo.lock when", file=sys.stderr)
+        print("the refresh changed it). Bazel refuses stale module locks in", file=sys.stderr)
         print("error mode, which is every BuildBuddy release-binary lane.", file=sys.stderr)
+
+    if unlocked or stale or missing or unrecorded_locks:
         return 1
 
     print(f"{lock_path}: {len(recorded)} recorded workspace inputs match on-disk content")

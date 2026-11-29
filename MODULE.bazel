@@ -384,7 +384,9 @@ crate.from_cargo(
 # only what a changed `crate.spec` above newly needs, and the result is
 # written back. `make buildbuddy-lock-update` is the one command: it never
 # moves a version the file already holds. Do not edit the file by hand;
-# MODULE.bazel.lock records its digest. To pin one crate of the set to a
+# MODULE.bazel.lock records its digest, and
+# scripts/check_bazel_module_lock_inputs.py refuses a crate repository
+# declared here without such a lockfile. To pin one crate of the set to a
 # chosen version, add a `crate.spec` for it with that exact version, run the
 # command, remove the spec and run the command again. To take the registry's
 # current answer for the whole set, cut the file down to its three header

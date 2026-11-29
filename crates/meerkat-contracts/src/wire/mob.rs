@@ -1627,6 +1627,14 @@ tolerant_wire_vocabulary! {
         /// error only for the read's own refusals: a caller without the
         /// list scope, or a host that is standing down.
         ObservationFailed => "observation_failed",
+        /// The caller may not view every member this answer would be read
+        /// from (the mob's own members, or those of a mob its members
+        /// own), so the surface does not tell them where the mob stands.
+        /// Answered only by a surface that filters members by the
+        /// caller's access, as the one cause and without counts, whatever
+        /// the members the caller cannot view are doing. Core's own
+        /// surfaces (`mob/standing` and the agent tools) never answer it.
+        MembersNotVisible => "members_not_visible",
     }
 }
 
@@ -5997,6 +6005,10 @@ mod tests {
                 "observation_timed_out",
             ),
             (WireMobUnknownCause::ObservationFailed, "observation_failed"),
+            (
+                WireMobUnknownCause::MembersNotVisible,
+                "members_not_visible",
+            ),
         ] {
             assert_eq!(cause.as_str(), wire);
             let value = serde_json::to_value(&cause).expect("serialize cause");
@@ -6164,6 +6176,7 @@ mod tests {
                 "member_operation_missing",
                 "observation_timed_out",
                 "observation_failed",
+                "members_not_visible",
             ]
         );
 

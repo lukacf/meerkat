@@ -148319,6 +148319,11 @@
             "type": "string"
           },
           {
+            "const": "members_not_visible",
+            "description": "The caller may not view every member this answer would be read\nfrom (the mob's own members, or those of a mob its members\nown), so the surface does not tell them where the mob stands.\nAnswered only by a surface that filters members by the\ncaller's access, as the one cause and without counts, whatever\nthe members the caller cannot view are doing. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
+            "type": "string"
+          },
+          {
             "description": "A word this version does not know, as it was sent.",
             "type": "string"
           }
@@ -208831,6 +208836,11 @@
       {
         "const": "observation_failed",
         "description": "The mob's actor refused the observation or could not be asked\n(it is shutting down, or it is gone). `mob/standing` answers an\nerror only for the read's own refusals: a caller without the\nlist scope, or a host that is standing down.",
+        "type": "string"
+      },
+      {
+        "const": "members_not_visible",
+        "description": "The caller may not view every member this answer would be read\nfrom (the mob's own members, or those of a mob its members\nown), so the surface does not tell them where the mob stands.\nAnswered only by a surface that filters members by the\ncaller's access, as the one cause and without counts, whatever\nthe members the caller cannot view are doing. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
         "type": "string"
       },
       {

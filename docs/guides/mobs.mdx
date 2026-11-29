@@ -2892,7 +2892,12 @@ error. An actor that refuses the read or cannot be asked reads `unknown`
 with the cause `observation_failed`, on `mob/standing` and in the `standing`
 of `mob_list_members` alike. `mob/standing` answers an error only for the
 read's own refusals: a caller without the list scope, or a host that is
-standing down. The three vocabularies of the answer (`standing`, `reason`, `causes`)
+standing down. A host surface that shows a caller only the members they
+may view answers `unknown` with the one cause `members_not_visible`, and
+no counts, to a caller who may not view every member the answer would be
+read from (the mob's own, or those of a mob its members own): where the
+whole mob stands would tell them about the members they cannot see.
+Core's own surfaces never answer it. The three vocabularies of the answer (`standing`, `reason`, `causes`)
 may grow: keep a word you do not know and treat it as unknown, never as
 idle. An agent with manage scope over a mob reads the same answer as
 `standing` in the result of `mob_list_members` when it passes

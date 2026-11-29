@@ -226,8 +226,10 @@ pub(crate) enum AttentionLedgerError {
     /// A read of the ledger's records was asked while the host's continuity
     /// witness holds a resolution it was told of and has not counted yet.
     /// Not settled yet, and not closed: the next act that settles counts
-    /// the resolution or unseats the witness. No record is listed; the
-    /// same read may be asked again.
+    /// the resolution or unseats the witness. A read never settles: the
+    /// acts that do are the host start's first reading, a decision, a
+    /// completion, a withdrawal and a reconciliation. No record is listed;
+    /// the same read may be asked again after one of them.
     AnnouncementOutstanding,
     Store(Box<WorkGraphError>),
 }
@@ -334,8 +336,10 @@ pub(crate) struct AttentionContinuityReading {
     /// nothing: it was told of a resolution it has not counted yet, so it
     /// names nothing for this moment. Not settled yet, not closed: the
     /// next settling reading counts the resolution or unseats the witness.
-    /// It is never inferred from the counts, and the settling reading
-    /// never sets it.
+    /// The witness says it only while it is seated on this ledger at the
+    /// ledger's epoch: in another epoch no settling reading settles the
+    /// announcement, and the witness simply names nothing. It is never
+    /// inferred from the counts, and the settling reading never sets it.
     pub(crate) announcement_outstanding: bool,
 }
 
@@ -429,7 +433,8 @@ pub(crate) trait AttentionContinuityWitness:
     /// The witness's values as they are stored. It never writes and settles
     /// nothing: the call for a read outside the write serialization. While
     /// the witness was told of a resolution it has not counted, it names
-    /// nothing and says so with `announcement_outstanding`.
+    /// nothing, and at the ledger's own epoch it says so with
+    /// `announcement_outstanding`.
     fn observed_reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading;
     /// The ledger is about to commit this start; `ledger_starts_after` is
     /// the ledger's count of committed starts once it has. An error means
@@ -4419,11 +4424,17 @@ pub(super) mod tests {
         fn observed_reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading {
             let state = self.state();
             let head = ledger.head();
-            let names_this_ledger = !state.unseated
-                && matches!(&state.seated, Some((identity, _)) if identity == &head.store_identity);
-            if names_this_ledger && state.announced > state.resolutions {
-                // Told of a resolution and not counted yet: nothing is
-                // named for this moment, and the reading says why.
+            let of_this_epoch = !state.unseated
+                && matches!(
+                    &state.seated,
+                    Some((identity, epoch))
+                        if identity == &head.store_identity && *epoch == head.epoch
+                );
+            if of_this_epoch && state.announced > state.resolutions {
+                // Told of a resolution and not counted yet, on this ledger
+                // at its epoch: nothing is named for this moment, and the
+                // reading says why. In another epoch nothing would settle
+                // it, and the values below name nothing by themselves.
                 return AttentionContinuityReading {
                     announcement_outstanding: true,
                     ..AttentionContinuityReading::names_nothing()
@@ -11409,5 +11420,67 @@ pub(super) mod tests {
             assert_eq!(scene.ledger_rows(), rows, "nothing is written");
             assert_eq!(head_counts(&scene), (1, 1));
         }
+    }
+
+    /// AN OUTSTANDING ANNOUNCEMENT OF ANOTHER EPOCH IS NOT "NOT SETTLED
+    /// YET". The witness says an announcement is outstanding only for the
+    /// ledger it is seated on, at that ledger's epoch: there the next
+    /// settling act counts the resolution or unseats the witness. A
+    /// declared restore that raised the ledger's epoch and was cut before
+    /// the witness was seated again leaves a witness of the older epoch;
+    /// no settling reading settles its announcement, so the read answers
+    /// "not carried", which is the truth until the witness is seated
+    /// again.
+    #[tokio::test]
+    async fn attention_announcement_outstanding_in_another_epoch_reads_not_carried() {
+        use attention_dsl::AttentionReconciliationScope as Scope;
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("ended, not counted, then a cut restore").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        scene.witness.refuse_next("resolutions_committed");
+        scene
+            .complete(&binding, item.revision, 0)
+            .expect("the completion stands");
+        let read = || {
+            scene.store.attention_records_awaiting_reconciliation_at(
+                &item.realm_id,
+                &item.namespace,
+                Scope::NamedRecord,
+                Utc::now(),
+            )
+        };
+        let same_epoch = read();
+        assert!(
+            matches!(
+                same_epoch,
+                Err(AttentionLedgerError::AnnouncementOutstanding)
+            ),
+            "{same_epoch:?}"
+        );
+
+        scene.witness.refuse_next("reseat");
+        let cut = scene.store.declare_attention_weighing_restored();
+        assert!(
+            matches!(cut, Err(AttentionLedgerError::ContinuityWitness { .. })),
+            "{cut:?}"
+        );
+        assert_eq!(
+            scene.store.attention_ledger_head().expect("the head").epoch,
+            2
+        );
+        assert_eq!(scene.witness.epoch(), Some(1));
+        assert_eq!(
+            scene.witness.counts(),
+            (1, 0),
+            "the announcement is still not counted"
+        );
+        let another_epoch = read();
+        assert!(
+            matches!(
+                another_epoch,
+                Err(AttentionLedgerError::ContinuityNotCarried)
+            ),
+            "{another_epoch:?}"
+        );
     }
 }

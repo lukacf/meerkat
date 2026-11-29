@@ -372,21 +372,29 @@ impl DrainAuthorityState {
     }
 }
 
-/// How long one pass may spend sending the answers a session owes for peer
-/// inputs it ended unfinished (a registration's teardown, a retire, a
-/// destroy, a stop, the retired sweep). An answer not handed to the
-/// transport within it is not sent at that end: it stays owed, in memory,
-/// and the next such pass of the same registration, if one comes, takes it.
+/// How long a registration's teardown may spend sending the answers it owes
+/// for peer inputs it ended unfinished. An answer not handed to the
+/// transport within it is not sent.
 const OWED_PEER_END_ANSWER_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl MeerkatMachine {
+    /// Send, through `runtime`, every answer the session's machine holds as
+    /// owed for an accepted peer input that ended before a run finished with it
+    /// (`peer_end_answers_owed`). The registration's teardown calls this
+    /// after its drain abandoned what was queued and before its final stage
+    /// closes the session's handles: past that point no claim can be
+    /// applied, and nothing is sent. Each send claims its entry first
+    /// ([`meerkat_core::agent::CommsRuntime::send_peer_input_end_answer`]),
+    /// so an entry a completion bridge already answered is skipped by the
+    /// machine, and a send the transport refuses is not repeated. The whole
+    /// pass is bounded; without a runtime nothing is sent.
     /// [`Self::send_owed_peer_end_answers`] through the runtime the
-    /// session's drain serves, for an end that is no teardown: a retire, a
-    /// destroy, a stop or the retired sweep. Its sweep can turn a marked
-    /// record (an input abandoned earlier with its effect in the session's
-    /// history) into an owed answer, and that input's completion bridge
-    /// finished long ago, so nothing else would send it. An answer a
-    /// completion bridge already claimed is skipped by the machine.
+    /// session's drain serves, for an end that is no teardown: a retire or
+    /// a destroy. Its sweep can turn a marked record (an input abandoned
+    /// earlier with its effect in the session's history) into an owed
+    /// answer, and that input's completion bridge finished long ago, so
+    /// nothing else would send it. An answer a completion bridge already
+    /// claimed is skipped by the machine.
     pub(super) async fn send_owed_peer_end_answers_through_drain_runtime(
         &self,
         session_id: &SessionId,
@@ -425,16 +433,6 @@ impl MeerkatMachine {
             .await;
     }
 
-    /// Send, through `runtime`, every answer the session's machine holds as
-    /// owed for an accepted peer input that ended before a run finished with it
-    /// (`peer_end_answers_owed`). The registration's teardown calls this
-    /// after its drain abandoned what was queued and before its final stage
-    /// closes the session's handles: past that point no claim can be
-    /// applied, and nothing is sent. Each send claims its entry first
-    /// ([`meerkat_core::agent::CommsRuntime::send_peer_input_end_answer`]),
-    /// so an entry a completion bridge already answered is skipped by the
-    /// machine, and a send the transport refuses is not repeated. The whole
-    /// pass is bounded; without a runtime nothing is sent.
     pub(super) async fn send_owed_peer_end_answers(
         &self,
         session_id: &SessionId,

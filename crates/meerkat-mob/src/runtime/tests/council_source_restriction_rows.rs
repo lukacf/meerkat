@@ -199,6 +199,8 @@ async fn a_resumed_members_record_holds_no_council_source_restriction() {
         ["shell"],
         "the roster entry's profile holds the tool names only"
     );
+    // A control, not a discriminator: the hand-out gives the same plain deny
+    // whether or not the record kept the restriction.
     assert_eq!(
         resumed
             .effective_member_profile(&member)

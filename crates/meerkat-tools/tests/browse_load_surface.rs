@@ -1182,17 +1182,17 @@ fn filesystem_source(root: &std::path::Path) -> meerkat_skills::FilesystemSkillS
 }
 
 /// A runtime over the composite the resolver builds: the embedded source
-/// first, then `filesystem`. The engine has no capability.
+/// first, then `filesystem`.
 fn embedded_then_filesystem_runtime(
     filesystem: meerkat_skills::FilesystemSkillSource,
 ) -> Arc<SkillRuntime> {
     embedded_then_filesystem_runtime_with(filesystem, Vec::new())
 }
 
-/// The same composite, with an engine that has `capabilities`.
+/// The same composite, for the session `session` describes.
 fn embedded_then_filesystem_runtime_with(
     filesystem: meerkat_skills::FilesystemSkillSource,
-    capabilities: Vec<meerkat_core::skills::CapabilityId>,
+    session: Vec<meerkat_core::skills::CapabilityId>,
 ) -> Arc<SkillRuntime> {
     let record = |source_uuid: SourceUuid, name: &str, transport_kind: SourceTransportKind| {
         SourceIdentityRecord {
@@ -1233,7 +1233,7 @@ fn embedded_then_filesystem_runtime_with(
         Arc::clone(&registry),
     );
     let engine =
-        DefaultSkillEngine::new(composite, capabilities).with_source_identity_registry(registry);
+        DefaultSkillEngine::new(composite, session).with_source_identity_registry(registry);
     Arc::new(SkillRuntime::new(Arc::new(engine)))
 }
 
@@ -1510,15 +1510,15 @@ async fn resource_tools_keep_empty_and_absent_apart_for_filesystem_skills() {
     }
 }
 
-/// Writes an installed filesystem skill that requires one capability.
-fn write_filesystem_skill_requiring(root: &std::path::Path, skill: &str, capability: &str) {
+/// Writes an installed filesystem skill with one more line of front matter.
+fn write_filesystem_skill_with(root: &std::path::Path, skill: &str, front_matter_line: &str) {
     let dir = root.join(skill);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("SKILL.md"),
         format!(
             "---\nname: {skill}\ndescription: {skill} description\n\
-             requires_capabilities: [{capability}]\n---\n# {skill}\n"
+             {front_matter_line}\n---\n# {skill}\n"
         ),
     )
     .unwrap();
@@ -1531,9 +1531,9 @@ fn write_filesystem_skill_requiring(root: &std::path::Path, skill: &str, capabil
 #[tokio::test]
 async fn resource_tools_refuse_a_named_skill_the_session_may_not_load() {
     let tmp = tempfile::tempdir().unwrap();
-    write_filesystem_skill_requiring(tmp.path(), "gated", "shell");
-    write_filesystem_reference(tmp.path(), "gated", "guide.md", FILESYSTEM_GUIDE);
-    let key = filesystem_key("gated");
+    write_filesystem_skill_with(tmp.path(), "omega", "requires_capabilities: [shell]");
+    write_filesystem_reference(tmp.path(), "omega", "guide.md", FILESYSTEM_GUIDE);
+    let key = filesystem_key("omega");
     let guide = SkillArtifact {
         path: "references/guide.md".to_string(),
         mime_type: "text/markdown".to_string(),
@@ -1541,7 +1541,7 @@ async fn resource_tools_refuse_a_named_skill_the_session_may_not_load() {
     };
 
     // The source alone holds the skill and, named by the host, its resource.
-    let source = opted_in_filesystem_source(tmp.path(), &["gated"]);
+    let source = opted_in_filesystem_source(tmp.path(), &["omega"]);
     assert_eq!(source.load(&key).await.unwrap().descriptor.key, key);
     assert_eq!(
         source.list_artifacts(&key).await.unwrap(),
@@ -1551,7 +1551,7 @@ async fn resource_tools_refuse_a_named_skill_the_session_may_not_load() {
     // A session that may not load the skill: its listing does not show it,
     // and both tools answer that it is not found.
     let runtime =
-        embedded_then_filesystem_runtime(opted_in_filesystem_source(tmp.path(), &["gated"]));
+        embedded_then_filesystem_runtime(opted_in_filesystem_source(tmp.path(), &["omega"]));
     assert!(!browse_shows(&runtime, &key).await);
     let not_found = SkillError::NotFound { key: key.clone() }.to_string();
     let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
@@ -1565,7 +1565,7 @@ async fn resource_tools_refuse_a_named_skill_the_session_may_not_load() {
 
     // A session that may load it: listed, and served.
     let runtime = embedded_then_filesystem_runtime_with(
-        opted_in_filesystem_source(tmp.path(), &["gated"]),
+        opted_in_filesystem_source(tmp.path(), &["omega"]),
         vec![meerkat_core::skills::CapabilityId::parse("shell").unwrap()],
     );
     assert!(browse_shows(&runtime, &key).await);

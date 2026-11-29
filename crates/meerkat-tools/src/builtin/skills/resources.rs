@@ -86,10 +86,9 @@ fn no_resource_listing_returned(key: &SkillKey) -> String {
 
 /// Whether a resource tool asks the sources for `key` on behalf of this
 /// session. Resources are served only for a skill the session may load,
-/// which is a skill its skill listing shows. A key the listing does not show
-/// is answered as a skill that is not found, and no source is asked. Keys of
-/// the embedded source, which all carry the builtin source id, keep the path
-/// they had.
+/// which is a skill its skill listing shows. The listing is asked for every
+/// key whose source is not the builtin source id; a key it does not show is
+/// answered as a skill that is not found, and no source is asked.
 async fn session_may_load(engine: &SkillRuntime, key: &SkillKey) -> bool {
     key.source_uuid == SourceUuid::builtin() || skill_is_listed(engine, key).await
 }

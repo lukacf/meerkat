@@ -622,4 +622,70 @@ mod tests {
             "an invalid skill must degrade source health, not stay Default-Healthy"
         );
     }
+
+    /// The read of a resource trusts only the file it opened. Handed a name
+    /// that is a link, a directory or a named pipe, it reads nothing: the
+    /// link is not opened, and the other two are judged by what the opened
+    /// file is.
+    #[cfg(unix)]
+    #[test]
+    fn resource_read_opens_without_following_and_judges_the_opened_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let references = tmp.path().join("alpha").join(RESOURCE_DIRECTORY);
+        std::fs::create_dir_all(&references).unwrap();
+        std::fs::write(references.join("real.md"), "# Real\n").unwrap();
+        std::os::unix::fs::symlink("real.md", references.join("link.md")).unwrap();
+        std::fs::create_dir(references.join("directory.md")).unwrap();
+        let key = SkillKey {
+            source_uuid: SourceUuid::parse("dc256086-0d2f-4f61-a307-320d4148107f").unwrap(),
+            skill_name: SkillName::parse("alpha").unwrap(),
+        };
+        let directory = confined::ResourceDirectory::open(&key, tmp.path()).unwrap();
+        let resource = |name: &str| SkillResource {
+            name: name.to_string(),
+            byte_length: 0,
+        };
+        let not_regular = |name: &str| {
+            format!("resource 'references/{name}' of skill {key} is not a regular file")
+        };
+
+        // A regular file is read.
+        assert_eq!(
+            directory.read(&key, &resource("real.md")).unwrap(),
+            "# Real\n"
+        );
+
+        // A link is not opened, although it leads to that regular file.
+        let refused = directory.read(&key, &resource("link.md")).unwrap_err();
+        let unopened = format!("read resource 'references/link.md' of skill {key}: ");
+        assert!(
+            matches!(&refused, SkillError::Load(message) if message.starts_with(&unopened)),
+            "{refused:?}"
+        );
+
+        // A directory opens; the opened file says it is no regular file.
+        let refused = directory.read(&key, &resource("directory.md")).unwrap_err();
+        assert!(
+            matches!(&refused, SkillError::Load(message) if **message == not_regular("directory.md")),
+            "{refused:?}"
+        );
+
+        // So does a named pipe, and the open does not wait for a writer.
+        #[cfg(target_os = "linux")]
+        {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                references.join("pipe.md"),
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            let refused = directory.read(&key, &resource("pipe.md")).unwrap_err();
+            assert!(
+                matches!(&refused, SkillError::Load(message) if **message == not_regular("pipe.md")),
+                "{refused:?}"
+            );
+        }
+    }
 }

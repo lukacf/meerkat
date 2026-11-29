@@ -1,0 +1,690 @@
+//! A mob whose member owns another mob, read through the host surface that
+//! hosts both (`MobMcpState::mob_standing`, the answer of `mob/standing`).
+//!
+//! The mob's own observation cannot read the members of a mob one of its
+//! members created: they are seated as standing operations under that
+//! member's session, and the observation answers `unknown` with the cause
+//! `owned_mob_members_unread`. The surface hosts both mobs and reads both:
+//! it answers `idle` when every such operation is a member of an owned mob
+//! that itself stands idle, `busy` when an owned mob is busy, and leaves the
+//! answer `unknown` with the cause in every other case. The mob's own
+//! observation is not changed by it.
+//!
+//! Every row seats its members on the production persistent session service
+//! with a runtime adapter and prints each answer as the wire carries it.
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use meerkat_client::LlmRequest;
+use meerkat_core::agent::AgentToolDispatcher;
+use meerkat_core::ops::OperationId;
+use meerkat_core::ops_lifecycle::{
+    OperationKind, OperationSource, OperationSpec, OpsLifecycleRegistry,
+};
+use meerkat_core::types::ToolCallView;
+use meerkat_core::{ContentInput, HandlingMode, SessionId};
+use meerkat_mob::{
+    AgentIdentity, BoundedResultSpec, MobId, MobStanding, MobUnknownCause, WorkOrigin, WorkSpec,
+    WorkTurnHandle,
+};
+use meerkat_mob_mcp::{AgentMobToolSurface, HostedMobIdle, MobMcpState};
+use serde_json::{Value, json};
+use support::{CouncilFixture, ScriptedTurn, TurnGate, last_user_text};
+
+/// Marker of the task a held turn runs: the script parks that turn at the
+/// row's gate.
+const HELD_TASK: &str = "hold this turn for the composed standing row";
+const HELD_REPLY: &str = "COMPOSED-STANDING-ROW-REPLY";
+/// The member of the launch's mob that creates mobs of its own.
+const PLANNER: &str = "planner";
+/// The other member of the launch's mob.
+const WORKER: &str = "worker";
+/// How long a row waits for a standing it expects.
+const SETTLE_BOUND: Duration = Duration::from_mins(2);
+
+/// Opens a gate when dropped, so a failing row that unwinds does not leave
+/// a scripted turn parked while the runtime shuts down.
+struct OpenOnDrop(Arc<TurnGate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// Every turn answers at once, except the held task, which waits at `gate`.
+fn script(gate: Arc<TurnGate>) -> impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static {
+    move |request| {
+        if last_user_text(request).contains(HELD_TASK) {
+            ScriptedTurn::Gated(Arc::clone(&gate), HELD_REPLY.to_string())
+        } else {
+            ScriptedTurn::Text("ok".to_string())
+        }
+    }
+}
+
+fn zero_counts() -> Value {
+    json!({
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    })
+}
+
+/// The launch's mob with its two members, and the gate of the held task.
+struct Scene {
+    fixture: CouncilFixture,
+    gate: Arc<TurnGate>,
+    _open_on_unwind: OpenOnDrop,
+}
+
+impl Scene {
+    async fn new() -> Self {
+        let gate = TurnGate::new();
+        let fixture = CouncilFixture::new_runtime_backed(script(Arc::clone(&gate)));
+        fixture.seed_source_mob(&[PLANNER, WORKER]).await;
+        let scene = Self {
+            fixture,
+            _open_on_unwind: OpenOnDrop(Arc::clone(&gate)),
+            gate,
+        };
+        let at_rest = scene
+            .stands(
+                &scene.launch(),
+                "the launch's mob before any mob is owned",
+                is_idle,
+            )
+            .await;
+        assert_eq!(at_rest["counts"], zero_counts(), "{at_rest}");
+        scene
+    }
+
+    fn state(&self) -> &Arc<MobMcpState> {
+        &self.fixture.state
+    }
+
+    /// The launch's mob.
+    fn launch(&self) -> MobId {
+        self.fixture.source_mob_id()
+    }
+
+    /// An id of a mob a member creates, unique to this scene.
+    fn owned_id(&self, label: &str) -> MobId {
+        MobId::from(format!("{label}-{}", self.fixture.scope))
+    }
+
+    /// The session of `member` of `mob`.
+    async fn session_of(&self, mob: &MobId, member: &str) -> SessionId {
+        self.state()
+            .handle_for(mob)
+            .await
+            .unwrap_or_else(|error| panic!("the handle of {mob}: {error}"))
+            .resolve_bridge_session_id(&AgentIdentity::from(member))
+            .await
+            .unwrap_or_else(|| panic!("{member} of {mob} has a session"))
+    }
+
+    /// The agent mob tools of `session`, bound as the agent loop binds
+    /// every dispatcher: to the operations registry the runtime holds for
+    /// that session.
+    async fn tools_of(&self, session: &SessionId) -> Arc<dyn AgentToolDispatcher> {
+        let registry = self.registry_of(session).await;
+        let surface: Arc<dyn AgentToolDispatcher> = Arc::new(AgentMobToolSurface::new(
+            Arc::clone(self.state()),
+            None,
+            meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
+                .expect("generated authority"),
+            "claude-sonnet-4-5".to_string(),
+            session.clone(),
+            None,
+            None,
+            None,
+        ));
+        surface
+            .bind_ops_lifecycle(registry, session.clone())
+            .expect("bind ops lifecycle")
+            .into_dispatcher()
+    }
+
+    /// The operations registry the runtime holds for `session`.
+    async fn registry_of(
+        &self,
+        session: &SessionId,
+    ) -> Arc<meerkat_runtime::ops_lifecycle::RuntimeOpsLifecycleRegistry> {
+        self.fixture
+            .runtime_adapter
+            .as_ref()
+            .expect("a runtime-backed fixture")
+            .ops_lifecycle_registry(session)
+            .await
+            .unwrap_or_else(|| panic!("the runtime holds a registry for {session}"))
+    }
+
+    /// `member` of `mob` creates the mob `owned` with its own `mob_create`
+    /// and seats `members` in it with its own `mob_spawn_member`.
+    async fn creates_a_mob(&self, mob: &MobId, member: &str, owned: &MobId, members: &[&str]) {
+        let session = self.session_of(mob, member).await;
+        let tools = self.tools_of(&session).await;
+        call(
+            &tools,
+            "mob_create",
+            json!({ "definition": {
+                "id": owned.as_str(),
+                "profiles": { "helper": {
+                    "model": "claude-sonnet-4-6",
+                    "tools": { "comms": true }
+                } }
+            } }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{member} creates {owned}: {error:?}"));
+        for seated in members {
+            call(
+                &tools,
+                "mob_spawn_member",
+                json!({
+                    "mob_id": owned.as_str(),
+                    "profile": "helper",
+                    "member_id": seated,
+                    "runtime_mode": "turn_driven",
+                }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{member} seats {seated} in {owned}: {error:?}"));
+        }
+    }
+
+    /// `member` of `mob` destroys the mob `owned` with its own `mob_destroy`.
+    async fn destroys_its_mob(&self, mob: &MobId, member: &str, owned: &MobId) {
+        let session = self.session_of(mob, member).await;
+        call(
+            &self.tools_of(&session).await,
+            "mob_destroy",
+            json!({ "mob_id": owned.as_str() }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{member} destroys {owned}: {error:?}"));
+    }
+
+    /// Seat, under `session`, a member no hosted mob holds: an operation of
+    /// the member kind, running, in the session's registry, whose child is a
+    /// session of no mob. Returns the operation, to end it with
+    /// [`Self::ends_the_stray_member`].
+    async fn seats_a_stray_member_under(&self, session: &SessionId) -> OperationId {
+        let registry = self.registry_of(session).await;
+        let child = SessionId::new();
+        let operation_id = OperationId::new();
+        registry
+            .register_operation(OperationSpec {
+                id: operation_id.clone(),
+                kind: OperationKind::MobMemberChild,
+                owner_session_id: session.clone(),
+                display_name: "a member of no hosted mob".to_string(),
+                source_label: "composed-standing-row".to_string(),
+                operation_source: Some(OperationSource::session_child(child.clone())),
+                child_session_id: Some(child),
+                expect_peer_channel: false,
+            })
+            .expect("register the stray member");
+        registry
+            .provisioning_succeeded(&operation_id)
+            .expect("the stray member is seated");
+        operation_id
+    }
+
+    /// End the stray member `operation_id` seated under `session`.
+    async fn ends_the_stray_member(&self, session: &SessionId, operation_id: &OperationId) {
+        let registry = self.registry_of(session).await;
+        registry
+            .request_retire(operation_id)
+            .expect("the stray member retires");
+        registry
+            .mark_retired(operation_id)
+            .expect("the stray member has retired");
+    }
+
+    /// A turn of `member` of `mob`, held open by the script: started, and
+    /// entered at the gate.
+    async fn holds_a_turn_of(
+        &self,
+        mob: &MobId,
+        member: &str,
+    ) -> (WorkTurnHandle, BoundedResultSpec) {
+        let entered = self.gate.entered();
+        let spec = BoundedResultSpec::new("composed-standing-row", 4096).expect("result spec");
+        let work = self
+            .state()
+            .handle_for(mob)
+            .await
+            .unwrap_or_else(|error| panic!("the handle of {mob}: {error}"))
+            .start_work_for_identity_bounded(
+                AgentIdentity::from(member),
+                WorkSpec::new(
+                    ContentInput::Text(HELD_TASK.to_string()),
+                    WorkOrigin::Internal,
+                ),
+                HandlingMode::Queue,
+                spec.clone(),
+            )
+            .await
+            .expect("start the held turn");
+        self.gate.wait_entered(entered + 1).await;
+        (work, spec)
+    }
+
+    /// Let the held turn end, and wait for its reply.
+    async fn ends_the_held_turn(&self, work: WorkTurnHandle, spec: BoundedResultSpec) {
+        self.gate.open();
+        tokio::time::timeout(SETTLE_BOUND, work.wait_bounded(spec))
+            .await
+            .expect("the held turn ends in time")
+            .expect("the held turn ends with its reply");
+    }
+
+    /// The answer of `mob/standing` for `mob`, as the wire carries it.
+    async fn standing(&self, mob: &MobId) -> Value {
+        let answered = self
+            .state()
+            .mob_standing(mob)
+            .await
+            .unwrap_or_else(|error| panic!("the surface answers the standing of {mob}: {error}"));
+        serde_json::to_value(&answered).expect("the standing as the wire carries it")
+    }
+
+    /// [`Self::standing`], asked until `settled` accepts the answer. What a
+    /// create, a spawn or an ended turn left behind drains on the actors'
+    /// own loops, and the answers on the way are read by `settled` too: a
+    /// row that must never read a word asserts so there.
+    async fn stands(&self, mob: &MobId, when: &str, settled: impl Fn(&Value) -> bool) -> Value {
+        let mut last = Value::Null;
+        let waited = tokio::time::timeout(SETTLE_BOUND, async {
+            loop {
+                let answered = self.standing(mob).await;
+                if settled(&answered) {
+                    break answered;
+                }
+                last = answered;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let Ok(answered) = waited else {
+            panic!("{when}: the standing never settled; last answer: {last}");
+        };
+        eprintln!("ROW {when}: {answered}");
+        answered
+    }
+
+    /// What the actor of `mob` itself observes, below the surface's
+    /// composition: the typed observation of
+    /// `MobMcpState::mob_idle_observation`.
+    async fn own_observation(&self, mob: &MobId) -> meerkat_mob::MobIdleObservation {
+        match self
+            .state()
+            .mob_idle_observation(mob)
+            .await
+            .unwrap_or_else(|error| panic!("the observation of {mob}: {error}"))
+        {
+            HostedMobIdle::Observed(observation) => observation,
+            other => panic!("{mob} is served and its actor answers: {other:?}"),
+        }
+    }
+
+    /// [`Self::own_observation`], asked until the actor of `mob` answers
+    /// `unknown` with exactly the cause `owned_mob_members_unread` and
+    /// `count` members: what the mob says of itself while a member of it
+    /// owns a mob with members.
+    async fn own_observation_names_the_owned_members(&self, mob: &MobId, count: usize, when: &str) {
+        let mut last = None;
+        let waited = tokio::time::timeout(SETTLE_BOUND, async {
+            loop {
+                let observed = self.own_observation(mob).await;
+                if let MobStanding::Unknown(unread) = observed.standing()
+                    && unread.causes().eq([MobUnknownCause::OwnedMobMembersUnread])
+                    && unread.owned_mob_members_unread == count
+                {
+                    break observed;
+                }
+                last = Some(observed);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let Ok(observed) = waited else {
+            panic!("{when}: the mob's own observation never named the cause; last: {last:?}");
+        };
+        eprintln!(
+            "ROW {when}, the mob's own observation: standing {} causes {:?} \
+             owned_mob_members_unread {}",
+            observed.standing().as_str(),
+            match observed.standing() {
+                MobStanding::Unknown(unread) => unread
+                    .causes()
+                    .map(MobUnknownCause::as_str)
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            },
+            observed.unread.owned_mob_members_unread,
+        );
+    }
+
+    /// The standing of `mob` stays `unknown` with exactly the cause
+    /// `owned_mob_members_unread`: it is never read `idle` or `busy` on the
+    /// way there, and it is the same answer however often it is asked.
+    async fn stays_unknown_with_the_cause(&self, mob: &MobId, when: &str) -> Value {
+        let unknown = self
+            .stands(mob, when, |answered| {
+                assert_ne!(answered["standing"], json!("idle"), "{when}: {answered}");
+                is_unknown_with_the_cause(answered)
+            })
+            .await;
+        assert_eq!(unknown["counts"], zero_counts(), "{when}: {unknown}");
+        for _ in 0..5 {
+            assert_eq!(self.standing(mob).await, unknown, "{when}: asked again");
+        }
+        unknown
+    }
+}
+
+fn is_idle(answered: &Value) -> bool {
+    answered["standing"] == json!("idle")
+}
+
+fn is_busy(answered: &Value) -> bool {
+    answered["standing"] == json!("busy")
+}
+
+fn is_unknown_with_the_cause(answered: &Value) -> bool {
+    answered["standing"] == json!("unknown")
+        && answered["causes"] == json!(["owned_mob_members_unread"])
+}
+
+/// An idle answer names no cause and no reason, and its counts are zero.
+fn assert_plain_idle(answered: &Value, when: &str) {
+    assert_eq!(answered["standing"], json!("idle"), "{when}: {answered}");
+    assert!(answered.get("causes").is_none(), "{when}: {answered}");
+    assert!(answered.get("reason").is_none(), "{when}: {answered}");
+    assert_eq!(answered["counts"], zero_counts(), "{when}: {answered}");
+}
+
+async fn call(
+    tools: &Arc<dyn AgentToolDispatcher>,
+    name: &'static str,
+    args: Value,
+) -> Result<Value, meerkat_core::ToolError> {
+    let raw = serde_json::value::RawValue::from_string(args.to_string()).unwrap();
+    tools
+        .dispatch(ToolCallView {
+            id: "composed-standing-call",
+            name,
+            args: &raw,
+        })
+        .await
+        .map(|outcome| {
+            serde_json::from_str(&outcome.result.text_content()).expect("json tool result")
+        })
+}
+
+/// A PLANNER WITH A QUIET HELPER MOB STANDS IDLE. A member of the launch's
+/// mob creates a mob with its own tool and seats a member in it; both mobs
+/// are quiet.
+///
+/// - Through the surface the launch's mob stands `idle`, with no cause and
+///   its counts at zero, and so does the helper mob.
+/// - Below the surface nothing changed: the launch's mob's own observation
+///   still answers `unknown` with exactly `owned_mob_members_unread` and the
+///   one member it did not read.
+/// - Once the member destroyed its mob, the launch's mob stands `idle` by
+///   its own observation, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_whose_member_owns_a_quiet_mob_stands_idle_through_the_surface() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+
+    scene
+        .own_observation_names_the_owned_members(&launch, 1, "a quiet helper mob")
+        .await;
+    let composed = scene
+        .stands(
+            &launch,
+            "the launch's mob, its member owns a quiet mob",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&composed, "the member owns a quiet mob");
+    let helper_stands = scene.stands(&helper, "the quiet helper mob", is_idle).await;
+    assert_plain_idle(&helper_stands, "the quiet helper mob");
+    // The composition is the surface's: the mob's own answer is as it was.
+    scene
+        .own_observation_names_the_owned_members(&launch, 1, "after the surface said idle")
+        .await;
+
+    scene.destroys_its_mob(&launch, PLANNER, &helper).await;
+    let after = scene
+        .stands(
+            &launch,
+            "the launch's mob after its member destroyed its mob",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&after, "after the destroy");
+    let own = scene.own_observation(&launch).await;
+    assert_eq!(own.standing(), MobStanding::Idle, "{own:?}");
+    scene.fixture.teardown().await;
+}
+
+/// A BUSY HELPER MOB MAKES THE PLANNER'S MOB BUSY. While a member of the
+/// mob the planner owns runs a turn, the launch's mob stands `busy` through
+/// the surface: work it started is in flight under it. Its own observation
+/// still answers `unknown` with the cause. After the turn ended it stands
+/// `idle` again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_whose_member_owns_a_busy_mob_stands_busy_through_the_surface() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    scene
+        .stands(&launch, "the launch's mob before the helper works", is_idle)
+        .await;
+
+    let (work, spec) = scene.holds_a_turn_of(&helper, "helper-one").await;
+    let helper_held = scene
+        .stands(&helper, "the helper mob, its member's turn held", is_busy)
+        .await;
+    assert_ne!(helper_held["counts"]["runs"], json!(0), "{helper_held}");
+    let held = scene
+        .stands(
+            &launch,
+            "the launch's mob, a turn held in the mob its member owns",
+            |answered| {
+                assert_ne!(answered["standing"], json!("idle"), "{answered}");
+                is_busy(answered)
+            },
+        )
+        .await;
+    assert!(held.get("causes").is_none(), "{held}");
+    assert!(held.get("reason").is_none(), "{held}");
+    scene
+        .own_observation_names_the_owned_members(&launch, 1, "a turn held in the helper mob")
+        .await;
+
+    scene.ends_the_held_turn(work, spec).await;
+    let after = scene
+        .stands(
+            &launch,
+            "the launch's mob after the helper's turn ended",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&after, "after the helper's turn ended");
+    scene.fixture.teardown().await;
+}
+
+/// A HELPER MOB THAT STANDS UNKNOWN KEEPS THE PLANNER'S MOB UNKNOWN. The
+/// helper mob's member holds a seated member of no hosted mob, so the helper
+/// mob itself stands `unknown` and nothing composes it away. The launch's
+/// mob then stays `unknown` with exactly `owned_mob_members_unread`, never
+/// `idle`. Once that stray member ended, both stand `idle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_whose_member_owns_a_mob_that_stands_unknown_stays_unknown_with_the_cause() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    scene
+        .stands(
+            &launch,
+            "the launch's mob before the helper mob is unknown",
+            is_idle,
+        )
+        .await;
+
+    let helper_member = scene.session_of(&helper, "helper-one").await;
+    let stray = scene.seats_a_stray_member_under(&helper_member).await;
+    scene
+        .stays_unknown_with_the_cause(&helper, "the helper mob, a stray member under its member")
+        .await;
+    scene
+        .stays_unknown_with_the_cause(&launch, "the launch's mob, the mob its member owns unknown")
+        .await;
+
+    scene.ends_the_stray_member(&helper_member, &stray).await;
+    let after = scene
+        .stands(
+            &launch,
+            "the launch's mob after the helper mob's stray member ended",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&after, "after the stray member ended");
+    scene.fixture.teardown().await;
+}
+
+/// AN OPERATION NO OWNED MOB ACCOUNTS FOR KEEPS THE MOB UNKNOWN. Beside the
+/// member of the quiet mob it owns, the planner's session holds a seated
+/// member of no hosted mob. The owned mob stands `idle`, but its members do
+/// not account for every operation the launch's mob did not read: the
+/// launch's mob stays `unknown` with exactly `owned_mob_members_unread`,
+/// never `idle`. Once that stray member ended, it stands `idle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_no_owned_mob_accounts_for_keeps_the_mob_unknown_with_the_cause() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    scene
+        .stands(&launch, "the launch's mob before the stray member", is_idle)
+        .await;
+
+    let planner = scene.session_of(&launch, PLANNER).await;
+    let stray = scene.seats_a_stray_member_under(&planner).await;
+    scene
+        .own_observation_names_the_owned_members(&launch, 2, "a stray member beside the helper")
+        .await;
+    scene
+        .stays_unknown_with_the_cause(
+            &launch,
+            "the launch's mob, a stray member under the planner",
+        )
+        .await;
+    let helper_stands = scene
+        .stands(&helper, "the helper mob beside the stray member", is_idle)
+        .await;
+    assert_plain_idle(&helper_stands, "the helper mob beside the stray member");
+
+    scene.ends_the_stray_member(&planner, &stray).await;
+    let after = scene
+        .stands(
+            &launch,
+            "the launch's mob after the stray member ended",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&after, "after the stray member ended");
+    scene.fixture.teardown().await;
+}
+
+/// A MOB OWNED BY A MEMBER OF AN OWNED MOB. The planner owns a helper mob,
+/// and the helper mob's member owns a mob of its own. All three quiet, the
+/// launch's mob stands `idle`: the helper mob is read as the surface reads
+/// any mob, with the mob its member owns. While a member of the innermost
+/// mob runs a turn, the helper mob and the launch's mob both stand `busy`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_owned_by_a_member_of_an_owned_mob_is_read_too() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    let inner = scene.owned_id("inner");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    scene
+        .creates_a_mob(&helper, "helper-one", &inner, &["inner-one"])
+        .await;
+
+    scene
+        .own_observation_names_the_owned_members(&helper, 1, "the helper mob owns a mob")
+        .await;
+    let helper_stands = scene
+        .stands(
+            &helper,
+            "the helper mob, its member owns a quiet mob",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&helper_stands, "the helper mob owns a quiet mob");
+    let composed = scene
+        .stands(
+            &launch,
+            "the launch's mob, two mobs deep, all quiet",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&composed, "two mobs deep, all quiet");
+
+    let (work, spec) = scene.holds_a_turn_of(&inner, "inner-one").await;
+    scene
+        .stands(
+            &helper,
+            "the helper mob, a turn held in the innermost mob",
+            is_busy,
+        )
+        .await;
+    scene
+        .stands(
+            &launch,
+            "the launch's mob, a turn held in the innermost mob",
+            |answered| {
+                assert_ne!(answered["standing"], json!("idle"), "{answered}");
+                is_busy(answered)
+            },
+        )
+        .await;
+
+    scene.ends_the_held_turn(work, spec).await;
+    let after = scene
+        .stands(
+            &launch,
+            "the launch's mob after the innermost turn ended",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&after, "after the innermost turn ended");
+    scene.fixture.teardown().await;
+}

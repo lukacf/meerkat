@@ -10,6 +10,7 @@ mod agent_tools;
 mod child_mcp_servers;
 mod child_tool_bundles;
 mod child_tool_policy;
+mod composed_standing;
 pub mod council_relink;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod detached_completion_sink;
@@ -779,6 +780,27 @@ impl MobStandingWords {
                 parked_admission: count(observation.busy.parked_admission),
                 foreground_owners: count(observation.busy.foreground_owners),
             }),
+        }
+    }
+
+    /// The words of a served mob whose own observation named only the
+    /// members of the mobs its members own, once the surface that hosts
+    /// those mobs read them too ([`MobMcpState::mob_standing`]): `idle` or
+    /// `busy` in place of `unknown`, with no cause. The counts stay the
+    /// mob's own, as its actor counted them.
+    fn composed(
+        observation: &meerkat_mob::MobIdleObservation,
+        composed: composed_standing::ComposedStanding,
+    ) -> Self {
+        use meerkat_contracts::WireMobStanding as Word;
+        Self {
+            standing: match composed {
+                composed_standing::ComposedStanding::Idle => Word::Idle,
+                composed_standing::ComposedStanding::Busy => Word::Busy,
+            },
+            reason: None,
+            causes: Vec::new(),
+            ..Self::of_observation(observation)
         }
     }
 
@@ -13955,6 +13977,19 @@ impl MobMcpState {
         &self,
         mob_id: &MobId,
     ) -> Result<HostedMobIdleAsked, MobError> {
+        Ok(self.mob_idle_observation_served(mob_id).await?.0)
+    }
+
+    /// [`Self::mob_idle_observation_asked`], with a watch of the actor that
+    /// answered when the answer is that actor's observation
+    /// ([`HostedMobIdle::Observed`]), and `None` beside every other answer.
+    /// The watch holds no handle of the mob. A caller that reads the mob
+    /// again compares the actors with it
+    /// ([`hosted_set::HostedStores::serves_actor`]).
+    async fn mob_idle_observation_served(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<(HostedMobIdleAsked, Option<meerkat_mob::MobActorTaskWatch>), MobError> {
         // What the set's records say without an actor's answer. `None` for
         // a mob that is served: its actor is asked. Besides the set the id
         // is in, two things a record already holds are read: a record's
@@ -13994,7 +14029,7 @@ impl MobMcpState {
         let handle = {
             let hosted = self.hosted.read().await;
             if let Some(answer) = of_the_record(&hosted, mob_id, self.hosted.all_mobs_known()) {
-                return Ok(HostedMobIdleAsked::Answered(answer));
+                return Ok((HostedMobIdleAsked::Answered(answer), None));
             }
             match hosted.hosted(mob_id) {
                 hosted_set::Hosted::Managed(store) => match store.handle() {
@@ -14007,9 +14042,11 @@ impl MobMcpState {
                     }
                     // Managed with no handle to hand out: its unload was
                     // admitted in this step.
-                    None => return Ok(HostedMobIdleAsked::Answered(HostedMobIdle::Unloading)),
+                    None => {
+                        return Ok((HostedMobIdleAsked::Answered(HostedMobIdle::Unloading), None));
+                    }
                 },
-                _ => return Ok(HostedMobIdleAsked::Answered(HostedMobIdle::Changed)),
+                _ => return Ok((HostedMobIdleAsked::Answered(HostedMobIdle::Changed), None)),
             }
         };
         let actor = handle.actor_task_watch();
@@ -14033,15 +14070,19 @@ impl MobMcpState {
         let hosted = self.hosted.read().await;
         if hosted.serves_actor(mob_id, &actor) {
             return Ok(match observed {
-                Ok(observation) => {
-                    HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation))
-                }
-                Err(refused) => HostedMobIdleAsked::ActorRefused(refused),
+                Ok(observation) => (
+                    HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation)),
+                    Some(actor),
+                ),
+                Err(refused) => (HostedMobIdleAsked::ActorRefused(refused), None),
             });
         }
-        Ok(HostedMobIdleAsked::Answered(
-            of_the_record(&hosted, mob_id, self.hosted.all_mobs_known())
-                .unwrap_or(HostedMobIdle::Changed),
+        Ok((
+            HostedMobIdleAsked::Answered(
+                of_the_record(&hosted, mob_id, self.hosted.all_mobs_known())
+                    .unwrap_or(HostedMobIdle::Changed),
+            ),
+            None,
         ))
     }
 
@@ -14059,23 +14100,31 @@ impl MobMcpState {
     /// answers for a handle: nothing of the actor's error is given. Only
     /// the read's own refusals stay errors: the owner check, and a set
     /// that stood down, which refuses every read.
+    ///
+    /// One answer is composed here and nowhere below: a mob whose own
+    /// observation is `unknown` with the one cause
+    /// `owned_mob_members_unread` (a member of it owns a mob with seated
+    /// members, which the mob's actor cannot read) is read together with
+    /// the mobs its members own, which this state serves and can ask. It
+    /// answers `idle` when each of those mobs stands idle, their members
+    /// account for exactly the operations the mob did not match and
+    /// nothing moved while they were read; `busy` when one of them is
+    /// busy; and `unknown` with the cause otherwise (a mob that is not
+    /// loaded or stands unknown itself, an operation no owned mob accounts
+    /// for). The counts stay the mob's own. [`Self::mob_idle_observation`]
+    /// and a handle's [`MobStandingView::ask`] give the mob's own answer,
+    /// uncomposed. All the reads of one answer share the one bound.
     pub async fn mob_standing(
         &self,
         mob_id: &MobId,
     ) -> Result<meerkat_contracts::MobStandingResult, MobError> {
         match tokio::time::timeout(
             MOB_STANDING_ANSWER_BOUND,
-            self.mob_idle_observation_asked(mob_id),
+            self.mob_standing_over_owned_mobs(mob_id),
         )
         .await
         {
-            Ok(Ok(HostedMobIdleAsked::Answered(observed))) => {
-                Ok(wire_mob_standing(mob_id, &observed))
-            }
-            Ok(Ok(HostedMobIdleAsked::ActorRefused(_))) => Ok(MobStandingWords::unanswered(
-                meerkat_contracts::WireMobUnknownCause::ObservationFailed,
-            )
-            .into_wire(mob_id)),
+            Ok(Ok(words)) => Ok(words.into_wire(mob_id)),
             Ok(Err(refused)) => Err(refused),
             Err(_) => {
                 // The owner check is the read's first statement and never

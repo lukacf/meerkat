@@ -189,24 +189,133 @@ pub enum PeerResponseSenderVerdict {
     NotAddressee,
 }
 
-/// Who holds an inbound peer interaction's id, as seen by another candidate
-/// that arrives under the same id
-/// ([`crate::handles::PeerInteractionHandle::inbound_id_claim`]).
+/// Who holds an inbound peer interaction's id, as seen by a candidate that
+/// arrives under the same id
+/// ([`crate::handles::PeerInteractionHandle::resolve_inbound_id_claim`]).
 ///
-/// An inbound request's id is that interaction's identity on both sides while
-/// the request is outstanding, so only its recorded requester may send under
-/// the id again (a redelivery). The first request to use an id keeps it.
+/// On the receiving side an id is held by at most one of: an outstanding
+/// inbound request, for its recorded requester; a queued plain message's
+/// sender record, for that sender; and an answer owed for an input that
+/// ended, for the peer it is owed to. The first input to use an id keeps it
+/// until its record ends. While a request holds the id, only its requester
+/// may send under it again (a redelivery). While a message's sender record
+/// or an owed answer holds it, only that peer's own plain message may.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum InboundIdClaim {
-    /// No inbound request is outstanding under the id.
+    /// Nothing holds the id.
     Unclaimed,
-    /// The candidate's sender is the outstanding request's recorded requester.
+    /// The candidate's sender holds the id, and the candidate is one that
+    /// peer may send under it again.
     ClaimedBySender,
-    /// Another peer's outstanding request holds the id, or the candidate has
-    /// no admitted sender, or the machine could not judge it: the candidate
-    /// must not be admitted.
+    /// The id is held and the candidate may not join it: another peer's
+    /// request, message or owed answer holds it; or the candidate's own
+    /// sender holds it with a message or an owed answer and the candidate is
+    /// not that peer's plain message; or the candidate has no admitted
+    /// sender. The infallible form
+    /// ([`crate::handles::PeerInteractionHandle::inbound_id_claim`]) also
+    /// answers this when the machine could not judge. The candidate must not
+    /// be admitted.
     ClaimedByAnother,
+}
+
+/// How an accepted peer input (a request or a plain message) ended when its
+/// receiver's runtime owes the peer that sent it an answer. The answer is a
+/// terminal reply "failed" whose `result` carries the outcome
+/// ([`Self::answer_result`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PeerInputEndOutcome {
+    /// The receiver accepted the input and ended it before anything took it
+    /// up: it was queued and no attempt was counted. It was not processed.
+    EndedWithoutRun,
+    /// The receiver accepted the input and took it up (a run held it, or an
+    /// attempt was counted and it was queued again), and it ended before a
+    /// run finished with it. It may have been processed in part.
+    EndedUnfinished,
+}
+
+/// The `result` object of the answer frame, as it is read back. Only
+/// `outcome` is typed; a receiver may send more fields.
+#[derive(Deserialize)]
+struct PeerInputEndAnswerResult {
+    outcome: PeerInputEndOutcome,
+}
+
+impl PeerInputEndOutcome {
+    /// One sentence for a reader of the answer's `result`: what became of
+    /// the input.
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::EndedWithoutRun => {
+                "The receiver accepted this input and then ended it before any run took it. \
+                 It was not processed."
+            }
+            Self::EndedUnfinished => {
+                "The receiver accepted this input and took it up, and it ended before a run \
+                 finished with it. It may have been processed in part; the receiver's runtime \
+                 will not take it up again."
+            }
+        }
+    }
+
+    /// The `result` of the terminal reply "failed" by which a runtime
+    /// answers an accepted peer input that ended this way. A requester's
+    /// model reads it as the result of its request's reply; for a plain
+    /// message the sender's runtime reads `outcome` and tells its model in
+    /// its own words.
+    pub fn answer_result(self) -> serde_json::Value {
+        serde_json::json!({
+            "outcome": self,
+            "detail": self.detail(),
+        })
+    }
+
+    /// What the sender's model is told when the peer `addressee` accepted a
+    /// plain message from it and the message then ended this way. Each
+    /// outcome has words of its own: only an input nothing took up is said
+    /// to have ended without a run and unprocessed. The notice names the
+    /// addressee, by the label ingress holds for it or, where it has none,
+    /// by its peer id, and no interaction id: the sender's machine holds
+    /// which send was answered, and the model is told the outcome, not a
+    /// handle.
+    pub fn message_sender_notice(self, addressee: &str) -> String {
+        match self {
+            Self::EndedWithoutRun => format!(
+                "A message you sent to {addressee} was accepted by its runtime and then \
+                 ended without a run. {addressee} did not process it and will not."
+            ),
+            Self::EndedUnfinished => format!(
+                "A message you sent to {addressee} was accepted by its runtime and taken \
+                 up there, and it ended before a run finished with it. {addressee} may \
+                 have processed it in part; its runtime will not take it up again."
+            ),
+        }
+    }
+
+    /// The outcome an answer frame's `result` names: `Some` only for a JSON
+    /// object whose `outcome` is one this version knows. Any other value,
+    /// an array included, names none.
+    pub fn from_answer_result(result: &serde_json::Value) -> Option<Self> {
+        if !result.is_object() {
+            return None;
+        }
+        PeerInputEndAnswerResult::deserialize(result)
+            .ok()
+            .map(|answer| answer.outcome)
+    }
+}
+
+/// An answer a runtime owes for an accepted peer input that ended
+/// ([`crate::handles::PeerInteractionHandle::end_answer_owed`]): the peer it
+/// is owed to, and how the input ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OwedPeerEndAnswer {
+    /// The peer the input came from, as its admission recorded it.
+    pub addressee: crate::comms::PeerId,
+    /// Which of the two ends it was.
+    pub outcome: PeerInputEndOutcome,
 }
 
 /// Typed lifecycle state of an interaction stream reservation (U6 / dogma #5).

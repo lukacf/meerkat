@@ -75493,6 +75493,10 @@ struct RuntimeBackedRealCommsSessionService {
     session_counter: AtomicU64,
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     keep_alive_turns_complete_immediately: std::sync::atomic::AtomicBool,
+    /// A keep-alive turn that is cancelled ends as the real session service
+    /// ends a cancelled turn (`AgentError::Cancelled`), which the runtime
+    /// realizes as a cancelled run, instead of ending as a completed turn.
+    cancelled_keep_alive_turns_end_cancelled: AtomicBool,
     append_system_context_delay_ms: AtomicU64,
     block_runtime_turns: AtomicBool,
     fail_runtime_turns: AtomicBool,
@@ -75554,6 +75558,7 @@ impl RuntimeBackedRealCommsSessionService {
             session_counter: AtomicU64::new(0),
             runtime_adapter,
             keep_alive_turns_complete_immediately: std::sync::atomic::AtomicBool::new(false),
+            cancelled_keep_alive_turns_end_cancelled: AtomicBool::new(false),
             append_system_context_delay_ms: AtomicU64::new(0),
             block_runtime_turns: AtomicBool::new(false),
             fail_archive: AtomicBool::new(false),
@@ -75725,6 +75730,11 @@ impl RuntimeBackedRealCommsSessionService {
 
     fn set_keep_alive_turns_complete_immediately(&self, enabled: bool) {
         self.keep_alive_turns_complete_immediately
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_cancelled_keep_alive_turns_end_cancelled(&self, enabled: bool) {
+        self.cancelled_keep_alive_turns_end_cancelled
             .store(enabled, Ordering::Relaxed);
     }
 
@@ -76744,6 +76754,19 @@ impl MobSessionService for RuntimeBackedRealCommsSessionService {
                 .remove(&(session_id.clone(), run_id.clone()));
             if !boundary_cancelled {
                 woken.await;
+            }
+            if self
+                .cancelled_keep_alive_turns_end_cancelled
+                .load(Ordering::Relaxed)
+            {
+                self.active_runtime_runs.write().await.remove(session_id);
+                self.pending_runtime_boundary_cancels
+                    .write()
+                    .await
+                    .remove(&(session_id.clone(), run_id.clone()));
+                return Err(SessionError::Agent(
+                    meerkat_core::error::AgentError::Cancelled,
+                ));
             }
         }
 

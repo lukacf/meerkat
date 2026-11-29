@@ -220,6 +220,26 @@ fn peer_response_addressee_resolved_effect(
         })
 }
 
+fn inbound_peer_id_claim_resolved_effect(
+    effects: Vec<mm_dsl::MeerkatMachineEffect>,
+    context: &'static str,
+) -> Result<meerkat_core::InboundIdClaim, DslTransitionError> {
+    effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            mm_dsl::MeerkatMachineEffect::InboundPeerIdClaimResolved { verdict } => {
+                Some(verdict.into())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            DslTransitionError::guard_rejected(
+                context,
+                "machine transition did not emit InboundPeerIdClaimResolved",
+            )
+        })
+}
+
 impl PeerInteractionHandle for RuntimePeerInteractionHandle {
     fn request_sent(
         &self,
@@ -329,6 +349,25 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
         peer_response_addressee_resolved_effect(effects, context)
     }
 
+    /// One read-only classification by the machine, which holds the
+    /// request, message and owed answer records together.
+    fn resolve_inbound_id_claim(
+        &self,
+        candidate: &meerkat_core::interaction::PeerInputCandidate,
+    ) -> Result<meerkat_core::InboundIdClaim, DslTransitionError> {
+        let context = "PeerInteractionHandle::resolve_inbound_id_claim";
+        let effects = self.dsl.apply_signal_with_effects(
+            mm_dsl::MeerkatMachineSignal::ResolveInboundPeerIdClaim {
+                corr_id: PeerCorrelationId::from_uuid(candidate.interaction.id.0).into(),
+                sender: candidate.from_peer_id().map(dsl_peer_id),
+                is_message: candidate.class()
+                    == meerkat_core::interaction::PeerInputClass::ActionableMessage,
+            },
+            context,
+        )?;
+        inbound_peer_id_claim_resolved_effect(effects, context)
+    }
+
     fn classify_response_reply(
         &self,
         status: meerkat_core::ResponseStatus,
@@ -396,17 +435,17 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
         )
     }
 
-    fn message_unrun_answer_arrived(
+    fn message_end_answer_arrived(
         &self,
         corr_id: PeerCorrelationId,
         responder: meerkat_core::comms::PeerId,
     ) -> Result<(), DslTransitionError> {
         self.apply_input_and_dispatch_cleanup(
-            mm_dsl::MeerkatMachineInput::PeerMessageUnrunAnswerArrived {
+            mm_dsl::MeerkatMachineInput::PeerMessageEndAnswerArrived {
                 corr_id: corr_id.into(),
                 responder: dsl_peer_id(responder),
             },
-            "PeerInteractionHandle::message_unrun_answer_arrived",
+            "PeerInteractionHandle::message_end_answer_arrived",
         )
     }
 
@@ -431,69 +470,85 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
         let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
         let sender = self
             .dsl
-            .snapshot_state()
-            .inbound_peer_message_senders
-            .get(&dsl_key)
-            .cloned()?;
+            .with_state_lock(|state| state.inbound_peer_message_senders.get(&dsl_key).cloned())?;
         meerkat_core::comms::PeerId::parse(&sender.0).ok()
     }
 
-    fn unrun_answer_owed(&self, corr_id: PeerCorrelationId) -> Option<meerkat_core::comms::PeerId> {
+    fn end_answer_owed(
+        &self,
+        corr_id: PeerCorrelationId,
+    ) -> Option<meerkat_core::OwedPeerEndAnswer> {
         let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
-        let owed = self
-            .dsl
-            .snapshot_state()
-            .peer_unrun_answers_owed
-            .get(&dsl_key)
-            .cloned()?;
+        // Both maps are read under one lock: an entry and its outcome are
+        // written and removed by the same transitions.
+        let (owed, outcome) = self.dsl.with_state_lock(|state| {
+            (
+                state.peer_end_answers_owed.get(&dsl_key).cloned(),
+                state.peer_end_answer_outcomes.get(&dsl_key).copied(),
+            )
+        });
+        let owed = owed?;
+        let Some(outcome) = outcome else {
+            tracing::error!(
+                corr_id = %corr_id,
+                "peer_end_answers_owed holds an entry without its outcome; no answer is sent"
+            );
+            return None;
+        };
         // The machine's key is always the canonical id's own rendering
         // (`dsl_peer_id`). A value that does not parse back is a broken
         // invariant: nothing is answered to a peer that cannot be named.
         match meerkat_core::comms::PeerId::parse(&owed.0) {
-            Ok(peer_id) => Some(peer_id),
+            Ok(addressee) => Some(meerkat_core::OwedPeerEndAnswer {
+                addressee,
+                outcome: outcome.into(),
+            }),
             Err(error) => {
                 tracing::error!(
                     corr_id = %corr_id,
                     error = %error,
-                    "peer_unrun_answers_owed holds a peer id that is not canonical; no answer is sent"
+                    "peer_end_answers_owed holds a peer id that is not canonical; no answer is sent"
                 );
                 None
             }
         }
     }
 
-    fn unrun_answer_claimed(
+    fn end_answer_claimed(
         &self,
         corr_id: PeerCorrelationId,
         addressee: meerkat_core::comms::PeerId,
     ) -> Result<(), DslTransitionError> {
         self.apply_input_and_dispatch_cleanup(
-            mm_dsl::MeerkatMachineInput::PeerUnrunAnswerClaimed {
+            mm_dsl::MeerkatMachineInput::PeerEndAnswerClaimed {
                 corr_id: corr_id.into(),
                 addressee: dsl_peer_id(addressee),
             },
-            "PeerInteractionHandle::unrun_answer_claimed",
+            "PeerInteractionHandle::end_answer_claimed",
         )
     }
 
     fn message_input_settled(
         &self,
         corr_id: PeerCorrelationId,
+        sender: meerkat_core::comms::PeerId,
     ) -> Result<bool, DslTransitionError> {
         let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
-        // The handle lists the record and applies the input only where one
-        // is listed; the transition's guard is still the judge, so a record
+        let sender = dsl_peer_id(sender);
+        // The handle lists that sender's record and applies the input only
+        // where one is listed, so an id with none is `Ok(false)` and not a
+        // refusal; the transition's guard is still the judge, so a record
         // removed in between is a rejection here, never a second removal.
-        if !self
-            .dsl
-            .snapshot_state()
-            .inbound_peer_message_senders
-            .contains_key(&dsl_key)
-        {
+        if !self.dsl.with_state_lock(|state| {
+            state.inbound_peer_message_senders.get(&dsl_key) == Some(&sender)
+        }) {
             return Ok(false);
         }
         self.apply_input_and_dispatch_cleanup(
-            mm_dsl::MeerkatMachineInput::PeerMessageInputSettled { corr_id: dsl_key },
+            mm_dsl::MeerkatMachineInput::PeerMessageInputSettled {
+                corr_id: dsl_key,
+                sender,
+            },
             "PeerInteractionHandle::message_input_settled",
         )
         .map(|()| true)

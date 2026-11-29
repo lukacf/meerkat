@@ -8735,34 +8735,34 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `PeerMessageSentRecordingBStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedAIdle`
+- `PeerMessageEndAnswerArrivedRecordedAIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedAAttached`
+- `PeerMessageEndAnswerArrivedRecordedAAttached`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedARunning`
+- `PeerMessageEndAnswerArrivedRecordedARunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedARetired`
+- `PeerMessageEndAnswerArrivedRecordedARetired`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedAStopped`
+- `PeerMessageEndAnswerArrivedRecordedAStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedBIdle`
+- `PeerMessageEndAnswerArrivedRecordedBIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedBAttached`
+- `PeerMessageEndAnswerArrivedRecordedBAttached`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedBRunning`
+- `PeerMessageEndAnswerArrivedRecordedBRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedBRetired`
+- `PeerMessageEndAnswerArrivedRecordedBRetired`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerMessageUnrunAnswerArrivedRecordedBStopped`
+- `PeerMessageEndAnswerArrivedRecordedBStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `PeerMessageReceivedIdle`
@@ -8795,6 +8795,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `PeerInputEndedUnrunRequestStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `PeerInputEndedUnrunMessageIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -8810,22 +8825,37 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `PeerInputEndedUnrunMessageStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerUnrunAnswerClaimedIdle`
+- `PeerInputEndedUnfinishedMessageIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerUnrunAnswerClaimedAttached`
+- `PeerInputEndedUnfinishedMessageAttached`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerUnrunAnswerClaimedRunning`
+- `PeerInputEndedUnfinishedMessageRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerUnrunAnswerClaimedRetired`
+- `PeerInputEndedUnfinishedMessageRetired`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerUnrunAnswerClaimedStopped`
+- `PeerInputEndedUnfinishedMessageStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `PeerUnrunAnswerClaimedDestroyed`
+- `PeerEndAnswerClaimedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `PeerMessageInputSettledIdle`
@@ -8844,6 +8874,153 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `PeerMessageInputSettledDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 
@@ -9485,6 +9662,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `PeerResponseAddresseeResolved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `InboundPeerIdClaimResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `PeerResponseSenderResolved`

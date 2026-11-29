@@ -3584,6 +3584,13 @@ impl EphemeralRuntimeDriver {
             reason: Some(reason.into()),
         });
         state.updated_at = now;
+        // Every abandon this driver realizes passes here, in the critical
+        // section of the abandon itself: the end of a peer request's or a
+        // plain peer message's input is reported to the machine with the
+        // phase the input was in.
+        if phase == InputLifecycleState::Abandoned {
+            self.report_peer_input_end(input_id, from_phase);
+        }
         Ok(())
     }
 
@@ -7174,9 +7181,6 @@ impl EphemeralRuntimeDriver {
                     "generated input lifecycle phase missing before abandoning input {id}"
                 ))
             })?;
-            let unrun_peer_end = (from_phase == InputLifecycleState::Queued && attempt_count == 0)
-                .then(|| self.peer_input_interaction(id))
-                .flatten();
             self.dsl_apply(
                 mm_dsl::MeerkatMachineInput::AbandonInput {
                     input_id: key.clone(),
@@ -7192,9 +7196,6 @@ impl EphemeralRuntimeDriver {
                 InputLifecycleState::Abandoned,
                 "Abandon",
             )?;
-            if let Some(interaction) = unrun_peer_end {
-                self.record_peer_input_ended_unrun(id, interaction);
-            }
             count += 1;
             self.events
                 .push(self.make_envelope(RuntimeEvent::InputLifecycle(
@@ -7207,7 +7208,7 @@ impl EphemeralRuntimeDriver {
         Ok(count)
     }
 
-    /// The peer interaction a queued peer request or plain peer message
+    /// The peer interaction a peer request's or plain peer message's input
     /// answers for: the id its sender's envelope carries, which the comms
     /// bridge stamps on the input's header and under which the machine
     /// records the request's requester or the message's sender; the
@@ -7235,53 +7236,46 @@ impl EphemeralRuntimeDriver {
         })
     }
 
-    /// Tell the machine that the queued input of a peer interaction was
-    /// abandoned with no attempt counted, in the same critical section as
-    /// its abandon, naming the peer the input came from and its kind. The
-    /// machine then holds the answer that peer is owed
-    /// (`peer_unrun_answers_owed`) until the comms drain claims and sends
-    /// it. The driver lists whether the machine holds that peer's record of
-    /// that kind under the id and applies the input only then; the
-    /// transition's guards are still the judge. The abandon itself never
-    /// fails for this: an input the machine refuses here ends exactly as it
-    /// did before, and no answer is owed for it.
-    fn record_peer_input_ended_unrun(
-        &mut self,
-        input_id: &InputId,
-        interaction: PeerInputInteraction,
-    ) {
-        let PeerInputInteraction {
+    /// Tell the machine that the input of a peer request or plain peer
+    /// message was abandoned, in the same critical section as its abandon:
+    /// the peer the input came from, its kind, the phase it was in
+    /// (`from_phase`) and the attempt count the machine holds for it, which
+    /// an abandon does not change. The driver passes what it observed and
+    /// decides nothing: whether an answer is owed, to whom and for which of
+    /// the two ends is the machine's (`PeerInputEnded`), which holds it
+    /// (`peer_end_answers_owed`) until the comms drain claims and sends it.
+    ///
+    /// The abandon itself never fails for this. A report that enables no
+    /// arm changes nothing and owes no answer: the machine holds no record
+    /// of that peer and kind under the id (a request already replied to, a
+    /// message recorded by no one, an input another peer sent under an id
+    /// that is not its own).
+    fn report_peer_input_end(&mut self, input_id: &InputId, from_phase: InputLifecycleState) {
+        let Some(PeerInputInteraction {
             corr_id,
             sender,
             is_request,
-        } = interaction;
-        let on_record = self.with_dsl_state(|state| {
-            let recorded = if is_request {
-                state
-                    .inbound_peer_requests
-                    .contains_key(&corr_id)
-                    .then(|| state.inbound_peer_request_requesters.get(&corr_id))
-                    .flatten()
-            } else {
-                state.inbound_peer_message_senders.get(&corr_id)
-            };
-            !state.peer_unrun_answers_owed.contains_key(&corr_id) && recorded == Some(&sender)
-        });
-        if !on_record {
+        }) = self.peer_input_interaction(input_id)
+        else {
             return;
-        }
+        };
+        let attempt_count = u64::from(self.input_attempt_count(input_id));
         if let Err(error) = self.dsl_apply(
-            mm_dsl::MeerkatMachineInput::PeerInputEndedUnrun {
+            mm_dsl::MeerkatMachineInput::PeerInputEnded {
                 corr_id,
                 sender,
                 is_request,
+                phase: Self::lifecycle_to_input_phase(from_phase),
+                attempt_count,
             },
-            "PeerInputEndedUnrun",
+            "PeerInputEnded",
         ) {
-            tracing::warn!(
+            tracing::debug!(
                 %input_id,
+                ?from_phase,
+                attempt_count,
                 %error,
-                "the machine did not record a peer input's unrun end; its sender is owed no answer"
+                "the machine recorded no end for an abandoned peer input; its sender is owed no answer"
             );
         }
     }
@@ -7360,7 +7354,6 @@ impl EphemeralRuntimeDriver {
         reason: InputAbandonReason,
     ) -> Result<QueuedInputAbandon, RuntimeDriverError> {
         let from_phase = self.input_phase(input_id);
-        let peer_interaction = self.peer_input_interaction(input_id);
         let effects = self.dsl_apply_effects(
             mm_dsl::MeerkatMachineInput::AbandonQueuedInput {
                 input_id: Self::dsl_key(input_id),
@@ -7369,7 +7362,7 @@ impl EphemeralRuntimeDriver {
             "AbandonQueuedInput",
         )?;
         let answer = self.queued_input_abandon_answer(input_id, &effects)?;
-        if let QueuedInputAbandon::Abandoned { attempt_count } = answer {
+        if let QueuedInputAbandon::Abandoned { .. } = answer {
             let from_phase = from_phase.ok_or_else(|| {
                 RuntimeDriverError::Internal(format!(
                     "generated input lifecycle phase missing before the queued abandon of input {input_id}"
@@ -7381,11 +7374,6 @@ impl EphemeralRuntimeDriver {
                 InputLifecycleState::Abandoned,
                 "TrackedCancel",
             )?;
-            if attempt_count == 0
-                && let Some(interaction) = peer_interaction
-            {
-                self.record_peer_input_ended_unrun(input_id, interaction);
-            }
             self.events
                 .push(self.make_envelope(RuntimeEvent::InputLifecycle(
                     InputLifecycleEvent::Abandoned {

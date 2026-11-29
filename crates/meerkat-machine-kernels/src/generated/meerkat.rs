@@ -2347,6 +2347,60 @@ impl std::fmt::Display for Generation {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum InboundPeerIdClaimVerdict {
+    #[default]
+    #[serde(rename = "Unclaimed")]
+    Unclaimed,
+    #[serde(rename = "ClaimedBySender")]
+    ClaimedBySender,
+    #[serde(rename = "ClaimedByAnother")]
+    ClaimedByAnother,
+}
+impl InboundPeerIdClaimVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unclaimed => "Unclaimed",
+            Self::ClaimedBySender => "ClaimedBySender",
+            Self::ClaimedByAnother => "ClaimedByAnother",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for InboundPeerIdClaimVerdict {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Unclaimed" => Ok(Self::Unclaimed),
+            "ClaimedBySender" => Ok(Self::ClaimedBySender),
+            "ClaimedByAnother" => Ok(Self::ClaimedByAnother),
+            other => Err(format!("invalid InboundPeerIdClaimVerdict value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for InboundPeerIdClaimVerdict {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for InboundPeerIdClaimVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum InboundPeerRequestState {
     #[default]
     #[serde(rename = "Received")]
@@ -7864,6 +7918,56 @@ impl std::convert::TryFrom<String> for PeerIngressResponseTerminality {
     }
 }
 impl std::fmt::Display for PeerIngressResponseTerminality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum PeerInputEndOutcome {
+    #[default]
+    #[serde(rename = "EndedWithoutRun")]
+    EndedWithoutRun,
+    #[serde(rename = "EndedUnfinished")]
+    EndedUnfinished,
+}
+impl PeerInputEndOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::EndedWithoutRun => "EndedWithoutRun",
+            Self::EndedUnfinished => "EndedUnfinished",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for PeerInputEndOutcome {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "EndedWithoutRun" => Ok(Self::EndedWithoutRun),
+            "EndedUnfinished" => Ok(Self::EndedUnfinished),
+            other => Err(format!("invalid PeerInputEndOutcome value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for PeerInputEndOutcome {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for PeerInputEndOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -14856,7 +14960,9 @@ pub struct State {
     pub inbound_peer_request_lanes: std::collections::BTreeMap<PeerCorrelationId, InputLane>,
     pub inbound_peer_request_requesters: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
     pub inbound_peer_message_senders: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
-    pub peer_unrun_answers_owed: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub peer_end_answers_owed: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub peer_end_answer_outcomes:
+        std::collections::BTreeMap<PeerCorrelationId, PeerInputEndOutcome>,
     pub sent_peer_message_addressees_a: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
     pub sent_peer_message_addressees_b: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
     pub sent_peer_messages_recording_b: bool,
@@ -16340,7 +16446,8 @@ impl std::fmt::Debug for State {
                 "inbound_peer_message_senders",
                 &self.inbound_peer_message_senders,
             )
-            .field("peer_unrun_answers_owed", &self.peer_unrun_answers_owed)
+            .field("peer_end_answers_owed", &self.peer_end_answers_owed)
+            .field("peer_end_answer_outcomes", &self.peer_end_answer_outcomes)
             .field(
                 "sent_peer_message_addressees_a",
                 &self.sent_peer_message_addressees_a,
@@ -19472,7 +19579,7 @@ pub mod inputs {
         pub addressee: PeerId,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct PeerMessageUnrunAnswerArrived {
+    pub struct PeerMessageEndAnswerArrived {
         pub corr_id: PeerCorrelationId,
         pub responder: PeerId,
     }
@@ -19482,19 +19589,22 @@ pub mod inputs {
         pub sender: PeerId,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct PeerInputEndedUnrun {
+    pub struct PeerInputEnded {
         pub corr_id: PeerCorrelationId,
         pub sender: PeerId,
         pub is_request: bool,
+        pub phase: InputPhase,
+        pub attempt_count: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct PeerUnrunAnswerClaimed {
+    pub struct PeerEndAnswerClaimed {
         pub corr_id: PeerCorrelationId,
         pub addressee: PeerId,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct PeerMessageInputSettled {
         pub corr_id: PeerCorrelationId,
+        pub sender: PeerId,
     }
 }
 
@@ -19941,10 +20051,10 @@ pub enum Input {
     ConsumeCompactionRequest(inputs::ConsumeCompactionRequest),
     AbandonQueuedInput(inputs::AbandonQueuedInput),
     PeerMessageSent(inputs::PeerMessageSent),
-    PeerMessageUnrunAnswerArrived(inputs::PeerMessageUnrunAnswerArrived),
+    PeerMessageEndAnswerArrived(inputs::PeerMessageEndAnswerArrived),
     PeerMessageReceived(inputs::PeerMessageReceived),
-    PeerInputEndedUnrun(inputs::PeerInputEndedUnrun),
-    PeerUnrunAnswerClaimed(inputs::PeerUnrunAnswerClaimed),
+    PeerInputEnded(inputs::PeerInputEnded),
+    PeerEndAnswerClaimed(inputs::PeerEndAnswerClaimed),
     PeerMessageInputSettled(inputs::PeerMessageInputSettled),
 }
 impl Input {
@@ -20557,10 +20667,10 @@ impl Input {
             Self::ConsumeCompactionRequest(_) => InputKind::ConsumeCompactionRequest,
             Self::AbandonQueuedInput(_) => InputKind::AbandonQueuedInput,
             Self::PeerMessageSent(_) => InputKind::PeerMessageSent,
-            Self::PeerMessageUnrunAnswerArrived(_) => InputKind::PeerMessageUnrunAnswerArrived,
+            Self::PeerMessageEndAnswerArrived(_) => InputKind::PeerMessageEndAnswerArrived,
             Self::PeerMessageReceived(_) => InputKind::PeerMessageReceived,
-            Self::PeerInputEndedUnrun(_) => InputKind::PeerInputEndedUnrun,
-            Self::PeerUnrunAnswerClaimed(_) => InputKind::PeerUnrunAnswerClaimed,
+            Self::PeerInputEnded(_) => InputKind::PeerInputEnded,
+            Self::PeerEndAnswerClaimed(_) => InputKind::PeerEndAnswerClaimed,
             Self::PeerMessageInputSettled(_) => InputKind::PeerMessageInputSettled,
         }
     }
@@ -20996,10 +21106,10 @@ pub enum InputKind {
     ConsumeCompactionRequest,
     AbandonQueuedInput,
     PeerMessageSent,
-    PeerMessageUnrunAnswerArrived,
+    PeerMessageEndAnswerArrived,
     PeerMessageReceived,
-    PeerInputEndedUnrun,
-    PeerUnrunAnswerClaimed,
+    PeerInputEnded,
+    PeerEndAnswerClaimed,
     PeerMessageInputSettled,
 }
 
@@ -21044,6 +21154,12 @@ pub mod signals {
         pub responder: PeerId,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveInboundPeerIdClaim {
+        pub corr_id: PeerCorrelationId,
+        pub sender: Option<PeerId>,
+        pub is_message: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyPlainEvent {
         pub source_name: String,
     }
@@ -21060,6 +21176,7 @@ pub enum Signal {
     ClassifyPeerResponseReply(signals::ClassifyPeerResponseReply),
     ResolvePeerResponseAddressee(signals::ResolvePeerResponseAddressee),
     ResolvePeerResponseSender(signals::ResolvePeerResponseSender),
+    ResolveInboundPeerIdClaim(signals::ResolveInboundPeerIdClaim),
     ClassifyPlainEvent(signals::ClassifyPlainEvent),
     EnsureDrainRunning(signals::EnsureDrainRunning),
 }
@@ -21073,6 +21190,7 @@ impl Signal {
             Self::ClassifyPeerResponseReply(_) => SignalKind::ClassifyPeerResponseReply,
             Self::ResolvePeerResponseAddressee(_) => SignalKind::ResolvePeerResponseAddressee,
             Self::ResolvePeerResponseSender(_) => SignalKind::ResolvePeerResponseSender,
+            Self::ResolveInboundPeerIdClaim(_) => SignalKind::ResolveInboundPeerIdClaim,
             Self::ClassifyPlainEvent(_) => SignalKind::ClassifyPlainEvent,
             Self::EnsureDrainRunning(_) => SignalKind::EnsureDrainRunning,
         }
@@ -21087,6 +21205,7 @@ pub enum SignalKind {
     ClassifyPeerResponseReply,
     ResolvePeerResponseAddressee,
     ResolvePeerResponseSender,
+    ResolveInboundPeerIdClaim,
     ClassifyPlainEvent,
     EnsureDrainRunning,
 }
@@ -22488,6 +22607,10 @@ pub mod effects {
         pub verdict: PeerResponseAddresseeVerdict,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct InboundPeerIdClaimResolved {
+        pub verdict: InboundPeerIdClaimVerdict,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct PeerResponseSenderResolved {
         pub verdict: PeerResponseSenderVerdict,
     }
@@ -23029,6 +23152,7 @@ pub enum Effect {
     PeerIngressClassified(effects::PeerIngressClassified),
     PeerResponseReplyClassified(effects::PeerResponseReplyClassified),
     PeerResponseAddresseeResolved(effects::PeerResponseAddresseeResolved),
+    InboundPeerIdClaimResolved(effects::InboundPeerIdClaimResolved),
     PeerResponseSenderResolved(effects::PeerResponseSenderResolved),
     PeerIngressReceiveResolved(effects::PeerIngressReceiveResolved),
     PeerIngressDequeueResolved(effects::PeerIngressDequeueResolved),
@@ -23305,6 +23429,7 @@ pub enum EffectKind {
     PeerIngressClassified,
     PeerResponseReplyClassified,
     PeerResponseAddresseeResolved,
+    InboundPeerIdClaimResolved,
     PeerResponseSenderResolved,
     PeerIngressReceiveResolved,
     PeerIngressDequeueResolved,
@@ -26737,16 +26862,16 @@ pub enum TransitionId {
     PeerMessageSentRecordingBRunning,
     PeerMessageSentRecordingBRetired,
     PeerMessageSentRecordingBStopped,
-    PeerMessageUnrunAnswerArrivedRecordedAIdle,
-    PeerMessageUnrunAnswerArrivedRecordedAAttached,
-    PeerMessageUnrunAnswerArrivedRecordedARunning,
-    PeerMessageUnrunAnswerArrivedRecordedARetired,
-    PeerMessageUnrunAnswerArrivedRecordedAStopped,
-    PeerMessageUnrunAnswerArrivedRecordedBIdle,
-    PeerMessageUnrunAnswerArrivedRecordedBAttached,
-    PeerMessageUnrunAnswerArrivedRecordedBRunning,
-    PeerMessageUnrunAnswerArrivedRecordedBRetired,
-    PeerMessageUnrunAnswerArrivedRecordedBStopped,
+    PeerMessageEndAnswerArrivedRecordedAIdle,
+    PeerMessageEndAnswerArrivedRecordedAAttached,
+    PeerMessageEndAnswerArrivedRecordedARunning,
+    PeerMessageEndAnswerArrivedRecordedARetired,
+    PeerMessageEndAnswerArrivedRecordedAStopped,
+    PeerMessageEndAnswerArrivedRecordedBIdle,
+    PeerMessageEndAnswerArrivedRecordedBAttached,
+    PeerMessageEndAnswerArrivedRecordedBRunning,
+    PeerMessageEndAnswerArrivedRecordedBRetired,
+    PeerMessageEndAnswerArrivedRecordedBStopped,
     PeerMessageReceivedIdle,
     PeerMessageReceivedAttached,
     PeerMessageReceivedRunning,
@@ -26757,23 +26882,82 @@ pub enum TransitionId {
     PeerInputEndedUnrunRequestRunning,
     PeerInputEndedUnrunRequestRetired,
     PeerInputEndedUnrunRequestStopped,
+    PeerInputEndedUnfinishedRequestIdle,
+    PeerInputEndedUnfinishedRequestAttached,
+    PeerInputEndedUnfinishedRequestRunning,
+    PeerInputEndedUnfinishedRequestRetired,
+    PeerInputEndedUnfinishedRequestStopped,
     PeerInputEndedUnrunMessageIdle,
     PeerInputEndedUnrunMessageAttached,
     PeerInputEndedUnrunMessageRunning,
     PeerInputEndedUnrunMessageRetired,
     PeerInputEndedUnrunMessageStopped,
-    PeerUnrunAnswerClaimedIdle,
-    PeerUnrunAnswerClaimedAttached,
-    PeerUnrunAnswerClaimedRunning,
-    PeerUnrunAnswerClaimedRetired,
-    PeerUnrunAnswerClaimedStopped,
-    PeerUnrunAnswerClaimedDestroyed,
+    PeerInputEndedUnfinishedMessageIdle,
+    PeerInputEndedUnfinishedMessageAttached,
+    PeerInputEndedUnfinishedMessageRunning,
+    PeerInputEndedUnfinishedMessageRetired,
+    PeerInputEndedUnfinishedMessageStopped,
+    PeerEndAnswerClaimedIdle,
+    PeerEndAnswerClaimedAttached,
+    PeerEndAnswerClaimedRunning,
+    PeerEndAnswerClaimedRetired,
+    PeerEndAnswerClaimedStopped,
+    PeerEndAnswerClaimedDestroyed,
     PeerMessageInputSettledIdle,
     PeerMessageInputSettledAttached,
     PeerMessageInputSettledRunning,
     PeerMessageInputSettledRetired,
     PeerMessageInputSettledStopped,
     PeerMessageInputSettledDestroyed,
+    ResolveInboundPeerIdClaimRequestBySenderInitializing,
+    ResolveInboundPeerIdClaimRequestBySenderIdle,
+    ResolveInboundPeerIdClaimRequestBySenderAttached,
+    ResolveInboundPeerIdClaimRequestBySenderRunning,
+    ResolveInboundPeerIdClaimRequestBySenderRetired,
+    ResolveInboundPeerIdClaimRequestBySenderStopped,
+    ResolveInboundPeerIdClaimRequestBySenderDestroyed,
+    ResolveInboundPeerIdClaimRequestByAnotherInitializing,
+    ResolveInboundPeerIdClaimRequestByAnotherIdle,
+    ResolveInboundPeerIdClaimRequestByAnotherAttached,
+    ResolveInboundPeerIdClaimRequestByAnotherRunning,
+    ResolveInboundPeerIdClaimRequestByAnotherRetired,
+    ResolveInboundPeerIdClaimRequestByAnotherStopped,
+    ResolveInboundPeerIdClaimRequestByAnotherDestroyed,
+    ResolveInboundPeerIdClaimMessageBySenderInitializing,
+    ResolveInboundPeerIdClaimMessageBySenderIdle,
+    ResolveInboundPeerIdClaimMessageBySenderAttached,
+    ResolveInboundPeerIdClaimMessageBySenderRunning,
+    ResolveInboundPeerIdClaimMessageBySenderRetired,
+    ResolveInboundPeerIdClaimMessageBySenderStopped,
+    ResolveInboundPeerIdClaimMessageBySenderDestroyed,
+    ResolveInboundPeerIdClaimMessageByAnotherInitializing,
+    ResolveInboundPeerIdClaimMessageByAnotherIdle,
+    ResolveInboundPeerIdClaimMessageByAnotherAttached,
+    ResolveInboundPeerIdClaimMessageByAnotherRunning,
+    ResolveInboundPeerIdClaimMessageByAnotherRetired,
+    ResolveInboundPeerIdClaimMessageByAnotherStopped,
+    ResolveInboundPeerIdClaimMessageByAnotherDestroyed,
+    ResolveInboundPeerIdClaimOwedBySenderInitializing,
+    ResolveInboundPeerIdClaimOwedBySenderIdle,
+    ResolveInboundPeerIdClaimOwedBySenderAttached,
+    ResolveInboundPeerIdClaimOwedBySenderRunning,
+    ResolveInboundPeerIdClaimOwedBySenderRetired,
+    ResolveInboundPeerIdClaimOwedBySenderStopped,
+    ResolveInboundPeerIdClaimOwedBySenderDestroyed,
+    ResolveInboundPeerIdClaimOwedByAnotherInitializing,
+    ResolveInboundPeerIdClaimOwedByAnotherIdle,
+    ResolveInboundPeerIdClaimOwedByAnotherAttached,
+    ResolveInboundPeerIdClaimOwedByAnotherRunning,
+    ResolveInboundPeerIdClaimOwedByAnotherRetired,
+    ResolveInboundPeerIdClaimOwedByAnotherStopped,
+    ResolveInboundPeerIdClaimOwedByAnotherDestroyed,
+    ResolveInboundPeerIdClaimUnclaimedInitializing,
+    ResolveInboundPeerIdClaimUnclaimedIdle,
+    ResolveInboundPeerIdClaimUnclaimedAttached,
+    ResolveInboundPeerIdClaimUnclaimedRunning,
+    ResolveInboundPeerIdClaimUnclaimedRetired,
+    ResolveInboundPeerIdClaimUnclaimedStopped,
+    ResolveInboundPeerIdClaimUnclaimedDestroyed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27275,7 +27459,8 @@ pub fn initial_state() -> State {
         inbound_peer_request_lanes: Default::default(),
         inbound_peer_request_requesters: Default::default(),
         inbound_peer_message_senders: Default::default(),
-        peer_unrun_answers_owed: Default::default(),
+        peer_end_answers_owed: Default::default(),
+        peer_end_answer_outcomes: Default::default(),
         sent_peer_message_addressees_a: Default::default(),
         sent_peer_message_addressees_b: Default::default(),
         sent_peer_messages_recording_b: false,

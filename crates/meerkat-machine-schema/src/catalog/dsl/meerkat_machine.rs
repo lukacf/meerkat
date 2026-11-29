@@ -590,6 +590,25 @@ pub enum PeerResponseAddresseeVerdict {
     NotRequester,
 }
 
+/// How an accepted peer input ended when its receiver owes its sender an
+/// answer, mirroring [`meerkat_core::PeerInputEndOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerInputEndOutcome {
+    #[default]
+    EndedWithoutRun,
+    EndedUnfinished,
+}
+
+/// Machine-owned verdict on who holds an inbound peer interaction's id,
+/// mirroring [`meerkat_core::InboundIdClaim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum InboundPeerIdClaimVerdict {
+    #[default]
+    Unclaimed,
+    ClaimedBySender,
+    ClaimedByAnother,
+}
+
 /// Machine-owned verdict on the sender of a response to an outbound peer
 /// request, mirroring [`meerkat_core::PeerResponseSenderVerdict`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -4725,22 +4744,27 @@ macro_rules! meerkat_catalog_machine_dsl {
             // the envelope's signing key that ingress admitted, never a
             // field of the message. Recorded when the message is handed to
             // the runtime (`PeerMessageReceived`) and removed when its input
-            // ends: by `PeerInputEndedUnrun`, which makes it an owed answer,
-            // or by `PeerMessageInputSettled` for every other end.
+            // ends: by `PeerInputEnded`, which makes it an owed answer, or
+            // by `PeerMessageInputSettled` for an end that owes none.
             inbound_peer_message_senders: Map<PeerCorrelationId, PeerId>,
-            // The answers this runtime owes for accepted peer inputs it
-            // ended without a run: for each such request or plain message,
-            // the peer that sent it. An entry exists from the abandon of
-            // the queued input (`PeerInputEndedUnrun`) until the shell
-            // claims it to send the one terminal reply
-            // (`PeerUnrunAnswerClaimed`). Claiming removes the entry before
+            // The answers this runtime owes for accepted peer inputs that
+            // ended here before a run finished with them: for each such
+            // request or plain message, the peer that sent it, and which
+            // of the two ends it was (`peer_end_answer_outcomes`, same
+            // keys). An entry exists from the end of the input
+            // (`PeerInputEnded`), which also ends the input's own record,
+            // until the shell claims it to send the one terminal reply
+            // (`PeerEndAnswerClaimed`). Claiming removes the entry before
             // any transport, so the answer is sent at most once and a send
-            // the wire refuses leaves nothing owed.
-            peer_unrun_answers_owed: Map<PeerCorrelationId, PeerId>,
+            // the wire refuses leaves nothing owed. An id holds at most
+            // one of: an inbound request, a message's sender record, an
+            // owed answer.
+            peer_end_answers_owed: Map<PeerCorrelationId, PeerId>,
+            peer_end_answer_outcomes: Map<PeerCorrelationId, Enum<PeerInputEndOutcome>>,
             // Machine-owned addressee of the plain peer messages this
             // session sent last, so that the receiver's answer for a
             // message it ended without a run is admitted only from the peer
-            // the message was sent to (`PeerMessageUnrunAnswerArrived`).
+            // the message was sent to (`PeerMessageEndAnswerArrived`).
             // Two generations bound the record: sends are recorded in one
             // map until it holds 256, then the other map is emptied and
             // takes over. The last 256 sends are always on record and at
@@ -5362,7 +5386,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             inbound_peer_request_lanes = EmptyMap,
             inbound_peer_request_requesters = EmptyMap,
             inbound_peer_message_senders = EmptyMap,
-            peer_unrun_answers_owed = EmptyMap,
+            peer_end_answers_owed = EmptyMap,
+            peer_end_answer_outcomes = EmptyMap,
             sent_peer_message_addressees_a = EmptyMap,
             sent_peer_message_addressees_b = EmptyMap,
             sent_peer_messages_recording_b = false,
@@ -7657,32 +7682,36 @@ macro_rules! meerkat_catalog_machine_dsl {
                 input_id: String,
                 reason: Enum<InputAbandonReason>,
             },
-            // The outcome of an accepted peer input that ended without a
-            // run. Appended last: every input before them keeps its place.
+            // The outcome of an accepted peer input that ended before a run
+            // finished with it. Appended last: every input before them
+            // keeps its place.
             //
             // Sender side: a plain peer message leaves for `addressee`
-            // (PeerMessageSent), and the addressee's answer that it ended
-            // the message without a run arrives from `responder`, the
-            // answer frame's verified signer (PeerMessageUnrunAnswerArrived).
+            // (PeerMessageSent), and the addressee's answer that the
+            // message ended there arrives from `responder`, the answer
+            // frame's verified signer (PeerMessageEndAnswerArrived).
             PeerMessageSent { corr_id: PeerCorrelationId, addressee: PeerId },
-            PeerMessageUnrunAnswerArrived { corr_id: PeerCorrelationId, responder: PeerId },
+            PeerMessageEndAnswerArrived { corr_id: PeerCorrelationId, responder: PeerId },
             // Receiver side: a plain peer message from `sender`, its
             // envelope's verified signer, is handed to the runtime
-            // (PeerMessageReceived); the runtime abandons the queued input
-            // of a peer request or message with no attempt counted, naming
-            // the peer the input came from and whether it was a request
-            // (PeerInputEndedUnrun); the shell claims the owed answer for
-            // `addressee` before it sends it (PeerUnrunAnswerClaimed); a
-            // message's input ended in any other way
-            // (PeerMessageInputSettled).
+            // (PeerMessageReceived); the runtime abandons the input of a
+            // peer request or message, naming the peer the input came
+            // from, whether it was a request, and the input's phase and
+            // attempt count as the driver observed them before the
+            // abandon (PeerInputEnded); the shell claims the owed answer
+            // for `addressee` before it sends it (PeerEndAnswerClaimed); a
+            // message's input from `sender` ended in a way that owes no
+            // answer (PeerMessageInputSettled).
             PeerMessageReceived { corr_id: PeerCorrelationId, sender: PeerId },
-            PeerInputEndedUnrun {
+            PeerInputEnded {
                 corr_id: PeerCorrelationId,
                 sender: PeerId,
                 is_request: bool,
+                phase: Enum<InputPhase>,
+                attempt_count: u64,
             },
-            PeerUnrunAnswerClaimed { corr_id: PeerCorrelationId, addressee: PeerId },
-            PeerMessageInputSettled { corr_id: PeerCorrelationId },
+            PeerEndAnswerClaimed { corr_id: PeerCorrelationId, addressee: PeerId },
+            PeerMessageInputSettled { corr_id: PeerCorrelationId, sender: PeerId },
         }
 
         surface_only [
@@ -7726,6 +7755,18 @@ macro_rules! meerkat_catalog_machine_dsl {
             // verified signer against the addressee recorded for the outbound
             // request it answers. The shell asks before the frame is queued.
             ResolvePeerResponseSender { corr_id: PeerCorrelationId, responder: PeerId },
+            // Read-only classification, before admission, of who holds
+            // the interaction id a peer candidate arrives under: an
+            // inbound request, a queued plain message's sender record
+            // or an owed answer, and whether the holder is `sender`,
+            // the candidate's admitted sender (`None` for a candidate
+            // without one). `is_message` says the candidate is a plain
+            // peer message.
+            ResolveInboundPeerIdClaim {
+                corr_id: PeerCorrelationId,
+                sender: Option<PeerId>,
+                is_message: bool,
+            },
             ClassifyPlainEvent { source_name: String },
             EnsureDrainRunning,
         }
@@ -8821,6 +8862,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             PeerResponseAddresseeResolved {
                 verdict: Enum<PeerResponseAddresseeVerdict>,
             },
+            InboundPeerIdClaimResolved {
+                verdict: Enum<InboundPeerIdClaimVerdict>,
+            },
             PeerResponseSenderResolved {
                 verdict: Enum<PeerResponseSenderVerdict>,
             },
@@ -9314,6 +9358,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition PeerResponseReplyClassified => local seam NoOwnerRealization,
         disposition PeerResponseAddresseeResolved => local seam NoOwnerRealization,
         disposition PeerResponseSenderResolved => local seam NoOwnerRealization,
+        disposition InboundPeerIdClaimResolved => local seam NoOwnerRealization,
         disposition PeerIngressReceiveResolved => local seam NoOwnerRealization,
         disposition PeerIngressDequeueResolved => local seam NoOwnerRealization,
         disposition SpawnDrainTask => local seam NoOwnerRealization,
@@ -38640,12 +38685,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "session_registered" { self.session_id != None }
             guard "not_already_inbound" { !self.inbound_peer_requests.contains_key(corr_id) }
             // An id under which a queued plain message's sender is on
-            // record, or an answer is owed for an input that ended
-            // without a run, is that peer's: a request recorded beside
-            // it would take the answer the other peer is owed.
+            // record, or an answer is owed for an input that ended, is
+            // that peer's: a request recorded beside it would take the
+            // answer the other peer is owed.
             guard "id_holds_no_message_or_owed_answer" {
                 !self.inbound_peer_message_senders.contains_key(corr_id)
-                && !self.peer_unrun_answers_owed.contains_key(corr_id)
+                && !self.peer_end_answers_owed.contains_key(corr_id)
             }
             update {
                 self.inbound_peer_requests.insert(corr_id, InboundPeerRequestState::Received);
@@ -42583,19 +42628,26 @@ macro_rules! meerkat_catalog_machine_dsl {
         }
 
         // =====================================================================
-        // The outcome of an accepted peer input that ended without a run
+        // The outcome of an accepted peer input that ended unfinished
         // =====================================================================
         //
-        // A receiver that abandons the queued input of a peer request or of
-        // a plain peer message with no attempt counted owes the peer that
-        // sent it one answer: the terminal reply "failed", in reply to the
-        // input's interaction id. The receiver's machine holds who is owed
-        // (`peer_unrun_answers_owed`) from the abandon until the shell
-        // claims the entry to send the answer; the sender's machine holds
-        // who each of its plain messages was sent to, so the answer is
-        // admitted only from that peer. A request's answer needs nothing
-        // new on the sender's side: it is a terminal reply to a pending
-        // request (`PeerResponseTerminalArrivedFailed`).
+        // A receiver that abandons the input of a peer request or of a
+        // plain peer message owes the peer that sent it one answer: the
+        // terminal reply "failed", in reply to the input's interaction id,
+        // whose result says which of two ends it was. `EndedWithoutRun`:
+        // the input was queued and no attempt was counted, so nothing ever
+        // took it up. `EndedUnfinished`: it had been taken up (a run held
+        // it, or an attempt had been counted and it was queued again) and
+        // ended before a run finished with it. The machine decides which
+        // from the phase and attempt count the driver observed; the driver
+        // decides nothing. The receiver's machine holds who is owed
+        // (`peer_end_answers_owed`) and which end (`peer_end_answer_outcomes`)
+        // from the end until the shell claims the entry to send the answer;
+        // the sender's machine holds who each of its plain messages was
+        // sent to, so the answer is admitted only from that peer. A
+        // request's answer needs nothing new on the sender's side: it is a
+        // terminal reply to a pending request
+        // (`PeerResponseTerminalArrivedFailed`).
         //
         // Sender side. The record is bounded by two generations: one map
         // takes sends until it holds 256, then the other is emptied and
@@ -42642,15 +42694,15 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
-        // The addressee's answer for a message it ended without a run. It
-        // moves the record only when the answer frame's verified signer is
-        // the peer the message was sent to; a frame from any other peer,
-        // and one for a send not on record, enables no transition here and
-        // is refused. The entry is removed, so a second answer for the same
+        // The addressee's answer for a message that ended there. It moves
+        // the record only when the answer frame's verified signer is the
+        // peer the message was sent to; a frame from any other peer, and
+        // one for a send not on record, enables no transition here and is
+        // refused. The entry is removed, so a second answer for the same
         // send is refused too.
-        transition PeerMessageUnrunAnswerArrivedRecordedA {
+        transition PeerMessageEndAnswerArrivedRecordedA {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerMessageUnrunAnswerArrived { corr_id, responder }
+            on input PeerMessageEndAnswerArrived { corr_id, responder }
             guard "session_registered" { self.session_id != None }
             guard "responder_is_addressee" {
                 self.sent_peer_message_addressees_a.contains_key(corr_id)
@@ -42662,9 +42714,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
-        transition PeerMessageUnrunAnswerArrivedRecordedB {
+        transition PeerMessageEndAnswerArrivedRecordedB {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerMessageUnrunAnswerArrived { corr_id, responder }
+            on input PeerMessageEndAnswerArrived { corr_id, responder }
             guard "session_registered" { self.session_id != None }
             guard "not_recorded_in_a" {
                 !self.sent_peer_message_addressees_a.contains_key(corr_id)
@@ -42682,7 +42734,8 @@ macro_rules! meerkat_catalog_machine_dsl {
         // Receiver side. A plain message's verified sender is recorded when
         // the message is handed to the runtime. An id an inbound request,
         // an owed answer or an earlier message already holds is not
-        // recorded again.
+        // recorded again. There is no arm in `Destroyed`: no input is
+        // admitted there, so no message can be queued and end.
         transition PeerMessageReceived {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input PeerMessageReceived { corr_id, sender }
@@ -42690,7 +42743,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "not_already_recorded" {
                 !self.inbound_peer_message_senders.contains_key(corr_id)
                 && !self.inbound_peer_requests.contains_key(corr_id)
-                && !self.peer_unrun_answers_owed.contains_key(corr_id)
+                && !self.peer_end_answers_owed.contains_key(corr_id)
             }
             update {
                 self.inbound_peer_message_senders.insert(corr_id, sender);
@@ -42698,11 +42751,26 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
-        // The runtime abandoned the queued input of this request or message
-        // with no attempt counted: no run ever took it. The answer is owed
-        // to the requester the request's admission recorded, or to the
-        // sender the message's admission recorded. An input the machine
-        // holds no peer record for enables no transition: nothing is owed.
+        // The runtime abandoned the input of this request or message. The
+        // input carries what the driver observed before the abandon: the
+        // input's phase and its attempt count. Two ends owe an answer, and
+        // each has its arms:
+        //
+        // - never taken up: queued, and no attempt counted;
+        // - taken up and unfinished: a run held it (staged, applied, or
+        //   applied and waiting to be consumed), or it was queued again
+        //   after an attempt was counted.
+        //
+        // No other phase enables an arm: an input that was consumed,
+        // superseded or coalesced owes nothing here. The answer is owed to
+        // the requester the request's admission recorded, or to the sender
+        // the message's admission recorded, and the record ends in the same
+        // step. A request whose record ended this way can no longer be
+        // replied to (`PeerResponseReplied` and `ResolvePeerResponseAddressee`
+        // read the record), and a request that was replied to has no record
+        // left, so its end enables no arm: one request gets a reply or this
+        // answer, never both. An input the machine holds no peer record for
+        // enables no arm either: nothing is owed.
         //
         // The input names the peer the abandoned input came from and its
         // kind, and each arm requires the record under the id to be that
@@ -42710,42 +42778,108 @@ macro_rules! meerkat_catalog_machine_dsl {
         // alone: an input another peer sent under the same id, or the same
         // peer's input of the other kind, can never make the recorded peer
         // owed an answer for an input of its own that did not end.
-        // The phases are `AbandonInput`'s; no arm reads the session, because
-        // the facts it joins are the machine's own records.
+        //
+        // The phases are `AbandonInput`'s, which has no arm in `Destroyed`:
+        // a destroy abandons its inputs before the machine enters that
+        // phase, so every end is recorded before it and the answer it owes
+        // is claimed and sent afterwards (the claim is open in `Destroyed`).
+        // No arm reads the session, because the facts it joins are the
+        // machine's own records.
         transition PeerInputEndedUnrunRequest {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerInputEndedUnrun { corr_id, sender, is_request }
+            on input PeerInputEnded { corr_id, sender, is_request, phase, attempt_count }
             guard "request_input" { is_request == true }
+            guard "never_taken_up" { phase == InputPhase::Queued && attempt_count == 0 }
             guard "request_on_record_for_sender" {
                 self.inbound_peer_requests.contains_key(corr_id)
                 && self.inbound_peer_request_requesters.contains_key(corr_id)
                 && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
             }
-            guard "answer_not_owed_yet" { !self.peer_unrun_answers_owed.contains_key(corr_id) }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
             update {
-                self.peer_unrun_answers_owed.insert(
+                self.peer_end_answers_owed.insert(
                     corr_id,
                     self.inbound_peer_request_requesters.get(corr_id).get("value")
                 );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedWithoutRun);
+                self.inbound_peer_requests.remove(corr_id);
+                self.inbound_peer_request_requesters.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedUnfinishedRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, phase, attempt_count }
+            guard "request_input" { is_request == true }
+            guard "taken_up" {
+                (phase == InputPhase::Queued && attempt_count != 0)
+                || phase == InputPhase::Staged
+                || phase == InputPhase::Applied
+                || phase == InputPhase::AppliedPendingConsumption
+            }
+            guard "request_on_record_for_sender" {
+                self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_request_requesters.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_requests.remove(corr_id);
+                self.inbound_peer_request_requesters.remove(corr_id);
             }
             to Idle
         }
 
         transition PeerInputEndedUnrunMessage {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerInputEndedUnrun { corr_id, sender, is_request }
+            on input PeerInputEnded { corr_id, sender, is_request, phase, attempt_count }
             guard "message_input" { is_request == false }
+            guard "never_taken_up" { phase == InputPhase::Queued && attempt_count == 0 }
             guard "message_on_record_for_sender" {
                 self.inbound_peer_message_senders.contains_key(corr_id)
                 && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
             }
             guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
-            guard "answer_not_owed_yet" { !self.peer_unrun_answers_owed.contains_key(corr_id) }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
             update {
-                self.peer_unrun_answers_owed.insert(
+                self.peer_end_answers_owed.insert(
                     corr_id,
                     self.inbound_peer_message_senders.get(corr_id).get("value")
                 );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedWithoutRun);
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedUnfinishedMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, phase, attempt_count }
+            guard "message_input" { is_request == false }
+            guard "taken_up" {
+                (phase == InputPhase::Queued && attempt_count != 0)
+                || phase == InputPhase::Staged
+                || phase == InputPhase::Applied
+                || phase == InputPhase::AppliedPendingConsumption
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_message_senders.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
                 self.inbound_peer_message_senders.remove(corr_id);
             }
             to Idle
@@ -42754,42 +42888,163 @@ macro_rules! meerkat_catalog_machine_dsl {
         // The shell claims the owed answer for `addressee` before any
         // transport. The entry is removed here, so the answer is sent at
         // most once, and a send the wire refuses leaves nothing owed and is
-        // not repeated. A request the runtime answers this way is answered:
-        // its inbound record ends with the claim. Open in every phase a
-        // record can outlive, registered or not: the abandon that made the
-        // entry may be the last act of a registration.
-        transition PeerUnrunAnswerClaimed {
+        // not repeated. A request's lane, kept until now so the answer is
+        // handled as the request asked, ends with the claim. Open in every
+        // phase a record can outlive, registered or not, `Destroyed`
+        // included: the abandon that made the entry may be the last act of
+        // a registration, and a destroyed session still answers what it
+        // owes.
+        transition PeerEndAnswerClaimed {
             per_phase [Idle, Attached, Running, Retired, Stopped, Destroyed]
-            on input PeerUnrunAnswerClaimed { corr_id, addressee }
+            on input PeerEndAnswerClaimed { corr_id, addressee }
             guard "answer_owed_to_addressee" {
-                self.peer_unrun_answers_owed.contains_key(corr_id)
-                && self.peer_unrun_answers_owed.get(corr_id).get("value") == addressee
+                self.peer_end_answers_owed.contains_key(corr_id)
+                && self.peer_end_answers_owed.get(corr_id).get("value") == addressee
             }
             update {
-                self.peer_unrun_answers_owed.remove(corr_id);
-                self.inbound_peer_requests.remove(corr_id);
+                self.peer_end_answers_owed.remove(corr_id);
+                self.peer_end_answer_outcomes.remove(corr_id);
                 self.inbound_peer_request_lanes.remove(corr_id);
-                self.inbound_peer_request_requesters.remove(corr_id);
             }
             to Idle
         }
 
-        // A plain message's input ended in any other way: nothing is owed
-        // and its sender record ends. The other ways are a run that took
-        // the input (whatever became of that run), an abandon after an
-        // attempt was counted, and the two ends of a queued input that are
-        // no abandon: superseded by a later input, or coalesced into an
-        // aggregate. Neither of those two is reported to the sender: the
-        // input that replaced or absorbed it has an end of its own. Same
-        // phases as the claim.
+        // A plain message's input from `sender` ended in a way that owes no
+        // answer: its sender record ends. Those ways are a run that took
+        // the input and finished with it, and the two ends of a queued
+        // input that are no abandon: superseded by a later input, or
+        // coalesced into an aggregate. Neither of those two is reported to
+        // the sender: the input that replaced or absorbed it has an end of
+        // its own. The record must be that sender's: an id identifies
+        // nothing alone here either. Same phases as the claim.
         transition PeerMessageInputSettled {
             per_phase [Idle, Attached, Running, Retired, Stopped, Destroyed]
-            on input PeerMessageInputSettled { corr_id }
-            guard "message_on_record" { self.inbound_peer_message_senders.contains_key(corr_id) }
+            on input PeerMessageInputSettled { corr_id, sender }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
             update {
                 self.inbound_peer_message_senders.remove(corr_id);
             }
             to Idle
+        }
+
+        // Who holds the interaction id a peer candidate arrives under.
+        // Read-only, asked once before admission; the shell obeys the
+        // verdict. An id holds at most one of an inbound request, a queued
+        // plain message's sender record and an owed answer, and the arms
+        // read them in that order, so exactly one arm is enabled for every
+        // state and every candidate:
+        //
+        // - a request holds it: its requester may send under it again (a
+        //   redelivery, which admission deduplicates), any other candidate
+        //   is another's;
+        // - a message's sender record or an owed answer holds it: only that
+        //   peer's own plain message (its redelivery) is the sender's, any
+        //   other candidate, that peer's request included, is another's;
+        // - nothing holds it: unclaimed.
+        //
+        // A candidate with no admitted sender is never the holder. Open in
+        // every phase and without reading the session: the verdict joins
+        // only the machine's own records.
+        transition ResolveInboundPeerIdClaimRequestBySender {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "request_holds_id_for_sender" {
+                self.inbound_peer_request_requesters.contains_key(corr_id)
+                && sender == Some(self.inbound_peer_request_requesters.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedBySender }
+        }
+
+        transition ResolveInboundPeerIdClaimRequestByAnother {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "request_holds_id_for_another" {
+                self.inbound_peer_request_requesters.contains_key(corr_id)
+                && sender != Some(self.inbound_peer_request_requesters.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedByAnother }
+        }
+
+        transition ResolveInboundPeerIdClaimMessageBySender {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_holds_id" { !self.inbound_peer_request_requesters.contains_key(corr_id) }
+            guard "message_holds_id_for_senders_message" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && is_message == true
+                && sender == Some(self.inbound_peer_message_senders.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedBySender }
+        }
+
+        transition ResolveInboundPeerIdClaimMessageByAnother {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_holds_id" { !self.inbound_peer_request_requesters.contains_key(corr_id) }
+            guard "message_holds_id_for_another" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && (is_message == false
+                    || sender != Some(self.inbound_peer_message_senders.get_cloned(corr_id).get("value")))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedByAnother }
+        }
+
+        transition ResolveInboundPeerIdClaimOwedBySender {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_or_message_holds_id" {
+                !self.inbound_peer_request_requesters.contains_key(corr_id)
+                && !self.inbound_peer_message_senders.contains_key(corr_id)
+            }
+            guard "owed_answer_holds_id_for_senders_message" {
+                self.peer_end_answers_owed.contains_key(corr_id)
+                && is_message == true
+                && sender == Some(self.peer_end_answers_owed.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedBySender }
+        }
+
+        transition ResolveInboundPeerIdClaimOwedByAnother {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_or_message_holds_id" {
+                !self.inbound_peer_request_requesters.contains_key(corr_id)
+                && !self.inbound_peer_message_senders.contains_key(corr_id)
+            }
+            guard "owed_answer_holds_id_for_another" {
+                self.peer_end_answers_owed.contains_key(corr_id)
+                && (is_message == false
+                    || sender != Some(self.peer_end_answers_owed.get_cloned(corr_id).get("value")))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedByAnother }
+        }
+
+        transition ResolveInboundPeerIdClaimUnclaimed {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "nothing_holds_id" {
+                !self.inbound_peer_request_requesters.contains_key(corr_id)
+                && !self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.peer_end_answers_owed.contains_key(corr_id)
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::Unclaimed }
         }
     }
         }

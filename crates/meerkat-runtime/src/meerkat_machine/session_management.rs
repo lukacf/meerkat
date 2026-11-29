@@ -12533,10 +12533,10 @@ ControlFlow::Break(()) => return Ok(()),
 };
         // The drain abandoned what was still queued. Staging the final
         // transition closes the session's handles, so the answers the
-        // machine owes for peer inputs this teardown ended without a run
+        // machine owes for peer inputs this teardown ended unfinished
         // are sent now, bounded, while a claim can still be applied.
         crate::stack_relief::box_in_own_frame(|| {
-            self.send_owed_peer_unrun_answers(session_id, peer_ingress_runtime.as_ref())
+            self.send_owed_peer_end_answers(session_id, peer_ingress_runtime.as_ref())
         })
         .await;
         crate::stack_relief::box_in_own_frame(|| async {

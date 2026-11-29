@@ -1,14 +1,17 @@
 //! What a receiver's machine owes the peer that sent an accepted peer input
-//! (a request or a plain message) when the runtime ends that input without a
-//! run, and what a sender's machine admits as the answer.
+//! (a request or a plain message) when the runtime ends that input before a
+//! run finished with it, and what a sender's machine admits as the answer.
 //!
-//! "Without a run" is the machine's own fact: the queued input is abandoned
-//! with no attempt counted. The machine then holds the answer as owed to the
-//! peer its ingress recorded (`peer_unrun_answers_owed`) until the shell
-//! claims it; an input a run had taken owes nothing. On the sending side the
-//! machine admits the answer for a plain message only from the peer the
-//! message was sent to, once, and only while the send is on its bounded
-//! record.
+//! The machine decides from what the driver observed at the abandon. An
+//! input that was queued with no attempt counted ended without a run; one a
+//! run held, or one queued again after an attempt, ended unfinished. Either
+//! way the input's record ends there and the machine holds one answer as
+//! owed to the peer its ingress recorded (`peer_end_answers_owed`), with
+//! which end it was, until the shell claims it. A request whose record
+//! ended can no longer be replied to, and a request that was replied to
+//! owes nothing. On the sending side the machine admits the answer for a
+//! plain message only from the peer the message was sent to, once, and only
+//! while the send is on its bounded record.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use super::*;
@@ -20,10 +23,33 @@ use meerkat_core::comms::PeerId;
 use meerkat_core::handles::PeerInteractionHandle;
 use meerkat_core::lifecycle::core_executor::{CoreApplyOutput, CoreExecutor, CoreExecutorError};
 use meerkat_core::lifecycle::run_primitive::RunPrimitive;
+use meerkat_core::{InboundIdClaim, OwedPeerEndAnswer, PeerInputEndOutcome};
 
 use crate::completion::CompletionHandle;
 
 const BOUND: Duration = Duration::from_secs(30);
+
+/// The answer owed to `peer` for an input that ended without a run.
+fn unrun(peer: PeerId) -> Option<OwedPeerEndAnswer> {
+    Some(OwedPeerEndAnswer {
+        addressee: peer,
+        outcome: PeerInputEndOutcome::EndedWithoutRun,
+    })
+}
+
+/// The answer owed to `peer` for an input that was taken up and ended
+/// unfinished.
+fn unfinished(peer: PeerId) -> Option<OwedPeerEndAnswer> {
+    Some(OwedPeerEndAnswer {
+        addressee: peer,
+        outcome: PeerInputEndOutcome::EndedUnfinished,
+    })
+}
+
+/// The machine's key for a canonical peer id.
+fn dsl_peer(peer: PeerId) -> crate::meerkat_machine::dsl::PeerId {
+    crate::meerkat_machine::dsl::PeerId(peer.to_string())
+}
 
 /// Which accepted peer input the row queues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,9 +268,12 @@ async fn stored(
 }
 
 /// One accepted peer input of `kind`, queued and never taken by a run, ended
-/// by `end`: the machine owes its sender exactly one answer, claimable only
-/// for that peer and only once, and a request's inbound record ends with the
-/// claim.
+/// by `end`: the machine owes its sender exactly one answer, for an input
+/// that ended without a run, claimable only for that peer and only once. A
+/// request's inbound record ends with its input, so the request can no
+/// longer be replied to. `End::Destroy` is one of the ends: the destroy
+/// abandons the input before the machine is destroyed, and the answer it
+/// owes is still claimed afterwards.
 async fn an_unrun_end_owes_one_answer(kind: Kind, end: End) {
     let machine = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, handle) = idle_session(&machine).await;
@@ -253,7 +282,7 @@ async fn an_unrun_end_owes_one_answer(kind: Kind, end: End) {
     let bystander = PeerId::new();
     let (input_id, waiter) = admit(&machine, &session_id, &handle, kind, interaction, sender).await;
     assert_eq!(
-        handle.unrun_answer_owed(interaction),
+        handle.end_answer_owed(interaction),
         None,
         "{kind:?}/{end:?}: nothing is owed while the input is queued"
     );
@@ -264,9 +293,14 @@ async fn an_unrun_end_owes_one_answer(kind: Kind, end: End) {
         "{kind:?}/{end:?}: the input's waiter is answered ({ended})"
     );
     assert_eq!(
-        handle.unrun_answer_owed(interaction),
-        Some(sender),
-        "{kind:?}/{end:?}: the answer is owed to the peer ingress recorded ({ended})"
+        (
+            handle.end_answer_owed(interaction),
+            handle.inbound_state(interaction),
+            handle.inbound_message_sender(interaction),
+        ),
+        (unrun(sender), None, None),
+        "{kind:?}/{end:?}: (the answer owed to the peer ingress recorded, a request record \
+         left, a message record left) ({ended})"
     );
     if matches!(end, End::Reset | End::Recall) {
         assert_eq!(
@@ -282,7 +316,7 @@ async fn an_unrun_end_owes_one_answer(kind: Kind, end: End) {
         // drain row shows it); this session has none, so the entry is left,
         // and a detached holder of the handle can no longer claim it.
         let refused = handle
-            .unrun_answer_claimed(interaction, sender)
+            .end_answer_claimed(interaction, sender)
             .expect_err("a claim after the registration's teardown is refused");
         assert!(
             refused.reason.contains("closed by teardown"),
@@ -291,24 +325,37 @@ async fn an_unrun_end_owes_one_answer(kind: Kind, end: End) {
         return;
     }
 
+    // A request that owes this answer cannot be replied to: no response may
+    // be addressed under its id, and the reply itself is refused.
+    assert_eq!(
+        (
+            handle.resolve_response_addressee(interaction, sender).ok(),
+            handle.response_replied(interaction).is_err(),
+        ),
+        (
+            Some(meerkat_core::PeerResponseAddresseeVerdict::UnknownRequest),
+            true
+        ),
+        "{kind:?}/{end:?}: (a response's addressee under the id, a reply refused)"
+    );
     assert!(
-        handle.unrun_answer_claimed(interaction, bystander).is_err(),
+        handle.end_answer_claimed(interaction, bystander).is_err(),
         "{kind:?}/{end:?}: the answer cannot be claimed for another peer"
     );
     assert_eq!(
-        handle.unrun_answer_owed(interaction),
-        Some(sender),
+        handle.end_answer_owed(interaction),
+        unrun(sender),
         "{kind:?}/{end:?}: a refused claim leaves the answer owed"
     );
     handle
-        .unrun_answer_claimed(interaction, sender)
+        .end_answer_claimed(interaction, sender)
         .unwrap_or_else(|error| panic!("{kind:?}/{end:?}: the owed answer is claimed: {error}"));
     assert_eq!(
         (
-            handle.unrun_answer_owed(interaction),
+            handle.end_answer_owed(interaction),
             handle.inbound_state(interaction),
-            handle.unrun_answer_claimed(interaction, sender).is_err(),
-            handle.message_input_settled(interaction).ok(),
+            handle.end_answer_claimed(interaction, sender).is_err(),
+            handle.message_input_settled(interaction, sender).ok(),
         ),
         (None, None, true, Some(false)),
         "{kind:?}/{end:?}: after the claim (owed, the request's inbound record, a second \
@@ -365,12 +412,12 @@ impl CoreExecutor for HoldingExecutor {
     }
 }
 
-/// A plain message a run had taken when the runtime ended it owes no answer:
-/// the abandon counts an attempt, so the machine records no unrun end. The
-/// message's sender record stays until the shell settles it. A message queued
-/// behind that run, which no run took, is owed its answer by the same end.
+/// A plain message a run held when the runtime ended it is owed the answer
+/// for an input that ended unfinished, never the one for an input that ended
+/// without a run. A message queued behind that run, which no run took, is
+/// owed the unrun answer by the same end.
 #[tokio::test]
-async fn a_peer_input_a_run_had_taken_owes_no_answer() {
+async fn a_peer_input_a_run_held_when_the_runtime_ended_it_is_owed_the_unfinished_answer() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let gate = Arc::new(crate::tokio::sync::Semaphore::new(0));
@@ -444,22 +491,25 @@ async fn a_peer_input_a_run_had_taken_owes_no_answer() {
 
     assert_eq!(
         (
-            handle.unrun_answer_owed(taken_interaction),
-            handle.unrun_answer_owed(queued_interaction),
+            handle.end_answer_owed(taken_interaction),
+            handle.end_answer_owed(queued_interaction),
         ),
-        (None, Some(sender)),
+        (unfinished(sender), unrun(sender)),
         "(the message a run had taken, the message no run took)"
     );
 }
 
-/// A message whose input ended with nothing owed is settled once: its sender
-/// record ends, and an unrun end reported for the id afterwards owes nothing.
+/// A message whose input ended with nothing owed is settled once, by the
+/// peer it came from: a settlement naming another peer under the same id
+/// removes nothing. Once settled its sender record is gone, and an end
+/// reported for the id afterwards owes nothing.
 #[tokio::test]
-async fn a_settled_message_record_is_gone_and_owes_nothing() {
+async fn a_message_record_is_settled_only_for_its_sender_and_then_owes_nothing() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, handle) = idle_session(&machine).await;
     let interaction = PeerCorrelationId::new();
     let sender = PeerId::new();
+    let other = PeerId::new();
     let (input_id, waiter) = admit(
         &machine,
         &session_id,
@@ -471,11 +521,20 @@ async fn a_settled_message_record_is_gone_and_owes_nothing() {
     .await;
     assert_eq!(
         (
-            handle.message_input_settled(interaction).ok(),
-            handle.message_input_settled(interaction).ok(),
+            handle.message_input_settled(interaction, other).ok(),
+            handle.inbound_message_sender(interaction),
         ),
-        (Some(true), Some(false)),
-        "(settled once, nothing to settle again)"
+        (Some(false), Some(sender)),
+        "(a settlement naming another peer, the sender still on record)"
+    );
+    assert_eq!(
+        (
+            handle.message_input_settled(interaction, sender).ok(),
+            handle.message_input_settled(interaction, sender).ok(),
+            handle.inbound_message_sender(interaction),
+        ),
+        (Some(true), Some(false), None),
+        "(settled once, nothing to settle again, the record)"
     );
     machine
         .recall_queued_input(&session_id, &input_id)
@@ -483,15 +542,397 @@ async fn a_settled_message_record_is_gone_and_owes_nothing() {
         .expect("recall the queued message");
     assert!(answered(waiter).await);
     assert_eq!(
-        handle.unrun_answer_owed(interaction),
+        handle.end_answer_owed(interaction),
         None,
-        "an unrun end with no sender on record owes nothing"
+        "an end with no sender on record owes nothing"
     );
 }
 
+/// A request that was replied to owes nothing when its input then ends: the
+/// reply ended its record, so the end finds none.
+#[tokio::test]
+async fn a_replied_request_owes_nothing_when_its_input_ends() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let interaction = PeerCorrelationId::new();
+    let requester = PeerId::new();
+    let (input_id, waiter) = admit(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Request,
+        interaction,
+        requester,
+    )
+    .await;
+    handle
+        .response_replied(interaction)
+        .expect("the request is replied to");
+    machine
+        .recall_queued_input(&session_id, &input_id)
+        .await
+        .expect("recall the queued request");
+    assert!(answered(waiter).await);
+    assert_eq!(
+        (
+            handle.end_answer_owed(interaction),
+            handle.inbound_state(interaction)
+        ),
+        (None, None),
+        "(an answer owed for the replied request, its record)"
+    );
+}
+
+/// The session's driver.
+async fn driver_of(
+    machine: &Arc<MeerkatMachine>,
+    session_id: &SessionId,
+) -> crate::meerkat_machine::SharedDriver {
+    machine
+        .sessions
+        .read()
+        .await
+        .get(session_id)
+        .expect("the session is registered")
+        .driver
+        .clone()
+}
+
+/// Take the session's queued input into a run, as the runtime loop does when
+/// it starts one. The session has no executor, so no loop competes.
+async fn take_into_a_run(machine: &Arc<MeerkatMachine>, session_id: &SessionId) -> RunId {
+    let driver = driver_of(machine, session_id).await;
+    let batch = {
+        let guard = driver.lock().await;
+        crate::meerkat_machine::driver::machine_authorize_runtime_loop_batch(&guard)
+            .expect("the generated runtime-loop batch")
+    };
+    let run_id = RunId::new();
+    let outcome = crate::meerkat_machine::prepare_runtime_loop_batch_start(
+        &driver,
+        run_id.clone(),
+        batch,
+        crate::meerkat_machine::RunlessTerminalAnnouncement::default(),
+    )
+    .await
+    .expect("staging the accepted batch succeeds");
+    assert!(
+        matches!(
+            outcome,
+            crate::meerkat_machine::driver::RuntimeLoopBatchStart::Started
+        ),
+        "the run started, got {outcome:?}"
+    );
+    run_id
+}
+
+/// TAKEN, THEN CANCELLED. A run takes the peer input and is cancelled, through
+/// the realization the runtime loop itself calls for a cancelled run. The
+/// input is abandoned while the run holds it: its sender is owed the answer
+/// for an input that ended unfinished, once, and never the answer for one
+/// that ended without a run. A request's record ends there too.
+#[tokio::test]
+async fn a_peer_input_whose_run_was_cancelled_is_owed_the_unfinished_answer() {
+    for kind in [Kind::Request, Kind::Message] {
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let (session_id, handle) = idle_session(&machine).await;
+        let interaction = PeerCorrelationId::new();
+        let sender = PeerId::new();
+        let (input_id, _waiter) =
+            admit(&machine, &session_id, &handle, kind, interaction, sender).await;
+        let run_id = take_into_a_run(&machine, &session_id).await;
+        assert_eq!(
+            handle.end_answer_owed(interaction),
+            None,
+            "{kind:?}: nothing is owed while the run holds the input"
+        );
+
+        crate::meerkat_machine::cancel_runtime_loop_run(
+            &driver_of(&machine, &session_id).await,
+            run_id,
+        )
+        .await
+        .expect("the cancelled run terminalizes");
+        assert_eq!(
+            (
+                stored(&machine, &session_id, &input_id).await,
+                handle.end_answer_owed(interaction),
+                handle.inbound_state(interaction),
+                handle.inbound_message_sender(interaction),
+            ),
+            (
+                "Abandoned, attempts 1, run on record true".to_string(),
+                unfinished(sender),
+                None,
+                None,
+            ),
+            "{kind:?}: (the stored input, the answer owed, a request record left, a message \
+             record left)"
+        );
+        handle
+            .end_answer_claimed(interaction, sender)
+            .expect("the owed answer is claimed");
+        assert_eq!(
+            (
+                handle.end_answer_owed(interaction),
+                handle.end_answer_claimed(interaction, sender).is_err(),
+            ),
+            (None, true),
+            "{kind:?}: (owed after the claim, a second claim refused)"
+        );
+    }
+}
+
+/// A peer message a run took and gave back (the run failed and its input
+/// went back to the queue with the attempt counted) is then ended by a reset
+/// while queued: it had been taken up, so its sender is owed the unfinished
+/// answer and is not told that nothing ran.
+#[tokio::test]
+async fn a_peer_input_queued_again_after_an_attempt_is_owed_the_unfinished_answer() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let interaction = PeerCorrelationId::new();
+    let sender = PeerId::new();
+    let (input_id, _waiter) = admit(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        interaction,
+        sender,
+    )
+    .await;
+    let run_id = take_into_a_run(&machine, &session_id).await;
+    crate::meerkat_machine::fail_runtime_loop_run(
+        &driver_of(&machine, &session_id).await,
+        run_id,
+        meerkat_core::lifecycle::core_executor::CoreApplyFailureCause::executor_internal(
+            "ordinary apply failure",
+        ),
+        crate::meerkat_machine::FailedRunContributorDisposition::Replayed,
+    )
+    .await
+    .expect("the failed run terminalizes");
+    assert_eq!(
+        (
+            stored(&machine, &session_id, &input_id).await,
+            handle.end_answer_owed(interaction),
+            handle.inbound_message_sender(interaction),
+        ),
+        (
+            "Queued, attempts 1, run on record false".to_string(),
+            None,
+            Some(sender)
+        ),
+        "after the failed run: (the stored input, the answer owed, the sender on record)"
+    );
+
+    let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+    crate::traits::RuntimeControlPlane::reset(machine.as_ref(), &runtime_id)
+        .await
+        .expect("reset");
+    assert_eq!(
+        (
+            handle.end_answer_owed(interaction),
+            handle.inbound_message_sender(interaction),
+        ),
+        (unfinished(sender), None),
+        "after the reset: (the answer owed, the sender on record)"
+    );
+}
+
+/// The machine's own guards decide which end an abandoned peer input had,
+/// from the phase and attempt count reported to it: the report is applied to
+/// the session's machine directly, with every phase an input can be in.
+/// Queued with no attempt is the unrun end; queued after an attempt, and
+/// every phase in which a run holds the input, is the unfinished end; a
+/// terminal phase enables no arm, owes nothing and leaves the record.
+#[tokio::test]
+async fn the_machine_decides_the_end_from_the_reported_phase_and_attempt_count() {
+    use crate::meerkat_machine::dsl::InputPhase;
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let authority = {
+        let driver = driver_of(&machine, &session_id).await;
+        let driver = driver.lock().await;
+        driver.shared_dsl_authority()
+    };
+    let sender = PeerId::new();
+    let cases = [
+        (InputPhase::Queued, 0, unrun(sender)),
+        (InputPhase::Queued, 1, unfinished(sender)),
+        (InputPhase::Queued, 3, unfinished(sender)),
+        (InputPhase::Staged, 0, unfinished(sender)),
+        (InputPhase::Staged, 1, unfinished(sender)),
+        (InputPhase::Applied, 1, unfinished(sender)),
+        (InputPhase::AppliedPendingConsumption, 1, unfinished(sender)),
+        (InputPhase::Consumed, 1, None),
+        (InputPhase::Superseded, 0, None),
+        (InputPhase::Coalesced, 0, None),
+        (InputPhase::Abandoned, 0, None),
+    ];
+    for kind in [Kind::Request, Kind::Message] {
+        for (phase, attempt_count, expected) in cases {
+            let interaction = PeerCorrelationId::new();
+            match kind {
+                Kind::Request => handle
+                    .request_received(
+                        interaction,
+                        meerkat_core::types::HandlingMode::Queue,
+                        sender,
+                    )
+                    .expect("the inbound request is recorded"),
+                Kind::Message => handle
+                    .message_received(interaction, sender)
+                    .expect("the inbound message's sender is recorded"),
+            }
+            let applied = {
+                let mut authority = authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
+                    &mut *authority,
+                    crate::meerkat_machine::dsl::MeerkatMachineInput::PeerInputEnded {
+                        corr_id: interaction.into(),
+                        sender: dsl_peer(sender),
+                        is_request: kind == Kind::Request,
+                        phase,
+                        attempt_count,
+                    },
+                )
+                .is_ok()
+            };
+            let record_left = match kind {
+                Kind::Request => handle.inbound_state(interaction).is_some(),
+                Kind::Message => handle.inbound_message_sender(interaction).is_some(),
+            };
+            assert_eq!(
+                (applied, handle.end_answer_owed(interaction), record_left),
+                (expected.is_some(), expected, expected.is_none()),
+                "{kind:?} reported as {phase:?} with {attempt_count} attempt(s): (an arm was \
+                 enabled, the answer owed, the record left)"
+            );
+        }
+    }
+}
+
+/// WHO HOLDS AN ID is one read-only classification by the machine. The signal
+/// is applied to the session's machine directly for every holder (nothing; a
+/// request of P; a queued message of P; an answer owed to P) and every
+/// candidate (from P, from another peer, with no admitted sender; a plain
+/// message or not), and exactly one verdict comes back each time.
+#[tokio::test]
+async fn the_holder_of_an_interaction_id_is_classified_by_the_machine() {
+    use crate::meerkat_machine::dsl::{
+        InboundPeerIdClaimVerdict, InputPhase, MeerkatMachineEffect, MeerkatMachineInput,
+        MeerkatMachineSignal,
+    };
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Holder {
+        Nothing,
+        Request,
+        Message,
+        OwedAnswer,
+    }
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let authority = {
+        let driver = driver_of(&machine, &session_id).await;
+        let driver = driver.lock().await;
+        driver.shared_dsl_authority()
+    };
+    let holder_peer = PeerId::new();
+    let another = PeerId::new();
+    for holder in [
+        Holder::Nothing,
+        Holder::Request,
+        Holder::Message,
+        Holder::OwedAnswer,
+    ] {
+        let interaction = PeerCorrelationId::new();
+        match holder {
+            Holder::Nothing => {}
+            Holder::Request => handle
+                .request_received(
+                    interaction,
+                    meerkat_core::types::HandlingMode::Queue,
+                    holder_peer,
+                )
+                .expect("the inbound request is recorded"),
+            Holder::Message | Holder::OwedAnswer => handle
+                .message_received(interaction, holder_peer)
+                .expect("the inbound message's sender is recorded"),
+        }
+        if holder == Holder::OwedAnswer {
+            let mut authority = authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
+                &mut *authority,
+                MeerkatMachineInput::PeerInputEnded {
+                    corr_id: interaction.into(),
+                    sender: dsl_peer(holder_peer),
+                    is_request: false,
+                    phase: InputPhase::Queued,
+                    attempt_count: 0,
+                },
+            )
+            .expect("the message ended without a run");
+        }
+        for (sender, sender_is) in [
+            (Some(holder_peer), "the holder"),
+            (Some(another), "another peer"),
+            (None, "no admitted sender"),
+        ] {
+            for is_message in [true, false] {
+                let verdicts: Vec<InboundPeerIdClaimVerdict> = {
+                    let mut authority = authority
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    authority
+                        .apply_signal(MeerkatMachineSignal::ResolveInboundPeerIdClaim {
+                            corr_id: interaction.into(),
+                            sender: sender.map(dsl_peer),
+                            is_message,
+                        })
+                        .expect("exactly one arm is enabled")
+                        .into_effects()
+                        .into_iter()
+                        .filter_map(|effect| match effect {
+                            MeerkatMachineEffect::InboundPeerIdClaimResolved { verdict } => {
+                                Some(verdict)
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                };
+                let from_holder = sender == Some(holder_peer);
+                let expected = match holder {
+                    Holder::Nothing => InboundIdClaim::Unclaimed,
+                    Holder::Request if from_holder => InboundIdClaim::ClaimedBySender,
+                    Holder::Message | Holder::OwedAnswer if from_holder && is_message => {
+                        InboundIdClaim::ClaimedBySender
+                    }
+                    _ => InboundIdClaim::ClaimedByAnother,
+                };
+                assert_eq!(
+                    verdicts
+                        .into_iter()
+                        .map(InboundIdClaim::from)
+                        .collect::<Vec<_>>(),
+                    vec![expected],
+                    "held by {holder:?}; a candidate from {sender_is}, a plain message \
+                     {is_message}"
+                );
+            }
+        }
+    }
+}
+
 /// The machine owes an answer only for an input it holds a peer record for:
-/// a peer message admitted with no sender recorded, and an input that is no
-/// peer request or message, end unrun and nothing is owed.
+/// a peer message admitted with no sender recorded ends without a run and
+/// nothing is owed; the control beside it, with a sender on record, is owed
+/// its answer by the same reset.
 #[tokio::test]
 async fn an_unrun_end_without_a_peer_record_owes_nothing() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
@@ -521,10 +962,10 @@ async fn an_unrun_end_without_a_peer_record_owes_nothing() {
     assert!(answered(unrecorded_waiter).await && answered(recorded_waiter).await);
     assert_eq!(
         (
-            handle.unrun_answer_owed(unrecorded),
-            handle.unrun_answer_owed(recorded),
+            handle.end_answer_owed(unrecorded),
+            handle.end_answer_owed(recorded),
         ),
-        (None, Some(sender)),
+        (None, unrun(sender)),
         "(the message with no sender on record, the control with one)"
     );
 }
@@ -581,7 +1022,7 @@ async fn a_message_id_already_on_record_is_not_recorded_again() {
         .recall_queued_input(&session_id, &message_input)
         .await
         .expect("recall the queued message");
-    assert_eq!(handle.unrun_answer_owed(message), Some(sender));
+    assert_eq!(handle.end_answer_owed(message), unrun(sender));
     assert!(
         handle.message_received(message, other).is_err(),
         "an id with an owed answer is not recorded as a message"
@@ -593,13 +1034,13 @@ async fn a_message_id_already_on_record_is_not_recorded_again() {
         "a request is not recorded under an id with an owed answer"
     );
     assert_eq!(
-        handle.unrun_answer_owed(message),
-        Some(sender),
+        handle.end_answer_owed(message),
+        unrun(sender),
         "the answer stays owed to the peer that sent the message"
     );
 }
 
-/// RECIPIENT ISOLATION at the machine. The unrun end of an input names the
+/// RECIPIENT ISOLATION at the machine. The end of an input names the
 /// peer the input came from, and it makes an answer owed only where the
 /// record under the id is that peer's. A message of another peer admitted
 /// under an id that the first peer's queued message holds (with no record of
@@ -637,7 +1078,7 @@ async fn an_unrun_end_under_another_peers_id_owes_that_peer_nothing() {
     assert!(answered(second_waiter).await);
     assert_eq!(
         (
-            handle.unrun_answer_owed(interaction),
+            handle.end_answer_owed(interaction),
             handle.inbound_message_sender(interaction),
         ),
         (None, Some(first)),
@@ -650,8 +1091,8 @@ async fn an_unrun_end_under_another_peers_id_owes_that_peer_nothing() {
         .await
         .expect("recall the first peer's queued message");
     assert_eq!(
-        handle.unrun_answer_owed(interaction),
-        Some(first),
+        handle.end_answer_owed(interaction),
+        unrun(first),
         "after the first peer's own message ended"
     );
 }
@@ -677,22 +1118,22 @@ async fn the_answer_for_a_sent_message_is_admitted_only_from_its_addressee_and_o
 
     assert!(
         handle
-            .message_unrun_answer_arrived(message, bystander)
+            .message_end_answer_arrived(message, bystander)
             .is_err(),
         "an answer from a peer the message was not sent to is refused"
     );
     assert!(
         handle
-            .message_unrun_answer_arrived(PeerCorrelationId::new(), addressee)
+            .message_end_answer_arrived(PeerCorrelationId::new(), addressee)
             .is_err(),
         "an answer for a send that is not on record is refused"
     );
     handle
-        .message_unrun_answer_arrived(message, addressee)
+        .message_end_answer_arrived(message, addressee)
         .expect("the addressee's answer is admitted after the refusals");
     assert!(
         handle
-            .message_unrun_answer_arrived(message, addressee)
+            .message_end_answer_arrived(message, addressee)
             .is_err(),
         "a second answer for the same send is refused"
     );
@@ -703,7 +1144,7 @@ async fn the_answer_for_a_sent_message_is_admitted_only_from_its_addressee_and_o
         .expect("the request is recorded");
     assert!(
         handle
-            .message_unrun_answer_arrived(request, addressee)
+            .message_end_answer_arrived(request, addressee)
             .is_err(),
         "a pending request's id is no sent message"
     );
@@ -763,7 +1204,7 @@ async fn the_record_of_sent_messages_holds_the_last_256_and_at_most_512() {
     );
     let admitted = |number: usize| {
         handle
-            .message_unrun_answer_arrived(sends[number - 1], addressee)
+            .message_end_answer_arrived(sends[number - 1], addressee)
             .is_ok()
     };
     assert_eq!(

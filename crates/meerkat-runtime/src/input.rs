@@ -421,19 +421,6 @@ pub struct PromptInput {
     pub turn_metadata: Option<RuntimeTurnMetadata>,
 }
 
-/// What a sender's model is told when the peer `addressee` accepted a plain
-/// message from it and then ended the message without a run
-/// ([`PromptInput::peer_message_ended_unrun`]). It names the addressee, by
-/// the label ingress holds for it or, where it has none, by its peer id,
-/// and no interaction id: the sender's machine holds which send was
-/// answered, and the model is told the outcome, not a handle.
-pub(crate) fn peer_message_ended_unrun_notice(addressee: &str) -> String {
-    format!(
-        "A message you sent to {addressee} was accepted by its runtime and then ended without \
-         a run. {addressee} did not process it and will not."
-    )
-}
-
 impl PromptInput {
     /// Create a new operator prompt with default header.
     pub fn new(text: impl Into<String>, turn_metadata: Option<RuntimeTurnMetadata>) -> Self {
@@ -525,24 +512,28 @@ impl PromptInput {
     }
 
     /// Tell the sender of a plain peer message that its addressee accepted
-    /// the message and then ended it without a run.
+    /// the message and that it then ended there as `outcome`, before a run
+    /// finished with it.
     ///
     /// The receiver's runtime answers such a message once, and the sender's
     /// machine admits the answer only from the peer the message was sent to
-    /// (`PeerMessageUnrunAnswerArrived`). This is the sender's own runtime
-    /// telling its model: a durable system notice that names the addressee
-    /// and no interaction id, delivered like a detached job's completion
-    /// record (an idle sender runs one turn that sees it; a running one
-    /// takes it as a steer). `idempotency_key` names the answered send.
-    pub(crate) fn peer_message_ended_unrun(
+    /// (`PeerMessageEndAnswerArrived`). This is the sender's own runtime
+    /// telling its model, in the words of that outcome
+    /// ([`meerkat_core::PeerInputEndOutcome::message_sender_notice`]): a
+    /// durable system notice that names the addressee and no interaction
+    /// id, delivered like a detached job's completion record (an idle
+    /// sender runs one turn that sees it; a running one takes it as a
+    /// steer). `idempotency_key` names the answered send.
+    pub(crate) fn peer_message_ended(
         idempotency_key: impl Into<String>,
         addressee: &str,
+        outcome: meerkat_core::PeerInputEndOutcome,
     ) -> Self {
         Self::detached_job_completed(
             idempotency_key,
             meerkat_core::types::SystemNoticeMessage::new(
                 meerkat_core::types::SystemNoticeKind::Generic,
-                peer_message_ended_unrun_notice(addressee),
+                outcome.message_sender_notice(addressee),
             ),
         )
     }

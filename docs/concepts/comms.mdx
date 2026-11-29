@@ -36,18 +36,23 @@ Names and metadata are for display and discovery, and names can collide. Trust
 is explicit, delivery is separate from runtime admission, and queueing an item
 does not itself prove that the session consumed it.
 
-A sender is told when a peer accepted its input and then ended it without a
-run. When a receiving runtime abandons a queued request or message that no run
-took (the peer was retired, reset, stopped or removed), it answers once over
-the same signed wire, while that wire stands. A request gets its terminal
-`failed` reply, with the result `ended_without_run`. The sender of a plain
-message is shown one notice by its own runtime, which names the peer. An input
-a run had taken is not reported this way, nothing is sent once the two are
-unwired, and a receiver that restarts or dies answers nothing. A refusal before
-admission is a different outcome: the send itself fails with its typed error.
-An interaction id is one peer's while a queued message or an owed answer of
-that peer holds it: another peer's input under the same id is refused, not
-queued.
+A sender is told when a peer accepted its input and the input then ended there
+before a run finished with it. When a receiving runtime abandons a request or
+message (it was reset, retired or destroyed, or the run that held the input
+was cancelled), it answers once over the same signed wire, while that wire
+stands, and says which of two ends it was. `ended_without_run`: the input was
+queued and nothing ever took it up, so it was not processed.
+`ended_unfinished`: it had been taken up and ended before a run finished with
+it, so it may have been processed in part. A request gets its terminal
+`failed` reply with that result, and never both a reply and this answer. The
+sender of a plain message is shown one notice by its own runtime, which names
+the peer and says which end it was. An input a run took and finished with is
+not reported this way, nothing is sent once the two are unwired, and a
+receiver that restarts or dies answers nothing. A refusal before admission is
+a different outcome: a durable send itself fails with its typed error. An
+interaction id has one holder on the receiving side while a request, a
+message that has not ended or an owed answer holds it: another input under
+the same id is refused, not queued.
 
 Live trust is installed through generated machine or composition authority,
 such as mob wiring or a pairing/binding ceremony. A non-empty

@@ -1,34 +1,39 @@
 //! The drain's part in the outcome of an accepted peer input that ended
-//! without a run.
+//! before a run finished with it.
 //!
 //! Receiver: the drain records a plain message's verified sender with the
 //! machine (a request's requester is recorded already), and when the runtime
-//! ends such an input the answer the machine holds as owed is sent once: by
-//! the input's completion bridge while the session's handles are open, and by
-//! the registration's teardown before it closes them. An input a run took is
-//! settled and never answered.
+//! ends such an input the answer the machine holds as owed is sent once,
+//! with the outcome the machine decided: by the input's completion bridge
+//! while the session's handles are open, and by the registration's teardown
+//! before it closes them. An input a run took and finished is settled and
+//! never answered.
 //!
 //! Sender: the answer for a plain message is admitted only as a failed
-//! terminal reply from the peer the message was sent to, once, and becomes
-//! one notice of the sender's own runtime that names that peer and no
-//! interaction id.
+//! terminal reply that names a typed outcome, from the peer the message was
+//! sent to, once, and becomes one notice of the sender's own runtime that
+//! names that peer and no interaction id, in the words of that outcome.
 
 use super::*;
+use meerkat_core::PeerInputEndOutcome;
+use meerkat_core::PeerInputEndOutcome::{EndedUnfinished, EndedWithoutRun};
+use meerkat_core::interaction::PeerIngressClaimTerminalOutcome as Terminal;
 use meerkat_core::lifecycle::core_executor::{CoreApplyOutput, CoreExecutor, CoreExecutorError};
 use meerkat_core::lifecycle::run_primitive::{RunApplyBoundary, RunPrimitive};
 use meerkat_core::lifecycle::run_receipt::RunBoundaryReceiptDraft;
 
 const BOUND: Duration = Duration::from_secs(30);
 
-/// A comms runtime that serves a fixed queue and answers an unrun end as the
-/// production runtime does: the machine names the peer the answer is owed to,
-/// the entry is claimed, and only then is the frame "sent" (recorded here
-/// with the peer it went to).
+/// A comms runtime that serves a fixed queue and answers an ended input as
+/// the production runtime does: the machine names the peer the answer is
+/// owed to and the outcome, the entry is claimed, and only then is the frame
+/// "sent" (recorded here with the peer it went to and the outcome it
+/// carried).
 struct AnsweringRuntime {
     notify: Arc<tokio::sync::Notify>,
     queue: Arc<TestPeerIngressQueue>,
     peer_handle: Arc<dyn meerkat_core::handles::PeerInteractionHandle>,
-    answers: std::sync::Mutex<Vec<(InteractionId, PeerId)>>,
+    answers: std::sync::Mutex<Vec<(InteractionId, PeerId, PeerInputEndOutcome)>>,
 }
 
 impl AnsweringRuntime {
@@ -44,7 +49,7 @@ impl AnsweringRuntime {
         })
     }
 
-    fn answers(&self) -> Vec<(InteractionId, PeerId)> {
+    fn answers(&self) -> Vec<(InteractionId, PeerId, PeerInputEndOutcome)> {
         self.answers.lock().expect("answers mutex").clone()
     }
 }
@@ -73,21 +78,22 @@ impl CommsRuntime for AnsweringRuntime {
         Ok(self.queue.claim())
     }
 
-    async fn send_peer_input_ended_unrun(
+    async fn send_peer_input_end_answer(
         &self,
         in_reply_to: InteractionId,
     ) -> Result<meerkat_core::comms::SendReceipt, SendError> {
         let corr_id = meerkat_core::PeerCorrelationId::from_uuid(in_reply_to.0);
-        let Some(addressee) = self.peer_handle.unrun_answer_owed(corr_id) else {
+        let Some(owed) = self.peer_handle.end_answer_owed(corr_id) else {
             return Err(SendError::Validation("no answer is owed".to_string()));
         };
         self.peer_handle
-            .unrun_answer_claimed(corr_id, addressee)
+            .end_answer_claimed(corr_id, owed.addressee)
             .map_err(|error| SendError::Validation(error.to_string()))?;
-        self.answers
-            .lock()
-            .expect("answers mutex")
-            .push((in_reply_to, addressee));
+        self.answers.lock().expect("answers mutex").push((
+            in_reply_to,
+            owed.addressee,
+            owed.outcome,
+        ));
         Ok(meerkat_core::comms::SendReceipt::PeerResponseSent {
             envelope_id: Uuid::new_v4(),
             in_reply_to,
@@ -139,17 +145,28 @@ enum End {
     /// The runtime is retired and then destroyed: the second end finds
     /// nothing queued and nothing owed.
     RetireThenDestroy,
+    /// The runtime is destroyed with both inputs queued: the destroy
+    /// abandons them before the machine is destroyed, and what it owes is
+    /// still answered.
+    Destroy,
 }
 
 /// A peer request and a plain peer message are accepted by the drain and
 /// stay queued (the session has no executor, so no run takes them). The
 /// runtime then ends both without a run. Each sender is answered exactly
 /// once, with the answer addressed to the peer ingress verified for its
-/// input: the request's requester and the message's sender. A second end of
-/// the same runtime (a destroy after a retire) answers nobody again.
+/// input (the request's requester and the message's sender) and saying that
+/// the input ended without a run. A second end of the same runtime (a
+/// destroy after a retire) answers nobody again, and a destroy alone
+/// answers what it owes.
 #[tokio::test]
 async fn an_accepted_request_and_message_the_runtime_ends_unrun_are_each_answered_once() {
-    for end in [End::Reset, End::Unregister, End::RetireThenDestroy] {
+    for end in [
+        End::Reset,
+        End::Unregister,
+        End::RetireThenDestroy,
+        End::Destroy,
+    ] {
         let adapter = Arc::new(MeerkatMachine::ephemeral());
         let session_id = SessionId::new();
         adapter
@@ -230,13 +247,28 @@ async fn an_accepted_request_and_message_the_runtime_ends_unrun_are_each_answere
                     "the destroy after the retire finds nothing left to end"
                 );
             }
+            End::Destroy => {
+                let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+                let destroyed =
+                    crate::traits::RuntimeControlPlane::destroy(adapter.as_ref(), &runtime_id)
+                        .await
+                        .expect("destroy");
+                assert_eq!(destroyed.inputs_abandoned, 2);
+                until("both answers were sent", async || {
+                    runtime.answers().len() == 2
+                })
+                .await;
+            }
         }
 
         let mut answers = runtime.answers();
-        answers.sort_by_key(|(interaction, _)| *interaction != request_id);
+        answers.sort_by_key(|(interaction, _, _)| *interaction != request_id);
         assert_eq!(
             answers,
-            vec![(request_id, requester), (message_id, sender)],
+            vec![
+                (request_id, requester, EndedWithoutRun),
+                (message_id, sender, EndedWithoutRun)
+            ],
             "{end:?}: (the request answered to its requester, the message to its sender)"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -247,8 +279,8 @@ async fn an_accepted_request_and_message_the_runtime_ends_unrun_are_each_answere
         );
         assert_eq!(
             (
-                handle.unrun_answer_owed(meerkat_core::PeerCorrelationId::from_uuid(request_id.0)),
-                handle.unrun_answer_owed(meerkat_core::PeerCorrelationId::from_uuid(message_id.0)),
+                handle.end_answer_owed(meerkat_core::PeerCorrelationId::from_uuid(request_id.0)),
+                handle.end_answer_owed(meerkat_core::PeerCorrelationId::from_uuid(message_id.0)),
             ),
             (None, None),
             "{end:?}: nothing stays owed"
@@ -324,10 +356,11 @@ async fn recording_session(
     (session_id, shown)
 }
 
-/// A plain message a run takes is not answered: when its input ends, the
-/// bridge settles the message's sender record and sends nothing.
+/// A plain message a run takes and finishes with is not answered: when its
+/// input ends consumed, the bridge settles the message's sender record and
+/// sends nothing.
 #[tokio::test]
-async fn a_message_a_run_takes_is_settled_and_not_answered() {
+async fn a_message_a_run_takes_and_finishes_is_settled_and_not_answered() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, shown) = recording_session(&adapter).await;
     let handle = peer_handle(&adapter, &session_id).await;
@@ -358,20 +391,143 @@ async fn a_message_a_run_takes_is_settled_and_not_answered() {
     )
     .await;
     assert_eq!(
-        (runtime.answers(), handle.unrun_answer_owed(corr_id)),
+        (runtime.answers(), handle.end_answer_owed(corr_id)),
         (Vec::new(), None),
         "(answers sent, answer owed) for a message a run took"
     );
     drain.abort();
 }
 
+/// Executor whose every apply waits for one permit and ends as stopped when
+/// the gate closes: a run takes an input and holds it.
+struct HoldingExecutor {
+    gate: Arc<tokio::sync::Semaphore>,
+    taken: Arc<std::sync::Mutex<usize>>,
+}
+
+#[async_trait::async_trait]
+impl CoreExecutor for HoldingExecutor {
+    async fn apply(
+        &mut self,
+        _run_id: meerkat_core::lifecycle::RunId,
+        primitive: RunPrimitive,
+    ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        *self.taken.lock().expect("taken mutex") += primitive.contributing_input_ids().len();
+        let _permit = self
+            .gate
+            .acquire()
+            .await
+            .map_err(|_| CoreExecutorError::Stopped)?;
+        Err(CoreExecutorError::Stopped)
+    }
+
+    async fn cancel_after_boundary(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+
+    async fn stop_runtime_executor(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+}
+
+/// TAKEN, THEN ENDED. A run takes the first plain message and holds it; a
+/// second one waits in the queue behind it. The registration is then torn
+/// down. Each sender is answered exactly once: the one whose message a run
+/// held is told it ended unfinished, never that it ended without a run, and
+/// the one whose message no run took is told it ended without a run.
+#[tokio::test]
+async fn a_message_a_run_held_is_answered_as_unfinished_and_one_behind_it_as_unrun() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let taken = Arc::new(std::sync::Mutex::new(0));
+    adapter
+        .register_session_with_executor(
+            session_id.clone(),
+            Box::new(HoldingExecutor {
+                gate: Arc::clone(&gate),
+                taken: Arc::clone(&taken),
+            }),
+        )
+        .await
+        .expect("register the session with its executor");
+    let handle = peer_handle(&adapter, &session_id).await;
+    let held = message_under(InteractionId(Uuid::new_v4()), PeerId::new(), "held");
+    let behind = message_under(InteractionId(Uuid::new_v4()), PeerId::new(), "behind");
+    let held_answer = (
+        held.interaction.id,
+        held.from_peer_id().expect("the held message's sender"),
+        EndedUnfinished,
+    );
+    let behind_answer = (
+        behind.interaction.id,
+        behind.from_peer_id().expect("the second message's sender"),
+        EndedWithoutRun,
+    );
+    let runtime = AnsweringRuntime::new([held], handle.clone());
+    let drain = spawn_authorized_test_comms_drain(
+        adapter.clone(),
+        session_id.clone(),
+        runtime.clone(),
+        Duration::from_mins(1),
+    )
+    .await;
+    until("a run took the first message", async || {
+        *taken.lock().expect("taken mutex") == 1
+    })
+    .await;
+    runtime.queue.push(behind);
+    runtime.notify.notify_one();
+    until("the drain admitted the second message", async || {
+        admitted_inputs(&adapter, &session_id).await == 2
+    })
+    .await;
+    assert_eq!(
+        runtime.answers(),
+        Vec::new(),
+        "nothing is answered while the run holds one message and the other is queued"
+    );
+
+    let witness = adapter
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("the session is registered");
+    let unregistering = {
+        let adapter = Arc::clone(&adapter);
+        tokio::spawn(async move {
+            adapter
+                .unregister_session_registration_until_terminal_if_current(&witness)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.close();
+    tokio::time::timeout(BOUND, unregistering)
+        .await
+        .expect("the unregister returns")
+        .expect("the unregister does not panic")
+        .expect("the unregister succeeds");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut answers = runtime.answers();
+    answers.sort_by_key(|(interaction, _, _)| *interaction != held_answer.0);
+    assert_eq!(
+        answers,
+        vec![held_answer, behind_answer],
+        "(the message a run held, the message no run took): each answered once, each with \
+         its own outcome"
+    );
+    drain.abort();
+}
+
 /// A terminal reply as ingress classes it: from `responder`, labelled
-/// `label`, in reply to `in_reply_to`, with `status`.
+/// `label`, in reply to `in_reply_to`, with `status` and `result`.
 fn terminal_reply(
     responder: PeerId,
     label: &str,
     in_reply_to: InteractionId,
     status: meerkat_core::interaction::ResponseStatus,
+    result: serde_json::Value,
 ) -> PeerInputCandidate {
     let id = InteractionId(Uuid::new_v4());
     let disposition = match status {
@@ -390,7 +546,7 @@ fn terminal_reply(
             content: InteractionContent::Response {
                 in_reply_to,
                 status,
-                result: json!({ "outcome": "ended_without_run" }),
+                result,
                 blocks: None,
             },
             rendered_text: String::new(),
@@ -418,19 +574,34 @@ fn terminal_reply(
     }
 }
 
-/// The exact text a sender's model is shown.
-const NOTICE: &str = "A message you sent to reviewer was accepted by its runtime and then ended \
-                      without a run. reviewer did not process it and will not.";
+/// The exact text a sender's model is shown for a message that ended without
+/// a run.
+const NOTICE_UNRUN: &str = "A message you sent to reviewer was accepted by its runtime and then \
+                            ended without a run. reviewer did not process it and will not.";
 
-/// The sender's drain is handed, in order: a failed terminal from a peer the
-/// message was not sent to; a completed terminal from the addressee; the
-/// addressee's failed terminal (the answer); the same answer again; and a
-/// failed terminal for an id that names no send. Only the third is admitted.
-/// The session is shown exactly one notice, with the text of [`NOTICE`]: it
-/// names the addressee as ingress labelled it and carries no interaction id
-/// (and, the addressee having a label here, no peer id either).
-#[tokio::test]
-async fn the_answer_for_a_sent_message_becomes_one_notice_naming_the_addressee_and_no_id() {
+/// The exact text a sender's model is shown for a message that was taken up
+/// and ended unfinished. It shares no claim with [`NOTICE_UNRUN`]: it does
+/// not say that no run took the message or that it was not processed.
+const NOTICE_UNFINISHED: &str = "A message you sent to reviewer was accepted by its runtime and \
+                                 taken up there, and it ended before a run finished with it. \
+                                 reviewer may have processed it in part; its runtime will not \
+                                 take it up again.";
+
+/// The sender's drain is handed, in order: a failed terminal with the typed
+/// result from a peer the message was not sent to; a completed terminal from
+/// the addressee; the addressee's failed terminal with a result that names no
+/// outcome, then one whose result is an array, then one that names an outcome
+/// this version does not know; the addressee's failed terminal with the typed
+/// result (the answer); the same answer again; and the typed answer for an id
+/// that names no send. Only the answer is admitted, and the frames refused
+/// before it leave the send on record for it. The session is shown exactly
+/// one notice, with the exact text for that outcome: it names the addressee
+/// as ingress labelled it and carries no interaction id (and, the addressee
+/// having a label here, no peer id either).
+async fn the_answer_for_a_sent_message_becomes_one_notice(
+    outcome: PeerInputEndOutcome,
+    notice: &str,
+) {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, shown) = recording_session(&adapter).await;
     let handle = peer_handle(&adapter, &session_id).await;
@@ -444,13 +615,30 @@ async fn the_answer_for_a_sent_message_becomes_one_notice_naming_the_addressee_a
 
     use meerkat_core::interaction::ResponseStatus::{Completed, Failed};
     let unknown = InteractionId(Uuid::new_v4());
+    let typed = outcome.answer_result();
+    let outcome_name = typed["outcome"].clone();
     let runtime = AnsweringRuntime::new(
         [
-            terminal_reply(bystander, "bystander", send, Failed),
-            terminal_reply(addressee, "reviewer", send, Completed),
-            terminal_reply(addressee, "reviewer", send, Failed),
-            terminal_reply(addressee, "reviewer", send, Failed),
-            terminal_reply(addressee, "reviewer", unknown, Failed),
+            terminal_reply(bystander, "bystander", send, Failed, typed.clone()),
+            terminal_reply(addressee, "reviewer", send, Completed, typed.clone()),
+            terminal_reply(
+                addressee,
+                "reviewer",
+                send,
+                Failed,
+                json!({ "error": "the tool failed" }),
+            ),
+            terminal_reply(addressee, "reviewer", send, Failed, json!([outcome_name])),
+            terminal_reply(
+                addressee,
+                "reviewer",
+                send,
+                Failed,
+                json!({ "outcome": "ended_some_other_way" }),
+            ),
+            terminal_reply(addressee, "reviewer", send, Failed, typed.clone()),
+            terminal_reply(addressee, "reviewer", send, Failed, typed.clone()),
+            terminal_reply(addressee, "reviewer", unknown, Failed, typed),
         ],
         handle.clone(),
     );
@@ -474,8 +662,8 @@ async fn the_answer_for_a_sent_message_becomes_one_notice_naming_the_addressee_a
     let shown = shown.lock().expect("shown mutex").clone();
     assert_eq!(
         shown,
-        vec![NOTICE.to_string()],
-        "everything the session's runs were shown"
+        vec![notice.to_string()],
+        "{outcome:?}: everything the session's runs were shown"
     );
     for id in [
         send.to_string(),
@@ -484,27 +672,46 @@ async fn the_answer_for_a_sent_message_becomes_one_notice_naming_the_addressee_a
         bystander.to_string(),
     ] {
         assert!(
-            !NOTICE.contains(&id) && !shown[0].contains(&id),
-            "the notice carries neither interaction id nor peer id ({id})"
+            !notice.contains(&id) && !shown[0].contains(&id),
+            "{outcome:?}: the notice carries neither interaction id nor peer id ({id})"
         );
     }
     assert_eq!(
-        crate::input::peer_message_ended_unrun_notice("reviewer"),
-        NOTICE,
-        "the notice's text"
+        outcome.message_sender_notice("reviewer"),
+        notice,
+        "{outcome:?}: the notice's text"
     );
     assert!(
         handle
-            .message_unrun_answer_arrived(corr_id, addressee)
+            .message_end_answer_arrived(corr_id, addressee)
             .is_err(),
-        "the answered send is no longer on record"
+        "{outcome:?}: the answered send is no longer on record"
     );
     assert_eq!(
         admitted_inputs(&adapter, &session_id).await,
         1,
-        "one input was admitted: the notice; no frame became session input"
+        "{outcome:?}: one input was admitted: the notice; no frame became session input"
     );
     drain.abort();
+}
+
+#[tokio::test]
+async fn the_answer_for_a_sent_message_becomes_one_notice_naming_the_addressee_and_no_id() {
+    the_answer_for_a_sent_message_becomes_one_notice(EndedWithoutRun, NOTICE_UNRUN).await;
+}
+
+/// The second outcome has words of its own: the notice for a message that
+/// was taken up and ended unfinished never uses the sentence for one that
+/// ended without a run.
+#[tokio::test]
+async fn the_answer_for_a_message_that_ended_unfinished_becomes_a_notice_in_its_own_words() {
+    the_answer_for_a_sent_message_becomes_one_notice(EndedUnfinished, NOTICE_UNFINISHED).await;
+    for claim in ["without a run", "did not process it"] {
+        assert!(
+            NOTICE_UNRUN.contains(claim) && !NOTICE_UNFINISHED.contains(claim),
+            "only the unrun notice says {claim:?}"
+        );
+    }
 }
 
 /// A plain message from `sender`, labelled `label`, under the interaction id
@@ -586,7 +793,9 @@ fn request_under(id: InteractionId, requester: PeerId, label: &str) -> PeerInput
 /// runtime then ends the one admitted input without a run, exactly one
 /// answer is sent, to the first peer. The second peer, whose candidates were
 /// refused before admission, is answered nothing, and nobody is answered
-/// twice.
+/// twice. What the second peer does get is the released refusal: each of its
+/// two durable deliveries is committed as rejected by the runtime, which is
+/// how its sends fail.
 #[tokio::test]
 async fn an_id_reused_across_two_peers_answers_only_the_peer_whose_input_held_it() {
     for first_is_request in [false, true] {
@@ -642,6 +851,16 @@ async fn an_id_reused_across_two_peers_answers_only_the_peer_whose_input_held_it
             "first is a request {first_is_request}: (inputs admitted, the peer on record under \
              the id)"
         );
+        let committed = runtime.queue.committed_outcomes();
+        assert_eq!(
+            committed
+                .iter()
+                .filter(|outcome| matches!(outcome, Some(Terminal::RuntimeRejected { .. })))
+                .count(),
+            2,
+            "first is a request {first_is_request}: the second peer's two deliveries were \
+             committed as rejected by the runtime: {committed:?}"
+        );
 
         let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
         let report = crate::traits::RuntimeControlPlane::reset(adapter.as_ref(), &runtime_id)
@@ -655,7 +874,7 @@ async fn an_id_reused_across_two_peers_answers_only_the_peer_whose_input_held_it
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             runtime.answers(),
-            vec![(id, first)],
+            vec![(id, first, EndedWithoutRun)],
             "first is a request {first_is_request}: the one answer goes to the peer whose input \
              held the id"
         );
@@ -664,12 +883,13 @@ async fn an_id_reused_across_two_peers_answers_only_the_peer_whose_input_held_it
 }
 
 /// The hold on an id ends with its reason. A peer's message holds its id
-/// only while it is queued (or an answer is owed for it): once a run took
-/// the message and the bridge settled its sender record, another peer's
-/// message under the same id is admitted as any message is, and nobody is
-/// answered anything.
+/// until its input ended and its sender record was settled (or, where an
+/// answer is owed for it, until that answer was claimed): once a run took
+/// the message and finished, and the bridge settled the record, another
+/// peer's message under the same id is admitted as any message is, and
+/// nobody is answered anything.
 #[tokio::test]
-async fn an_id_is_free_for_another_peer_once_the_message_that_held_it_was_taken_by_a_run() {
+async fn an_id_is_free_for_another_peer_once_the_message_that_held_it_ended_and_was_settled() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, shown) = recording_session(&adapter).await;
     let handle = peer_handle(&adapter, &session_id).await;

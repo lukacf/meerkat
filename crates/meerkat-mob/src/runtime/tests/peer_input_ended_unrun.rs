@@ -1,16 +1,20 @@
-//! The outcome of an accepted peer input that ended without a run, through
-//! real members of a mob: real comms between the members' sessions, the real
-//! runtime under each, and the mob's own retirement.
+//! The outcome of an accepted peer input that ended before a run finished
+//! with it, through real members of a mob: real comms between the members'
+//! sessions, the real runtime under each, and the mob's own retirement.
 //!
-//! A member sends a wired peer a plain message, or a request, while that
-//! peer's run starts are held, so the input is accepted and queued. The mob
-//! then retires
-//! the peer, which ends the queued input before any run took it. The sender
-//! is told, once, over the wire the two shared: for a message, by one notice
-//! of its own runtime that names the peer and no id; for a request, by the
-//! request's terminal reply "failed". Nobody else is told, a send refused
-//! before admission is a different outcome, and once the two are unwired
-//! nothing is sent.
+//! Without a run: a member sends a wired peer a plain message, or a request,
+//! while that peer's run starts are held, so the input is accepted and
+//! queued. The mob then retires the peer, which ends the queued input before
+//! any run took it. The sender is told, once, over the wire the two shared:
+//! for a message, by one notice of its own runtime that names the peer and
+//! no id; for a request, by the request's terminal reply "failed". Nobody
+//! else is told, a send refused before admission is a different outcome, and
+//! once the two are unwired nothing is sent.
+//!
+//! Unfinished: a run of the peer takes the message, and the mob retires the
+//! peer while that run holds it. The retirement cancels the run, and the
+//! sender is told, once, in the words of that other outcome: never that the
+//! message ended without a run.
 
 use super::*;
 
@@ -107,10 +111,9 @@ pub(super) async fn wired_trio() -> Trio {
 /// session and as a stopped mob holds its members: what is sent to it is
 /// accepted and stays queued, and no run takes it.
 ///
-/// A receiver with a run in flight is another case and no row of this file:
-/// the retirement cancels that run, and the runtime's loop may take the next
-/// queued input into a run before the retirement cancels it. An input a run
-/// took is not reported as ended without a run.
+/// A receiver whose run holds the input is the other case, with a row of
+/// its own below: the retirement cancels that run, and an input a run took
+/// is never reported as ended without a run.
 async fn hold_the_receivers_run_starts(trio: &Trio) {
     trio.service
         .runtime_adapter
@@ -242,14 +245,21 @@ pub(super) async fn retire_the_receiver(trio: &Trio) -> Result<(), MobError> {
     .expect("the retirement returns")
 }
 
-/// The words every form of the outcome carries, in a notice or in a reply.
-const OUTCOME_WORDS: [&str; 2] = ["ended without a run", "ended_without_run"];
+/// The words every form of either outcome carries, in a notice or in a
+/// reply.
+const OUTCOME_WORDS: [&str; 4] = [
+    "ended without a run",
+    "ended_without_run",
+    "ended before a run finished with it",
+    "ended_unfinished",
+];
 
 pub(super) fn mentions_the_outcome(text: &str) -> bool {
     OUTCOME_WORDS.iter().any(|words| text.contains(words))
 }
 
-/// The notice a sender's model is shown for a message, for this receiver.
+/// The notice a sender's model is shown for a message that ended without a
+/// run, for this receiver.
 fn message_notice() -> String {
     let receiver = test_comms_name("lead", RECEIVER);
     format!(
@@ -472,5 +482,114 @@ async fn nothing_is_reported_for_a_queued_message_once_the_two_members_are_unwir
     assert!(
         !the_receiver_was_shown_the_input(&trio).await,
         "the receiver's model never saw the message"
+    );
+}
+
+/// The notice a sender's model is shown for a message that was taken up and
+/// ended unfinished, for this receiver.
+fn unfinished_message_notice() -> String {
+    let receiver = test_comms_name("lead", RECEIVER);
+    format!(
+        "A message you sent to {receiver} was accepted by its runtime and taken up there, and \
+         it ended before a run finished with it. {receiver} may have processed it in part; its \
+         runtime will not take it up again."
+    )
+}
+
+/// How many attempts the receiver's runtime has counted for the message's
+/// input, read by the key the comms bridge admits a peer delivery under.
+/// `None` while the input is not readable.
+async fn attempts_at_the_receiver(trio: &Trio, envelope_id: uuid::Uuid) -> Option<u32> {
+    let sender = trio.sender_comms.public_key().to_peer_id();
+    let key = format!("peer-ingress:{sender}:{envelope_id}");
+    <meerkat_runtime::MeerkatMachine as meerkat_runtime::SessionServiceRuntimeExt>::input_state_by_idempotency_key(
+        &trio.service.runtime_adapter,
+        &trio.sid_receiver,
+        &key,
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|stored| stored.seed.attempt_count)
+}
+
+/// TAKEN, THEN CANCELLED. A member sends a wired peer a plain message; a run
+/// of the peer takes it and stays running; the mob retires the peer, and the
+/// retirement cancels that run. The cancelled turn ends as the real session
+/// service ends one, so the runtime realizes a cancelled run and abandons
+/// the message its run held.
+///
+/// - The sender's model is shown one notice, with exactly the text of
+///   [`unfinished_message_notice`], and no id of the send.
+/// - It is never told that the message ended without a run or was not
+///   processed: the receiver's run had taken it.
+/// - Nobody else is told: the bystander, wired to both, is shown nothing of
+///   it.
+#[tokio::test]
+async fn a_message_a_members_run_held_when_the_mob_retires_it_is_reported_once_as_unfinished() {
+    let _serial = lock_real_comms_tests();
+    let trio = wired_trio().await;
+    // From here a turn of the receiver runs until it is cancelled, and a
+    // cancelled turn ends as cancelled.
+    trio.service
+        .set_keep_alive_turns_complete_immediately(false);
+    trio.service
+        .set_cancelled_keep_alive_turns_end_cancelled(true);
+    trio.service
+        .reset_keep_alive_notifier(&trio.sid_receiver)
+        .await;
+    let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
+    let bystander_baseline = baseline_of(&trio, &trio.sid_bystander).await;
+    let envelope_id = sent_id(
+        send_to_the_receiver(&trio, Sent::Message)
+            .await
+            .expect("the receiver accepts the message"),
+    );
+    tokio::time::timeout(STEP, async {
+        while attempts_at_the_receiver(&trio, envelope_id).await != Some(1) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a run of the receiver took the message");
+
+    retire_the_receiver(&trio)
+        .await
+        .expect("the receiver is retired");
+
+    let notice = unfinished_message_notice();
+    assert!(
+        the_sender_is_shown(&trio, sender_baseline, &notice).await,
+        "the sender was not shown the notice; it was shown: {:?}",
+        shown_since(&trio, &trio.sid_sender, sender_baseline).await,
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let shown = shown_since(&trio, &trio.sid_sender, sender_baseline).await;
+    assert_eq!(
+        shown
+            .iter()
+            .filter(|text| mentions_the_outcome(text))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        // The notice is its run's provider-visible prompt and that run's one
+        // runtime-authored append: the same text, each once.
+        vec![notice.as_str(), notice.as_str()],
+        "what the sender was shown about the message: {shown:?}"
+    );
+    assert!(
+        shown.iter().all(|text| {
+            !text.contains("without a run")
+                && !text.contains("did not process it")
+                && !text.contains(&envelope_id.to_string())
+        }),
+        "the sender is not told that nothing ran, and is shown no id of the send: {shown:?}"
+    );
+    let bystander = shown_since(&trio, &trio.sid_bystander, bystander_baseline).await;
+    assert!(
+        bystander
+            .iter()
+            .all(|text| !mentions_the_outcome(text) && !text.contains(BODY)),
+        "the bystander is shown nothing of it: {bystander:?}"
     );
 }

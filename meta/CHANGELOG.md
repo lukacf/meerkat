@@ -140,11 +140,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
-- An identity call (`meta/identity/*`, and an agent's identity tools) for a
-  mob the host loaded a moment ago no longer answers `private_requester`
-  to an agent that is private to no one. The host reads who a mob's members
-  are private to just after it loads the mob, and a call that arrived
-  before that read finished treated every member as private. An agent's
+- Identity calls (`meta/identity/*`, and an agent's identity tools) no
+  longer treat the members of a mob the host loaded a moment ago as private
+  to a person until the host has read who they are private to. The host
+  reads that just after it loads the mob, and a call that arrived before
+  the read finished took every member this process had not built itself
+  for one private to a person. By the source, and not run on the release
+  without the fix: a peer named in a create or an update was then answered
+  as a name no agent holds (`peer_unknown`), and an agent's list, get or
+  directory did not show it the agents of a mob not yet read. An agent's
   identity call, and anyone's change or plan that names peers, now waits
   for the read, at most 2 seconds, as a control request for the mob already
   does, and is answered from what the read found. A read that has not

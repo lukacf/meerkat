@@ -13,14 +13,15 @@
 # (AuditPathSpec, whose steps are steps of the whole space) once per
 # reachability witness, with that witness's negation as an extra action
 # property, and requires TLC to report exactly that violation, so the
-# properties are not vacuous. With --mutants it then seeds eleven defects
+# properties are not vacuous. With --mutants it then seeds twelve defects
 # into a copy of the generated model (a turn arm without its bound guard, a
 # turn arm whose bound admits one more, a turn that does not count, a turn
 # admitted with an active turn boundary, a turn arm that refuses the steer
 # lane, a withheld arm without its bound guard, a prompt admission that
 # zeroes the chain, an ordinary continuation arm that also admits a job-end
 # continuation, a reset without its origin guard, a reset without its kind
-# guard, a Kept arm without its guard), checks each with the one audit
+# guard, a Kept arm without its guard, a reset for an input that was not
+# admitted), checks each with the one audit
 # property it breaks (and every generated invariant; the two defects that
 # show only at the bound in the narrow space, the others in the whole
 # space), and requires TLC to refuse it with that property. An anchor this
@@ -305,5 +306,9 @@ PY
   # whose origin is not the system.
   mutate reset_kept_for_every_input AuditSpec "Invariant" AuditResetArmsAnswerExactlyWhenDue \
     'drop_guard(KEPT, "(input_origin = \"System\")")' "$@"
+  # The reset without its admitted guard: an input the machine never
+  # admitted would open the chain again.
+  mutate reset_for_an_input_never_admitted AuditSpec "Invariant" AuditResetArmsAnswerExactlyWhenDue \
+    'drop_guard(RESET, "DOMAIN admission_authorized_plans")' "$@"
 fi
 echo "starter continuation chain audit passed at model_step_count <= ${max_steps}"

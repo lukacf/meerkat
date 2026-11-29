@@ -8,7 +8,8 @@
 \* bounds the chain at eight: at the bound the continuation is admitted as
 \* the ordinary detached wake, which starts no turn of its own, until the
 \* chain is reset. The driver applies ResetStarterContinuationChain after
-\* every admission, with the admitted input's kind and origin: the arm that
+\* every admission, with the admitted input's kind and origin, and neither
+\* arm takes an input the machine holds no admitted plan for: the arm that
 \* sets the chain to zero takes a content kind (prompt, peer message, peer
 \* request, external event, flow step) whose origin is not the system, and
 \* the Kept arm takes every other pair and changes nothing. A turn of its own
@@ -50,10 +51,12 @@
 \*     the chain as it is;
 \*   AuditOnlyResetZeroesTheChain (action property): only the reset lowers
 \*     the chain, and it sets it to zero;
-\*   AuditResetArmsAnswerExactlyWhenDue (invariant): for every input kind
-\*     and origin the zeroing arm is enabled exactly for a content kind
-\*     whose origin is not the system, and the Kept arm exactly otherwise
-\*     (read in every state a lifecycle step leaves, so in every phase);
+\*   AuditResetArmsAnswerExactlyWhenDue (invariant): for either input and
+\*     every input kind and origin the zeroing arm is enabled exactly for
+\*     an admitted input of a content kind whose origin is not the system,
+\*     and the Kept arm exactly for an admitted input otherwise; neither
+\*     for an input that was not admitted (read in every state a lifecycle
+\*     step leaves, so in every phase);
 \*   AuditResetOnlyForAContentInputNotTheSystems (action property): the
 \*     zeroing arm is taken only for such an input, and the Kept arm only
 \*     for another and leaves the chain as it is.
@@ -62,16 +65,18 @@
 \* expected violations, so the properties are not vacuous. The eight job-end
 \* turns a chain needs put the goals nine to twelve steps deep, so the
 \* runner looks for them in a narrow space (AuditPathSpec: one job-end
-\* request, no second input): every step of it is a step of the whole space
-\* (AuditSpec), so what it reaches the whole space reaches. With --mutants
-\* the runner also checks that eleven seeded defects are refused, each by
+\* request and, as the second input, a prompt): every step of it is a step
+\* of the whole space (AuditSpec), so what it reaches the whole space
+\* reaches. With --mutants
+\* the runner also checks that twelve seeded defects are refused, each by
 \* the property it breaks: a turn arm without its bound guard, a turn arm
 \* whose bound admits one more, a turn that does not count, a turn admitted
 \* with an active turn boundary, a turn arm that refuses the steer lane, a
 \* withheld arm without its bound guard, a prompt admission that zeroes the
 \* chain, an ordinary continuation arm that also admits a job-end
 \* continuation, a reset without its origin guard, a reset without its kind
-\* guard, and a Kept arm without its guard.
+\* guard, a Kept arm without its guard, and a reset for an input that was
+\* not admitted.
 \*
 \* Not covered here: that the driver applies the reset after every admission
 \* and hands it the admitted input's own kind and origin. That is the
@@ -193,16 +198,20 @@ AuditAnyArm(p) == AuditTurnArms(p) \/ AuditWithheldArms(p) \/ AuditOtherArms(p)
 AuditRestarts(kind, origin) == kind \in AuditContentKinds /\ origin # "System"
 
 \* The arm that sets the chain to zero, and the arm that keeps it.
-AuditResetArms(kind, origin) ==
-    \/ ResetStarterContinuationChainIdle(AuditOther, kind, origin)
-    \/ ResetStarterContinuationChainAttached(AuditOther, kind, origin)
-    \/ ResetStarterContinuationChainRunning(AuditOther, kind, origin)
-AuditResetKeptArms(kind, origin) ==
-    \/ ResetStarterContinuationChainKeptIdle(AuditOther, kind, origin)
-    \/ ResetStarterContinuationChainKeptAttached(AuditOther, kind, origin)
-    \/ ResetStarterContinuationChainKeptRunning(AuditOther, kind, origin)
+AuditResetArms(input, kind, origin) ==
+    \/ ResetStarterContinuationChainIdle(input, kind, origin)
+    \/ ResetStarterContinuationChainAttached(input, kind, origin)
+    \/ ResetStarterContinuationChainRunning(input, kind, origin)
+AuditResetKeptArms(input, kind, origin) ==
+    \/ ResetStarterContinuationChainKeptIdle(input, kind, origin)
+    \/ ResetStarterContinuationChainKeptAttached(input, kind, origin)
+    \/ ResetStarterContinuationChainKeptRunning(input, kind, origin)
 
-\* The reset inputs the audit takes as steps: a prompt of an operator, a
+\* The machine holds an admitted plan for the input.
+AuditAdmitted(input) == input \in DOMAIN admission_authorized_plans
+
+\* The reset inputs the audit takes as steps, for the second input once it
+\* is admitted: a prompt of an operator, a
 \* prompt of the system and a continuation of an operator. The invariant
 \* AuditResetArmsAnswerExactlyWhenDue reads the arms for every kind and
 \* origin.
@@ -235,9 +244,9 @@ AuditStepsOver(job_end_requests, other_requests) ==
            /\ AuditHistory("job_end_by_another_arm", p.running \/ p.boundary, FALSE)
     \/ \E p \in other_requests : AuditAnyArm(p) /\ AuditHistory("other", FALSE, FALSE)
     \/ \E r \in AuditResetSteps :
-        \/ /\ AuditResetArms(r[1], r[2])
+        \/ /\ AuditResetArms(AuditOther, r[1], r[2])
            /\ AuditHistory("reset", FALSE, AuditRestarts(r[1], r[2]))
-        \/ /\ AuditResetKeptArms(r[1], r[2])
+        \/ /\ AuditResetKeptArms(AuditOther, r[1], r[2])
            /\ AuditHistory("reset_kept", FALSE, AuditRestarts(r[1], r[2]))
 
 AuditInit ==
@@ -253,8 +262,10 @@ AuditSpec == AuditInit /\ [][AuditNext]_<<vars, auditVars>>
 
 \* The narrow space of the witness runs and of the two seeded defects that
 \* show only at the bound: its requests are requests of the whole space, so
-\* each of its steps is a step of AuditNext.
-AuditPathNext == AuditStepsOver(AuditPathJobEndRequests, {})
+\* each of its steps is a step of AuditNext. Its second input is a prompt
+\* with no requested lane: the reset is taken only for an admitted input.
+AuditPathOtherRequests == {AuditOtherRequest("Prompt", "Ordinary", None)}
+AuditPathNext == AuditStepsOver(AuditPathJobEndRequests, AuditPathOtherRequests)
 AuditPathSpec == AuditInit /\ [][AuditPathNext]_<<vars, auditVars>>
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
@@ -319,11 +330,16 @@ AuditOnlyResetZeroesTheChain ==
 \* one), not in every state.
 AuditResetArmsAnswerExactlyWhenDue ==
     audit_step = "lifecycle" =>
-        \A kind \in AdmissionInputKindValues, origin \in AdmissionInputOriginKindValues :
-            /\ (ENABLED AuditResetArms(kind, origin)) =
-                 (phase \in {"Idle", "Attached", "Running"} /\ AuditRestarts(kind, origin))
-            /\ (ENABLED AuditResetKeptArms(kind, origin)) =
-                 (phase \in {"Idle", "Attached", "Running"} /\ ~AuditRestarts(kind, origin))
+        \A input \in {AuditOther, AuditJobEnd} :
+            \A kind \in AdmissionInputKindValues, origin \in AdmissionInputOriginKindValues :
+                /\ (ENABLED AuditResetArms(input, kind, origin)) =
+                     (/\ phase \in {"Idle", "Attached", "Running"}
+                      /\ AuditAdmitted(input)
+                      /\ AuditRestarts(kind, origin))
+                /\ (ENABLED AuditResetKeptArms(input, kind, origin)) =
+                     (/\ phase \in {"Idle", "Attached", "Running"}
+                      /\ AuditAdmitted(input)
+                      /\ ~AuditRestarts(kind, origin))
 
 AuditResetOnlyForAContentInputNotTheSystems ==
     [][/\ audit_step' = "reset" => audit_step_restarts'

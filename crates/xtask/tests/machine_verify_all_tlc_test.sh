@@ -702,14 +702,15 @@ fi
 # job-end continuation is staged as a content turn only below the bound and
 # only while no turn is active; it is admitted without a turn of its own
 # only at the bound; only the reset lowers the chain, to zero; for every
-# input kind and origin the reset's zeroing arm is enabled exactly for a
-# content kind whose origin is not the system and its Kept arm exactly
-# otherwise; the zeroing arm is taken only for such an input and the Kept
-# arm leaves the chain as it is. The runner first requires that the audit
-# names every admission arm of the model. It
-# requires seven witnesses reached, in the audit's narrow space (one job-end
-# request, no second input: its steps are steps of the whole space), and
-# refuses eleven seeded defects (--mutants). 12 steps reach every witness.
+# input kind and origin the reset's zeroing arm is enabled exactly for an
+# admitted input of a content kind whose origin is not the system and its
+# Kept arm exactly for an admitted input otherwise, neither for an input
+# that was not admitted; the zeroing arm is taken only for such an input
+# and the Kept arm leaves the chain as it is. The runner first requires
+# that the audit names every admission arm of the model. It requires seven
+# witnesses reached, in the audit's narrow space (one job-end request and a
+# prompt as the second input: its steps are steps of the whole space), and
+# refuses twelve seeded defects (--mutants). 12 steps reach every witness.
 # It runs in shard audits-ad.
 starter_continuation_chain_audit="${workspace_root}/specs/machines/meerkat_machine/starter_continuation_chain_audit.sh"
 if [[ ! -x "${starter_continuation_chain_audit}" ]]; then
@@ -723,7 +724,8 @@ fi
 
 # The starter fact of a background job (op_starter_jobs: the shell declares
 # the job on the operation it registered for the agent's own start, and
-# withdraws it before an end the job's live attempt did not observe) and
+# before every end it applies states the end's kind and who applies it; an
+# end the job's live attempt did not observe withdraws the fact) and
 # the two classifiers that answer from it (whether an end continues the
 # agent that started the job; whether a job is still owed its end's turn)
 # are reached by no ci-sweep step: the sweep's operation ids are empty and
@@ -731,11 +733,16 @@ fi
 # model drives two operation ids, in Idle, through the registration of a
 # background tool operation or a job wait, the start, the retire request,
 # every end, the rollback of an unreturned registration, the declaration
-# with a named and with an empty job, the withdrawal, the eviction, the
-# collect, the recovery of an operation record and of a completion-feed
-# entry, and the advance of either completion cursor, under every generated
-# invariant plus four invariants and six action properties: every fact
-# names an operation the instance holds or whose feed entry it keeps; the
+# with a named and with an empty job, the settlement that withdraws, the
+# eviction, the collect, the recovery of an operation record and of a
+# completion-feed entry, and the advance of either completion cursor, under
+# every generated invariant plus six invariants and six action properties:
+# every fact names an operation the instance holds or whose feed entry it
+# keeps; for an end kind and an applier the settlement's Keeps arm is
+# enabled exactly for an end its attempt observed, its Withdraws arm
+# exactly for another end of an operation that has not ended and its
+# AfterEnd arm exactly for another end of one that has; the Keeps and the
+# AfterEnd arm cannot change the starter facts; the
 # fact and a completed, failed or cancelled stored end are held together
 # only for an operation that has ended; the
 # continuation classifier's Continues arm is enabled exactly for the fact
@@ -748,10 +755,11 @@ fi
 # job; only a declaration writes a fact; a fact goes only with a step on
 # its own operation (a withdrawal, an eviction, a rollback, a registration,
 # a recovered record, a recovered feed entry: a collect and an end keep
-# it); a withdrawal removes the fact only before the end; an eviction
+# it); the Withdraws arm is taken only before the end and removes exactly
+# that fact; an eviction
 # removes the evicted operation's fact and no other; a rollback, a
 # registration, a recovered record and a recovered feed entry begin without
-# a fact. It requires nine witnesses reached and refuses eighteen seeded
+# a fact. It requires nine witnesses reached and refuses twenty-two seeded
 # defects (--mutants). 6 steps reach every witness and every seeded defect.
 # It runs in shard audits-ah.
 operation_starter_job_audit="${workspace_root}/specs/machines/meerkat_machine/operation_starter_job_audit.sh"
@@ -1891,17 +1899,17 @@ run_machine_verify() {
 # and 461 s of those shards on those runs, so about 450-480 s, and about
 # 680 s at the pace of those shards' slowest runs (337 s locally);
 # audits-ad = the starter continuation chain audit with --mutants (0.9.20;
-# nineteen runs of the MeerkatMachine model; its whole-space run finds 8445
-# distinct states in 67 s), alone: 181 s locally with 4 TLC workers, not yet
+# twenty runs of the MeerkatMachine model; its whole-space run finds 7632
+# distinct states in 67 s), alone: 197 s locally with 4 TLC workers, not yet
 # measured on a hosted runner. The empty-resume residency audit's seven runs
-# of the same model take 52-64 s hosted, so nineteen runs take about
-# 140-175 s before the whole-space run's own search: about 220-430 s;
+# of the same model take 52-64 s hosted, so twenty runs take about
+# 150-180 s before the whole-space run's own search: about 230-435 s;
 # audits-ah = the operation starter job audit with --mutants (0.9.20;
-# twenty-eight runs of the same model; its whole-space run finds 23280
-# distinct states in 59 s, and two seeded defects search that space), alone:
-# 247 s locally with 4 TLC workers, not yet measured on a hosted runner;
-# about 300-520 s by the same reckoning. Both local times are of a loaded
-# host: the same shards took 422 s and 359 s in a busier hour. The
+# thirty-two runs of the same model; its whole-space run finds 19766
+# distinct states in 79 s, and two seeded defects search that space), alone:
+# 278 s locally with 4 TLC workers, not yet measured on a hosted runner;
+# about 340-620 s by the same reckoning. Both local times are of a loaded
+# host: the same shards took up to 422 s and 359 s in busier hours. The
 # two audits shared audits-ad (242 s locally, thirty-one runs) until the
 # classifiers they read became guarded arms and they grew to forty-five
 # runs, about 500-880 s hosted in one shard;

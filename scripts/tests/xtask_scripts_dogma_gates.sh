@@ -363,11 +363,11 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # empty_resume_residency_audit.sh requires its five witnesses violated, and
 # with --mutants each seeded defect's invariant or property violated.
 # starter_continuation_chain_audit.sh requires its seven witnesses violated,
-# and with --mutants each of its eleven seeded defects' invariant or action
+# and with --mutants each of its twelve seeded defects' invariant or action
 # property violated.
 # operation_starter_job_audit.sh requires its nine witnesses violated (four
 # as action properties, five as invariants), and with --mutants each of its
-# eighteen seeded defects' invariant or action property violated.
+# twenty-two seeded defects' invariant or action property violated.
 # switch_turn_withdrawal_audit.sh requires its seven witnesses violated, and
 # with --mutants each seeded defect's property or invariant violated.
 # durable_tail_classification_audit.sh requires its Ready witness violated,
@@ -849,6 +849,8 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessSettledOnceTheWakeTookTheEnd is violated."' \
   'echo "Error: Invariant NotAuditWitnessSettledOnceTheBoundaryTookTheEnd is violated."' \
   'echo "Error: Invariant AuditFactNamesAHeldOperation is violated."' \
+  'echo "Error: Invariant AuditSettleAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditOnlyTheWithdrawArmRemoves is violated."' \
   'echo "Error: Invariant AuditContinuationAnswersExactly is violated."' \
   'echo "Error: Invariant AuditContinuesOnlyForAnEndedOperation is violated."' \
   'echo "Error: Invariant AuditOutstandingAnswersExactly is violated."' \

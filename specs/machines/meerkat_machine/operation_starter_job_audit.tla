@@ -8,9 +8,13 @@
 \* operation continues the agent that started it; the end of any other
 \* operation is a notice only. So the fact must exist only for an operation
 \* the agent itself started, and must go away before an end that the job's
-\* own live attempt did not observe: the shell withdraws it first
-\* (WithdrawOperationStarterJob), and a withdrawal that arrives after the end
-\* changes nothing, so the order of two tasks cannot change the answer.
+\* own live attempt did not observe. Before every end it applies, the shell
+\* states the end's kind and who applies it (SettleOperationStarterJob), and
+\* the machine decides: an end its attempt observed keeps the fact (a
+\* completed or failed end applied by the live attempt or a recovery pass, a
+\* cancelled end applied by the live attempt); any other end withdraws it
+\* while the operation has not ended, and changes nothing after the end, so
+\* the order of two tasks cannot change the answer.
 \* Nothing but a declaration writes the fact, and a registration, a rollback
 \* and a recovered record begin without one: a record read back after a
 \* restart, and a later operation of the same id, name no starter. The fact
@@ -34,7 +38,9 @@
 \* the registration of a background tool operation or a job wait, the start,
 \* the retire request, every end (completed, failed, cancelled, aborted,
 \* retired, terminated), the rollback of an unreturned registration, the
-\* declaration with a named and with an empty job, the withdrawal, the
+\* declaration with a named and with an empty job, the settlement that
+\* withdraws (a lost worker found by a recovery pass, a cancel entry, a
+\* process that could not be started), the
 \* eviction, the collect, the recovery of an operation record (an ended
 \* background tool operation, a running job wait) and of a completion-feed
 \* entry, and the advance of either completion cursor. Properties:
@@ -63,10 +69,20 @@
 \*     only by a step on its own operation, and only by a withdrawal, an
 \*     eviction, a rollback, a registration, a recovered record or a
 \*     recovered feed entry: a collect and an end keep it;
-\*   AuditWithdrawRemovesOnlyBeforeTheEnd (action property): a withdrawal
-\*     removes the fact of an operation that has not ended (Provisioning,
-\*     Running or Retiring) and changes nothing for one that has ended or is
-\*     not held;
+\*   AuditSettleAnswersExactly (invariant): for an end kind and an applier
+\*     the Keeps arm is enabled exactly for an end its attempt observed, the
+\*     Withdraws arm exactly for another end of an operation that has not
+\*     ended, and the AfterEnd arm exactly for another end of one that has
+\*     ended or is not held (the three arms for all twenty pairs in the
+\*     states of the first two steps: no operation, one that has not ended,
+\*     one that has; the Withdraws and the AfterEnd arm, which read the
+\*     operation, also for one kept and one withdrawn pair in every state);
+\*   AuditOnlyTheWithdrawArmRemoves (invariant): for an operation that
+\*     holds a fact, the Keeps arm and the AfterEnd arm cannot change the
+\*     starter facts;
+\*   AuditWithdrawRemovesOnlyBeforeTheEnd (action property): the Withdraws
+\*     arm is taken only for an operation that has not ended (Provisioning,
+\*     Running or Retiring) and removes that operation's fact and no other;
 \*   AuditEvictRemovesTheFact (action property): an eviction removes the
 \*     fact of the evicted operation and no other;
 \*   AuditOperationBeginsWithoutAFact (action property): a rollback, a
@@ -79,7 +95,7 @@
 \* property it breaks; the runner lists them. Both kinds of run search a
 \* narrow space (AuditPathSpec: one operation id), every step of which is a
 \* step of the whole space (AuditSpec). A refusal also shows its
-\* state reached, so there is no witness for: a withdrawal after the end,
+\* state reached, so there is no witness for: a settlement after the end,
 \* a rollback, a registration and a recovered record of an operation that
 \* holds a fact, and a held fact beside an end the registry made itself.
 \*
@@ -88,7 +104,7 @@
 \*     outstanding classifier for each and hands the empty-resume verdict
 \*     one boolean: it is shell code (the empty-resume residency audit
 \*     covers the verdict that takes the boolean), as is the shell's choice
-\*     of when to declare and withdraw.
+\*     of when to declare, and the end kind and the applier it states.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* operation_starter_job_audit.sh.
@@ -138,6 +154,21 @@ AuditEndNotTaken(op) ==
     /\ completion_feed_sequences[op] > completion_runtime_injected_cursor
     /\ completion_feed_sequences[op] > completion_agent_applied_cursor
 
+\* An end its attempt observed, written out as the settle arms' guards read
+\* it: such an end keeps the fact.
+AuditKeeps(end_kind, applied_by) ==
+    \/ end_kind \in {"Completed", "Failed"} /\ applied_by \in {"LiveAttempt", "RecoveryPass"}
+    \/ end_kind = "Cancelled" /\ applied_by = "LiveAttempt"
+
+AuditSettlePairs == StarterJobEndKindValues \X StarterJobEndApplierValues
+\* One pair that keeps and one that withdraws.
+AuditSettleSamplePairs == {<<"Completed", "LiveAttempt">>, <<"WorkerLost", "RecoveryPass">>}
+\* The settlements the audit takes as steps: the ends the shell withdraws
+\* for (a lost worker found by a recovery pass, a cancel entry, a process
+\* that could not be started).
+AuditWithdrawSteps ==
+    {<<"WorkerLost", "RecoveryPass">>, <<"Cancelled", "CancelEntry">>, <<"Failed", "StartCall">>}
+
 \* The two answers, written out as the classifiers' guards read them.
 AuditContinues(op) == op \in DOMAIN op_starter_jobs /\ AuditObservedEnd(op)
 AuditOwed(op) ==
@@ -186,7 +217,9 @@ AuditStepsOver(ops) ==
         \/ AuditEnd(op) /\ AuditStepIs("end", op)
         \/ /\ \E job \in AuditJobs : DeclareOperationStarterJobIdle(op, job)
            /\ AuditStepIs("declare", op)
-        \/ WithdrawOperationStarterJobIdle(op) /\ AuditStepIs("withdraw", op)
+        \/ /\ \E pair \in AuditWithdrawSteps :
+                SettleOperationStarterJobWithdrawsIdle(op, pair[1], pair[2])
+           /\ AuditStepIs("withdraw", op)
         \/ EvictCompletedOpIdle(op) /\ AuditStepIs("evict", op)
         \/ CollectCompletedOpIdle(op) /\ AuditStepIs("collect", op)
         \/ AuditRecoverRecord(op) /\ AuditStepIs("recover_record", op)
@@ -275,13 +308,47 @@ AuditFactGoesOnlyWithItsOperation ==
                                     "recover_record", "recover_feed_entry"}
       ]_<<vars, auditVars>>
 
-\* A withdrawal removes the fact of an operation that has not ended and
-\* changes nothing for an operation that has ended or is not held.
+\* Which settle arm answers an end kind and an applier.
+AuditWithdrawsAndAfterEndAnswerExactly(op, pair) ==
+    /\ (ENABLED SettleOperationStarterJobWithdrawsIdle(op, pair[1], pair[2])) =
+         (~AuditKeeps(pair[1], pair[2]) /\ AuditNotEnded(op))
+    /\ (ENABLED SettleOperationStarterJobAfterEndIdle(op, pair[1], pair[2])) =
+         (~AuditKeeps(pair[1], pair[2]) /\ ~AuditNotEnded(op))
+
+\* The arms read the pair, and the Withdraws and the AfterEnd arm the
+\* operation's status besides, so the three arms are read for every pair in
+\* the states of the first two steps (no operation; a registered one, which
+\* has not ended; a recovered one, which has); the Withdraws and the
+\* AfterEnd arm are also read for one kept and one withdrawn pair in every
+\* state.
+AuditSettleAnswersExactly ==
+    phase = "Idle" =>
+        \A op \in AuditOps :
+            /\ model_step_count <= 2 =>
+                 \A pair \in AuditSettlePairs :
+                     /\ (ENABLED SettleOperationStarterJobKeepsIdle(op, pair[1], pair[2])) =
+                          AuditKeeps(pair[1], pair[2])
+                     /\ AuditWithdrawsAndAfterEndAnswerExactly(op, pair)
+            /\ \A pair \in AuditSettleSamplePairs :
+                 AuditWithdrawsAndAfterEndAnswerExactly(op, pair)
+
+\* For an operation that holds a fact, the Keeps arm (for an end its attempt
+\* observed) and the AfterEnd arm (for another end) cannot change the
+\* starter facts.
+AuditOnlyTheWithdrawArmRemoves ==
+    \A op \in AuditOps \cap DOMAIN op_starter_jobs :
+        /\ ~ENABLED (/\ SettleOperationStarterJobKeepsIdle(op, "Completed", "LiveAttempt")
+                     /\ op_starter_jobs' # op_starter_jobs)
+        /\ ~ENABLED (/\ SettleOperationStarterJobAfterEndIdle(op, "WorkerLost", "RecoveryPass")
+                     /\ op_starter_jobs' # op_starter_jobs)
+
+\* The Withdraws arm is taken only for an operation that has not ended, and
+\* removes that operation's fact and no other.
 AuditWithdrawRemovesOnlyBeforeTheEnd ==
     [][audit_step' = "withdraw" =>
          LET op == audit_step_op' IN
-         op_starter_jobs' =
-             (IF AuditNotEnded(op) THEN MapRemove(op_starter_jobs, op) ELSE op_starter_jobs)
+         /\ AuditNotEnded(op)
+         /\ op_starter_jobs' = MapRemove(op_starter_jobs, op)
       ]_<<vars, auditVars>>
 
 \* An eviction removes the evicted operation's fact and no other.

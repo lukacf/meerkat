@@ -5,18 +5,21 @@
 # usage: operation_starter_job_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
-# generated constant and invariant, unchanged), then adds the audit's four
+# generated constant and invariant, unchanged), then adds the audit's six
 # invariants, its six action properties and its step bound, and checks them
 # over the whole bounded space (AuditSpec, two operation ids). It then runs
 # the audit's narrow space (AuditPathSpec, one operation id, whose steps are
 # steps of the whole space) once per reachability witness, with that
 # witness's negation as an extra action property (a step goal) or invariant
 # (a state goal), and requires TLC to report exactly that violation, so the
-# properties are not vacuous. With --mutants it then seeds eighteen defects
-# into a copy of the generated model:
+# properties are not vacuous. With --mutants it then seeds twenty-two
+# defects into a copy of the generated model:
 # a declaration without its kind guard, without its status guard or
-# without its job guard; a withdrawal that removes after the end and one
-# that never removes; a recovery that writes the fact; an eviction that
+# without its job guard; a settlement that withdraws after the end, one
+# that never removes, one that withdraws for an end its attempt observed,
+# one that keeps the fact for a cancel entry, and a Keeps arm and an
+# AfterEnd arm that remove the fact; a recovery that writes the fact; an
+# eviction that
 # keeps it; a collect that drops it; a rollback, a registration and a
 # recovered record that keep a fact; a continuation classifier that answers
 # yes without the fact and one that answers yes for any stored end; an
@@ -51,6 +54,8 @@ work_dir="$(mktemp -d "${TMPDIR:-/tmp}/operation-starter-job-audit.XXXXXX")"
 trap 'if declare -F tlc_run_cap_reap >/dev/null; then tlc_run_cap_reap; fi; rm -rf "${work_dir}"' EXIT
 
 audit_invariants="AuditFactNamesAHeldOperation
+AuditSettleAnswersExactly
+AuditOnlyTheWithdrawArmRemoves
 AuditContinuationAnswersExactly
 AuditContinuesOnlyForAnEndedOperation
 AuditOutstandingAnswersExactly"
@@ -178,7 +183,9 @@ import os, re
 path = os.environ["MODEL"]
 text = open(path).read()
 DECLARE = "DeclareOperationStarterJobIdle"
-WITHDRAW = "WithdrawOperationStarterJobIdle"
+KEEPS = "SettleOperationStarterJobKeepsIdle"
+WITHDRAWS = "SettleOperationStarterJobWithdrawsIdle"
+AFTER_END = "SettleOperationStarterJobAfterEndIdle"
 CONTINUES = "ClassifyOperationStarterContinuationContinuesIdle"
 OWED = "ClassifyOperationStarterOutstandingOwedIdle"
 HOLDS_FACT = "(operation_id \\in DOMAIN op_starter_jobs)"
@@ -302,14 +309,30 @@ PY
   # A declaration without its job guard: the fact would name no job.
   mutate declare_unnamed_job "Action property" AuditDeclareOnlyForLiveBackgroundToolOperation \
     'drop_guard(DECLARE, "(job_id # \"\")")' "$@"
-  # A withdrawal that removes the fact whatever the operation's status: a
-  # late withdrawal would change the answer for an end already stored.
+  # The Withdraws arm without its status guard: a late settlement would
+  # change the answer for an end already stored.
   mutate withdraw_after_the_end "Action property" AuditWithdrawRemovesOnlyBeforeTheEnd \
-    'set_update(WITHDRAW, "op_starter_jobs", "MapRemove(op_starter_jobs, operation_id)")' "$@"
-  # A withdrawal that never removes: an end no live attempt observed would
-  # still continue the agent.
+    'drop_guard(WITHDRAWS, "Some(\"Provisioning\")")' "$@"
+  # The Withdraws arm that never removes: an end no live attempt observed
+  # would still continue the agent.
   mutate withdraw_never_removes "Action property" AuditWithdrawRemovesOnlyBeforeTheEnd \
-    'keep_var(WITHDRAW, "op_starter_jobs")' "$@"
+    'keep_var(WITHDRAWS, "op_starter_jobs")' "$@"
+  # The Withdraws arm without its end guard: an end the job's own attempt
+  # observed would lose the fact, and the agent its turn.
+  mutate withdraw_for_an_observed_end "Invariant" AuditSettleAnswersExactly \
+    'drop_guard(WITHDRAWS, "end_kind")' "$@"
+  # The Keeps arm for any cancelled end: a cancel entry that ended a job no
+  # attempt was running would keep the fact.
+  mutate cancel_entry_keeps_the_fact "Invariant" AuditSettleAnswersExactly \
+    'replace_in_guard(KEEPS, "end_kind", "((end_kind = \"Cancelled\") /\\ (applied_by = \"LiveAttempt\"))", "(end_kind = \"Cancelled\")")' "$@"
+  # The Keeps arm that removes the fact: an end its attempt observed would
+  # continue nothing.
+  mutate keeps_arm_removes_the_fact "Invariant" AuditOnlyTheWithdrawArmRemoves \
+    'frame_with(KEEPS, "op_starter_jobs", "MapRemove(op_starter_jobs, operation_id)")' "$@"
+  # The AfterEnd arm that removes the fact: a late settlement would change
+  # the answer for an end already stored.
+  mutate after_end_arm_removes_the_fact "Invariant" AuditOnlyTheWithdrawArmRemoves \
+    'frame_with(AFTER_END, "op_starter_jobs", "MapRemove(op_starter_jobs, operation_id)")' "$@"
   # A recovery that writes the fact: a record read back after a restart
   # would name a starter.
   mutate recovery_writes_the_fact "Action property" AuditOnlyADeclarationWritesAFact \

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # usage: machine_verify_all_tlc_test.sh <xtask-bin> [--part <part>]
-#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab
+#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ad
 # The canonical TLC lane, split into parts so each fits a CI job limit:
 #   machine-verify  the bounded adaptive witness plus `machine-verify --all`
 #   audits-a        hand-written audit shard A
@@ -32,10 +32,11 @@ set -euo pipefail
 #   audits-z        hand-written audit shard Z
 #   audits-aa       hand-written audit shard AA
 #   audits-ab       hand-written audit shard AB
+#   audits-ad       hand-written audit shard AD
 #   all             every part (the default: `make machine-verify` without
 #                   MACHINE_VERIFY_PART, and the release gate); the nightly
 #                   bounded TLC job runs the machine-verify part only
-# Bazel runs the twenty-eight parts as separate targets
+# Bazel runs the twenty-nine parts as separate targets
 # (machine_verify_all_tlc_test, machine_verify_audits_a_tlc_test,
 # machine_verify_audits_b_tlc_test, machine_verify_audits_c_tlc_test,
 # machine_verify_audits_d_tlc_test, machine_verify_audits_e_tlc_test,
@@ -49,14 +50,14 @@ set -euo pipefail
 # machine_verify_audits_u_tlc_test, machine_verify_audits_v_tlc_test,
 # machine_verify_audits_w_tlc_test, machine_verify_audits_x_tlc_test,
 # machine_verify_audits_y_tlc_test, machine_verify_audits_z_tlc_test,
-# machine_verify_audits_aa_tlc_test, machine_verify_audits_ab_tlc_test) so the
-# BuildBuddy machine-authority lane runs them in parallel; together they are
-# exactly `all`. CI's tlc-audits job runs the twenty-seven audit shards, one
-# job each.
+# machine_verify_audits_aa_tlc_test, machine_verify_audits_ab_tlc_test,
+# machine_verify_audits_ad_tlc_test) so the BuildBuddy machine-authority lane
+# runs them in parallel; together they are exactly `all`. CI's tlc-audits
+# job runs the twenty-eight audit shards, one job each.
 # The audit shards never execute xtask, so they alone may omit its path.
 audit_shard() {
   case "$1" in
-    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab) return 0 ;;
+    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ad) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -65,13 +66,13 @@ if [[ "${1:-}" == "--part" ]] && audit_shard "${2:-}"; then
   xtask_bin=""
   lane_part="$2"
 else
-  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa or audits-ab may omit it)}"
+  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa, audits-ab or audits-ad may omit it)}"
   if [[ "${2:-}" == "--part" ]]; then
-    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa, audits-ab) or all}"
+    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa, audits-ab, audits-ad) or all}"
   fi
 fi
 if [[ "${lane_part}" != "machine-verify" && "${lane_part}" != "all" ]] && ! audit_shard "${lane_part}"; then
-  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa, audits-ab, all)" >&2
+  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa, audits-ab, audits-ad, all)" >&2
   exit 2
 fi
 # run_part <part>: whether this invocation runs <part>.
@@ -653,17 +654,20 @@ fi
 
 # The empty-resume retirement verdict (a recovered registration whose resume
 # found nothing to run retires only when it is Session-owned with nothing
-# queued; a Composition-owned one, a mob member, keeps serving) reads the
+# queued and no job of its own agent still owed its end's turn; a
+# Composition-owned one, a mob member, keeps serving) reads the
 # registration's residency owner, which no ci-sweep step sets. A hand-written
 # audit over the same generated model drives one session and one runtime
 # binding through the registration, the placement with either owner, the
-# composition's claim and the verdict with and without queued input in Idle
-# and Attached, under every generated invariant plus: exactly one verdict
-# answers each observation, Retire fires only for a Session-owned
-# registration with nothing queued, and a Composition placement claims the
-# registration while a Session placement never downgrades it. It requires
-# four witnesses reached (a Session-owned retire, a Composition-owned keep,
-# a queued keep and the claim) and refuses two seeded defects (--mutants).
+# composition's claim and the verdict with and without queued input and
+# with and without an outstanding starter job in Idle and Attached, under
+# every generated invariant plus: exactly one verdict answers each pair of
+# observations, Retire fires only for a Session-owned registration with
+# nothing queued and no starter job outstanding, and a Composition placement
+# claims the registration while a Session placement never downgrades it. It
+# requires five witnesses reached (a Session-owned retire, a
+# Composition-owned keep, a queued keep, a keep for an outstanding starter
+# job and the claim) and refuses three seeded defects (--mutants).
 # 4 steps reach every witness.
 empty_resume_residency_audit="${workspace_root}/specs/machines/meerkat_machine/empty_resume_residency_audit.sh"
 if [[ ! -x "${empty_resume_residency_audit}" ]]; then
@@ -673,6 +677,71 @@ fi
 if run_part audits-e; then
   echo "running bounded empty-resume residency TLC audit"
   TLC_WORKERS="${tlc_workers}" "${empty_resume_residency_audit}" "${EMPTY_RESUME_RESIDENCY_AUDIT_MAX_STEPS:-6}" --mutants
+fi
+
+# The chain of job-end turns (the end of a background job the session's own
+# agent started is admitted as a turn of its own; such turns are counted and
+# bounded at eight in a row, until the driver resets the chain) is reached
+# by no ci-sweep step: the sweep stops after one step, and the bound needs
+# eight admissions. A hand-written audit over the same generated model
+# drives one session through the initialization, the registration, the
+# placement and the start of a run, and in every phase every admission arm
+# of the machine with a job-end continuation (every requested lane, with and
+# without a silent intent match, a run in flight and an active turn
+# boundary), every admission arm with a second input of every admission
+# input kind, and the chain reset, under every generated invariant plus two
+# invariants and six action properties: the chain is never above eight; the
+# turn arm answers a job-end request exactly in Idle and Attached, below the
+# bound, with no run in flight and no active turn boundary, and the withheld
+# arm exactly at the bound; no other admission arm takes a job-end request;
+# a job-end turn adds one to the chain and nothing else adds to it; a
+# job-end continuation is staged as a content turn only below the bound and
+# only while no turn is active; it is admitted without a turn of its own
+# only at the bound; only the reset lowers the chain, to zero. The runner
+# first requires that the audit names every admission arm of the model. It
+# requires six witnesses reached, in the audit's narrow space (one job-end
+# request, no second input: its steps are steps of the whole space), and
+# refuses eight seeded defects (--mutants). 12 steps reach every witness.
+# It runs in shard audits-ad.
+starter_continuation_chain_audit="${workspace_root}/specs/machines/meerkat_machine/starter_continuation_chain_audit.sh"
+if [[ ! -x "${starter_continuation_chain_audit}" ]]; then
+  echo "error: starter continuation chain audit runner is missing from workspace runfiles: ${starter_continuation_chain_audit}" >&2
+  exit 1
+fi
+if run_part audits-ad; then
+  echo "running bounded starter continuation chain TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${starter_continuation_chain_audit}" "${STARTER_CONTINUATION_CHAIN_AUDIT_MAX_STEPS:-12}" --mutants
+fi
+
+# The starter fact of a background job (op_starter_jobs: the shell declares
+# the job on the operation it registered for the agent's own start, and
+# withdraws it before an end the job's live attempt did not observe; the
+# end of an operation that holds the fact continues the agent) is written
+# by no ci-sweep step: the sweep's operation ids are empty and it stops
+# after one step. A hand-written audit over the same generated model drives
+# two operation ids, in Idle, through the registration of a background tool
+# operation or a job wait, the start, the retire request, every end, the
+# rollback of an unreturned registration, the declaration with a named and
+# with an empty job, the withdrawal, the eviction, the collect and the
+# recovery of an operation record and of a completion-feed entry, under
+# every generated invariant plus four action properties: a declaration is
+# taken only for a registered background tool operation that has not ended
+# and for a named job; only a declaration, a withdrawal and an eviction
+# change the starter facts (a recovery, a collect and an end do not); a
+# withdrawal removes the fact only before the end; an eviction removes the
+# evicted operation's fact and no other. It requires seven witnesses reached
+# and refuses eight seeded defects (--mutants). 5 steps reach every witness.
+# The classifier's answer is a field of an emitted effect, which the
+# generated model does not hold, so this audit does not check it.
+# It runs in shard audits-ad.
+operation_starter_job_audit="${workspace_root}/specs/machines/meerkat_machine/operation_starter_job_audit.sh"
+if [[ ! -x "${operation_starter_job_audit}" ]]; then
+  echo "error: operation starter job audit runner is missing from workspace runfiles: ${operation_starter_job_audit}" >&2
+  exit 1
+fi
+if run_part audits-ad; then
+  echo "running bounded operation starter job TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${operation_starter_job_audit}" "${OPERATION_STARTER_JOB_AUDIT_MAX_STEPS:-6}" --mutants
 fi
 
 # The settlement of an until-changed switch-turn (the shell releases the
@@ -1801,6 +1870,14 @@ run_machine_verify() {
 # audits-u, and the scoped tool grant gate audit, from audits-s: 429 s
 # and 461 s of those shards on those runs, so about 450-480 s, and about
 # 680 s at the pace of those shards' slowest runs (337 s locally);
+# audits-ad = the starter continuation chain audit with --mutants (fifteen
+# runs; its whole-space run finds 6293 distinct states) and the operation
+# starter job audit with --mutants (sixteen runs; 12660 distinct states),
+# both of 0.9.20 and of the MeerkatMachine model: 242 s locally with 4 TLC
+# workers (135 s and 107 s), not yet measured on a hosted runner. The
+# empty-resume residency audit's seven runs of the same model take 52-64 s
+# hosted, so thirty-one runs take about 230-285 s before the two
+# whole-space runs' own search (44 s and 12 s locally): about 300-500 s;
 # audits-k, audits-m, audits-n and audits-o = the identity entry audit's
 # declared apply parts with --mutants, each alone: apply 384-460 (the shard
 # 396-484 s), legacy 596-726 (605-751 s), roles 563-740 (604-745 s, and

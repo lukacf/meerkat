@@ -1791,3 +1791,6 @@ mod session_ends;
 
 /// A stop that is no unregister answers a marked record.
 mod stop_end;
+
+/// The retired sweep answers a record marked after the retire.
+mod retired_sweep_end;

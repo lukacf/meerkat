@@ -14521,6 +14521,13 @@ Ok::<(), RuntimeDriverError>(())
                 .await
             }
         };
+        // The sweep ended the session for the peer records the machine held
+        // marked (a run cancelled after the retire marks the input a
+        // committed round of it had applied): what the sweep made owed is
+        // sent now, whatever the publication of the inputs it ended
+        // answered, since no completion bridge is left for such an input.
+        self.send_owed_peer_end_answers_through_drain_runtime(session_id)
+            .await;
         directed_result.and(nondirected_result)?;
         Ok(abandoned)
     }

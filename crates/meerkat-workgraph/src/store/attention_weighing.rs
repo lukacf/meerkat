@@ -190,9 +190,10 @@ pub(crate) enum AttentionEnrolledLedger {
 /// for. Each is a state of its own: none is a storage failure but the last.
 #[derive(Debug)]
 pub(crate) enum AttentionLedgerNotEnrolled {
-    /// The store holds no continuity witness. Nothing was read or written:
-    /// no ledger was created, and a ledger that exists, enrolled or closed,
-    /// is not this handle's to start on.
+    /// The store holds no continuity witness. Nothing was written: no
+    /// ledger was created, and a ledger that exists, enrolled or closed, is
+    /// not this handle's to start on. From the creation it is answered
+    /// before anything is read.
     NoWitnessHeld,
     /// The witness refused the enrollment. No ledger was created.
     WitnessRefused { reason: String },
@@ -214,7 +215,7 @@ impl std::fmt::Display for AttentionLedgerNotEnrolled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoWitnessHeld => f.write_str(
-                "the store holds no continuity witness for its attention weighing ledger; nothing was read or written",
+                "the store holds no continuity witness for its attention weighing ledger; nothing was written",
             ),
             Self::WitnessRefused { reason } => write!(
                 f,
@@ -516,6 +517,18 @@ pub(crate) trait AttentionContinuityWitness:
     /// nothing and says so with `announcement_outstanding`, carrying its
     /// own epoch.
     fn observed_reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading;
+    /// Whether the witness holds the intent of a start that no settling
+    /// has rolled forward or back. It never writes: the call for a read
+    /// outside the write serialization, made after `observed_reading`. A
+    /// read takes the unsettled reading as final only when this answers
+    /// `false`: with a start pending, the settling reading may roll it
+    /// back, count it or unseat the witness, and only that reading knows.
+    /// The provided answer is `true`: a witness that cannot say is asked
+    /// its settling reading. An implementation that answers `false`
+    /// vouches that a settling reading would find no start to settle.
+    fn start_pending(&self) -> bool {
+        true
+    }
     /// The ledger is about to commit this start; `ledger_starts_after` is
     /// the ledger's count of committed starts once it has. An error means
     /// the intent is not durable: the start is then not recorded.
@@ -3401,12 +3414,15 @@ fn ledger_head_facts(conn: &Connection) -> Result<AttentionLedgerHeadFacts, Atte
 /// The read a host's start makes before its settling reading, outside the
 /// store's write serialization: the head, the witness's reading that
 /// settles nothing, and the machine's answer for them. `Some(true)` when
-/// that reading already carries the ledger: a witness names a ledger in it
-/// only with both counts level and no resolution announced and uncounted,
-/// so there is nothing for a settling reading to count. `Some(false)` when
-/// the store holds no witness and none is enrolled: nothing can be settled.
-/// `None` when a witness is held and its unsettled reading does not carry
-/// the ledger: the settling reading decides, inside a write transaction.
+/// that reading already carries the ledger and the witness says it holds
+/// no pending start: a witness names a ledger in that reading only with
+/// both counts level and no resolution announced and uncounted, and with
+/// no start pending there is nothing left for a settling reading to roll
+/// forward, roll back or unseat over. `Some(false)` when the store holds
+/// no witness and none is enrolled: nothing can be settled. `None` when a
+/// witness is held and its unsettled reading does not carry the ledger, or
+/// it holds a pending start or cannot say: the settling reading decides,
+/// inside a write transaction.
 #[cfg(not(target_arch = "wasm32"))]
 fn continuity_settled_by_a_read_in(
     conn: &Connection,
@@ -3439,7 +3455,7 @@ fn continuity_settled_by_a_read_in(
         },
         ledger_epoch,
     )?;
-    Ok(carried.then_some(true))
+    Ok((carried && !witness.start_pending()).then_some(true))
 }
 
 /// The durable store's settling reading for a host's start, inside the
@@ -4562,12 +4578,16 @@ impl SqliteWorkGraphStore {
     /// machine's: whether the witness carries the ledger now.
     ///
     /// It reads first. When the witness's reading that settles nothing
-    /// already carries the ledger there is nothing to settle, and the
-    /// answer is taken from that read with no write transaction: a later
-    /// start of a host whose ledger is enrolled and settled waits for
-    /// nobody's write lock. So is the answer for a store with no witness
-    /// on a ledger none is enrolled for. Otherwise the settling reading is
-    /// made inside the store's write serialization, as in every act.
+    /// already carries the ledger and the witness holds no pending start,
+    /// there is nothing to settle, and the answer is taken from that read
+    /// with no write transaction: a later start of a host whose ledger is
+    /// enrolled and settled waits for nobody's write lock. So is the
+    /// answer for a store with no witness on a ledger none is enrolled
+    /// for. Otherwise the settling reading is made inside the store's
+    /// write serialization, as in every act: for a ledger the witness does
+    /// not carry, for a witness that holds a pending start, and for a
+    /// witness that cannot say whether it holds one. Such a start waits
+    /// for the file's write lock once.
     pub(crate) fn settle_attention_continuity(&self) -> Result<bool, AttentionLedgerError> {
         let witness = self.attention_continuity_witness();
         self.with_connection(|conn| {
@@ -4839,6 +4859,10 @@ pub(super) mod tests {
             state.values(&head)
         }
 
+        fn start_pending(&self) -> bool {
+            self.state().pending.is_some()
+        }
+
         fn intend_start(
             &self,
             attempt: &AttentionAttemptId,
@@ -4873,7 +4897,10 @@ pub(super) mod tests {
 
         fn start_not_committed(&self, attempt: &AttentionAttemptId) {
             let mut state = self.state();
-            state.calls.push("start_not_committed");
+            if state.called("start_not_committed").is_err() {
+                // The row lost the call.
+                return;
+            }
             if state
                 .pending
                 .as_ref()
@@ -12291,7 +12318,10 @@ pub(super) mod tests {
     /// from a read: while another connection holds the file's write lock,
     /// the creation for an opted-in host, the settling reading and the
     /// start's one answer all return at once, no settling reading is asked
-    /// of the witness and nothing is written.
+    /// of the witness and nothing is written. That is the settled ledger:
+    /// level counts, nothing announced and uncounted, no start pending. A
+    /// start of a ledger the witness does not carry, or with a start
+    /// pending, takes the write lock once for its settling reading.
     #[tokio::test]
     async fn attention_later_host_start_of_an_enrolled_settled_ledger_only_reads() {
         use crate::store::AttentionLedgerHostStartOutcome as Outcome;
@@ -12471,5 +12501,116 @@ pub(super) mod tests {
             "{refusal:?}"
         );
         assert!(refusal.to_string().contains("version 2"), "{refusal}");
+    }
+
+    /// The trigger a row uses to cut the head's write after a start's
+    /// intent was made.
+    const HEAD_WRITE_CUT: &str = "CREATE TRIGGER the_row_cuts_the_head_write
+         BEFORE UPDATE ON workgraph_attention_weighing_head
+         BEGIN SELECT RAISE(ABORT, 'the row cuts the head write'); END;";
+
+    /// A HOST START WITH A START THE SETTLING CANNOT SETTLE GOES ON CLOSED.
+    /// The witness holds a pending start, the binding's row holds that
+    /// start and the two counts of starts are level: the reading that
+    /// settles nothing carries the ledger, and the settling reading of the
+    /// same moment unseats the witness. A pending start is not "nothing to
+    /// settle": the start goes to the settling reading and answers that
+    /// attention turns are closed because continuity is not carried, never
+    /// "taken".
+    #[tokio::test]
+    async fn attention_host_start_with_a_start_it_cannot_settle_goes_on_closed() {
+        use crate::store::AttentionLedgerHostStartOutcome as Outcome;
+        use crate::store::AttentionTurnsClosed as Closed;
+
+        let scene = Durable::new(true);
+        let (item, binding) = scene
+            .goal("a start nobody can settle, at a host's start")
+            .await;
+        let item = scene.move_item(&item).await;
+        scene.witness.refuse_next("start_committed");
+        let refused = try_decide(&scene, &binding, &item, 0);
+        assert!(
+            matches!(refused, Err(AttentionLedgerError::ContinuityWitness { .. })),
+            "{refused:?}"
+        );
+        scene
+            .raw()
+            .execute(
+                "UPDATE workgraph_attention_weighing_head SET committed_starts = 0 WHERE id = 1",
+                [],
+            )
+            .expect("the count lowered");
+        let scene = scene.reopen();
+        let rows = scene.ledger_rows();
+        assert!(scene.witness.pending().is_some());
+
+        let start = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(
+            matches!(
+                start,
+                Ok(Outcome::TakenAttentionTurnsClosed {
+                    reason: Closed::ContinuityNotCarried
+                })
+            ),
+            "{start:?}"
+        );
+        assert!(scene.witness.unseated());
+        assert!(scene.witness.pending().is_some(), "the start is kept");
+        let settled = scene.store.settle_attention_continuity();
+        assert!(matches!(settled, Ok(false)), "{settled:?}");
+        assert_eq!(scene.ledger_rows(), rows, "nothing is written");
+    }
+
+    /// A HOST START CLEARS A START INTENT THE LEDGER NEVER COMMITTED. The
+    /// process died between the witness's intent and the ledger's commit:
+    /// the binding's row does not hold the start and the counts are level.
+    /// The reading that settles nothing and the settling reading agree
+    /// that the ledger is carried; the start still goes to the settling
+    /// reading, which rolls the intent back, so nothing is left pending
+    /// after a host's start and the owed turn then starts.
+    #[tokio::test]
+    async fn attention_host_start_clears_a_start_intent_the_ledger_never_committed() {
+        use crate::store::AttentionLedgerHostStartOutcome as Outcome;
+
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("a start cut before its commit").await;
+        let item = scene.move_item(&item).await;
+        scene.raw().execute_batch(HEAD_WRITE_CUT).expect("the cut");
+        scene.witness.refuse_next("start_not_committed");
+        let died = try_decide(&scene, &binding, &item, 0);
+        assert!(
+            matches!(died, Err(AttentionLedgerError::Store(_))),
+            "{died:?}"
+        );
+        scene
+            .raw()
+            .execute_batch("DROP TRIGGER the_row_cuts_the_head_write;")
+            .expect("the cut removed");
+        assert!(
+            scene.witness.pending().is_some(),
+            "the intent stays, as when the process died"
+        );
+        assert_eq!(head_counts(&scene), (0, 0));
+
+        let scene = scene.reopen();
+        let rows = scene.ledger_rows();
+        let start = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(matches!(start, Ok(Outcome::Taken)), "{start:?}");
+        assert_eq!(
+            scene.witness.pending(),
+            None,
+            "the settling reading of the start rolled the intent back"
+        );
+        assert!(
+            scene.witness.calls().ends_with("reading"),
+            "{}",
+            scene.witness.calls()
+        );
+        assert!(!scene.witness.unseated());
+        assert_eq!(scene.ledger_rows(), rows, "nothing is written");
+        assert_eq!(
+            scene.decide(&binding, &item, 0),
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
     }
 }

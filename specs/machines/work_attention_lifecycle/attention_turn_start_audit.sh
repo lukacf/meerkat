@@ -20,7 +20,14 @@
 # and "hand over again" only for the standing attempt while its claim
 # stands, for its recorded target and on a stated de-duplication.
 #
-# usage: attention_turn_start_audit.sh <max-steps> [--mutants] [extra tlc args...]
+# usage: attention_turn_start_audit.sh <max-steps> [--mutants]
+#          [--part space|witnesses|mutants] [extra tlc args...]
+#
+# With no --part it makes the whole-space run, then the witness runs and,
+# with --mutants, the seeded defects, in that order. --part space makes
+# only the whole-space run, --part witnesses only the witness runs and
+# --part mutants only the seeded defects, so the three can be made side by
+# side; every run is made by exactly one of the three parts.
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's step
@@ -37,9 +44,14 @@
 # With --mutants it seeds the defects below, each into a copy of the
 # generated model, and requires TLC to refuse each with the one property it
 # names (the run checks the generated invariants and that property only).
-# Each defect is described where it is seeded.
+# Each defect is described where it is seeded. The least bound is 6. One
+# witness and one seeded defect lie one machine step deeper than the rest;
+# those two runs are made at the given bound plus one, and the whole-space
+# run stays at the given bound.
 # A witness or mutant run uses one worker, so the violation TLC reports is
-# the shallowest one and its trace is whole. Such a run ends as expected
+# the shallowest one and its trace is whole (for a run listed in
+# narrow_runs: the shallowest in the quiet world, see there). Such a run
+# ends as expected
 # only when exactly one line of its log is, whole, `Error: Invariant <name>
 # is violated.` or `Error: Action property <name> is violated.` for the
 # run's own name AND TLC's exit status is neither 0 nor the cap's 3; the
@@ -55,7 +67,7 @@
 # closed as TLC INCOMPLETE (exit 3).
 set -euo pipefail
 
-usage="usage: attention_turn_start_audit.sh <max-steps> [--mutants] [extra tlc args...]"
+usage="usage: attention_turn_start_audit.sh <max-steps> [--mutants] [--part space|witnesses|mutants] [extra tlc args...]"
 max_steps="${1:?${usage}}"
 shift
 run_mutants=false
@@ -63,10 +75,47 @@ if [[ "${1:-}" == "--mutants" ]]; then
   run_mutants=true
   shift
 fi
-if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 5 )); then
-  echo "error: max-steps must be an integer >= 5 (the deepest witness takes 4 machine steps)" >&2
+part=""
+if [[ "${1:-}" == "--part" ]]; then
+  part="${2:-}"
+  case "${part}" in
+    space|witnesses) ;;
+    mutants) run_mutants=true ;;
+    *)
+      echo "error: --part needs space, witnesses or mutants, got '${part}'" >&2
+      exit 2
+      ;;
+  esac
+  shift 2
+fi
+if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 6 )); then
+  echo "error: max-steps must be an integer >= 6 (the deepest witness run at the given bound takes 6 machine steps)" >&2
   exit 2
 fi
+# One witness and one seeded defect lie one machine step deeper than the
+# rest (a later start withdrawn while its binding is paused; the completion
+# of the later start that clears a mark it did not weigh). They run at the
+# given bound plus one; the whole-space run stays at the bound.
+deep_steps=$(( max_steps + 1 ))
+deep_witnesses=" StartWithdrawnWhilePausedIsPutBackWithoutItsMark "
+# The runs whose violation lies nine states or more from the initial state,
+# all of them after an incomplete end, are made in the quiet world the audit
+# module states (AuditQuietWorld: the clock stands, the ledger's epoch and
+# row stay, the target never claims the item, the switch stays on, no
+# first record is unresolved, the binding is never superseded). A
+# constraint only takes behaviors away, so a witness found and a seeded
+# defect refused under it are found and refused in the whole space; with
+# one worker and without it the deepest of these runs took longer than the
+# per-run cap.
+narrow_runs=" witness-StartOverABaselineUnderTheMarker witness-WithdrawnStartIsPutBackWithItsMark witness-WithdrawnStartIsPutBackWithoutItsMark witness-NeverStagedEndIsPutBackWithItsMark witness-SecondIncompleteEndClearsItsOwnMark witness-KeptMarkOwesOneTurn witness-AcknowledgmentDeferredBesideALaterStart witness-NamedWriteDuringTheLaterStartIsKeptByItsCompletion witness-StartWithdrawnWhilePausedIsPutBackWithoutItsMark mutant-start_under_the_marker_clears_its_mark mutant-kept_mark_owes_a_second_turn mutant-acknowledgment_beside_an_outstanding_start mutant-withdrawal_without_its_claim_keeps_the_mark mutant-never_staged_end_without_its_claim_keeps_the_mark mutant-withdrawal_puts_the_mark_back_without_asking_the_claim mutant-withdrawal_under_the_marker_leaves_never_weighed mutant-second_incomplete_end_keeps_its_own_mark mutant-completion_clears_a_mark_it_did_not_weigh "
+# usage: narrow_cfg <run name> <cfg>; adds the quiet world to the
+# constraints of a run listed in narrow_runs
+narrow_cfg() {
+  if [[ "${narrow_runs}" == *" $1 "* ]]; then
+    replace_exact_line "  AuditStateConstraint" "  AuditStateConstraint
+  AuditQuietWorld" "$2"
+  fi
+}
 
 spec_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ci_cfg="${spec_dir}/ci.cfg"
@@ -123,6 +172,38 @@ arms = [
     "ClassifyAttemptDoNotResubmit", "ClassifyAttemptHandOverAgain",
     "ClassifyAttemptNotActivePaused", "ClassifyAttemptNotActiveSuperseded",
     "ClassifyAttemptNotActiveStopped",
+    "TurnEndedIncomplete", "TurnEndedNeverStaged",
+    "MarkAnothersWriteWhileStarted", "MarkAnothersWriteAfterIncompleteEnd",
+    "ClassifyWeighingEndedIncomplete", "ClassifyWeighingOwedAfterIncompleteEnd",
+    "TurnStartAfterIncompleteEnd", "ClassifyAttemptEndedIncomplete",
+    "ReconcileAcknowledgingIncompleteEndActive", "ReconcileAcknowledgingIncompleteEndPaused",
+    "ReconcileAcknowledgingIncompleteEndSuperseded",
+    "ReconcileAcknowledgingIncompleteEndStopped",
+    "AcknowledgeIncompleteEndActive", "AcknowledgeIncompleteEndPaused",
+    "AcknowledgeIncompleteEndSuperseded", "AcknowledgeIncompleteEndStopped",
+    "TurnCompletedKeepingAnothersMarkActive", "TurnCompletedKeepingAnothersMarkPaused",
+    "TurnCompletedKeepingAnothersMarkSuperseded", "TurnCompletedKeepingAnothersMarkStopped",
+    "MarkAnothersWriteWhileTheMarkerStands",
+    "ClassifyWeighingClosedWhileTheMarkerStands", "ClassifyWeighingOwedWhileTheMarkerStands",
+    "TurnStartWhileTheMarkerStands",
+    "WithdrawTurnStartRestoringTheMark", "WithdrawTurnStartUnderTheMarker",
+    "WithdrawTurnStartUnderTheMarkerNotActivePaused",
+    "WithdrawTurnStartUnderTheMarkerNotActiveSuperseded",
+    "WithdrawTurnStartUnderTheMarkerNotActiveStopped",
+    "TurnEndedNeverStagedRestoringTheMark", "TurnEndedNeverStagedUnderTheMarker",
+    "TurnEndedIncompleteOverItsOwnMark",
+    "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive",
+    "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused",
+    "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded",
+    "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped",
+    "AcknowledgeIncompleteEndKeepingAnothersMarkActive",
+    "AcknowledgeIncompleteEndKeepingAnothersMarkPaused",
+    "AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded",
+    "AcknowledgeIncompleteEndKeepingAnothersMarkStopped",
+    "AcknowledgeIncompleteEndAwaitsTheLaterStartActive",
+    "AcknowledgeIncompleteEndAwaitsTheLaterStartPaused",
+    "AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded",
+    "AcknowledgeIncompleteEndAwaitsTheLaterStartStopped",
 ]
 for arm in arms:
     count = text.count("\n" + arm + "(")
@@ -134,7 +215,8 @@ expected = sorted(["phase", "model_step_count", "revision", "paused_until_utc_ms
                    "superseded_by_binding_key", "terminal_at_utc_ms", "weighing_record",
                    "weighed_item_revision", "bound_claimed_at_utc_ms", "weighing_starts",
                    "started_claimed_at_utc_ms", "incomplete_end_starts",
-                   "marked_item_revision"])
+                   "marked_item_revision", "started_over_record",
+                   "started_over_item_revision"])
 assert variables == expected, f"the audit names the generated variables {expected}, model.tla declares {variables}"
 PY
 
@@ -161,6 +243,13 @@ audit_invariants=(
   AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit
   AuditCreationBaselinesOnlyWhenItOwesNothing
   AuditUnstatedReplacementOfOwedWorkIsUnresolved
+  AuditAnEndedStartTakesNoOtherEnd
+  AuditNothingStartsUnderTheMarkerWithoutANamedMark
+  AuditUnderTheMarkerReadsOwedOnlyForANamedMark
+  AuditAStandingMarkIsANamedOne
+  AuditAcknowledgmentIsDeferredOnlyBesideAStart
+  AuditNoUnweighedMarkUnderTheMarker
+  AuditNoPursuerWriteOverAMark
 )
 audit_action_properties=(
   AuditStartOnlyWhileTheClaimStands
@@ -192,18 +281,31 @@ audit_action_properties=(
   AuditReconciliationOnlyWhenGranted
   AuditReconciliationOnlyAtTheItemRevision
   AuditReconciliationOnlyOfTheNamedAttempt
+  AuditEndOnlyOfTheStandingStart
+  AuditEndOnlyOnAReceiptThatNamesTheStart
+  AuditAnyStageAttemptLeavesEffectsUnknown
+  AuditAnEndThatStagedNothingLeavesWhatAWithdrawalLeaves
+  AuditEndedIncompleteLeavesOnlyByAStartOrAReconciliation
+  AuditNoStartAtTheRevisionOfAnEndedStart
+  AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment
+  AuditAMarkOfAnothersWriteKeepsTheRecord
+  AuditNoStartUnderTheMarkerWithoutANamedMark
+  AuditAStartClearsItsMarkOrRemembersWhatItWasMadeOver
+  AuditAStartThatStartedNothingPutsTheRecordBack
+  AuditAnAcknowledgmentKeepsAMarkedWriteOwed
+  AuditACompletionKeepsAMarkOnlyUnderTheMarker
 )
 
-# usage: write_cfg <file> <only>
+# usage: write_cfg <file> <only> [<steps>]
 # <only> is "" (every audit property), one audit property (that property
 # alone), or "NotAuditWitness<name>" (that witness's negation alone). The
 # generated invariants are checked in every run.
 write_cfg() {
-  local cfg="$1" only="$2"
+  local cfg="$1" only="$2" steps="${3:-${max_steps}}"
   cp "${ci_cfg}" "${cfg}"
   replace_exact_line "SPECIFICATION Spec" "SPECIFICATION AuditSpec" "${cfg}"
   replace_exact_line "CONSTANTS" "CONSTANTS
-  AuditMaxSteps = ${max_steps}" "${cfg}"
+  AuditMaxSteps = ${steps}" "${cfg}"
   local properties="" listed="" name
   if [[ -z "${only}" ]]; then
     for name in "${audit_action_properties[@]}"; do
@@ -300,6 +402,7 @@ expect_violation() {
   fi
 }
 
+if [[ -z "${part}" || "${part}" == "space" ]]; then
 safety_cfg="${work_dir}/safety.cfg"
 write_cfg "${safety_cfg}" ""
 run_tlc safety "${safety_cfg}" "${model_dir}" "${safety_workers}" \
@@ -310,6 +413,7 @@ if [[ "${tlc_status}" != "0" ]] \
   || ! grep -q "Model checking completed. No error has been found." "${work_dir}/safety.log"; then
   echo "error: attention turn start audit failed (tlc exit ${tlc_status}, bound ${max_steps})" >&2
   exit 1
+fi
 fi
 
 for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimReadAsClaimLost \
@@ -335,9 +439,29 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   CompletionWeighsThroughTheTurnsOwnWrite \
   PursuerWriteMovesOneRevisionAtATime StartedRecordTakesNoPursuerWrite \
   CreationByAnotherStartsWithNoSecondWrite \
-  ReplacementOfABindingBehindItsItemByWhoMadeIt; do
+  ReplacementOfABindingBehindItsItemByWhoMadeIt \
+  EndedIncompleteStartsNothing EndThatStagedNothingIsOwedAgain \
+  StartAfterAnIncompleteEndUnderTheNextCount MarkerStaysThroughTheLaterCompletion \
+  OrdinaryReconciliationKeepsTheMarker AcknowledgmentBaselinesAndClearsTheMarker \
+  AcknowledgmentOfAnEndTheRecordMovedOnFrom EndedStartIsNeverHandedOverAgain \
+  MarkWhileStartedKeepsTheStart \
+  ReconciledUnderTheMarkerIsClosedForAnUnnamedWrite StartOverABaselineUnderTheMarker \
+  WithdrawnStartIsPutBackWithItsMark WithdrawnStartIsPutBackWithoutItsMark \
+  NeverStagedEndIsPutBackWithItsMark SecondIncompleteEndClearsItsOwnMark \
+  AcknowledgmentKeepsANamedMark KeptMarkOwesOneTurn \
+  AcknowledgmentDeferredBesideALaterStart \
+  NamedWriteDuringTheLaterStartIsKeptByItsCompletion \
+  StartWithdrawnWhilePausedIsPutBackWithoutItsMark; do
+  if [[ -n "${part}" && "${part}" != "witnesses" ]]; then
+    break
+  fi
   cfg="${work_dir}/witness-${witness}.cfg"
-  write_cfg "${cfg}" "NotAuditWitness${witness}"
+  witness_steps="${max_steps}"
+  if [[ "${deep_witnesses}" == *" ${witness} "* ]]; then
+    witness_steps="${deep_steps}"
+  fi
+  write_cfg "${cfg}" "NotAuditWitness${witness}" "${witness_steps}"
+  narrow_cfg "witness-${witness}" "${cfg}"
   # One worker: TLC explores breadth first in order and prints the whole
   # trace of the shallowest state that reaches the witness.
   run_tlc "witness-${witness}" "${cfg}" "${model_dir}" 1 \
@@ -348,7 +472,7 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   echo "witness ${witness} reached in ${depth} states"
 done
 
-if [[ "${run_mutants}" == "true" ]]; then
+if [[ "${run_mutants}" == "true" && ( -z "${part}" || "${part}" == "mutants" ) ]]; then
   # Shared by every mutant edit: each helper rewrites the copied generated
   # model in place and requires exactly one match.
   mutate_prelude='
@@ -425,7 +549,8 @@ AT_OR_BEHIND = "(item_revision >= weighed_item_revision)"
       exit 1
     fi
     local cfg="${work_dir}/mutant-${name}.cfg"
-    write_cfg "${cfg}" "${property}"
+    write_cfg "${cfg}" "${property}" "${mutant_steps:-${max_steps}}"
+    narrow_cfg "mutant-${name}" "${cfg}"
     # One worker: the violation reported is the shallowest one.
     run_tlc "mutant-${name}" "${cfg}" "${dir}" 1 \
       "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
@@ -951,5 +1076,531 @@ PY
     "Action property AuditReconciliationOnlyOfAnOpenOrUncarriedRecord" <<'PY'
 replace_arm_line("ReconcileWeighingActive", 'weighing_record = "Started"', "    /\\ TRUE")
 PY
+
+  # --- A start whose run ended without completing ---
+
+  # The end taken with one of its guards dropped, one defect each: on a
+  # record that is not started, for another revision, for another start,
+  # in a binding that is not Active.
+  mutate end_of_a_record_that_is_not_started AuditEndOnlyOfTheStandingStart \
+    "Action property AuditEndOnlyOfTheStandingStart" <<'PY'
+replace_arm_line(
+    "TurnEndedIncomplete", '    /\\ (weighing_record = "Started")', "    /\\ TRUE", whole_line=True
+)
+PY
+
+  mutate end_of_another_revision AuditEndOnlyOfTheStandingStart \
+    "Action property AuditEndOnlyOfTheStandingStart" <<'PY'
+replace_arm_line(
+    "TurnEndedIncomplete",
+    "    /\\ (weighed_item_revision = item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate end_of_another_start AuditEndOnlyOfTheStandingStart \
+    "Action property AuditEndOnlyOfTheStandingStart" <<'PY'
+replace_arm_line(
+    "TurnEndedIncomplete",
+    "    /\\ (weighing_starts = (offered_starts + 1))",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate end_in_a_binding_that_is_not_active AuditEndOnlyOfTheStandingStart \
+    "Action property AuditEndOnlyOfTheStandingStart" <<'PY'
+replace_arm_line("TurnEndedIncomplete", '    /\\ phase = "Active"', "    /\\ TRUE", whole_line=True)
+PY
+
+  # The end taken without the receipt's positive word: from a receipt that
+  # does not name the start, and from a run that did not end without
+  # completing.
+  mutate end_without_a_receipt_that_names_the_start AuditEndOnlyOnAReceiptThatNamesTheStart \
+    "Action property AuditEndOnlyOnAReceiptThatNamesTheStart" <<'PY'
+replace_arm_line(
+    "TurnEndedIncomplete",
+    "    /\\ (receipt_names_the_start = TRUE)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate end_of_a_run_that_did_not_end_incomplete AuditEndOnlyOnAReceiptThatNamesTheStart \
+    "Action property AuditEndOnlyOnAReceiptThatNamesTheStart" <<'PY'
+replace_arm_line(
+    "TurnEndedIncomplete",
+    '    /\\ (terminal = "EndedWithoutCompleting")',
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # The split on the stage count, each way: an end with effects unknown
+  # taken though nothing was staged, and an end read as "started nothing"
+  # though a request was staged.
+  mutate effects_unknown_though_nothing_was_staged \
+    AuditAnEndThatStagedNothingLeavesWhatAWithdrawalLeaves \
+    "Action property AuditAnEndThatStagedNothingLeavesWhatAWithdrawalLeaves" <<'PY'
+replace_arm_line(
+    "TurnEndedIncomplete", "    /\\ (stage_attempts # 0)", "    /\\ TRUE", whole_line=True
+)
+PY
+
+  mutate started_nothing_though_a_request_was_staged AuditAnyStageAttemptLeavesEffectsUnknown \
+    "Action property AuditAnyStageAttemptLeavesEffectsUnknown" <<'PY'
+replace_arm_line(
+    "TurnEndedNeverStaged", "    /\\ (stage_attempts = 0)", "    /\\ TRUE", whole_line=True
+)
+PY
+
+  # The end with effects unknown leaving another state than its own:
+  # weighed (as if the run had completed) and baselined (as if nothing were
+  # owed and nothing unknown).
+  mutate incomplete_end_leaves_the_record_weighed AuditAnyStageAttemptLeavesEffectsUnknown \
+    "Action property AuditAnyStageAttemptLeavesEffectsUnknown" <<'PY'
+replace_arm_line(
+    "TurnEndedIncomplete",
+    "    /\\ weighing_record' = \"EndedIncomplete\"",
+    "    /\\ weighing_record' = \"Weighed\"",
+    whole_line=True,
+)
+PY
+
+  mutate incomplete_end_leaves_the_record_baselined AuditAnyStageAttemptLeavesEffectsUnknown \
+    "Action property AuditAnyStageAttemptLeavesEffectsUnknown" <<'PY'
+replace_arm_line(
+    "TurnEndedIncomplete",
+    "    /\\ weighing_record' = \"EndedIncomplete\"",
+    "    /\\ weighing_record' = \"Baselined\"",
+    whole_line=True,
+)
+PY
+
+  # The end is a resolution: taken only while continuity is carried, and
+  # only on a record the ledger's evidence carries.
+  resolution_defect incomplete_end_without_continuity TurnEndedIncomplete
+  resolution_defect end_that_staged_nothing_without_continuity TurnEndedNeverStaged
+  trust_defect incomplete_end_on_a_row_of_another_epoch TurnEndedIncomplete "${epoch_line}"
+  trust_defect incomplete_end_on_a_row_of_another_binding TurnEndedIncomplete "${names_line}"
+  trust_defect incomplete_end_on_a_record_ahead_of_its_item TurnEndedIncomplete \
+    "${ahead_line_of_the_completion}"
+
+  # A start after an incomplete end with no write marked as another's: it
+  # is a start nobody owed, and it can be made at the ended start's own
+  # revision.
+  mutate start_after_an_incomplete_end_without_anothers_mark AuditStartOnlyWhenOwed \
+    "Action property AuditStartOnlyWhenOwed" <<'PY'
+replace_arm_line(
+    "TurnStartAfterIncompleteEnd",
+    "    /\\ (weighed_item_revision < marked_item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate start_at_the_revision_of_an_ended_start AuditNoStartAtTheRevisionOfAnEndedStart \
+    "Action property AuditNoStartAtTheRevisionOfAnEndedStart" <<'PY'
+replace_arm_line(
+    "TurnStartAfterIncompleteEnd",
+    "    /\\ (weighed_item_revision < marked_item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # A mark that does not say who wrote, taken on an ended record and on a
+  # started one: a turn is then owed, or starts, for a write nobody
+  # attributed.
+  mutate mark_with_no_attribution_after_an_incomplete_end \
+    AuditNothingStartsUnderTheMarkerWithoutANamedMark \
+    "Invariant AuditNothingStartsUnderTheMarkerWithoutANamedMark" <<'PY'
+replace_arm_line(
+    "MarkAnothersWriteAfterIncompleteEnd",
+    '    /\\ (written_by = "AnotherThanAPursuer")',
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate mark_with_no_attribution_while_started \
+    AuditUnderTheMarkerReadsOwedOnlyForANamedMark \
+    "Invariant AuditUnderTheMarkerReadsOwedOnlyForANamedMark" <<'PY'
+replace_arm_line(
+    "MarkAnothersWriteWhileStarted",
+    '    /\\ (written_by = "AnotherThanAPursuer")',
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # An unweighed mark that takes an ended record back to never weighed. An
+  # ended record always carries the marker, so the arm refuses it twice: by
+  # the record's value and by the marker. The defect takes out both (without
+  # the marker's conjunct alone the mark is still refused there, and
+  # unweighed_mark_under_the_marker below is that defect).
+  mutate unweighed_mark_reopens_an_ended_record \
+    AuditEndedIncompleteLeavesOnlyByAStartOrAReconciliation \
+    "Action property AuditEndedIncompleteLeavesOnlyByAStartOrAReconciliation" <<'PY'
+replace_arm_line(
+    "MarkUnweighedUnclaimed",
+    '    /\\ (weighing_record # "EndedIncomplete")',
+    "    /\\ TRUE",
+    whole_line=True,
+)
+replace_arm_line(
+    "MarkUnweighedUnclaimed",
+    "    /\\ (incomplete_end_starts = 0)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # A completion that takes the ended start.
+  mutate completion_of_an_ended_start AuditAnEndedStartTakesNoOtherEnd \
+    "Invariant AuditAnEndedStartTakesNoOtherEnd" <<'PY'
+replace_arm_line(
+    "TurnCompletedActive", '    /\\ (weighing_record = "Started")', "    /\\ TRUE", whole_line=True
+)
+PY
+
+  # Both verdicts of an ended record at once.
+  mutate two_verdicts_of_an_ended_record AuditVerdictExactlyOne \
+    "Invariant AuditVerdictExactlyOne" <<'PY'
+replace_arm_line(
+    "ClassifyWeighingEndedIncomplete",
+    "    /\\ (marked_item_revision <= weighed_item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # The marker cleared by anything but its acknowledgment: by the later
+  # start's completion, and by an ordinary reconciliation.
+  mutate marker_cleared_by_a_completion AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment \
+    "Action property AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment" <<'PY'
+frame, variables = frame_variables("TurnCompletedActive")
+assert "incomplete_end_starts" in variables, f"the completion's frame does not hold the marker: {variables}"
+kept = ", ".join(variable for variable in variables if variable != "incomplete_end_starts")
+replace_arm_line(
+    "TurnCompletedActive",
+    frame,
+    "    /\\ incomplete_end_starts' = 0\n    /\\ UNCHANGED << " + kept + " >>",
+    whole_line=True,
+)
+PY
+
+  mutate marker_cleared_by_an_ordinary_reconciliation \
+    AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment \
+    "Action property AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment" <<'PY'
+frame, variables = frame_variables("ReconcileWeighingActive")
+assert "incomplete_end_starts" in variables, f"the reconciliation's frame does not hold the marker: {variables}"
+kept = ", ".join(variable for variable in variables if variable != "incomplete_end_starts")
+replace_arm_line(
+    "ReconcileWeighingActive",
+    frame,
+    "    /\\ incomplete_end_starts' = 0\n    /\\ UNCHANGED << " + kept + " >>",
+    whole_line=True,
+)
+PY
+
+  # The acknowledgment with one of its guards dropped: without the
+  # operator's own word, for another start than the marker's, without the
+  # host's grant, and on a row of another epoch.
+  mutate acknowledgment_without_the_operators_word \
+    AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment \
+    "Action property AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment" <<'PY'
+replace_arm_line(
+    "AcknowledgeIncompleteEndActive",
+    "    /\\ (acknowledges_incomplete_end = TRUE)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate acknowledgment_of_another_start AuditReconciliationOnlyOfTheNamedAttempt \
+    "Action property AuditReconciliationOnlyOfTheNamedAttempt" <<'PY'
+replace_arm_line(
+    "AcknowledgeIncompleteEndActive",
+    "    /\\ (incomplete_end_starts = offered_starts)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate acknowledgment_without_a_grant AuditReconciliationOnlyWhenGranted \
+    "Action property AuditReconciliationOnlyWhenGranted" <<'PY'
+replace_arm_line(
+    "ReconcileAcknowledgingIncompleteEndActive",
+    '    /\\ (grant = "HostOperator")',
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate acknowledgment_on_a_row_of_another_epoch \
+    AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment \
+    "Action property AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment" <<'PY'
+replace_arm_line(
+    "AcknowledgeIncompleteEndActive",
+    "    /\\ (record_epoch = ledger_epoch)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # --- While an incomplete end stands unacknowledged ---
+
+  # A mark that names nobody, or names the binding's own target, stored on
+  # a record that stands at a revision under the marker (and so standing
+  # through an acknowledgment): the machine's mark is then no mark the
+  # audit kept.
+  mutate unnamed_mark_under_the_marker AuditAStandingMarkIsANamedOne \
+    "Invariant AuditAStandingMarkIsANamedOne" <<'PY'
+replace_arm_line(
+    "MarkAnothersWriteWhileTheMarkerStands",
+    '    /\\ (written_by = "AnotherThanAPursuer")',
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate mark_naming_the_target_under_the_marker AuditAStandingMarkIsANamedOne \
+    "Invariant AuditAStandingMarkIsANamedOne" <<'PY'
+replace_arm_line(
+    "MarkAnothersWriteWhileTheMarkerStands",
+    "    /\\ (writer_is_the_bindings_target = FALSE)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate mark_naming_the_target_after_an_incomplete_end AuditAStandingMarkIsANamedOne \
+    "Invariant AuditAStandingMarkIsANamedOne" <<'PY'
+replace_arm_line(
+    "MarkAnothersWriteAfterIncompleteEnd",
+    "    /\\ (writer_is_the_bindings_target = FALSE)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate mark_naming_the_target_while_started AuditAStandingMarkIsANamedOne \
+    "Invariant AuditAStandingMarkIsANamedOne" <<'PY'
+replace_arm_line(
+    "MarkAnothersWriteWhileStarted",
+    "    /\\ (writer_is_the_bindings_target = FALSE)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # The ordinary verdict, the first start, the unweighed mark and a
+  # pursuer's write taken under the marker.
+  mutate behind_verdict_under_the_marker AuditUnderTheMarkerReadsOwedOnlyForANamedMark \
+    "Invariant AuditUnderTheMarkerReadsOwedOnlyForANamedMark" <<'PY'
+replace_arm_line(
+    "ClassifyWeighingBehind",
+    "    /\\ (incomplete_end_starts = 0)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # The first start's arm taken under the marker starts a turn for a write
+  # nobody is named for; the started record remembers nothing it was made
+  # over, which the generated invariant refuses first.
+  mutate first_start_under_the_marker AuditNoStartUnderTheMarkerWithoutANamedMark \
+    "Invariant a_start_under_the_marker_remembers_what_it_was_made_over" <<'PY'
+replace_arm_line(
+    "TurnStartFirst",
+    "    /\\ (incomplete_end_starts = 0)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate unweighed_mark_under_the_marker AuditNoUnweighedMarkUnderTheMarker \
+    "Invariant AuditNoUnweighedMarkUnderTheMarker" <<'PY'
+replace_arm_line(
+    "MarkUnweighedUnclaimed",
+    "    /\\ (incomplete_end_starts = 0)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  mutate pursuer_write_over_a_marked_record AuditNoPursuerWriteOverAMark \
+    "Invariant AuditNoPursuerWriteOverAMark" <<'PY'
+replace_arm_line(
+    "WeighPursuerWriteBaselinedActive",
+    "    /\\ (marked_item_revision = 0)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # A start made under the marker for no marked write.
+  mutate start_over_a_baseline_without_a_mark AuditNoStartUnderTheMarkerWithoutANamedMark \
+    "Action property AuditNoStartUnderTheMarkerWithoutANamedMark" <<'PY'
+replace_arm_line(
+    "TurnStartWhileTheMarkerStands",
+    "    /\\ (weighed_item_revision < marked_item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # A start made under the marker that clears the mark it was made for:
+  # its withdrawal could then put nothing back.
+  mutate start_under_the_marker_clears_its_mark \
+    AuditAStartClearsItsMarkOrRemembersWhatItWasMadeOver \
+    "Action property AuditAStartClearsItsMarkOrRemembersWhatItWasMadeOver" <<'PY'
+frame, variables = frame_variables("TurnStartAfterIncompleteEnd")
+assert "marked_item_revision" in variables, f"the start's frame does not hold the mark: {variables}"
+kept = ", ".join(variable for variable in variables if variable != "marked_item_revision")
+replace_arm_line(
+    "TurnStartAfterIncompleteEnd",
+    frame,
+    "    /\\ marked_item_revision' = 0\n    /\\ UNCHANGED << " + kept + " >>",
+    whole_line=True,
+)
+PY
+
+  # A mark kept by an acknowledgment that owes two turns: the first start
+  # does not clear it. The generated invariant refuses the started record
+  # that still carries it.
+  mutate kept_mark_owes_a_second_turn AuditAStartClearsItsMarkOrRemembersWhatItWasMadeOver \
+    "Invariant anothers_write_is_marked_only_past_a_start" <<'PY'
+replace_arm_line(
+    "TurnStartFirst",
+    "    /\\ marked_item_revision' = 0",
+    "    /\\ marked_item_revision' = marked_item_revision",
+    whole_line=True,
+)
+PY
+
+  # A mark kept by an acknowledgment that owes no turn: the acknowledgment
+  # taken over a marked write settles the record at the item's revision
+  # and drops the mark, as it does when nothing is marked.
+  mutate acknowledgment_drops_a_marked_write AuditAnAcknowledgmentKeepsAMarkedWriteOwed \
+    "Action property AuditAnAcknowledgmentKeepsAMarkedWriteOwed" <<'PY'
+frame, variables = frame_variables("ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive")
+for member in ("weighed_item_revision", "marked_item_revision"):
+    assert member in variables, f"the acknowledgment's frame does not hold {member}: {variables}"
+kept = ", ".join(
+    variable for variable in variables
+    if variable not in ("weighed_item_revision", "marked_item_revision")
+)
+replace_arm_line(
+    "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive",
+    frame,
+    "    /\\ weighed_item_revision' = item_revision\n    /\\ marked_item_revision' = 0\n"
+    "    /\\ UNCHANGED << " + kept + " >>",
+    whole_line=True,
+)
+PY
+
+  # The same acknowledgment settling at the item's revision while it keeps
+  # the mark: a mark at or before the baseline, which the generated
+  # invariant refuses.
+  mutate acknowledgment_settles_past_a_kept_mark AuditAnAcknowledgmentKeepsAMarkedWriteOwed \
+    "Invariant anothers_write_is_marked_only_past_a_start" <<'PY'
+frame, variables = frame_variables("ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive")
+assert "weighed_item_revision" in variables, f"the acknowledgment's frame does not hold the revision: {variables}"
+kept = ", ".join(variable for variable in variables if variable != "weighed_item_revision")
+replace_arm_line(
+    "ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive",
+    frame,
+    "    /\\ weighed_item_revision' = item_revision\n    /\\ UNCHANGED << " + kept + " >>",
+    whole_line=True,
+)
+PY
+
+  # The acknowledgment taken beside an outstanding start: the marker is
+  # cleared under a start that still remembers what it was made over.
+  mutate acknowledgment_beside_an_outstanding_start AuditAnAcknowledgmentKeepsAMarkedWriteOwed \
+    "Invariant only_a_start_under_the_marker_remembers_what_it_was_made_over" <<'PY'
+replace_arm_line(
+    "AcknowledgeIncompleteEndKeepingAnothersMarkActive",
+    '    /\\ (weighing_record # "Started")',
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # The put-back with the mark where the proof cannot be shown: the claim
+  # the start was made under no longer stands.
+  mutate withdrawal_without_its_claim_keeps_the_mark \
+    AuditAStartThatStartedNothingPutsTheRecordBack \
+    "Action property AuditAStartThatStartedNothingPutsTheRecordBack" <<'PY'
+replace_arm_line(
+    "WithdrawTurnStartUnderTheMarker",
+    "    /\\ marked_item_revision' = 0",
+    "    /\\ marked_item_revision' = marked_item_revision",
+    whole_line=True,
+)
+PY
+
+  mutate never_staged_end_without_its_claim_keeps_the_mark \
+    AuditAStartThatStartedNothingPutsTheRecordBack \
+    "Action property AuditAStartThatStartedNothingPutsTheRecordBack" <<'PY'
+replace_arm_line(
+    "TurnEndedNeverStagedUnderTheMarker",
+    "    /\\ marked_item_revision' = 0",
+    "    /\\ marked_item_revision' = marked_item_revision",
+    whole_line=True,
+)
+PY
+
+  # The put-back with the mark without asking the claim at all.
+  mutate withdrawal_puts_the_mark_back_without_asking_the_claim \
+    AuditAStartThatStartedNothingPutsTheRecordBack \
+    "Action property AuditAStartThatStartedNothingPutsTheRecordBack" <<'PY'
+replace_arm_line(
+    "WithdrawTurnStartRestoringTheMark",
+    "attention_claim_stands(",
+    "    /\\ TRUE",
+)
+PY
+
+  # A withdrawal under the marker that leaves the record never weighed, as
+  # the ordinary withdrawal does: the generated invariant refuses what it
+  # leaves behind.
+  mutate withdrawal_under_the_marker_leaves_never_weighed \
+    AuditAStartThatStartedNothingPutsTheRecordBack \
+    "Invariant only_a_start_under_the_marker_remembers_what_it_was_made_over" <<'PY'
+replace_arm_line(
+    "WithdrawTurnStartActive",
+    "    /\\ (incomplete_end_starts = 0)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # A second incomplete end that keeps the mark its start was made for.
+  mutate second_incomplete_end_keeps_its_own_mark AuditAnyStageAttemptLeavesEffectsUnknown \
+    "Invariant anothers_write_is_marked_only_past_a_start" <<'PY'
+replace_arm_line(
+    "TurnEndedIncompleteOverItsOwnMark",
+    "    /\\ marked_item_revision' = 0",
+    "    /\\ marked_item_revision' = marked_item_revision",
+    whole_line=True,
+)
+PY
+
+  # One machine step deeper than the rest: the completion of the later
+  # start clears a mark the turn did not weigh.
+  mutant_steps="${deep_steps}"
+  mutate completion_clears_a_mark_it_did_not_weigh AuditACompletionKeepsAMarkOnlyUnderTheMarker \
+    "Action property AuditACompletionKeepsAMarkOnlyUnderTheMarker" <<'PY'
+replace_arm_line(
+    "TurnCompletedActive",
+    "marked_item_revision <= weighed_through_item_revision",
+    "    /\\ TRUE",
+)
+PY
+  unset mutant_steps
 fi
-echo "attention turn start audit passed at model_step_count <= ${max_steps}"
+echo "attention turn start audit${part:+ (part ${part})} passed at model_step_count <= ${max_steps}"

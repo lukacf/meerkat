@@ -29537,6 +29537,18 @@ function formatAbsoluteTime(value) {
     second: "2-digit"
   });
 }
+function formatLocalDay(value) {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const ms = toEpochMs(value);
+  if (ms === null) return "";
+  const date6 = new Date(ms);
+  const pad4 = (part) => String(part).padStart(2, "0");
+  return "".concat(date6.getFullYear(), "-").concat(pad4(date6.getMonth() + 1), "-").concat(pad4(date6.getDate()));
+}
+function isPastTime(value, now3 = Date.now()) {
+  const ms = toEpochMs(value);
+  return ms !== null && ms < now3;
+}
 function formatClockTime(value) {
   const ms = toEpochMs(value);
   if (ms === null) return "";
@@ -48827,9 +48839,6 @@ function rememberFlag2(registry2, key, value) {
 function itemStatusLabel(status) {
   return ITEM_STATUS_LABEL[status] || status.replace(/_/g, " ");
 }
-function formatDay(iso) {
-  return typeof iso === "string" && iso.length >= 10 ? iso.slice(0, 10) : "";
-}
 function formatClock(iso) {
   if (!iso) return "";
   const date6 = new Date(iso);
@@ -48859,8 +48868,9 @@ function ItemRow({
   const terminal = row.status === "completed" || row.status === "cancelled" || row.status === "failed";
   const canClaim = Boolean(actions?.onClaim) && row.status === "open" && !row.ownerLabel;
   const canClose = Boolean(actions?.onClose) && !terminal && row.status !== "blocked";
-  const dueDay = formatDay(row.dueAt);
-  const finishDay = formatDay(row.finishBy);
+  const dueDay = formatLocalDay(row.dueAt);
+  const finishDay = formatLocalDay(row.finishBy);
+  const finishPassed = !terminal && isPastTime(row.finishBy);
   return /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)(
     "li",
     {
@@ -48889,10 +48899,7 @@ function ItemRow({
                   "From ",
                   dueDay
                 ] }) : null,
-                finishDay ? /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)("span", { className: "cc-work-graph__chip", title: "Target day to finish. Nothing is held back when it passes.", children: [
-                  "Finish by ",
-                  finishDay
-                ] }) : null,
+                finishDay ? /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("span", { className: "cc-work-graph__chip", title: "Target day to finish. Nothing is held back when it passes.", children: "Finish by ".concat(finishDay).concat(finishPassed ? " (passed)" : "") }) : null,
                 hasDetail ? /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("span", { className: "cc-work-graph__item-chevron", "aria-hidden": "true", children: expanded ? "\u25BE" : "\u25B8" }) : /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("span", { className: "cc-work-graph__item-status", children: itemStatusLabel(row.status) })
               ]
             }
@@ -48949,7 +48956,7 @@ function ItemRow({
             ] }) : null,
             row.updatedAt ? /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)("span", { children: [
               "updated ",
-              formatDay(row.updatedAt),
+              formatLocalDay(row.updatedAt),
               " ",
               formatClock(row.updatedAt)
             ] }) : null
@@ -84515,12 +84522,21 @@ function linkMeta(entry, directory) {
 }
 function timing(item) {
   const at = (value, label2, key) => value ? { key, label: label2, value: /* @__PURE__ */ (0, import_jsx_runtime115.jsx)(RelativeTime, { value, title: formatAbsoluteTime(value) }) } : null;
+  const finishDay = formatLocalDay(item.finish_by);
+  const finishBy = finishDay ? {
+    key: "finish-by",
+    label: "Finish by",
+    value: /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)(import_jsx_runtime115.Fragment, { children: [
+      "".concat(finishDay).concat(!isWorkGraphTerminal(item.status) && isPastTime(item.finish_by) ? " (passed)" : "", ", "),
+      /* @__PURE__ */ (0, import_jsx_runtime115.jsx)(RelativeTime, { value: item.finish_by, title: formatAbsoluteTime(item.finish_by) })
+    ] })
+  } : null;
   return [
     at(item.created_at, "Created", "created"),
     at(item.claim?.claimed_at, "Claimed", "claimed"),
     at(item.claim?.lease_expires_at, "Lease ends", "lease"),
     at(item.due_at, "Available from", "due"),
-    at(item.finish_by, "Finish by", "finish-by"),
+    finishBy,
     at(item.not_before, "Not before", "not-before"),
     at(item.snoozed_until, "Snoozed until", "snoozed"),
     at(item.terminal_at, "Done", "done"),
@@ -95850,7 +95866,7 @@ function useQuestionSets(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "cdfe8dafdec4".trim() : "";
+  const named = true ? "a95a28e583f1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

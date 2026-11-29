@@ -43,11 +43,11 @@ because a census without `--crate` tests every release crate: it says that
 it has nothing to test and exits 0, as a census of an empty partition does.
 
 Exit: `run` is non-zero when the census fails (make's status); with
-`--phase` that is the last phase's status, and an earlier phase is non-zero
-only when it could not run its command (a usage error, a failed packaging).
-2 = usage error (an unknown job or phase, a phase for a partition job, a
-NAME that is not a crate name, a release list with a repeated or malformed
-name).
+`--phase` it is non-zero when the phase's command fails, and for the last
+phase when the crate's row has any problem, so the step of a failed command
+fails and with it the job. 2 = usage error (an unknown job or phase, a phase
+for a partition job, a NAME that is not a crate name, a release list with a
+repeated or malformed name).
 """
 
 from __future__ import annotations

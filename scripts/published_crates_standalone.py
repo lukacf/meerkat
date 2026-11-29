@@ -35,10 +35,13 @@ scripts/release-rust-crates.sh lists.
       in that order with the same DIR, run the commands the census of NAME
       runs, in its order. Each writes its part to DIR/parts; the last reads
       the parts and writes the census.json the unphased census of NAME
-      writes. A phase exits 0 when its command ran, whatever the command's
-      exit code (the part records it); the last phase's exit code is the
-      census's. A phase whose earlier parts are missing or unreadable, or
-      whose own part exists, is a usage error before its command runs.
+      writes, so that file exists only when every part does. A phase exits 1
+      when its command fails, after writing its part (which records the exit
+      code); the later phases still run, as the unphased census runs its
+      later commands, and the last phase's exit code is the census's: 1 when
+      the row has any problem. A phase whose earlier parts are missing or
+      unreadable, or whose own part exists, is a usage error before its
+      command runs.
 
   published_crates_standalone.py guard [--crate NAME ...]
 
@@ -1487,9 +1490,11 @@ def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str,
             write_census_part(out, crate, phase, part)
             print(f"  {crate:<36}{phase}: exit code {part['rc']}", flush=True)
             if phase != CENSUS_PHASES[-1]:
-                # The command's exit code is in the part. The verdict, and
-                # with it the exit code of the census, is the last phase's.
-                return 0
+                # A phase fails as its command fails: its part holds the exit
+                # code for the row, and the step that ran it is not green.
+                # The later phases still run their commands, as the unphased
+                # census does after a failed one.
+                return 0 if part["rc"] == 0 else 1
             parts = {**earlier, phase: read_census_part(out, crate, phase)}
         row = census_row(crate, features, stack, entry, parts, packages[crate], str(dirs[crate].relative_to(root)))
         failed |= bool(row["problems"])

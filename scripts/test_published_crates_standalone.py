@@ -1421,17 +1421,26 @@ class CensusPhases(unittest.TestCase):
         (["test", "-p", "demo", "--features", "test-support,workspace-tests", "--", "--list", "--format", "terse"],
          "the repository", "target-workspace", "demo.list-workspace.log"),
     ]
+    # name -> (the commands' answers, the unphased census's exit code, the
+    # four phases' exit codes). A phase fails as its command fails; the last
+    # also fails on any problem of the row, as the unphased census does.
     SCENARIOS = {
-        "every command passes": (phased_outputs(), 0),
-        "the naive build fails": (phased_outputs(naive=(101, "error: could not compile `demo`\n")), 1),
-        "a test fails": (phased_outputs(test=(101, "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\n")), 1),
-        "the standalone listing fails": (phased_outputs(list_standalone=(101, "error: could not compile `demo`\n")), 1),
-        "the workspace listing fails": (phased_outputs(list_workspace=(101, "error: could not compile `demo`\n")), 1),
+        "every command passes": (phased_outputs(), 0, [0, 0, 0, 0]),
+        "the naive build fails": (
+            phased_outputs(naive=(101, "error: could not compile `demo`\n")), 1, [1, 0, 0, 1]),
+        "a test fails": (
+            phased_outputs(test=(101, "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\n")),
+            1, [0, 1, 0, 1]),
+        "the standalone listing fails": (
+            phased_outputs(list_standalone=(101, "error: could not compile `demo`\n")), 1, [0, 0, 1, 1]),
+        "the workspace listing fails": (
+            phased_outputs(list_workspace=(101, "error: could not compile `demo`\n")), 1, [0, 0, 0, 1]),
         "the package lost a test": (
-            phased_outputs(list_standalone=(0, phased_listing("demo-0.9.12", names=("tests::alpha",)))), 1),
+            phased_outputs(list_standalone=(0, phased_listing("demo-0.9.12", names=("tests::alpha",)))),
+            1, [0, 0, 0, 1]),
         "every command fails": (
             phased_outputs(naive=(101, "error\n"), test=(101, "error\n"), list_standalone=(101, "error\n"),
-                           list_workspace=(101, "error\n")), 1),
+                           list_workspace=(101, "error\n")), 1, [1, 1, 1, 1]),
     }
 
     def setUp(self):
@@ -1522,7 +1531,7 @@ class CensusPhases(unittest.TestCase):
         self.assertEqual(set(pcs.CENSUS_PART_MEMBERS), set(pcs.CENSUS_PHASES))
 
     def test_the_phases_together_run_exactly_the_census_commands_in_its_order(self):
-        for name, (outputs, _code) in self.SCENARIOS.items():
+        for name, (outputs, _code, _codes) in self.SCENARIOS.items():
             with self.subTest(name):
                 self.census(self.tmp / f"whole {name}", outputs)
                 self.assertEqual(self.ran, self.COMMANDS, "the unphased census, whatever its commands answer")
@@ -1531,16 +1540,15 @@ class CensusPhases(unittest.TestCase):
                                  [[command] for command in self.COMMANDS])
 
     def test_the_last_phase_writes_the_census_the_unphased_census_writes(self):
-        for name, (outputs, expected) in self.SCENARIOS.items():
+        for name, (outputs, expected, codes) in self.SCENARIOS.items():
             with self.subTest(name):
                 whole, phased = self.tmp / f"whole {name}", self.tmp / f"phased {name}"
                 code, printed = self.census(whole, outputs)
                 self.assertEqual(code, expected)
                 phases = self.phases(phased, outputs)
                 self.assertEqual((phased / "census.json").read_bytes(), (whole / "census.json").read_bytes())
-                # A command's failure is in its part; the verdict, and the
-                # report, are the last phase's alone.
-                self.assertEqual([code for _phase, code, _ran, _printed, _report in phases], [0, 0, 0, expected])
+                self.assertEqual([code for _phase, code, _ran, _printed, _report in phases], codes)
+                self.assertEqual(codes[-1], expected, "the last phase's exit code is the unphased census's")
                 self.assertEqual([report for _phase, _code, _ran, _printed, report in phases],
                                  [False, False, False, True])
                 self.assertTrue(phases[-1][3].endswith(printed), phases[-1][3])
@@ -1550,15 +1558,51 @@ class CensusPhases(unittest.TestCase):
                                  sorted(f"demo.{phase}.json" for phase in pcs.CENSUS_PHASES))
 
     def test_each_phase_writes_its_own_part_with_its_commands_exit_code(self):
-        outputs, _code = self.SCENARIOS["every command fails"]
+        outputs, _code, _codes = self.SCENARIOS["every command fails"]
         out = self.tmp / "phased"
         for index, phase in enumerate(pcs.CENSUS_PHASES[:-1]):
-            _code, printed = self.census(out, outputs, phase)
+            code, printed = self.census(out, outputs, phase)
+            self.assertEqual(code, 1)
             part = json.loads(pcs.census_part_path(out, "demo", phase).read_text())
             self.assertEqual((part["crate"], part["phase"], part["rc"]), ("demo", phase, 101))
             self.assertEqual(printed, f"  {'demo':<36}{phase}: exit code 101\n")
             later = pcs.CENSUS_PHASES[index + 1 :]
             self.assertFalse([name for name in later if pcs.census_part_path(out, "demo", name).exists()])
+
+    def test_a_phase_fails_as_its_command_fails_and_the_later_phases_still_run_theirs(self):
+        for name, (outputs, expected, codes) in self.SCENARIOS.items():
+            with self.subTest(name):
+                failed = [0 if outputs[log][0] == 0 else 1 for _cmd, _where, _target, log in self.COMMANDS]
+                phases = self.phases(self.tmp / name, outputs)
+                # Every phase ran its command, whatever the earlier ones
+                # answered, and none passed over a failed command.
+                self.assertEqual([len(ran) for _phase, _code, ran, _printed, _report in phases], [1, 1, 1, 1])
+                self.assertEqual([code for _phase, code, _ran, _printed, _report in phases][:-1], failed[:-1])
+                self.assertEqual(codes[:-1], failed[:-1])
+                # The last phase fails on its own command and on any problem
+                # of the row: a failed earlier command is one.
+                self.assertEqual(phases[-1][1], expected)
+                self.assertTrue(not any(failed) or expected == 1, "a failed command never ends in a passed census")
+
+    def test_the_report_exists_only_when_every_part_exists(self):
+        outputs = phased_outputs()
+        out = self.tmp / "phased"
+        for index, phase in enumerate(pcs.CENSUS_PHASES):
+            self.assertFalse((out / "census.json").exists(), f"before phase {phase}")
+            self.census(out, outputs, phase)
+            written = sorted(path.name for path in (out / "parts").iterdir())
+            self.assertEqual(written, sorted(f"demo.{name}.json" for name in pcs.CENSUS_PHASES[: index + 1]))
+            self.assertEqual((out / "census.json").exists(), phase == pcs.CENSUS_PHASES[-1])
+        # A part says which crate's and which phase's it is, is one object
+        # (the report is a list of rows) and is not named as the report.
+        for phase in pcs.CENSUS_PHASES:
+            path = pcs.census_part_path(out, "demo", phase)
+            part = json.loads(path.read_text())
+            self.assertIsInstance(part, dict)
+            self.assertEqual((part["crate"], part["phase"]), ("demo", phase))
+            self.assertEqual((path.parent, path.name), (out / "parts", f"demo.{phase}.json"))
+        self.assertIsInstance(json.loads((out / "census.json").read_text()), list)
+        self.assertFalse((out / "parts" / "census.json").exists())
 
     def test_a_missing_earlier_part_fails_the_assembly_closed(self):
         last = pcs.CENSUS_PHASES[-1]
@@ -1586,7 +1630,7 @@ class CensusPhases(unittest.TestCase):
         self.assertFalse((out / "census.json").exists())
 
     def test_the_command_run_once_per_phase_writes_the_report_of_the_command_run_whole(self):
-        for name, (outputs, expected) in self.SCENARIOS.items():
+        for name, (outputs, expected, expected_codes) in self.SCENARIOS.items():
             with self.subTest(name):
                 whole, phased = self.tmp / f"whole {name}", self.tmp / f"phased {name}"
                 self.assertEqual(self.command_line(whole, outputs), (expected, ""))
@@ -1595,7 +1639,7 @@ class CensusPhases(unittest.TestCase):
                 for phase in pcs.CENSUS_PHASES:
                     codes.append(self.command_line(phased, outputs, "--phase", phase)[0])
                     ran += self.ran
-                self.assertEqual(codes, [0, 0, 0, expected])
+                self.assertEqual(codes, expected_codes)
                 self.assertEqual(ran, commands)
                 self.assertEqual(commands, self.COMMANDS)
                 self.assertEqual((phased / "census.json").read_bytes(), (whole / "census.json").read_bytes())
@@ -1691,6 +1735,37 @@ class CensusJobPhases(unittest.TestCase):
                 code, arguments = job_starts(crates, pcj.ISOLATED, 8, self.ISOLATE, phase)
                 self.assertEqual((code, arguments), (0, ["--crate", self.ISOLATE, "--phase", phase]))
                 self.assertEqual(census_starts(arguments, crates), (0, [self.ISOLATE], phase))
+
+    def test_the_partition_jobs_start_the_commands_they_started_before_the_phases(self):
+        crates = self.crates()
+        expected = {
+            "1": "crate-01 crate-09",
+            "2": "crate-02 crate-10",
+            "3": "crate-03 crate-11",
+            "4": "crate-04",
+            "5": "crate-05 crate-12",
+            "6": "crate-06 crate-13",
+            "7": "crate-07",
+            "8": "crate-08",
+        }
+        for job, names in expected.items():
+            with self.subTest(job=job), \
+                    unittest.mock.patch.object(pcj, "start_census", return_value=3) as start, \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                code = pcj.run(crates, job, 8, self.ISOLATE, pathlib.Path("/census-out"))
+                self.assertEqual(code, 3, "the census's exit code is the step's")
+                (command,), _ = start.call_args
+                self.assertEqual(command, [
+                    "make",
+                    "published-crates-standalone-census",
+                    "STANDALONE_CENSUS_OUT=/census-out",
+                    "STANDALONE_CENSUS_ARGS=" + " ".join(f"--crate {name}" for name in names.split()),
+                ])
+                self.assertEqual(printed.getvalue(), f"job {job} of 8: {names}\n")
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            pcj.plan(crates, 8, self.ISOLATE, pcs.CENSUS_PHASES)
+        self.assertEqual(printed.getvalue().splitlines()[:9],
+                         [*(f"{job}: {names}" for job, names in expected.items()), f"isolated: {self.ISOLATE}"])
 
     def test_only_the_isolated_job_has_phases_and_only_the_census_phases(self):
         crates = self.crates()
@@ -1949,6 +2024,84 @@ class CensusWorkflow(unittest.TestCase):
         '--out "${{ runner.temp }}/standalone-census"'
     ).split()
     OUT = "${{ runner.temp }}/standalone-census"
+    PHASE_IF = "${{ matrix.shard == 'isolated' }}"
+    LATER_PHASE_IF = "${{ !cancelled() && matrix.shard == 'isolated' }}"
+    UPLOAD_IF = "${{ always() && matrix.shard == 'isolated' }}"
+    # The steps every job of the matrix ran before the phases, in order.
+    EVERY_JOBS_STEPS = ["Checkout", "Setup Rust", "Setup sccache", "Setup mold linker", "Cache cargo",
+                        "Standalone census", "Upload census report"]
+    GATE = """\
+  gate:
+    name: Published crates standalone gate
+    needs: census
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every census shard
+        env:
+          CENSUS_RESULT: ${{ needs.census.result }}
+        run: |
+          if [[ "${CENSUS_RESULT}" != "success" ]]; then
+            echo "The standalone census did not pass on every shard (result: ${CENSUS_RESULT})." >&2
+            exit 1
+          fi
+          echo "Every published crate's tests pass from its package at ${GITHUB_SHA}."
+"""
+
+    def test_the_phases_are_guarded_to_the_isolated_job_and_the_other_jobs_run_what_they_ran(self):
+        self.assertEqual(pcj.ISOLATED, "isolated")
+        steps = workflow_census_steps()
+        confined = [step for step in steps if step["if"] in (self.PHASE_IF, self.LATER_PHASE_IF, self.UPLOAD_IF)]
+        others = [step for step in steps if step not in confined]
+        # Every step the phases added runs in the isolated job alone.
+        self.assertEqual(len(confined), 2 * len(pcs.CENSUS_PHASES))
+        self.assertEqual([step["name"] for step in others], self.EVERY_JOBS_STEPS)
+        # The other jobs' steps are the ones they had: no condition, except
+        # that the one-step census leaves the isolated job to the phases and
+        # the report is uploaded whatever the outcome.
+        conditions = {step["name"]: step["if"] for step in others if step["if"] is not None}
+        self.assertEqual(conditions, {"Standalone census": "${{ matrix.shard != 'isolated' }}",
+                                      "Upload census report": "${{ always() }}"})
+        whole = next(step for step in others if step["name"] == "Standalone census")
+        self.assertEqual(whole["run"], self.RUN)
+
+    def test_a_failed_phase_fails_the_job_and_the_gate_as_a_failed_census_does(self):
+        text = "\n".join(self.lines())
+        steps = workflow_census_steps()
+        phases = [step for step in steps if step["run"] is not None and "--phase" in step["run"]]
+        # A phase's exit status is its step's: nothing forgives it, and the
+        # later phases start whatever it was (only a cancelled job stops them).
+        self.assertNotIn("continue-on-error", text)
+        self.assertNotIn("|| true", text)
+        self.assertEqual([step["if"] for step in phases], [self.PHASE_IF, *[self.LATER_PHASE_IF] * 3])
+        for step in phases:
+            self.assertEqual(step["run"][: len(self.RUN)], self.RUN)
+            self.assertEqual(len(step["run"]), len(self.RUN) + 2, "the jobs script is the step's whole command")
+        # The gate is the one it was: it reads the census job's result.
+        self.assertTrue(CENSUS_WORKFLOW.read_text().endswith(self.GATE))
+
+    def test_a_phases_upload_is_named_as_a_part_and_only_the_last_step_uploads_the_report(self):
+        text = "\n".join(self.lines())
+        steps = workflow_census_steps()
+        uploads = [step for step in steps if step["artifact"] is not None]
+        report = "published-crates-standalone-${{ matrix.shard }}"
+        self.assertEqual([step["artifact"] for step in uploads][-1], report)
+        self.assertEqual(uploads[-1]["name"], "Upload census report")
+        for upload in uploads[:-1]:
+            with self.subTest(upload=upload["name"]):
+                self.assertEqual(upload["if"], self.UPLOAD_IF)
+                self.assertRegex(upload["artifact"], r"^published-crates-standalone-\$\{\{ matrix\.shard \}\}-phase-[1-4]-\S+$")
+                self.assertNotEqual(upload["artifact"], report)
+                self.assertFalse([path for path in upload["paths"] if "census.json" in path])
+        self.assertEqual([step["name"] for step in steps if any("census.json" in path for path in step["paths"])],
+                         ["Upload census report"])
+        self.assertEqual(text.count("census.json"), 1)
+        # Nothing in the workflow reads an uploaded part back: the gate has
+        # the job's result, which the last phase's report decides.
+        self.assertNotIn("download-artifact", text)
+        gate = text.split("\n  gate:\n", 1)[1]
+        self.assertFalse([word for word in ("parts", "phase", "artifact", "census.json") if word in gate])
 
     def test_every_job_starts_its_census_through_the_jobs_script(self):
         text = "\n".join(self.lines())
@@ -1982,10 +2135,13 @@ class CensusWorkflow(unittest.TestCase):
         for number, (index, phase) in enumerate(zip(phased, pcs.CENSUS_PHASES), 1):
             with self.subTest(phase=phase):
                 step, upload = steps[index], steps[index + 1]
-                self.assertEqual(step["if"], f"${{{{ matrix.shard == '{pcj.ISOLATED}' }}}}")
+                # The first phase starts when the job's setup passed; a later
+                # one also after a failed phase, as the one-step census runs
+                # its later commands after a failed one.
+                self.assertEqual(step["if"], self.PHASE_IF if number == 1 else self.LATER_PHASE_IF)
                 self.assertIsNone(step["uses"])
                 # After the phase whatever its outcome, and only in this job.
-                self.assertEqual(upload["if"], f"${{{{ always() && matrix.shard == '{pcj.ISOLATED}' }}}}")
+                self.assertEqual(upload["if"], self.UPLOAD_IF)
                 self.assertIsNone(upload["run"])
                 self.assertEqual(upload["uses"], steps[report]["uses"])
                 self.assertEqual(upload["artifact"],

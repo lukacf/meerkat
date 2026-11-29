@@ -110,9 +110,14 @@ jobs:
       # free memory, free disk and load at its start, every minute and at its
       # end, and the upload after it holds those lines (logs/resources.log).
       # The four phases run the commands the one-step census runs and the
-      # last writes the same census.json; a command that fails does not stop
-      # the later phases, as it does not stop the one-step census's later
-      # commands, and the last phase's exit code is the census's verdict.
+      # last writes the same census.json, which exists only when every part
+      # does. A phase fails when its command fails, so the job fails as it
+      # does today; the later phases still run (`!cancelled()`), as the
+      # one-step census runs its later commands after a failed one, and one
+      # that finds an earlier part missing stops before its command. What a
+      # phase uploads is parts and logs under a name that says which phase:
+      # never the report, which only the last step uploads, and the gate
+      # reads the job's result and no part.
       # scripts/test_published_crates_standalone.py holds the steps to the
       # census's phases.
       - name: Standalone census, phase 1 of 4 (naive build)
@@ -137,7 +142,7 @@ jobs:
           retention-days: 30
 
       - name: Standalone census, phase 2 of 4 (tests)
-        if: ${{ matrix.shard == 'isolated' }}
+        if: ${{ !cancelled() && matrix.shard == 'isolated' }}
         run: >-
           python3 scripts/published_crates_standalone_jobs.py run
           --job "${{ matrix.shard }}"
@@ -158,7 +163,7 @@ jobs:
           retention-days: 30
 
       - name: Standalone census, phase 3 of 4 (standalone test names)
-        if: ${{ matrix.shard == 'isolated' }}
+        if: ${{ !cancelled() && matrix.shard == 'isolated' }}
         run: >-
           python3 scripts/published_crates_standalone_jobs.py run
           --job "${{ matrix.shard }}"
@@ -179,7 +184,7 @@ jobs:
           retention-days: 30
 
       - name: Standalone census, phase 4 of 4 (workspace test names, report)
-        if: ${{ matrix.shard == 'isolated' }}
+        if: ${{ !cancelled() && matrix.shard == 'isolated' }}
         run: >-
           python3 scripts/published_crates_standalone_jobs.py run
           --job "${{ matrix.shard }}"

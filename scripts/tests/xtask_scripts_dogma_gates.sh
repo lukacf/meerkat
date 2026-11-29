@@ -362,12 +362,12 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # runner's coverage parsing stays pinned to that form.
 # empty_resume_residency_audit.sh requires its five witnesses violated, and
 # with --mutants each seeded defect's invariant or property violated.
-# starter_continuation_chain_audit.sh requires its seven witnesses violated,
-# and with --mutants each of its twelve seeded defects' invariant or action
+# starter_continuation_chain_audit.sh requires its eight witnesses violated,
+# and with --mutants each of its sixteen seeded defects' invariant or action
 # property violated.
-# operation_starter_job_audit.sh requires its nine witnesses violated (four
-# as action properties, five as invariants), and with --mutants each of its
-# twenty-two seeded defects' invariant or action property violated.
+# operation_starter_job_audit.sh requires its ten witnesses violated (four
+# as action properties, six as invariants), and with --mutants each of its
+# twenty-six seeded defects' invariant or action property violated.
 # switch_turn_withdrawal_audit.sh requires its seven witnesses violated, and
 # with --mutants each seeded defect's property or invariant violated.
 # durable_tail_classification_audit.sh requires its Ready witness violated,
@@ -823,6 +823,7 @@ printf '%s\n' \
   'echo "Error: Invariant AuditVerdictExactlyOne is violated."' \
   'echo "Error: Action property AuditPlacementOwnership is violated."' \
   'echo "Error: Action property NotAuditWitnessChainReachesTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessReservationReachesTheBound is violated."' \
   'echo "Error: Action property NotAuditWitnessTurnWhileAttached is violated."' \
   'echo "Error: Action property NotAuditWitnessWithheldAtTheBound is violated."' \
   'echo "Error: Action property NotAuditWitnessWithheldWhileRunning is violated."' \
@@ -832,6 +833,8 @@ printf '%s\n' \
   'echo "Error: Invariant AuditChainNeverAboveTheBound is violated."' \
   'echo "Error: Invariant AuditJobEndArmsAnswerExactlyWhenDue is violated."' \
   'echo "Error: Invariant AuditResetArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Invariant AuditReservationArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Action property AuditReservationOnlyBelowTheBoundAndIdle is violated."' \
   'echo "Error: Action property AuditJobEndAdmittedOnlyByItsArms is violated."' \
   'echo "Error: Action property AuditChainCountsJobEndTurns is violated."' \
   'echo "Error: Action property AuditJobEndTurnOnlyBelowTheBound is violated."' \
@@ -854,6 +857,9 @@ printf '%s\n' \
   'echo "Error: Invariant AuditContinuationAnswersExactly is violated."' \
   'echo "Error: Invariant AuditContinuesOnlyForAnEndedOperation is violated."' \
   'echo "Error: Invariant AuditOutstandingAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditWorkFollowsTheFact is violated."' \
+  'echo "Error: Invariant AuditResumeAnswersExactly is violated."' \
+  'echo "Error: Invariant NotAuditWitnessResumeAdmissibleForRetainedWork is violated."' \
   'echo "Error: Action property AuditDeclareOnlyForLiveBackgroundToolOperation is violated."' \
   'echo "Error: Action property AuditOnlyADeclarationWritesAFact is violated."' \
   'echo "Error: Action property AuditFactGoesOnlyWithItsOperation is violated."' \

@@ -17,6 +17,11 @@
 \* active turn boundary, below the bound, no arm admits the continuation and
 \* its producer keeps the completion and asks again.
 \*
+\* The end of a governed starter's job starts its turn by another path, and
+\* reserves it in the same chain first (ReserveStarterJobEndedTurn): the
+\* Reserved arm adds one below the bound while no run is in flight, and the
+\* Withheld arm answers at the bound and changes nothing.
+\*
 \* This audit keeps the generated MeerkatMachine model unchanged and drives
 \* one session through the initialization, the registration, the placement
 \* (Attached) and the start of a run (Running), and in every phase: every
@@ -40,7 +45,12 @@
 \*     arm takes a job-end request; with the invariant above: below the
 \*     bound with a turn active, and in Running, no arm admits it;
 \*   AuditChainCountsJobEndTurns (action property): a job-end turn adds one
-\*     to the chain, and nothing else adds to it;
+\*     to the chain, and nothing but it and a reservation adds to it;
+\*   AuditReservationArmsAnswerExactlyWhenDue (invariant): the Reserved arm
+\*     is enabled exactly in Idle and Attached, below the bound, with no run
+\*     in flight, and the Withheld arm exactly at the bound;
+\*   AuditReservationOnlyBelowTheBoundAndIdle (action property): a
+\*     reservation is taken only so, and adds one to the chain;
 \*   AuditJobEndTurnOnlyBelowTheBound (action property): a job-end
 \*     continuation is staged as a content turn only below the bound;
 \*   AuditJobEndTurnOnlyWhileNoTurnIsActive (action property): and only in
@@ -55,8 +65,9 @@
 \*     every input kind and origin the zeroing arm is enabled exactly for
 \*     an admitted input of a content kind whose origin is not the system,
 \*     and the Kept arm exactly for an admitted input otherwise; neither
-\*     for an input that was not admitted (read in every state a lifecycle
-\*     step leaves, so in every phase);
+\*     for an input that was not admitted (read in the states of the first
+\*     four steps, which hold every phase with and without an admitted
+\*     input);
 \*   AuditResetOnlyForAContentInputNotTheSystems (action property): the
 \*     zeroing arm is taken only for such an input, and the Kept arm only
 \*     for another and leaves the chain as it is.
@@ -68,15 +79,26 @@
 \* request and, as the second input, a prompt): every step of it is a step
 \* of the whole space (AuditSpec), so what it reaches the whole space
 \* reaches. With --mutants
-\* the runner also checks that twelve seeded defects are refused, each by
+\* the runner also checks that sixteen seeded defects are refused, each by
 \* the property it breaks: a turn arm without its bound guard, a turn arm
 \* whose bound admits one more, a turn that does not count, a turn admitted
 \* with an active turn boundary, a turn arm that refuses the steer lane, a
 \* withheld arm without its bound guard, a prompt admission that zeroes the
 \* chain, an ordinary continuation arm that also admits a job-end
 \* continuation, a reset without its origin guard, a reset without its kind
-\* guard, a Kept arm without its guard, and a reset for an input that was
-\* not admitted.
+\* guard, a Kept arm without its guard, a reset for an input that was not
+\* admitted, a reservation without its bound guard, one taken while a run
+\* is in flight, one that does not count, and a Withheld reservation arm
+\* without its bound guard.
+\*
+\* The whole-space run compares states by the machine's variables alone
+\* (AuditMachineView). The audit's own variables name the last step and
+\* whether the chain has been at the bound; every step writes them, the
+\* properties read them primed, and only a witness reads the last one
+\* unprimed, in runs that do not use the view. So two states that differ in
+\* them alone have the same steps, and TLC still checks every step it
+\* generates. The runner refuses the view when another unprimed read
+\* appears.
 \*
 \* Not covered here: that the driver applies the reset after every admission
 \* and hands it the admitted input's own kind and origin. That is the
@@ -97,6 +119,9 @@ VARIABLES
     audit_bound_reached      \* the chain has been at the bound
 
 auditVars == <<audit_step, audit_step_active_turn, audit_step_restarts, audit_bound_reached>>
+
+\* The states of the whole-space run, without the audit's own variables.
+AuditMachineView == vars
 
 AuditSession == "sessionid_1"
 AuditRuntime == "runtime_1"
@@ -193,6 +218,15 @@ AuditOtherArms(p) ==
 
 AuditAnyArm(p) == AuditTurnArms(p) \/ AuditWithheldArms(p) \/ AuditOtherArms(p)
 
+\* The reservation of a governed starter's turn, and its answer at the bound.
+AuditReserveArms(running) ==
+    \/ ReserveStarterJobEndedTurnReservedIdle(running)
+    \/ ReserveStarterJobEndedTurnReservedAttached(running)
+AuditReserveWithheldArms(running) ==
+    \/ ReserveStarterJobEndedTurnWithheldIdle(running)
+    \/ ReserveStarterJobEndedTurnWithheldAttached(running)
+    \/ ReserveStarterJobEndedTurnWithheldRunning(running)
+
 \* The reset input restarts the chain for a content kind whose origin is not
 \* the system, written out as the two arms' guards read it.
 AuditRestarts(kind, origin) == kind \in AuditContentKinds /\ origin # "System"
@@ -243,6 +277,8 @@ AuditStepsOver(job_end_requests, other_requests) ==
         \/ /\ AuditOtherArms(p)
            /\ AuditHistory("job_end_by_another_arm", p.running \/ p.boundary, FALSE)
     \/ \E p \in other_requests : AuditAnyArm(p) /\ AuditHistory("other", FALSE, FALSE)
+    \/ \E running \in BOOLEAN :
+        AuditReserveArms(running) /\ AuditHistory("reserve", running, FALSE)
     \/ \E r \in AuditResetSteps :
         \/ /\ AuditResetArms(AuditOther, r[1], r[2])
            /\ AuditHistory("reset", FALSE, AuditRestarts(r[1], r[2]))
@@ -304,7 +340,26 @@ AuditJobEndAdmittedOnlyByItsArms ==
 
 AuditChainCountsJobEndTurns ==
     [][/\ AuditJobEndTurnStep => starter_continuation_chain' = starter_continuation_chain + 1
-       /\ starter_continuation_chain' > starter_continuation_chain => AuditJobEndTurnStep
+       /\ starter_continuation_chain' > starter_continuation_chain =>
+            (AuditJobEndTurnStep \/ audit_step' = "reserve")
+      ]_<<vars, auditVars>>
+
+AuditReservationArmsAnswerExactlyWhenDue ==
+    \A running \in BOOLEAN :
+        /\ (ENABLED AuditReserveArms(running)) =
+             (/\ phase \in {"Idle", "Attached"}
+              /\ ~running
+              /\ starter_continuation_chain < AuditChainBound)
+        /\ (ENABLED AuditReserveWithheldArms(running)) =
+             (/\ phase \in {"Idle", "Attached", "Running"}
+              /\ starter_continuation_chain >= AuditChainBound)
+
+AuditReservationOnlyBelowTheBoundAndIdle ==
+    [][audit_step' = "reserve" =>
+         /\ starter_continuation_chain < AuditChainBound
+         /\ starter_continuation_chain' = starter_continuation_chain + 1
+         /\ ~audit_step_active_turn'
+         /\ phase \in {"Idle", "Attached"}
       ]_<<vars, auditVars>>
 
 AuditJobEndTurnOnlyBelowTheBound ==
@@ -325,11 +380,12 @@ AuditOnlyResetZeroesTheChain ==
          (audit_step' = "reset" /\ starter_continuation_chain' = 0)
       ]_<<vars, auditVars>>
 
-\* The reset arms read the phase, the kind and the origin only, so they are
-\* read in every state a lifecycle step leaves (each phase is entered by
-\* one), not in every state.
+\* The reset arms read the phase, whether the input was admitted, the kind
+\* and the origin only, so they are read in the states of the first four
+\* steps (each phase is entered within three, and an input admitted within
+\* one more), not in every state.
 AuditResetArmsAnswerExactlyWhenDue ==
-    audit_step = "lifecycle" =>
+    model_step_count <= 4 =>
         \A input \in {AuditOther, AuditJobEnd} :
             \A kind \in AdmissionInputKindValues, origin \in AdmissionInputOriginKindValues :
                 /\ (ENABLED AuditResetArms(input, kind, origin)) =
@@ -353,6 +409,9 @@ AuditResetOnlyForAContentInputNotTheSystems ==
 \* The eighth job-end turn in a row brings the chain to the bound.
 AuditWitnessChainReachesTheBoundStep ==
     AuditJobEndTurnStep /\ starter_continuation_chain' = AuditChainBound
+\* A reservation brings the chain to the bound.
+AuditWitnessReservationReachesTheBoundStep ==
+    audit_step' = "reserve" /\ starter_continuation_chain' = AuditChainBound
 \* A placed (Attached) session admits a job-end turn.
 AuditWitnessTurnWhileAttachedStep ==
     AuditJobEndTurnStep /\ phase = "Attached"
@@ -378,6 +437,8 @@ AuditWitnessTurnAfterResetStep ==
 
 NotAuditWitnessChainReachesTheBound ==
     [][~AuditWitnessChainReachesTheBoundStep]_<<vars, auditVars>>
+NotAuditWitnessReservationReachesTheBound ==
+    [][~AuditWitnessReservationReachesTheBoundStep]_<<vars, auditVars>>
 NotAuditWitnessTurnWhileAttached ==
     [][~AuditWitnessTurnWhileAttachedStep]_<<vars, auditVars>>
 NotAuditWitnessWithheldAtTheBound ==

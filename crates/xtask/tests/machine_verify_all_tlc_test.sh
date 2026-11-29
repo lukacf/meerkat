@@ -692,13 +692,17 @@ fi
 # of the machine with a job-end continuation (every requested lane, with and
 # without a silent intent match, a run in flight and an active turn
 # boundary), every admission arm with a second input of every admission
-# input kind, and the chain reset for a prompt of an operator, a prompt of
-# the system and a continuation, under every generated invariant plus three
-# invariants and seven action properties: the chain is never above eight; the
+# input kind, the reservation of a governed starter's turn, and the chain
+# reset for a prompt of an operator, a prompt of the system and a
+# continuation, under every generated invariant plus four
+# invariants and eight action properties: the chain is never above eight; the
 # turn arm answers a job-end request exactly in Idle and Attached, below the
 # bound, with no run in flight and no active turn boundary, and the withheld
 # arm exactly at the bound; no other admission arm takes a job-end request;
-# a job-end turn adds one to the chain and nothing else adds to it; a
+# a job-end turn adds one to the chain and nothing but it and a
+# reservation adds to it; the reservation's Reserved arm is enabled exactly
+# in Idle and Attached, below the bound, with no run in flight, its
+# Withheld arm exactly at the bound, and a reservation adds one; a
 # job-end continuation is staged as a content turn only below the bound and
 # only while no turn is active; it is admitted without a turn of its own
 # only at the bound; only the reset lowers the chain, to zero; for every
@@ -707,10 +711,11 @@ fi
 # Kept arm exactly for an admitted input otherwise, neither for an input
 # that was not admitted; the zeroing arm is taken only for such an input
 # and the Kept arm leaves the chain as it is. The runner first requires
-# that the audit names every admission arm of the model. It requires seven
+# that the audit names every admission arm of the model. It requires eight
 # witnesses reached, in the audit's narrow space (one job-end request and a
 # prompt as the second input: its steps are steps of the whole space), and
-# refuses twelve seeded defects (--mutants). 12 steps reach every witness.
+# refuses sixteen seeded defects (--mutants). 12 steps reach every witness.
+# Its whole-space run compares states by the machine's variables alone.
 # It runs in shard audits-ad.
 starter_continuation_chain_audit="${workspace_root}/specs/machines/meerkat_machine/starter_continuation_chain_audit.sh"
 if [[ ! -x "${starter_continuation_chain_audit}" ]]; then
@@ -725,9 +730,11 @@ fi
 # The starter fact of a background job (op_starter_jobs: the shell declares
 # the job on the operation it registered for the agent's own start, and
 # before every end it applies states the end's kind and who applies it; an
-# end the job's live attempt did not observe withdraws the fact) and
-# the two classifiers that answer from it (whether an end continues the
-# agent that started the job; whether a job is still owed its end's turn)
+# end the job's live attempt did not observe withdraws the fact), the
+# starter's work, which is held with the fact, and
+# the three classifiers that answer from it (whether an end continues the
+# agent that started the job; whether a job is still owed its end's turn;
+# whether an end may resume the starter's retained work)
 # are reached by no ci-sweep step: the sweep's operation ids are empty and
 # it stops after one step. A hand-written audit over the same generated
 # model drives two operation ids, in Idle, through the registration of a
@@ -736,7 +743,7 @@ fi
 # with a named and with an empty job, the settlement that withdraws, the
 # eviction, the collect, the recovery of an operation record and of a
 # completion-feed entry, and the advance of either completion cursor, under
-# every generated invariant plus six invariants and six action properties:
+# every generated invariant plus eight invariants and six action properties:
 # every fact names an operation the instance holds or whose feed entry it
 # keeps; for an end kind and an applier the settlement's Keeps arm is
 # enabled exactly for an end its attempt observed, its Withdraws arm
@@ -750,7 +757,11 @@ fi
 # exactly otherwise; the outstanding classifier's Owed arm is enabled
 # exactly for the fact of an operation that has not ended, or has ended so
 # with a feed sequence above both cursors, and its Settled arm exactly
-# otherwise; a declaration is taken only for a registered background tool
+# otherwise; the starter's work is held for exactly the operations that
+# hold the fact; the resume classifier's Admissible arm is enabled exactly
+# for the fact with Retained work and such a stored end above the
+# boundary's cursor, and its Refused arm exactly otherwise;
+# a declaration is taken only for a registered background tool
 # operation that has not ended and holds no feed entry, and for a named
 # job; only a declaration writes a fact; a fact goes only with a step on
 # its own operation (a withdrawal, an eviction, a rollback, a registration,
@@ -759,8 +770,9 @@ fi
 # that fact; an eviction
 # removes the evicted operation's fact and no other; a rollback, a
 # registration, a recovered record and a recovered feed entry begin without
-# a fact. It requires nine witnesses reached and refuses twenty-two seeded
+# a fact. It requires ten witnesses reached and refuses twenty-six seeded
 # defects (--mutants). 6 steps reach every witness and every seeded defect.
+# Its whole-space run compares states by the machine's variables alone.
 # It runs in shard audits-ah.
 operation_starter_job_audit="${workspace_root}/specs/machines/meerkat_machine/operation_starter_job_audit.sh"
 if [[ ! -x "${operation_starter_job_audit}" ]]; then
@@ -1899,17 +1911,19 @@ run_machine_verify() {
 # and 461 s of those shards on those runs, so about 450-480 s, and about
 # 680 s at the pace of those shards' slowest runs (337 s locally);
 # audits-ad = the starter continuation chain audit with --mutants (0.9.20;
-# twenty runs of the MeerkatMachine model; its whole-space run finds 7632
-# distinct states in 67 s), alone: 197 s locally with 4 TLC workers, not yet
-# measured on a hosted runner. The empty-resume residency audit's seven runs
-# of the same model take 52-64 s hosted, so twenty runs take about
-# 150-180 s before the whole-space run's own search: about 230-435 s;
+# twenty-five runs of the MeerkatMachine model; its whole-space run, which
+# compares states by the machine's variables alone, finds 3933 states in
+# 32 s, 13813 in 105 s without that view), alone: 192 s locally with 4 TLC
+# workers, not yet measured on a hosted runner. The empty-resume residency
+# audit's seven runs of the same model take 52-64 s hosted, so twenty-five
+# runs take about 190-225 s before the whole-space run's own search: about
+# 230-345 s;
 # audits-ah = the operation starter job audit with --mutants (0.9.20;
-# thirty-two runs of the same model; its whole-space run finds 19766
-# distinct states in 79 s, and two seeded defects search that space), alone:
-# 278 s locally with 4 TLC workers, not yet measured on a hosted runner;
-# about 340-620 s by the same reckoning. Both local times are of a loaded
-# host: the same shards took up to 422 s and 359 s in busier hours. The
+# thirty-seven runs of the same model; its whole-space run, under the same
+# kind of view, finds 9931 states in 51 s, 21912 in 117 s without it, and
+# two seeded defects search that space without it), alone: 289 s locally
+# with 4 TLC workers, not yet measured on a hosted runner; about 350-550 s
+# by the same reckoning. Both local times are of a loaded host. The
 # two audits shared audits-ad (242 s locally, thirty-one runs) until the
 # classifiers they read became guarded arms and they grew to forty-five
 # runs, about 500-880 s hosted in one shard;

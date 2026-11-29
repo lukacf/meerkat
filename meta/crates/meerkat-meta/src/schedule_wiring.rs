@@ -4513,15 +4513,15 @@ pub fn spawn_schedule_claim_watchdog(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[path = "schedule_wiring_follow_tests.rs"]
 mod follow_tests;
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[path = "schedule_wiring_writer_tests.rs"]
 mod writer_tests;
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

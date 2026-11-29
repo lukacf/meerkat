@@ -686,6 +686,6 @@ impl SpawnMemberCustomizer for ComposedSpawnMemberCustomizer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[path = "customizer_tools_tests.rs"]
 mod tests;

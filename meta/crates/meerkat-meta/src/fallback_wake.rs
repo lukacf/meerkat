@@ -57,7 +57,7 @@ pub(crate) async fn sleep_until(wake: Option<tokio::time::Instant>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 mod tests {
     use super::*;
 

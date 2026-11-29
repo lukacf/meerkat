@@ -68,7 +68,7 @@ fn parse_identity_restore_concurrency(raw: Option<&str>) -> usize {
         .unwrap_or(IDENTITY_RESTORE_CONCURRENCY)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 mod restore_concurrency_tests {
     use super::{
         IDENTITY_RESTORE_CONCURRENCY, IDENTITY_RESTORE_CONCURRENCY_MAX,

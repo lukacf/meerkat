@@ -281,7 +281,7 @@ fn spawn_query_terms(
     terms.into_iter().collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;

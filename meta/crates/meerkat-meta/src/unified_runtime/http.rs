@@ -1135,7 +1135,7 @@ pub(crate) mod request_bound_test_support {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[allow(clippy::expect_used)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2309,6 +2309,6 @@ comms = true
 }
 
 /// Rows of the event streams on a host of more than one mob.
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[path = "mob_event_streams_tests.rs"]
 pub(super) mod mob_event_streams_tests;

@@ -92,7 +92,7 @@ pub(crate) enum VoicePlaybackHint {
 #[cfg(feature = "openai-live")]
 pub(crate) use hub::{VoiceCaptionHub, VoiceCaptionRegistration};
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 mod contract_tests {
     use super::*;
 

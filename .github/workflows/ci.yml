@@ -2460,8 +2460,11 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
-      # The rows that build meerkat-meta (meta, meta[openai-live],
-      # meta[extension-state]). Its library and its library test binary
+      # The rows that build meerkat-meta (the part rows of meta,
+      # meta[openai-live] and meta[extension-state]: each compiles one part
+      # of the library test binary, UNIT_SPLIT_PACKAGES in
+      # scripts/ci-cargo-lanes.mjs; the figures below are of the whole
+      # binary, before the split). Its library and its library test binary
       # compile side by side: two rustc processes that held 17.2 to 17.8 GiB
       # together at their peak, then the test binary alone about 14.2 GiB,
       # measured on another machine. A hosted runner lost the
@@ -2523,7 +2526,8 @@ jobs:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
           # True for a row that builds meerkat-meta: the rows of the swap step
-          # above (meta, meta[openai-live], meta[extension-state]). Such a row
+          # above (the part rows of meta, meta[openai-live] and
+          # meta[extension-state]). Such a row
           # compiles with ONE build job, so that meerkat-meta's library and
           # its library test binary compile one after the other and not side
           # by side (17.2 to 17.8 GiB together when measured, the test binary

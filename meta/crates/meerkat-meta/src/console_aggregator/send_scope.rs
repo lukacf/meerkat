@@ -160,7 +160,7 @@ pub(crate) fn unscoped_send_dedupe_key(
     format!("send:{runtime_key}:{identity}:{origin}:{idempotency_key}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 mod tests {
     use super::*;
 

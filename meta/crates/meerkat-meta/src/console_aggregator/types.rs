@@ -787,7 +787,7 @@ pub struct ConsoleReplayUnavailable {
     pub latest_cursor: Option<ConsoleCursor>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod timeline_window_query_defaults {
     use super::*;
@@ -817,7 +817,7 @@ mod timeline_window_query_defaults {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 mod console_turn_origin_tests {
     use super::{ConsoleSendRequest, ConsoleTurnOrigin};
 

@@ -1698,7 +1698,7 @@ pub(crate) fn attributed_identity_for_runtime(
     derive_identity_from_runtime_id(&crate::member_comms_id::runtime_event_alias(runtime_id))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

@@ -33,7 +33,7 @@ pub(crate) fn schedule_tools_result() -> serde_json::Value {
     serde_json::json!({ "tools": meerkat::schedule_tools_list() })
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 mod tests {
     use super::schedule_tools_result;
 

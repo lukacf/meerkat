@@ -2806,7 +2806,7 @@ impl fmt::Display for CustomizerError {
 
 impl std::error::Error for CustomizerError {}
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 mod completion_cursor_tests {
     use super::*;
 
@@ -2838,7 +2838,7 @@ mod completion_cursor_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used)]
 mod bootstrap_deferral_tests {
     use super::*;

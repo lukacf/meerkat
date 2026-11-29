@@ -4854,7 +4854,7 @@ impl SpawnMemberCustomizer for ChildOwnerPropagation {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;

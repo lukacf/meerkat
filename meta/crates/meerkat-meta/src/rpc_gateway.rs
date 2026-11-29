@@ -1156,7 +1156,7 @@ fn parse_gateway_modules(params: &Value) -> (Vec<ModuleConfig>, Vec<PreSpawnData
     (modules, pre_spawn)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 mod tests {
     use super::*;
 
@@ -23139,7 +23139,7 @@ impl crate::MemoryConflictBridge for GatewayMemoryConflictBridge {
         });
     }
 }
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 mod native_host_cleanup_tests {
     use super::*;
     use std::sync::Mutex;
@@ -24422,7 +24422,7 @@ mod native_host_cleanup_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 mod dispatch_end_admission_tests {
     //! Once the dispatch loop has ended, whatever ended it, no request is
     //! dispatched and none is left unanswered; and a signal delivered while
@@ -24734,7 +24734,7 @@ mod dispatch_end_admission_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod prepared_application_tests {
     use super::*;
@@ -25110,7 +25110,7 @@ mod prepared_application_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 mod host_app_routes_tests {
     use super::*;
     use crate::gateway_composition::ConsoleAuthPosture;
@@ -25616,14 +25616,14 @@ mod host_app_routes_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[path = "gateway_console_nested_mob_tests.rs"]
 mod gateway_console_nested_mob_tests;
 
 /// The gateway's close order for a held identity bootstrap whose pass ends in
 /// a terminal `Abort`: the host's admission is closed before the gateway
 /// joins anything the pass still owns.
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod held_bootstrap_close_tests {
     use super::*;
@@ -26226,7 +26226,7 @@ mod held_bootstrap_close_tests {
 /// `StdioCallbackAgentBuilder` inside a persistent session service, the agent
 /// mob tools installed the way the gateway installs them, a scripted SDK host
 /// and a scripted model.
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 mod callback_tool_inheritance_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -27015,7 +27015,7 @@ comms = true
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod in_flight_drain_tests {
     //! The in-flight drain phase of a graceful shutdown: its init parameter,
@@ -27734,7 +27734,7 @@ mod in_flight_drain_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 mod provider_credentials_tests {
     use super::*;
 
@@ -27946,7 +27946,7 @@ mod provider_credentials_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 mod identity_root_forwarding_tests {
     use super::*;
     use std::io::Write;
@@ -28583,7 +28583,7 @@ mod identity_root_forwarding_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 mod identity_creation_launch_tests {
     use super::*;
     use crate::identity_creation::{IdentityCreationPolicy, PolicyRefusal, RuntimeOptionPolicy};
@@ -28871,7 +28871,7 @@ mod identity_creation_launch_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 mod stdio_connection_entry_tests {
     //! The realm MCP administration's entry: the stdio connection admits a
     //! write while it is open, and refuses `not_authenticated` once it
@@ -29099,7 +29099,7 @@ mod strict_live_private_owner_tests {
 /// run time: each row boots the gateway's runtime composition over a state
 /// directory, creates agents through Core, and reads the model requests a
 /// steward dream over the launch's context source composed.
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 mod steward_context_tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
@@ -29814,7 +29814,7 @@ comms = true
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 mod member_keyed_routing_config_tests {
     #![allow(clippy::expect_used)]
 

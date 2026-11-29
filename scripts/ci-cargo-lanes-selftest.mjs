@@ -44,6 +44,9 @@ import {
   ROW_DURATIONS,
   UNIT_ROWS_APART,
   UNIT_SOLO_PACKAGES,
+  UNIT_SPLIT_PACKAGES,
+  checkUnitSplitPackages,
+  unitPartList,
   WAVE_FIRST_SECONDS,
   WAVE_LANES,
   lockScope,
@@ -174,7 +177,76 @@ function assertLanes(plan, label) {
 // of a partitioned lane are the same build, field for field, named
 // "<lane> k of n" and running `--partition hash:k/n` for every k of 1..n,
 // once each and in order, so together they run each of its tests once.
-function unitLanesOf(rows, label) {
+// A split package's part rows (UNIT_SPLIT_PACKAGES) as the one row they
+// stand for. The parts of a row are named "<row> part k of n" for every k of
+// 1..n, once each and in order; each is that row with the split feature and
+// its own part feature added, so together they compile every unit-test
+// module once; the first keeps the row's targets and the others run `--lib`
+// alone, so the package's bin tests run once per row.
+function unitPartLanes(rows, label) {
+  const lanes = [];
+  const groups = new Map();
+  for (const row of rows) {
+    if (row.unit_part === undefined) {
+      lanes.push(row);
+      continue;
+    }
+    const split = UNIT_SPLIT_PACKAGES.find((entry) => row.packages.includes(entry.package));
+    assert.ok(split, `${label}: ${row.name} is a part of a package in UNIT_SPLIT_PACKAGES`);
+    assert.deepEqual(row.packages, [split.package], `${label}: ${row.name} builds ${split.package} alone`);
+    const suffix = ` part ${row.unit_part} of ${split.parts}`;
+    assert.ok(row.name.endsWith(suffix), `${label}: ${row.name} is named after its part`);
+    const added = [split.split, `${split.part}${row.unit_part}`];
+    const tokens = row.package_flags.split(" ");
+    const at = tokens.indexOf("--features");
+    assert.ok(at >= 0, `${label}: ${row.name} passes features`);
+    const features = tokens[at + 1].split(",");
+    for (const feature of added) assert.equal(features.filter((name) => name === feature).length, 1, `${label}: ${row.name} passes ${feature} once`);
+    assert.deepEqual(
+      features.filter((name) => name === split.split || name.startsWith(split.part)),
+      added,
+      `${label}: ${row.name} passes the split feature and its own part only`,
+    );
+    const rest = features.filter((name) => !added.includes(name));
+    const lane = {
+      ...row,
+      name: row.name.slice(0, -suffix.length),
+      package_flags: rest.length > 0 ? [...tokens.slice(0, at + 1), rest.join(","), ...tokens.slice(at + 2)].join(" ") : [...tokens.slice(0, at), ...tokens.slice(at + 2)].join(" "),
+      ...(row.features ? { features: row.features.filter((name) => !added.includes(name)) } : {}),
+    };
+    delete lane.unit_part;
+    // A part after the first runs the tests under its own modules only (the
+    // first runs every test it compiles), on top of its row's own filter.
+    if (row.unit_part > 1) {
+      const own = `test(/^(${unitPartList(split).modules[String(row.unit_part)].join("|")})::/)`;
+      const joined = /^\((.*)\) and \((.*)\)$/.exec(row.filter ?? "");
+      if (joined && joined[2] === own) {
+        lane.filter = joined[1];
+      } else {
+        assert.equal(row.filter, own, `${label}: ${row.name} runs the tests of its own modules`);
+        delete lane.filter;
+      }
+    }
+    if (!groups.has(lane.name)) {
+      assert.equal(row.unit_part, 1, `${label}: ${lane.name} starts with its first part`);
+      groups.set(lane.name, { lane, split, parts: [] });
+      lanes.push(lane);
+    } else if (row.targets !== undefined) {
+      assert.equal(row.targets, "--lib", `${label}: ${row.name} runs the lib tests alone`);
+      lane.targets = groups.get(lane.name).lane.targets;
+    }
+    const group = groups.get(lane.name);
+    assert.deepEqual(lane, group.lane, `${label}: ${row.name} is its row with its part's features`);
+    group.parts.push(row.unit_part);
+  }
+  for (const { lane, split, parts } of groups.values()) {
+    assert.deepEqual(parts, Array.from({ length: split.parts }, (_, i) => i + 1), `${label}: ${lane.name} runs every part once`);
+  }
+  return lanes;
+}
+
+function unitLanesOf(allRows, label) {
+  const rows = unitPartLanes(allRows, label);
   const lanes = [];
   const partitioned = new Map();
   for (const row of rows) {
@@ -2641,6 +2713,121 @@ for (const path of [
   const realtime = (suites) => suites.filter((suite) => suite.packages[0] === "meerkat-openai" && suite.features.includes("realtime"));
   assert.equal(realtime(unitOf(openai).suites).length, 1, "a pull request that changes meerkat-openai runs its realtime suite");
   assert.equal(realtime(facade.main_feature_unit_shards).length, 1, "main runs meerkat-openai's realtime suite");
+  // meerkat-meta's library test binary compiles in parts (UNIT_SPLIT_PACKAGES):
+  // its own unit row and each of its feature suites are rows of its parts,
+  // `<row> part k of n`, each with the split feature and its own part
+  // feature; the first part keeps the bin targets and the others run the lib
+  // tests alone. No row compiles the whole library test binary.
+  {
+    const meta = planFor(["meta/crates/meerkat-meta/src/lib.rs"], ["--event", "push"]);
+    const metaRows = [...meta.main_unit_shards, ...meta.main_feature_unit_shards].filter((row) => row.packages.includes("meerkat-meta"));
+    const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === "meerkat-meta");
+    assert.ok(split, "meerkat-meta's unit rows are split");
+    const suites = FEATURE_UNIT_SUITES.filter((suite) => suite.package === "meerkat-meta");
+    const expected = [
+      ["meta", []],
+      ...suites.map((suite) => [`meta[${suite.id}]`, suite.features]),
+    ].flatMap(([name, features]) =>
+      Array.from({ length: split.parts }, (_, index) => [
+        `${name} part ${index + 1} of ${split.parts}`,
+        `-p meerkat-meta --features ${[...features, split.split, `${split.part}${index + 1}`].join(",")}`,
+        index === 0 ? "--lib --bins" : "--lib",
+      ]),
+    );
+    assert.deepEqual(
+      metaRows.map((row) => [row.name, row.package_flags, row.targets]),
+      expected,
+      "every Meta unit row is a part row: its features, the split feature and its part",
+    );
+    for (const row of metaRows) {
+      assert.ok(
+        row.package_flags.split(" --features ")[1].split(",").includes(split.split),
+        `${row.name} does not compile the whole library test binary`,
+      );
+    }
+    // The parts stand for the rows they replace (unitPartLanes checks each
+    // part against its row): the package's own row and its suites.
+    assert.deepEqual(
+      unitPartLanes(metaRows, "meta parts").map((row) => [row.name, row.package_flags]),
+      [["meta", "-p meerkat-meta"], ...suites.map((suite) => [`meta[${suite.id}]`, featureSuiteFlags(suite)])],
+    );
+    // Each test runs in one part: the first part's rows carry no filter (they
+    // run every test they compile, the ungated modules' included), and each
+    // other part's rows select the tests under that part's own modules, which
+    // the part list names once each (scripts/unit-test-parts.py keeps the
+    // list equal to the gates in the source).
+    const list = unitPartList(split);
+    for (const row of metaRows) {
+      if (row.unit_part === 1) {
+        assert.equal(row.filter, undefined, `${row.name} runs every test it compiles`);
+      } else {
+        assert.equal(row.filter, `test(/^(${list.modules[String(row.unit_part)].join("|")})::/)`, `${row.name} runs its own modules' tests`);
+      }
+    }
+    const listed = Object.values(list.modules).flat();
+    assert.equal(new Set(listed).size, listed.length, "no module is in two parts");
+    for (const module of listed) {
+      assert.ok(!listed.some((other) => other !== module && other.startsWith(`${module}::`)), `${module} holds no other listed module`);
+    }
+    const parts = spawnSync("python3", ["-I", join(root, "scripts/unit-test-parts.py"), "check"], { cwd: root, encoding: "utf8" });
+    assert.equal(parts.status, 0, `scripts/unit-test-parts.py check failed: ${parts.stdout}${parts.stderr}`);
+    // The split features leave test modules out and must reach no other
+    // build. The plan refuses them in the default set, behind another
+    // feature, with an expansion of their own, in a workspace dependency,
+    // and when the declared part features are not exactly the planned ones.
+    const names = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`)];
+    const real = WORKSPACE_BY_NAME.get("meerkat-meta");
+    const withFeatures = (features) => new Map([...WORKSPACE_BY_NAME, ["meerkat-meta", { ...real, features }]]);
+    const all = [...WORKSPACE_BY_NAME.values()];
+    checkUnitSplitPackages(WORKSPACE_BY_NAME, all);
+    assert.deepEqual(
+      Object.keys(real.features).filter((feature) => feature === split.split || feature.startsWith(split.part)).sort(),
+      [...names].sort(),
+      "meerkat-meta declares exactly the split feature and one feature per part",
+    );
+    for (const feature of names) assert.deepEqual(real.features[feature], [], `${feature} enables nothing`);
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, default: [...(real.features.default ?? []), split.split] }), all),
+      /feature default enables unit-split: a unit split feature is named by a unit row only, never by the default set/,
+    );
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, "openai-live": [...real.features["openai-live"], names[1]] }), all),
+      /feature openai-live enables unit-part-1: a unit split feature is named by a unit row only/,
+    );
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, [names[1]]: ["openai-live"] }), all),
+      /feature unit-part-1 must enable nothing/,
+    );
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, [`${split.part}${split.parts + 1}`]: [] }), all),
+      /needs exactly the features/,
+    );
+    assert.throws(
+      () => checkUnitSplitPackages(WORKSPACE_BY_NAME, [
+        ...all,
+        { name: "consumer", dependencies: [{ name: "meerkat-meta", features: [split.split] }] },
+      ]),
+      /consumer requests meerkat-meta\/unit-split through a dependency/,
+    );
+    // No release workflow, release script or Makefile names one: a shipped
+    // build's features are written out there (meta-release.yml builds the
+    // gateways with `--features openai-live`), so none can be made with a
+    // split feature.
+    const named = new RegExp(`(^|[^A-Za-z0-9_-])(${names.join("|")})([^A-Za-z0-9_-]|$)`);
+    const releaseFiles = [
+      ...readdirSync(join(root, ".github/workflows")).filter((name) => name.includes("release")).map((name) => `.github/workflows/${name}`),
+      ...readdirSync(join(root, "scripts")).filter((name) => name.startsWith("release")).map((name) => `scripts/${name}`),
+      ...readdirSync(join(root, "meta/scripts")).filter((name) => name.includes("release")).map((name) => `meta/scripts/${name}`),
+      "Makefile",
+      "meta/Makefile",
+    ];
+    assert.ok(releaseFiles.includes(".github/workflows/meta-release.yml") && releaseFiles.includes(".github/workflows/release.yml"));
+    for (const path of releaseFiles) {
+      const hit = readFileSync(join(root, path), "utf8").split("\n").findIndex((line) => named.test(line));
+      assert.equal(hit, -1, `${path}:${hit + 1} names a unit split feature: no release build may be made with one`);
+    }
+    assert.match("--features openai-live,unit-split", named, "the scan finds a split feature in a feature list");
+  }
   for (const suite of unitOf(facade).suites) {
     assert.ok(suite.estimated_minutes <= facade.pr_unit_budget_minutes, `${suite.name} fits the pull-request budget`);
   }
@@ -4016,7 +4203,7 @@ for (const path of [
         // The feature suites of the closure's packages, and only those, each
         // on its product's test stack.
         assert.deepEqual(
-          plan.main_feature_unit_shards.map((row) => row.package_flags).sort(),
+          unitPartLanes(plan.main_feature_unit_shards, label).map((row) => row.package_flags).sort(),
           FEATURE_UNIT_SUITES.filter((suite) => plan.closure.includes(suite.package))
             .map((suite) => featureSuiteFlags(suite)).sort(),
           `${label}: the feature suites of the product's closure`,

@@ -386,7 +386,7 @@ pub(crate) async fn console_mob_listing(
     listing
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 mod tests {
     use super::*;
 

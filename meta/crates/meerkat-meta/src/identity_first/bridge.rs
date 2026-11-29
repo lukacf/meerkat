@@ -12890,7 +12890,7 @@ impl SessionBridge for super::PublicSessionBridge {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::Arc;
@@ -17026,7 +17026,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 mod scoped_classification_tests {
     use super::{
         ScopeMismatch, ScopedDeliveryError, ScopedRetireError, classify_scoped_retire_mob_error,

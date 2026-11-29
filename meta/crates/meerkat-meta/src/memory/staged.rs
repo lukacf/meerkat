@@ -937,7 +937,7 @@ fn is_tombstone_recreation(
     false
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used, clippy::redundant_clone)]
 mod tests {
     use super::*;

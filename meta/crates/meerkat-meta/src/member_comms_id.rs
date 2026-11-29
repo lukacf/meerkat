@@ -1093,7 +1093,7 @@ pub(crate) fn canonical_correlation_id(correlation_id: &str) -> std::borrow::Cow
     std::borrow::Cow::Owned(uuid::Uuid::new_v5(&namespace, correlation_id.as_bytes()).to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

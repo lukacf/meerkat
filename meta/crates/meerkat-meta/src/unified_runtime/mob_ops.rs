@@ -312,7 +312,7 @@ where
     Ok(results)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 mod tests {
     use std::sync::{
         Arc,

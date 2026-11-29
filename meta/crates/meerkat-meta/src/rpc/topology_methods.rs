@@ -647,7 +647,7 @@ fn failure_error(error: TopologyControlError) -> JsonRpcError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

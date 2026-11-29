@@ -2073,7 +2073,7 @@ fn compaction_terminal_is_definite(outcome: &meerkat_runtime::CompletionOutcome)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     /// Only the exact input's own completion is answered with a result. An

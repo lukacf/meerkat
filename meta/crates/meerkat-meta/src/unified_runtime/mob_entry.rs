@@ -1937,7 +1937,7 @@ fn default_mob_answers_for(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::Arc;

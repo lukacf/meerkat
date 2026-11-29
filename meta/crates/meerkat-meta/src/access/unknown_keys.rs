@@ -271,7 +271,7 @@ fn tables_by_position(value: Option<&Value>) -> impl Iterator<Item = (usize, &Ma
         .filter_map(|(index, table)| Some((index + 1, table.as_object()?)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};

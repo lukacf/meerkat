@@ -311,7 +311,7 @@ pub(super) fn insert_event_sorted(
     retain_newest_merged_events(events);
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 mod tests {
     use super::agent_scope_filter_matches;
 
@@ -342,7 +342,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod merged_event_buffer_tests {
     use super::*;

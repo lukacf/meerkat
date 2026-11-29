@@ -3846,7 +3846,7 @@ impl Display for TopologyControlError {
 
 impl std::error::Error for TopologyControlError {}
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

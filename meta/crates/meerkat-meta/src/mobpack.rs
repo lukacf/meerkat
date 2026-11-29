@@ -26036,7 +26036,7 @@ fn escape_toml_string(value: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
 
@@ -41837,7 +41837,7 @@ condition = { op = "eq", path = "params.kind", value = "c" }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod durable_worker_tests {
     //! A profile's durable worker switch (`durable = true`) through the

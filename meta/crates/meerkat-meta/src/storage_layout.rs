@@ -1076,7 +1076,7 @@ pub fn default_ephemeral_scratch_root() -> PathBuf {
     std::env::temp_dir().join(format!("meta-scratch-{}", std::process::id()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
     use super::*;

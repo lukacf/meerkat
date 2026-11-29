@@ -323,6 +323,6 @@ fn record_action(pid: u32, action: &'static str) {
     ACTIONS.with_borrow_mut(|actions| actions.push((pid, action)));
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[path = "deadline_tests.rs"]
 mod tests;

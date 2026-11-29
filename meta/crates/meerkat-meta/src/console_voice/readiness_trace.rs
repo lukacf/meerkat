@@ -208,7 +208,7 @@ pub(crate) fn enter(stage: VoiceReadinessStage) {
     let _ = CURRENT.try_with(|trace| trace.enter(stage));
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

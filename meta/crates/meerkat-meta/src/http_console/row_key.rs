@@ -162,7 +162,7 @@ pub(super) async fn host_method_member(
     Some(member_of_row_key(row_key, resolver, launch).await)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[allow(clippy::expect_used)]
 mod tests {
     use std::sync::Arc;

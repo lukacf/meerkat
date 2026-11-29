@@ -208,7 +208,7 @@ fn assignment_value_follows(tail: &str) -> bool {
     len >= 16 && has_digit
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 mod tests {
     use super::*;
 

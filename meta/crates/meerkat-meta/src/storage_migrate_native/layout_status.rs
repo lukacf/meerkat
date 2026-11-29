@@ -594,7 +594,7 @@ fn count_rows(conn: &Connection, table: &str, filter: &str) -> Result<u64, Strin
     .map_err(|error| format!("{table}: {error}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::collections::BTreeMap;

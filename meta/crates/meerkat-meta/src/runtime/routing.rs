@@ -463,7 +463,7 @@ impl MetaRuntimeHandle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod member_keyed_route_tests {
     use super::*;

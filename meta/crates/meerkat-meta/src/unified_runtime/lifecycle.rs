@@ -1250,7 +1250,7 @@ async fn abort_and_join_remote_host_reconnect(task: tokio::task::JoinHandle<()>)
     let _ = task.await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[allow(clippy::expect_used)]
 mod remote_host_task_tests {
     use super::abort_and_join_remote_host_reconnect;
@@ -1425,7 +1425,7 @@ comms = true
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
 mod shutdown_horizon_tests {
     /// The published shutdown horizon must not silently collapse.
     ///
@@ -1456,7 +1456,7 @@ mod shutdown_horizon_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 mod run_failed_crash_error_tests {
     use super::run_failed_crash_error;
 
@@ -1516,7 +1516,7 @@ mod run_failed_crash_error_tests {
 /// ends never cuts a drain off in the middle of an event, and a drain
 /// waiting on a store that never answers keeps neither shutdown nor
 /// `run()`'s shutdown signal from ending.
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod event_log_intake_tests {
     use super::*;

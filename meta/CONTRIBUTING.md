@@ -139,6 +139,41 @@ compiles Meta's crates only: Core's come from the root CI's sccache objects,
 which its main push rows and Meta CI's `warm-cache` job (on a push that
 reaches no Meta lane) keep current for Meta's configurations.
 
+### Unit-test modules and parts
+
+`meerkat-meta`'s library test binary is one compile of the whole crate with
+every unit test, and its memory grows with the crate. CI therefore builds
+the unit tests in parts. A unit-test module that belongs to part N is
+declared at the top level of its parent file under
+
+```rust
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-N")))]
+mod my_tests;
+```
+
+and a CI unit row builds with `--features unit-split,unit-part-N`: it
+compiles part N's modules and every module that is still under a plain
+`#[cfg(test)]`, and leaves the other parts' modules out. Plain `cargo test`
+and a build with every feature compile every test, so nothing changes for a
+local run or for Clippy.
+
+- A new test module can start under a plain `#[cfg(test)]`: it compiles in
+  every part, and its tests run in the first part's row. The ungated modules
+  have a line budget (`ungated_lines_budget` in
+  `ci/meerkat-meta-unit-parts.json`).
+- `python3 scripts/unit-test-parts.py apply` (from the repository root)
+  assigns the unassigned modules to the lightest part and writes the gates
+  and the list together; `check` (run by `make ci-lanes-selftest`) fails
+  when a module names a module of another part, when an ungated module names
+  a gated one, when the budget is exceeded or when the list and the gates
+  differ, and says which.
+- A module that other test modules use for helpers either shares their part
+  or stays ungated. `apply` keeps a module in its part while that is
+  consistent, so adding one does not move the others.
+- The split features are for unit rows only. They are in no default set, the
+  planner refuses them behind another feature or in a dependency, and no
+  release workflow may name them.
+
 ### Dependency builds for a Meerkat Core bump
 
 Meta's CI runs from the monorepo root (`.github/workflows/meta-ci.yml`) and

@@ -651,7 +651,7 @@ pub fn age_days(updated_at_ms: u64, now_ms: u64) -> u64 {
     now_ms.saturating_sub(updated_at_ms) / (24 * 60 * 60 * 1000)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

@@ -3586,10 +3586,10 @@ impl EphemeralRuntimeDriver {
         state.updated_at = now;
         // Every abandon this driver realizes passes here, in the critical
         // section of the abandon itself: the end of a peer request's or a
-        // plain peer message's input is reported to the machine with the
-        // phase the input was in.
+        // plain peer message's input is reported to the machine, which
+        // holds what the end was.
         if phase == InputLifecycleState::Abandoned {
-            self.report_peer_input_end(input_id, from_phase);
+            self.report_peer_input_end(input_id);
         }
         Ok(())
     }
@@ -5727,6 +5727,9 @@ impl EphemeralRuntimeDriver {
     }
 
     pub(crate) fn finalize_retire(&mut self) -> RetireReport {
+        // A retire that sweeps nothing still ends the session for the
+        // records the machine holds marked.
+        self.report_session_end_for_marked_peer_inputs(&InputAbandonReason::Retired);
         let inputs_pending_drain = self
             .ledger
             .iter()
@@ -7205,6 +7208,9 @@ impl EphemeralRuntimeDriver {
                     },
                 )));
         }
+        // Every sweep of the runtime's inputs (a retire's, a destroy's, a
+        // stop's, a reset's) ends here, whether or not it found an input.
+        self.report_session_end_for_marked_peer_inputs(reason);
         Ok(count)
     }
 
@@ -7238,19 +7244,22 @@ impl EphemeralRuntimeDriver {
 
     /// Tell the machine that the input of a peer request or plain peer
     /// message was abandoned, in the same critical section as its abandon:
-    /// the peer the input came from, its kind, the phase it was in
-    /// (`from_phase`) and the attempt count the machine holds for it, which
-    /// an abandon does not change. The driver passes what it observed and
-    /// decides nothing: whether an answer is owed, to whom and for which of
-    /// the two ends is the machine's (`PeerInputEnded`), which holds it
-    /// (`peer_end_answers_owed`) until the comms drain claims and sends it.
+    /// which input, the peer it came from and its kind. The driver names
+    /// the input and decides nothing, and it hands the machine no phase,
+    /// attempt count or reason: the machine holds all three for the input
+    /// (the abandoning transition recorded the phase it abandoned from) and
+    /// decides from them whether an answer is owed, to whom and for which
+    /// of the two ends, or whether the record stands marked because the
+    /// session can still act on the input (`PeerInputEnded`). An owed answer
+    /// is held (`peer_end_answers_owed`) until the comms drain claims and
+    /// sends it.
     ///
     /// The abandon itself never fails for this. A report that enables no
     /// arm changes nothing and owes no answer: the machine holds no record
     /// of that peer and kind under the id (a request already replied to, a
     /// message recorded by no one, an input another peer sent under an id
     /// that is not its own).
-    fn report_peer_input_end(&mut self, input_id: &InputId, from_phase: InputLifecycleState) {
+    fn report_peer_input_end(&mut self, input_id: &InputId) {
         let Some(PeerInputInteraction {
             corr_id,
             sender,
@@ -7259,24 +7268,48 @@ impl EphemeralRuntimeDriver {
         else {
             return;
         };
-        let attempt_count = u64::from(self.input_attempt_count(input_id));
         if let Err(error) = self.dsl_apply(
             mm_dsl::MeerkatMachineInput::PeerInputEnded {
                 corr_id,
                 sender,
                 is_request,
-                phase: Self::lifecycle_to_input_phase(from_phase),
-                attempt_count,
+                input_id: Self::dsl_key(input_id),
             },
             "PeerInputEnded",
         ) {
             tracing::debug!(
                 %input_id,
-                ?from_phase,
-                attempt_count,
                 %error,
                 "the machine recorded no end for an abandoned peer input; its sender is owed no answer"
             );
+        }
+    }
+
+    /// Tell the machine, for every record it holds marked (an input
+    /// abandoned with its effect in the session's history while the session
+    /// lived on), that the runtime has now swept its inputs or retired for
+    /// `reason`. The driver lists the marks and passes the reason of its own
+    /// sweep; the machine decides (`PeerMarkedInputSessionEnded`): under a
+    /// reason by which the session cannot act any more the marked record
+    /// becomes the owed unfinished answer, under any other the mark stands.
+    /// A report that enables no arm changes nothing.
+    fn report_session_end_for_marked_peer_inputs(&mut self, reason: &InputAbandonReason) {
+        let marked: Vec<mm_dsl::PeerCorrelationId> = self
+            .with_dsl_state(|state| state.peer_inputs_ended_in_history.iter().cloned().collect());
+        for corr_id in marked {
+            if let Err(error) = self.dsl_apply(
+                mm_dsl::MeerkatMachineInput::PeerMarkedInputSessionEnded {
+                    corr_id,
+                    reason: mm_dsl::InputAbandonReason::from(reason),
+                },
+                "PeerMarkedInputSessionEnded",
+            ) {
+                tracing::debug!(
+                    ?reason,
+                    %error,
+                    "the machine kept a marked peer record at a sweep; nothing is owed for it yet"
+                );
+            }
         }
     }
 

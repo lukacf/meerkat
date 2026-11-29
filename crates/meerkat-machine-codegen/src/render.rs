@@ -845,6 +845,29 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ResolveInboundPeerIdClaimUnclaimedRetired",
     "ResolveInboundPeerIdClaimUnclaimedStopped",
     "ResolveInboundPeerIdClaimUnclaimedDestroyed",
+    // An input abandoned with its effect in the session's history: the
+    // mark on its standing record, and the marked record's end when the
+    // session is retired, destroyed or stopped.
+    "PeerInputEndedInHistoryRequestIdle",
+    "PeerInputEndedInHistoryRequestAttached",
+    "PeerInputEndedInHistoryRequestRunning",
+    "PeerInputEndedInHistoryRequestRetired",
+    "PeerInputEndedInHistoryRequestStopped",
+    "PeerInputEndedInHistoryMessageIdle",
+    "PeerInputEndedInHistoryMessageAttached",
+    "PeerInputEndedInHistoryMessageRunning",
+    "PeerInputEndedInHistoryMessageRetired",
+    "PeerInputEndedInHistoryMessageStopped",
+    "PeerMarkedInputSessionEndedRequestIdle",
+    "PeerMarkedInputSessionEndedRequestAttached",
+    "PeerMarkedInputSessionEndedRequestRunning",
+    "PeerMarkedInputSessionEndedRequestRetired",
+    "PeerMarkedInputSessionEndedRequestStopped",
+    "PeerMarkedInputSessionEndedMessageIdle",
+    "PeerMarkedInputSessionEndedMessageAttached",
+    "PeerMarkedInputSessionEndedMessageRunning",
+    "PeerMarkedInputSessionEndedMessageRetired",
+    "PeerMarkedInputSessionEndedMessageStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

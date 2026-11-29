@@ -3479,16 +3479,27 @@ fn record_bridge_inbound_peer_request(
     // Only an outstanding request's own requester may send its id again.
     // Any other bridge request under an id that is held on this side is
     // dropped before decode or dispatch, and the holder's interaction stays
-    // open.
-    match handle.inbound_id_claim(candidate) {
-        meerkat_core::InboundIdClaim::Unclaimed => {}
-        meerkat_core::InboundIdClaim::ClaimedBySender => return true,
-        _ => {
+    // open. A classification the machine could not make holds nothing
+    // open: the request is rejected and its interaction completed, as the
+    // record step's refusal below does.
+    match handle.resolve_inbound_id_claim(candidate) {
+        Ok(meerkat_core::InboundIdClaim::Unclaimed) => {}
+        Ok(meerkat_core::InboundIdClaim::ClaimedBySender) => return true,
+        Ok(_) => {
             tracing::warn!(
                 corr_id = %corr_id,
                 sender = ?candidate.from_peer_id(),
                 "comms_drain: dropped a supervisor bridge request under an interaction id that another outstanding interaction holds"
             );
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                corr_id = %corr_id,
+                "comms_drain: the holder of a supervisor bridge request's interaction id could not be classified; the request is rejected"
+            );
+            comms_runtime.mark_interaction_complete(&candidate.interaction.id);
             return false;
         }
     }

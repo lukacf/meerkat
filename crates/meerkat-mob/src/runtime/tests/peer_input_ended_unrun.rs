@@ -593,3 +593,135 @@ async fn a_message_a_members_run_held_when_the_mob_retires_it_is_reported_once_a
         "the bystander is shown nothing of it: {bystander:?}"
     );
 }
+
+/// THE CASE FIRST MEASURED. A run of the receiver holds the sender's first
+/// message; a second message of the same sender waits in the queue behind
+/// it, with no attempt counted; the mob retires the receiver. The retirement
+/// cancels the run that holds the first message, and the receiver's loop
+/// may take the second into a run of its own before the retirement cancels
+/// that one too.
+///
+/// - Each of the two messages is reported to the sender exactly once,
+///   counted by the runtime-authored append its notice makes in the
+///   sender's session.
+/// - The held message is reported as unfinished. The one behind it is
+///   reported by what the receiver did with it: as ended without a run if
+///   nothing took it, as unfinished if the loop took it into a run that the
+///   retirement then cancelled. The row prints which.
+/// - No report says both things, and nothing names an id of a send.
+#[tokio::test]
+async fn a_message_queued_behind_a_held_one_when_the_mob_retires_the_member_is_reported_once() {
+    let _serial = lock_real_comms_tests();
+    let trio = wired_trio().await;
+    trio.service
+        .set_keep_alive_turns_complete_immediately(false);
+    trio.service
+        .set_cancelled_keep_alive_turns_end_cancelled(true);
+    trio.service
+        .reset_keep_alive_notifier(&trio.sid_receiver)
+        .await;
+    let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
+    let held = sent_id(
+        send_to_the_receiver(&trio, Sent::Message)
+            .await
+            .expect("the receiver accepts the first message"),
+    );
+    tokio::time::timeout(STEP, async {
+        while attempts_at_the_receiver(&trio, held).await != Some(1) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a run of the receiver took the first message");
+    let behind = sent_id(
+        send_to_the_receiver(&trio, Sent::Message)
+            .await
+            .expect("the receiver accepts the second message"),
+    );
+    tokio::time::timeout(STEP, async {
+        while attempts_at_the_receiver(&trio, behind).await != Some(0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second message waits in the receiver's queue with no attempt counted");
+
+    retire_the_receiver(&trio)
+        .await
+        .expect("the receiver is retired");
+
+    let unfinished = unfinished_message_notice();
+    let unrun = message_notice();
+    // Each report is one runtime-authored append of the sender's session,
+    // whether its notice opened a run or joined one.
+    let reports = async || {
+        let appends: Vec<String> = trio
+            .service
+            .applied_runtime_system_appends(&trio.sid_sender)
+            .await
+            .iter()
+            .skip(sender_baseline.1)
+            .map(|append| append.content.render_text())
+            .collect();
+        (
+            appends
+                .iter()
+                .filter(|text| text.contains(unfinished.as_str()))
+                .count(),
+            appends
+                .iter()
+                .filter(|text| text.contains(unrun.as_str()))
+                .count(),
+        )
+    };
+    // The rig's knob that keeps a turn running is global: the sender's own
+    // turn for the first notice is held like the receiver's turns were, and
+    // the second notice waits behind it. The receiver is gone, so from here
+    // turns complete again, and a held turn of the sender is released as
+    // completed, not as cancelled.
+    trio.service
+        .set_cancelled_keep_alive_turns_end_cancelled(false);
+    trio.service.set_keep_alive_turns_complete_immediately(true);
+    let reported = tokio::time::timeout(STEP, async {
+        loop {
+            let (unfinished_count, unrun_count) = reports().await;
+            if unfinished_count + unrun_count >= 2 {
+                break;
+            }
+            SessionService::interrupt(&*trio.service, &trio.sid_sender)
+                .await
+                .expect("release a held turn of the sender");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (unfinished_count, unrun_count) = reports().await;
+    let shown = shown_since(&trio, &trio.sid_sender, sender_baseline)
+        .await
+        .join("\n");
+    eprintln!(
+        "OBSERVED: the sender's reports: the unfinished notice {unfinished_count} time(s), the \
+         without-a-run notice {unrun_count} time(s)"
+    );
+    assert!(
+        reported.is_ok(),
+        "the sender was not shown a report for each of the two messages: the unfinished notice \
+         {unfinished_count} time(s), the without-a-run notice {unrun_count} time(s); everything \
+         it was shown: {shown}"
+    );
+    assert_eq!(
+        unfinished_count + unrun_count,
+        2,
+        "two messages, each reported once: {shown}"
+    );
+    assert!(
+        unfinished_count >= 1,
+        "the held message is reported as unfinished: {shown}"
+    );
+    assert!(
+        !shown.contains(&held.to_string()) && !shown.contains(&behind.to_string()),
+        "nothing the sender was shown names an id of a send: {shown}"
+    );
+}

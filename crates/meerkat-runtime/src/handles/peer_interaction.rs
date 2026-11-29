@@ -536,11 +536,15 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
         let dsl_key: mm_dsl::PeerCorrelationId = corr_id.into();
         let sender = dsl_peer_id(sender);
         // The handle lists that sender's record and applies the input only
-        // where one is listed, so an id with none is `Ok(false)` and not a
-        // refusal; the transition's guard is still the judge, so a record
-        // removed in between is a rejection here, never a second removal.
+        // where one is listed that the machine does not keep marked, so an
+        // id with none, and one whose record stands because its input was
+        // abandoned with its effect in the session's history, is
+        // `Ok(false)` and not a refusal; the transition's guards are still
+        // the judge, so a record removed in between is a rejection here,
+        // never a second removal.
         if !self.dsl.with_state_lock(|state| {
             state.inbound_peer_message_senders.get(&dsl_key) == Some(&sender)
+                && !state.peer_inputs_ended_in_history.contains(&dsl_key)
         }) {
             return Ok(false);
         }

@@ -4201,6 +4201,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_aggregate_id: Map<String, String>,
             input_abandon_reason: Map<String, Enum<InputAbandonReason>>,
             input_abandon_attempt_count: Map<String, u64>,
+            // The phase an abandoned input was in when it was abandoned,
+            // recorded by the abandoning transition itself from
+            // `input_phases` before it sets `Abandoned`, and released
+            // with the abandon's reason. The machine reads it to decide
+            // what the end of a peer input owes (`PeerInputEnded`): no
+            // caller hands the machine a phase. An abandoned input that
+            // was recovered from a store holds none.
+            input_abandoned_from_phase: Map<String, InputPhase>,
             input_attempt_counts: Map<String, u64>,
             max_stage_attempts: u64,
             input_run_associations: Map<String, RunId>,
@@ -4761,6 +4769,19 @@ macro_rules! meerkat_catalog_machine_dsl {
             // owed answer.
             peer_end_answers_owed: Map<PeerCorrelationId, PeerId>,
             peer_end_answer_outcomes: Map<PeerCorrelationId, Enum<PeerInputEndOutcome>>,
+            // The inbound requests and plain messages whose input was
+            // abandoned with its effect already in the session's history
+            // (a committed round had applied it) while the session lives
+            // on: the session can still act on such an input, so no
+            // answer is owed and its record stands, marked here
+            // (`PeerInputEnded`). A reply ends the record and the mark
+            // (`PeerResponseReplied`). When the session is retired,
+            // destroyed or stopped while the mark stands, the marked
+            // record becomes the owed unfinished answer
+            // (`PeerMarkedInputSessionEnded`). Every mark names an id
+            // that an inbound request or a message's sender record
+            // holds.
+            peer_inputs_ended_in_history: Set<PeerCorrelationId>,
             // Machine-owned addressee of the plain peer messages this
             // session sent last, so that the receiver's answer for a
             // message it ended without a run is admitted only from the peer
@@ -5103,6 +5124,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_aggregate_id = EmptyMap,
             input_abandon_reason = EmptyMap,
             input_abandon_attempt_count = EmptyMap,
+            input_abandoned_from_phase = EmptyMap,
             input_attempt_counts = EmptyMap,
             max_stage_attempts = 3,
             input_run_associations = EmptyMap,
@@ -5388,6 +5410,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             inbound_peer_message_senders = EmptyMap,
             peer_end_answers_owed = EmptyMap,
             peer_end_answer_outcomes = EmptyMap,
+            peer_inputs_ended_in_history = EmptySet,
             sent_peer_message_addressees_a = EmptyMap,
             sent_peer_message_addressees_b = EmptyMap,
             sent_peer_messages_recording_b = false,
@@ -7694,24 +7717,31 @@ macro_rules! meerkat_catalog_machine_dsl {
             PeerMessageEndAnswerArrived { corr_id: PeerCorrelationId, responder: PeerId },
             // Receiver side: a plain peer message from `sender`, its
             // envelope's verified signer, is handed to the runtime
-            // (PeerMessageReceived); the runtime abandons the input of a
-            // peer request or message, naming the peer the input came
-            // from, whether it was a request, and the input's phase and
-            // attempt count as the driver observed them before the
-            // abandon (PeerInputEnded); the shell claims the owed answer
-            // for `addressee` before it sends it (PeerEndAnswerClaimed); a
-            // message's input from `sender` ended in a way that owes no
-            // answer (PeerMessageInputSettled).
+            // (PeerMessageReceived); the runtime abandoned the input
+            // `input_id` of a peer request or message, naming the peer
+            // the input came from and whether it was a request; what
+            // the end was (the phase it was abandoned from, its attempt
+            // count, the abandon's reason) the machine reads from its
+            // own state for that input (PeerInputEnded); the shell
+            // claims the owed answer for `addressee` before it sends it
+            // (PeerEndAnswerClaimed); a message's input from `sender`
+            // ended in a way that owes no answer
+            // (PeerMessageInputSettled); the runtime swept its inputs
+            // or retired for `reason`, reported for one marked record
+            // (PeerMarkedInputSessionEnded).
             PeerMessageReceived { corr_id: PeerCorrelationId, sender: PeerId },
             PeerInputEnded {
                 corr_id: PeerCorrelationId,
                 sender: PeerId,
                 is_request: bool,
-                phase: Enum<InputPhase>,
-                attempt_count: u64,
+                input_id: String,
             },
             PeerEndAnswerClaimed { corr_id: PeerCorrelationId, addressee: PeerId },
             PeerMessageInputSettled { corr_id: PeerCorrelationId, sender: PeerId },
+            PeerMarkedInputSessionEnded {
+                corr_id: PeerCorrelationId,
+                reason: Enum<InputAbandonReason>,
+            },
         }
 
         surface_only [
@@ -26971,6 +27001,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.input_abandon_attempt_count.insert(input_id, abandon_attempt_count);
                 } else {
                     self.input_abandon_reason.remove(input_id);
+                    self.input_abandoned_from_phase.remove(input_id);
                     self.input_abandon_attempt_count.remove(input_id);
                 }
 
@@ -27516,6 +27547,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     }
                     self.staged_rollback_ended_inputs.insert(input_id);
                 }
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27573,6 +27608,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     }
                     self.staged_rollback_ended_inputs.insert(input_id);
                 }
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27655,6 +27694,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 // exactly as `ResolveStagedRollbackMaxAttemptsExhausted` keeps
                 // it: the run this input last contributed to stays readable as
                 // a terminal witness (`terminal_status::evaluate_run`).
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -28092,6 +28135,10 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "not_retained" { observation != LiveBoundaryJoinObservation::AppliedRetained }
             guard "attempt_count_tracked" { self.input_attempt_counts.contains_key(input_id) }
             update {
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -28133,6 +28180,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.remove(input_id);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
             }
@@ -28188,6 +28236,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.remove(input_id);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
                 self.input_live_boundary_join_run.remove(input_id);
@@ -28225,6 +28274,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.insert(input_id, superseded_by);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_existing_actions.remove(superseded_by);
@@ -28261,6 +28311,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_aggregate_id.insert(input_id, aggregate_id);
                 self.input_superseded_by.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_existing_actions.remove(aggregate_id);
@@ -28284,6 +28335,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     != Some(LiveBoundaryJoinPhase::Retained)
             }
             update {
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -28438,6 +28493,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.remove(input_id);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_attempt_counts.remove(input_id);
                 self.input_run_associations.remove(input_id);
@@ -38710,6 +38766,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.inbound_peer_requests.remove(corr_id);
                 self.inbound_peer_request_lanes.remove(corr_id);
                 self.inbound_peer_request_requesters.remove(corr_id);
+                // A request whose input was abandoned with its effect
+                // in history is answered by this reply: its mark ends
+                // with its record.
+                self.peer_inputs_ended_in_history.remove(corr_id);
             }
             to Idle
             emit InboundPeerInteractionStateChanged { corr_id: corr_id, new_state: InboundPeerRequestState::Replied }
@@ -42549,6 +42609,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
             }
             update {
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -42751,18 +42815,36 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
-        // The runtime abandoned the input of this request or message. The
-        // input carries what the driver observed before the abandon: the
-        // input's phase and its attempt count. Two ends owe an answer, and
-        // each has its arms:
+        // The runtime abandoned the input `input_id` of this request or
+        // message. What the end was the machine reads from its own state
+        // for that input, never from the caller: that it holds the input
+        // abandoned, the phase it was abandoned from
+        // (`input_abandoned_from_phase`, which the abandoning transition
+        // recorded), its attempt count and the abandon's reason. Two ends
+        // owe an answer, and each has its arms:
         //
-        // - never taken up: queued, and no attempt counted;
-        // - taken up and unfinished: a run held it (staged, applied, or
-        //   applied and waiting to be consumed), or it was queued again
-        //   after an attempt was counted.
+        // - never taken up: abandoned from queued, with no attempt counted;
+        // - taken up and unfinished: a run had staged it and no committed
+        //   round had applied it, or it was queued again after an attempt
+        //   was counted (an attempt is counted when a run stages the input
+        //   and also when its staging is tried and refused), or a
+        //   committed round had applied it and the abandon's reason is one
+        //   under which the session cannot act any more (`Retired`,
+        //   `Destroyed`, `Stopped`).
         //
-        // No other phase enables an arm: an input that was consumed,
-        // superseded or coalesced owes nothing here. The answer is owed to
+        // An answer is owed only for an input the session can no longer
+        // act on. An input a committed round had applied (applied, or
+        // applied and waiting to be consumed) is in the session's
+        // history: abandoned for any other reason (its run was
+        // cancelled, for one), the session lives on and can still answer
+        // it. Such an end owes nothing, its record stands, and the
+        // `InHistory` arms mark it. A reply then ends the record and the
+        // mark; if the session is retired, destroyed or stopped while the
+        // mark stands, `PeerMarkedInputSessionEnded` makes the marked
+        // record the owed unfinished answer.
+        //
+        // An input the machine does not hold abandoned, or one consumed,
+        // superseded or coalesced, enables no arm. The answer is owed to
         // the requester the request's admission recorded, or to the sender
         // the message's admission recorded, and the record ends in the same
         // step. A request whose record ended this way can no longer be
@@ -42787,9 +42869,16 @@ macro_rules! meerkat_catalog_machine_dsl {
         // machine's own records.
         transition PeerInputEndedUnrunRequest {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerInputEnded { corr_id, sender, is_request, phase, attempt_count }
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
             guard "request_input" { is_request == true }
-            guard "never_taken_up" { phase == InputPhase::Queued && attempt_count == 0 }
+            guard "abandoned_never_taken_up" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                && self.input_attempt_counts.get(input_id).get("value") == 0
+            }
             guard "request_on_record_for_sender" {
                 self.inbound_peer_requests.contains_key(corr_id)
                 && self.inbound_peer_request_requesters.contains_key(corr_id)
@@ -42810,13 +42899,22 @@ macro_rules! meerkat_catalog_machine_dsl {
 
         transition PeerInputEndedUnfinishedRequest {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerInputEnded { corr_id, sender, is_request, phase, attempt_count }
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
             guard "request_input" { is_request == true }
-            guard "taken_up" {
-                (phase == InputPhase::Queued && attempt_count != 0)
-                || phase == InputPhase::Staged
-                || phase == InputPhase::Applied
-                || phase == InputPhase::AppliedPendingConsumption
+            guard "abandoned_taken_up_and_out_of_reach" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                    && self.input_attempt_counts.get(input_id).get("value") != 0)
+                    || self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Staged
+                    || ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                        || self.input_abandoned_from_phase.get(input_id).get("value")
+                            == InputPhase::AppliedPendingConsumption)
+                        && (self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Retired
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Destroyed
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Stopped)))
             }
             guard "request_on_record_for_sender" {
                 self.inbound_peer_requests.contains_key(corr_id)
@@ -42838,9 +42936,16 @@ macro_rules! meerkat_catalog_machine_dsl {
 
         transition PeerInputEndedUnrunMessage {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerInputEnded { corr_id, sender, is_request, phase, attempt_count }
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
             guard "message_input" { is_request == false }
-            guard "never_taken_up" { phase == InputPhase::Queued && attempt_count == 0 }
+            guard "abandoned_never_taken_up" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                && self.input_attempt_counts.get(input_id).get("value") == 0
+            }
             guard "message_on_record_for_sender" {
                 self.inbound_peer_message_senders.contains_key(corr_id)
                 && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
@@ -42860,13 +42965,22 @@ macro_rules! meerkat_catalog_machine_dsl {
 
         transition PeerInputEndedUnfinishedMessage {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input PeerInputEnded { corr_id, sender, is_request, phase, attempt_count }
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
             guard "message_input" { is_request == false }
-            guard "taken_up" {
-                (phase == InputPhase::Queued && attempt_count != 0)
-                || phase == InputPhase::Staged
-                || phase == InputPhase::Applied
-                || phase == InputPhase::AppliedPendingConsumption
+            guard "abandoned_taken_up_and_out_of_reach" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                    && self.input_attempt_counts.get(input_id).get("value") != 0)
+                    || self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Staged
+                    || ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                        || self.input_abandoned_from_phase.get(input_id).get("value")
+                            == InputPhase::AppliedPendingConsumption)
+                        && (self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Retired
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Destroyed
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Stopped)))
             }
             guard "message_on_record_for_sender" {
                 self.inbound_peer_message_senders.contains_key(corr_id)
@@ -42924,8 +43038,128 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.inbound_peer_message_senders.contains_key(corr_id)
                 && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
             }
+            guard "not_marked" { !self.peer_inputs_ended_in_history.contains(corr_id) }
             update {
                 self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // The input of this request or message was abandoned with its effect
+        // in the session's history, for a reason under which the session
+        // lives on: nothing is owed, the record stands and is marked.
+        transition PeerInputEndedInHistoryRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "request_input" { is_request == true }
+            guard "abandoned_in_history_and_session_lives_on" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && (self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                    || self.input_abandoned_from_phase.get(input_id).get("value")
+                        == InputPhase::AppliedPendingConsumption)
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Retired
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Destroyed
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Stopped
+            }
+            guard "request_on_record_for_sender" {
+                self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
+            }
+            guard "not_marked_yet" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.peer_inputs_ended_in_history.insert(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedInHistoryMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "abandoned_in_history_and_session_lives_on" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && (self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                    || self.input_abandoned_from_phase.get(input_id).get("value")
+                        == InputPhase::AppliedPendingConsumption)
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Retired
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Destroyed
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Stopped
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "not_marked_yet" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.peer_inputs_ended_in_history.insert(corr_id);
+            }
+            to Idle
+        }
+
+        // The runtime swept its inputs, or retired, for `reason`, and the
+        // driver reports that for one marked record. Under a reason by which
+        // the session cannot act any more, the marked record becomes the
+        // owed unfinished answer, to the peer its admission recorded, and
+        // its record and mark end in the same step. Any other reason enables
+        // no arm: the session lives on and the mark stands. Same phases as
+        // the sweeps (`AbandonInput`'s).
+        transition PeerMarkedInputSessionEndedRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMarkedInputSessionEnded { corr_id, reason }
+            guard "session_cannot_act_any_more" {
+                reason == InputAbandonReason::Retired
+                || reason == InputAbandonReason::Destroyed
+                || reason == InputAbandonReason::Stopped
+            }
+            guard "marked_request_on_record" {
+                self.peer_inputs_ended_in_history.contains(corr_id)
+                && self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_request_requesters.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_requests.remove(corr_id);
+                self.inbound_peer_request_requesters.remove(corr_id);
+                self.peer_inputs_ended_in_history.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerMarkedInputSessionEndedMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMarkedInputSessionEnded { corr_id, reason }
+            guard "session_cannot_act_any_more" {
+                reason == InputAbandonReason::Retired
+                || reason == InputAbandonReason::Destroyed
+                || reason == InputAbandonReason::Stopped
+            }
+            guard "marked_message_on_record" {
+                self.peer_inputs_ended_in_history.contains(corr_id)
+                && self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.inbound_peer_requests.contains_key(corr_id)
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_message_senders.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_message_senders.remove(corr_id);
+                self.peer_inputs_ended_in_history.remove(corr_id);
             }
             to Idle
         }

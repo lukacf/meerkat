@@ -3063,6 +3063,11 @@ impl MeerkatMachine {
         })?;
         nondirected_result
             .map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?;
+        // The retire ended the session for the peer records the machine
+        // held marked: what it made owed is sent now, while the wire the
+        // input came over may still stand.
+        self.send_owed_peer_end_answers_through_drain_runtime(&session_id)
+            .await;
         Ok((report, archived_model_routing_handoffs))
     }
 }

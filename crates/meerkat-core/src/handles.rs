@@ -3297,7 +3297,10 @@ pub trait PeerInteractionHandle: Send + Sync {
     /// the inbound plain message `corr_id` from `sender` ended and no answer
     /// is owed for it: its sender record ends. Returns whether a record was
     /// removed; an id with no record of that sender is `Ok(false)`, which is
-    /// also the default.
+    /// also the default. So is a record the machine keeps because the
+    /// message's input was abandoned with its effect already in the
+    /// session's history: it stands until the session is retired, destroyed
+    /// or stopped, and then becomes an owed answer.
     fn message_input_settled(
         &self,
         corr_id: PeerCorrelationId,

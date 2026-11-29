@@ -157,6 +157,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `input_aggregate_id`: `Map<String, String>`
 - `input_abandon_reason`: `Map<String, InputAbandonReason>`
 - `input_abandon_attempt_count`: `Map<String, u64>`
+- `input_abandoned_from_phase`: `Map<String, InputPhase>`
 - `input_attempt_counts`: `Map<String, u64>`
 - `max_stage_attempts`: `u64`
 - `input_run_associations`: `Map<String, RunId>`
@@ -437,6 +438,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `inbound_peer_message_senders`: `Map<PeerCorrelationId, PeerId>`
 - `peer_end_answers_owed`: `Map<PeerCorrelationId, PeerId>`
 - `peer_end_answer_outcomes`: `Map<PeerCorrelationId, PeerInputEndOutcome>`
+- `peer_inputs_ended_in_history`: `Set<PeerCorrelationId>`
 - `sent_peer_message_addressees_a`: `Map<PeerCorrelationId, PeerId>`
 - `sent_peer_message_addressees_b`: `Map<PeerCorrelationId, PeerId>`
 - `sent_peer_messages_recording_b`: `Bool`
@@ -945,9 +947,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `PeerMessageSent`(corr_id: PeerCorrelationId, addressee: PeerId)
 - `PeerMessageEndAnswerArrived`(corr_id: PeerCorrelationId, responder: PeerId)
 - `PeerMessageReceived`(corr_id: PeerCorrelationId, sender: PeerId)
-- `PeerInputEnded`(corr_id: PeerCorrelationId, sender: PeerId, is_request: Bool, phase: InputPhase, attempt_count: u64)
+- `PeerInputEnded`(corr_id: PeerCorrelationId, sender: PeerId, is_request: Bool, input_id: String)
 - `PeerEndAnswerClaimed`(corr_id: PeerCorrelationId, addressee: PeerId)
 - `PeerMessageInputSettled`(corr_id: PeerCorrelationId, sender: PeerId)
+- `PeerMarkedInputSessionEnded`(corr_id: PeerCorrelationId, reason: InputAbandonReason)
 
 ## Signals
 - `Initialize`
@@ -30923,110 +30926,110 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnrunRequestIdle`
 - From: `Idle`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Idle`
 
 ### `PeerInputEndedUnrunRequestAttached`
 - From: `Attached`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Attached`
 
 ### `PeerInputEndedUnrunRequestRunning`
 - From: `Running`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Running`
 
 ### `PeerInputEndedUnrunRequestRetired`
 - From: `Retired`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Retired`
 
 ### `PeerInputEndedUnrunRequestStopped`
 - From: `Stopped`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Stopped`
 
 ### `PeerInputEndedUnfinishedRequestIdle`
 - From: `Idle`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Idle`
 
 ### `PeerInputEndedUnfinishedRequestAttached`
 - From: `Attached`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Attached`
 
 ### `PeerInputEndedUnfinishedRequestRunning`
 - From: `Running`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Running`
 
 ### `PeerInputEndedUnfinishedRequestRetired`
 - From: `Retired`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Retired`
 
 ### `PeerInputEndedUnfinishedRequestStopped`
 - From: `Stopped`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `request_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `request_on_record_for_sender`
   - `answer_not_owed_yet`
 - To: `Stopped`
 
 ### `PeerInputEndedUnrunMessageIdle`
 - From: `Idle`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31034,10 +31037,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnrunMessageAttached`
 - From: `Attached`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31045,10 +31048,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnrunMessageRunning`
 - From: `Running`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31056,10 +31059,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnrunMessageRetired`
 - From: `Retired`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31067,10 +31070,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnrunMessageStopped`
 - From: `Stopped`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `never_taken_up`
+  - `abandoned_never_taken_up`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31078,10 +31081,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnfinishedMessageIdle`
 - From: `Idle`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31089,10 +31092,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnfinishedMessageAttached`
 - From: `Attached`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31100,10 +31103,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnfinishedMessageRunning`
 - From: `Running`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31111,10 +31114,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnfinishedMessageRetired`
 - From: `Retired`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31122,10 +31125,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `PeerInputEndedUnfinishedMessageStopped`
 - From: `Stopped`
-- On: `PeerInputEnded`(corr_id, sender, is_request, phase, attempt_count)
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
 - Guards:
   - `message_input`
-  - `taken_up`
+  - `abandoned_taken_up_and_out_of_reach`
   - `message_on_record_for_sender`
   - `not_a_request`
   - `answer_not_owed_yet`
@@ -31178,6 +31181,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PeerMessageInputSettled`(corr_id, sender)
 - Guards:
   - `message_on_record_for_sender`
+  - `not_marked`
 - To: `Idle`
 
 ### `PeerMessageInputSettledAttached`
@@ -31185,6 +31189,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PeerMessageInputSettled`(corr_id, sender)
 - Guards:
   - `message_on_record_for_sender`
+  - `not_marked`
 - To: `Attached`
 
 ### `PeerMessageInputSettledRunning`
@@ -31192,6 +31197,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PeerMessageInputSettled`(corr_id, sender)
 - Guards:
   - `message_on_record_for_sender`
+  - `not_marked`
 - To: `Running`
 
 ### `PeerMessageInputSettledRetired`
@@ -31199,6 +31205,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PeerMessageInputSettled`(corr_id, sender)
 - Guards:
   - `message_on_record_for_sender`
+  - `not_marked`
 - To: `Retired`
 
 ### `PeerMessageInputSettledStopped`
@@ -31206,6 +31213,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PeerMessageInputSettled`(corr_id, sender)
 - Guards:
   - `message_on_record_for_sender`
+  - `not_marked`
 - To: `Stopped`
 
 ### `PeerMessageInputSettledDestroyed`
@@ -31213,7 +31221,203 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PeerMessageInputSettled`(corr_id, sender)
 - Guards:
   - `message_on_record_for_sender`
+  - `not_marked`
 - To: `Destroyed`
+
+### `PeerInputEndedInHistoryRequestIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Idle`
+
+### `PeerInputEndedInHistoryRequestAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Attached`
+
+### `PeerInputEndedInHistoryRequestRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Running`
+
+### `PeerInputEndedInHistoryRequestRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Retired`
+
+### `PeerInputEndedInHistoryRequestStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `request_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `request_on_record_for_sender`
+  - `not_marked_yet`
+- To: `Stopped`
+
+### `PeerInputEndedInHistoryMessageIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Idle`
+
+### `PeerInputEndedInHistoryMessageAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Attached`
+
+### `PeerInputEndedInHistoryMessageRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Running`
+
+### `PeerInputEndedInHistoryMessageRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Retired`
+
+### `PeerInputEndedInHistoryMessageStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `abandoned_in_history_and_session_lives_on`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked_yet`
+- To: `Stopped`
+
+### `PeerMarkedInputSessionEndedRequestIdle`
+- From: `Idle`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerMarkedInputSessionEndedRequestAttached`
+- From: `Attached`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerMarkedInputSessionEndedRequestRunning`
+- From: `Running`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerMarkedInputSessionEndedRequestRetired`
+- From: `Retired`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerMarkedInputSessionEndedRequestStopped`
+- From: `Stopped`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_request_on_record`
+  - `answer_not_owed_yet`
+- To: `Stopped`
+
+### `PeerMarkedInputSessionEndedMessageIdle`
+- From: `Idle`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Idle`
+
+### `PeerMarkedInputSessionEndedMessageAttached`
+- From: `Attached`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Attached`
+
+### `PeerMarkedInputSessionEndedMessageRunning`
+- From: `Running`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Running`
+
+### `PeerMarkedInputSessionEndedMessageRetired`
+- From: `Retired`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Retired`
+
+### `PeerMarkedInputSessionEndedMessageStopped`
+- From: `Stopped`
+- On: `PeerMarkedInputSessionEnded`(corr_id, reason)
+- Guards:
+  - `session_cannot_act_any_more`
+  - `marked_message_on_record`
+  - `answer_not_owed_yet`
+- To: `Stopped`
 
 ### `ResolveInboundPeerIdClaimRequestBySenderInitializing`
 - From: `Initializing`

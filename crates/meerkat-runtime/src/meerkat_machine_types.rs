@@ -1583,6 +1583,7 @@ meerkat_machine_runtime_internal_inputs!(
         PeerInputEnded,
         PeerEndAnswerClaimed,
         PeerMessageInputSettled,
+        PeerMarkedInputSessionEnded,
     ],
 );
 

@@ -43,7 +43,11 @@ was cancelled), it answers once over the same signed wire, while that wire
 stands, and says which of two ends it was. `ended_without_run`: the input was
 queued and nothing ever took it up, so it was not processed.
 `ended_unfinished`: it had been taken up and ended before a run finished with
-it, so it may have been processed in part. A request gets its terminal
+it, so it may have been processed in part. An answer is sent only for an
+input the receiving session can no longer act on: an input a committed round
+had already applied stays answerable when its run is cancelled, and is
+answered as unfinished only if the session is retired, destroyed or stopped
+before it replied. A request gets its terminal
 `failed` reply with that result, and never both a reply and this answer. The
 sender of a plain message is shown one notice by its own runtime, which names
 the peer and says which end it was. An input a run took and finished with is

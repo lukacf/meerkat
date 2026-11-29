@@ -230,9 +230,18 @@ pub enum PeerInputEndOutcome {
     /// The receiver accepted the input and ended it before anything took it
     /// up: it was queued and no attempt was counted. It was not processed.
     EndedWithoutRun,
-    /// The receiver accepted the input and took it up (a run held it, or an
-    /// attempt was counted and it was queued again), and it ended before a
-    /// run finished with it. It may have been processed in part.
+    /// The receiver accepted the input and took it up, and it ended before
+    /// a run finished with it. "Took it up" is: a run held it, or an attempt
+    /// was counted and it was queued again. An attempt is counted when a
+    /// run stages the input and also when its staging is tried and refused,
+    /// so no run need have held it. It may have been processed in part.
+    ///
+    /// An answer is owed only for an input the receiving session can no
+    /// longer act on. An input a committed round of a run had applied is in
+    /// the session's history: when its run is cancelled and the session
+    /// lives on, nothing is owed and the session can still answer it. It is
+    /// answered this way only when the session is retired, destroyed or
+    /// stopped before it answered.
     EndedUnfinished,
 }
 

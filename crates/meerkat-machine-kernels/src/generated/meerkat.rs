@@ -14628,6 +14628,7 @@ pub struct State {
     pub input_aggregate_id: std::collections::BTreeMap<String, String>,
     pub input_abandon_reason: std::collections::BTreeMap<String, InputAbandonReason>,
     pub input_abandon_attempt_count: std::collections::BTreeMap<String, u64>,
+    pub input_abandoned_from_phase: std::collections::BTreeMap<String, InputPhase>,
     pub input_attempt_counts: std::collections::BTreeMap<String, u64>,
     pub max_stage_attempts: u64,
     pub input_run_associations: std::collections::BTreeMap<String, RunId>,
@@ -14963,6 +14964,7 @@ pub struct State {
     pub peer_end_answers_owed: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
     pub peer_end_answer_outcomes:
         std::collections::BTreeMap<PeerCorrelationId, PeerInputEndOutcome>,
+    pub peer_inputs_ended_in_history: std::collections::BTreeSet<PeerCorrelationId>,
     pub sent_peer_message_addressees_a: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
     pub sent_peer_message_addressees_b: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
     pub sent_peer_messages_recording_b: bool,
@@ -15477,6 +15479,10 @@ impl std::fmt::Debug for State {
             .field(
                 "input_abandon_attempt_count",
                 &self.input_abandon_attempt_count,
+            )
+            .field(
+                "input_abandoned_from_phase",
+                &self.input_abandoned_from_phase,
             )
             .field("input_attempt_counts", &self.input_attempt_counts)
             .field("max_stage_attempts", &self.max_stage_attempts)
@@ -16448,6 +16454,10 @@ impl std::fmt::Debug for State {
             )
             .field("peer_end_answers_owed", &self.peer_end_answers_owed)
             .field("peer_end_answer_outcomes", &self.peer_end_answer_outcomes)
+            .field(
+                "peer_inputs_ended_in_history",
+                &self.peer_inputs_ended_in_history,
+            )
             .field(
                 "sent_peer_message_addressees_a",
                 &self.sent_peer_message_addressees_a,
@@ -19593,8 +19603,7 @@ pub mod inputs {
         pub corr_id: PeerCorrelationId,
         pub sender: PeerId,
         pub is_request: bool,
-        pub phase: InputPhase,
-        pub attempt_count: u64,
+        pub input_id: String,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct PeerEndAnswerClaimed {
@@ -19605,6 +19614,11 @@ pub mod inputs {
     pub struct PeerMessageInputSettled {
         pub corr_id: PeerCorrelationId,
         pub sender: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMarkedInputSessionEnded {
+        pub corr_id: PeerCorrelationId,
+        pub reason: InputAbandonReason,
     }
 }
 
@@ -20056,6 +20070,7 @@ pub enum Input {
     PeerInputEnded(inputs::PeerInputEnded),
     PeerEndAnswerClaimed(inputs::PeerEndAnswerClaimed),
     PeerMessageInputSettled(inputs::PeerMessageInputSettled),
+    PeerMarkedInputSessionEnded(inputs::PeerMarkedInputSessionEnded),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20672,6 +20687,7 @@ impl Input {
             Self::PeerInputEnded(_) => InputKind::PeerInputEnded,
             Self::PeerEndAnswerClaimed(_) => InputKind::PeerEndAnswerClaimed,
             Self::PeerMessageInputSettled(_) => InputKind::PeerMessageInputSettled,
+            Self::PeerMarkedInputSessionEnded(_) => InputKind::PeerMarkedInputSessionEnded,
         }
     }
 }
@@ -21111,6 +21127,7 @@ pub enum InputKind {
     PeerInputEnded,
     PeerEndAnswerClaimed,
     PeerMessageInputSettled,
+    PeerMarkedInputSessionEnded,
 }
 
 pub mod signals {
@@ -26958,6 +26975,26 @@ pub enum TransitionId {
     ResolveInboundPeerIdClaimUnclaimedRetired,
     ResolveInboundPeerIdClaimUnclaimedStopped,
     ResolveInboundPeerIdClaimUnclaimedDestroyed,
+    PeerInputEndedInHistoryRequestIdle,
+    PeerInputEndedInHistoryRequestAttached,
+    PeerInputEndedInHistoryRequestRunning,
+    PeerInputEndedInHistoryRequestRetired,
+    PeerInputEndedInHistoryRequestStopped,
+    PeerInputEndedInHistoryMessageIdle,
+    PeerInputEndedInHistoryMessageAttached,
+    PeerInputEndedInHistoryMessageRunning,
+    PeerInputEndedInHistoryMessageRetired,
+    PeerInputEndedInHistoryMessageStopped,
+    PeerMarkedInputSessionEndedRequestIdle,
+    PeerMarkedInputSessionEndedRequestAttached,
+    PeerMarkedInputSessionEndedRequestRunning,
+    PeerMarkedInputSessionEndedRequestRetired,
+    PeerMarkedInputSessionEndedRequestStopped,
+    PeerMarkedInputSessionEndedMessageIdle,
+    PeerMarkedInputSessionEndedMessageAttached,
+    PeerMarkedInputSessionEndedMessageRunning,
+    PeerMarkedInputSessionEndedMessageRetired,
+    PeerMarkedInputSessionEndedMessageStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27181,6 +27218,7 @@ pub fn initial_state() -> State {
         input_aggregate_id: Default::default(),
         input_abandon_reason: Default::default(),
         input_abandon_attempt_count: Default::default(),
+        input_abandoned_from_phase: Default::default(),
         input_attempt_counts: Default::default(),
         max_stage_attempts: 3,
         input_run_associations: Default::default(),
@@ -27461,6 +27499,7 @@ pub fn initial_state() -> State {
         inbound_peer_message_senders: Default::default(),
         peer_end_answers_owed: Default::default(),
         peer_end_answer_outcomes: Default::default(),
+        peer_inputs_ended_in_history: Default::default(),
         sent_peer_message_addressees_a: Default::default(),
         sent_peer_message_addressees_b: Default::default(),
         sent_peer_messages_recording_b: false,

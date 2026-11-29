@@ -388,6 +388,27 @@ impl MeerkatMachine {
     /// so an entry a completion bridge already answered is skipped by the
     /// machine, and a send the transport refuses is not repeated. The whole
     /// pass is bounded; without a runtime nothing is sent.
+    /// [`Self::send_owed_peer_end_answers`] through the runtime the
+    /// session's drain serves, for an end that is no teardown: a retire or
+    /// a destroy. Its sweep can turn a marked record (an input abandoned
+    /// earlier with its effect in the session's history) into an owed
+    /// answer, and that input's completion bridge finished long ago, so
+    /// nothing else would send it. An answer a completion bridge already
+    /// claimed is skipped by the machine.
+    pub(super) async fn send_owed_peer_end_answers_through_drain_runtime(
+        &self,
+        session_id: &SessionId,
+    ) {
+        let runtime = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .get(session_id)
+                .and_then(|entry| entry.drain_slot.task_runtime())
+        };
+        self.send_owed_peer_end_answers(session_id, runtime.as_ref())
+            .await;
+    }
+
     pub(super) async fn send_owed_peer_end_answers(
         &self,
         session_id: &SessionId,

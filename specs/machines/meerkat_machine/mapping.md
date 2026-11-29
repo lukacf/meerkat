@@ -8876,6 +8876,66 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `PeerMessageInputSettledDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ResolveInboundPeerIdClaimRequestBySenderInitializing`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

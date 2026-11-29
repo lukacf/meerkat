@@ -162,7 +162,7 @@ the WorkGraph store, and a continuity witness outside the data a restore
 puts back. A turn starts, and a turn's end is recorded, only while the
 witness carries the ledger: both name the same ledger and epoch and count
 the same starts and the same resolutions (a completed turn, a withdrawn
-start, a reconciliation).
+start, a run that ended incomplete, a reconciliation).
 
 Two things close the ledger:
 
@@ -190,6 +190,36 @@ An operator reopens a closed ledger in two steps, in this order:
    names one record.
 
 Reconciling first does not work: a closed ledger takes no reconciliation.
+
+### A Turn Cut By A Stop Or A Kill
+
+A host that is stopped or killed while an attention turn's model request is
+in flight leaves that turn's start on record. After the restart the old
+request is not sent again: what the run did before it was cut is not known.
+Once the runtime's receipt says how the turn's input ended, the ledger
+records the end:
+
+- A request was staged at least once: the record reads "ended incomplete".
+  Nothing starts for that binding until somebody other than the goal's own
+  pursuers writes the item while a host is running, which starts one new
+  turn, or until an operator reconciles the record.
+- No request was ever staged, and the receipt says so: the attempt started
+  nothing, and the turn is owed again.
+
+The cost is availability. A deploy, a stop or a crash that lands inside an
+attention turn's model request, before the turn's first round is committed,
+stalls that goal until somebody acts, and a goal nobody else writes waits
+for an operator. A write made while no host was running is not attributed
+to anybody and starts no turn. Until the receipt can be read the record
+stays started; if it never can, only a reconciliation opens it.
+
+An operator has three choices for such a record: wait for the next write by
+another; write the item, which is a new instruction; or reconcile the named
+record, which settles it at the item's revision. The record keeps a marker
+of the incomplete end through a later turn and through that reconciliation.
+Only a reconciliation that says it acknowledges the end clears the marker,
+and an acknowledgment records who saw the end, never that its effects are
+known or safe.
 
 ## Surfaces
 

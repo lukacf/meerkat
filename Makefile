@@ -438,9 +438,15 @@ buildbuddy-generate:
 	@echo "$(GREEN)Regenerating optional Bazel BUILD files...$(NC)"
 	@node scripts/generate-bazel-rust-builds.mjs
 
+# Two passes. The Bazel-only crate set's own Cargo lockfile
+# (tools/bazel/meerkat_live_crates.Cargo.lock, see MODULE.bazel) is a recorded
+# input of the crate extension and also its output: an evaluation that has to
+# complete it (a changed crate.spec) writes it back after its digest was
+# recorded. The second pass then records the written file; it evaluates
+# nothing when the first pass left the file as it was.
 buildbuddy-lock-update:
 	@echo "$(GREEN)Refreshing Bazel module lockfile...$(NC)"
-	@BB_BIN="$$(scripts/install-buildbuddy-cli)" && "$$BB_BIN" mod deps --lockfile_mode=update
+	@BB_BIN="$$(scripts/install-buildbuddy-cli)" && "$$BB_BIN" mod deps --lockfile_mode=update && "$$BB_BIN" mod deps --lockfile_mode=update >/dev/null
 
 buildbuddy-generate-check:
 	@echo "$(GREEN)Checking generated optional Bazel BUILD files...$(NC)"

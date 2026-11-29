@@ -375,8 +375,23 @@ crate.from_cargo(
         "wasm32-unknown-unknown",
     ],
 )
+# The Bazel-only repository below has a Cargo lockfile of its own. Without
+# one, every evaluation of this extension (any change of a recorded input:
+# Cargo.lock, a member manifest) resolved its transitive crates from the
+# registry as it stood, so an unrelated module lock refresh carried whatever
+# had been published since. With it, an evaluation keeps the versions the
+# file holds: cargo-bazel copies it into the spliced workspace, cargo adds
+# only what a changed `crate.spec` above newly needs, and the result is
+# written back. `make buildbuddy-lock-update` is the one command: it never
+# moves a version the file already holds. Do not edit the file by hand;
+# MODULE.bazel.lock records its digest. To pin one crate of the set to a
+# chosen version, add a `crate.spec` for it with that exact version, run the
+# command, remove the spec and run the command again. To take the registry's
+# current answer for the whole set, cut the file down to its three header
+# lines and run the command.
 crate.from_specs(
     name = "meerkat_live_crates",
+    cargo_lockfile = "//tools/bazel:meerkat_live_crates.Cargo.lock",
     supported_platform_triples = [
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",

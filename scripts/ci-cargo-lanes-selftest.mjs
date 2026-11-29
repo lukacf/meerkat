@@ -2819,6 +2819,11 @@ for (const path of [
     }
     const parts = spawnSync("python3", ["-I", join(root, "scripts/unit-test-parts.py"), "check"], { cwd: root, encoding: "utf8" });
     assert.equal(parts.status, 0, `scripts/unit-test-parts.py check failed: ${parts.stdout}${parts.stderr}`);
+    // The check's own rules, on a fixture crate: it refuses a part attribute
+    // it cannot read as the gate of a top-level `mod`, whose code would
+    // compile in one part and be selected by no later part's row.
+    const partsSelftest = spawnSync("python3", ["-I", join(root, "scripts/unit-test-parts-selftest.py")], { cwd: root, encoding: "utf8" });
+    assert.equal(partsSelftest.status, 0, `scripts/unit-test-parts-selftest.py failed: ${partsSelftest.stdout}${partsSelftest.stderr}`);
     // Meta CI's own legs of the same parts (meta-ci.yml) take their filter
     // from the tool: it is the planner's, part by part.
     for (let part = 1; part <= split.parts; part += 1) {

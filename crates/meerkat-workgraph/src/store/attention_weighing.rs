@@ -227,9 +227,11 @@ pub(crate) enum AttentionLedgerError {
     /// witness holds a resolution it was told of and has not counted yet.
     /// Not settled yet, and not closed: the next act that settles counts
     /// the resolution or unseats the witness. A read never settles: the
-    /// acts that do are the host start's first reading, a decision, a
-    /// completion, a withdrawal and a reconciliation. No record is listed;
-    /// the same read may be asked again after one of them.
+    /// acts that do are a decision, the ask whether an attempt may be
+    /// handed over again, a completion, a withdrawal and a reconciliation.
+    /// It is answered only when the witness's epoch is the ledger's. No
+    /// record is listed; the same read may be asked again after one of
+    /// those acts.
     AnnouncementOutstanding,
     Store(Box<WorkGraphError>),
 }
@@ -336,10 +338,11 @@ pub(crate) struct AttentionContinuityReading {
     /// nothing: it was told of a resolution it has not counted yet, so it
     /// names nothing for this moment. Not settled yet, not closed: the
     /// next settling reading counts the resolution or unseats the witness.
-    /// The witness says it only while it is seated on this ledger at the
-    /// ledger's epoch: in another epoch no settling reading settles the
-    /// announcement, and the witness simply names nothing. It is never
-    /// inferred from the counts, and the settling reading never sets it.
+    /// The reading then carries the witness's own epoch in `epoch`, and a
+    /// read takes the word only at the ledger's epoch: in another epoch no
+    /// settling reading settles the announcement, and the read's answer
+    /// is that the ledger is not carried. It is never inferred from the
+    /// counts, and the settling reading never sets it.
     pub(crate) announcement_outstanding: bool,
 }
 
@@ -433,8 +436,8 @@ pub(crate) trait AttentionContinuityWitness:
     /// The witness's values as they are stored. It never writes and settles
     /// nothing: the call for a read outside the write serialization. While
     /// the witness was told of a resolution it has not counted, it names
-    /// nothing, and at the ledger's own epoch it says so with
-    /// `announcement_outstanding`.
+    /// nothing and says so with `announcement_outstanding`, carrying its
+    /// own epoch.
     fn observed_reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading;
     /// The ledger is about to commit this start; `ledger_starts_after` is
     /// the ledger's count of committed starts once it has. An error means
@@ -1926,7 +1929,7 @@ impl MemoryWorkGraphState {
             ledger_starts: self.attention_ledger_committed_starts,
             ledger_resolutions: self.attention_ledger_committed_resolutions,
         };
-        if continuity.reading.announcement_outstanding {
+        if continuity.reading.announcement_outstanding && continuity.reading.epoch == ledger_epoch {
             return Err(AttentionLedgerError::AnnouncementOutstanding);
         }
         if !ledger_continuity_carried(continuity, ledger_epoch)? {
@@ -3320,7 +3323,7 @@ fn carried_continuity_for_a_read_in(
         ledger_starts: head.committed_starts,
         ledger_resolutions: head.committed_resolutions,
     };
-    if continuity.reading.announcement_outstanding {
+    if continuity.reading.announcement_outstanding && continuity.reading.epoch == ledger_epoch {
         return Err(AttentionLedgerError::AnnouncementOutstanding);
     }
     if !ledger_continuity_carried(continuity, ledger_epoch)? {
@@ -4424,18 +4427,21 @@ pub(super) mod tests {
         fn observed_reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading {
             let state = self.state();
             let head = ledger.head();
-            let of_this_epoch = !state.unseated
-                && matches!(
-                    &state.seated,
-                    Some((identity, epoch))
-                        if identity == &head.store_identity && *epoch == head.epoch
-                );
-            if of_this_epoch && state.announced > state.resolutions {
-                // Told of a resolution and not counted yet, on this ledger
-                // at its epoch: nothing is named for this moment, and the
-                // reading says why. In another epoch nothing would settle
-                // it, and the values below name nothing by themselves.
+            let seated_epoch = match &state.seated {
+                Some((identity, epoch)) if !state.unseated && identity == &head.store_identity => {
+                    Some(*epoch)
+                }
+                _ => None,
+            };
+            if let Some(epoch) = seated_epoch
+                && state.announced > state.resolutions
+            {
+                // Told of a resolution and not counted yet: nothing is
+                // named for this moment, and the reading says why, with
+                // the witness's own epoch. Whether that is the ledger's
+                // epoch is the read's comparison.
                 return AttentionContinuityReading {
+                    epoch,
                     announcement_outstanding: true,
                     ..AttentionContinuityReading::names_nothing()
                 };

@@ -46,6 +46,7 @@ import {
   UNIT_ROWS_APART,
   UNIT_SOLO_PACKAGES,
   UNIT_SPLIT_PACKAGES,
+  checkUnitRowsApart,
   checkUnitSplitPackages,
   unitPartList,
   WAVE_FIRST_SECONDS,
@@ -942,7 +943,7 @@ function assertArchivedLanes(plan, label) {
     "the plan names each rule's members",
   );
   for (const { keep, builds, apart } of plan.unit_rows_apart) {
-    assert.ok(!apart.includes(keep), `${keep}'s own unit build does not compile ${builds}`);
+    assert.ok(apart.includes(builds), `${builds} itself stays out of ${keep}'s row`);
     for (const name of ["meerkat-comms", "meerkat-gemini"]) {
       assert.ok(apart.includes(name), `${name}'s unit build compiles ${builds}: it stays out of ${keep}'s row`);
     }
@@ -955,6 +956,20 @@ function assertArchivedLanes(plan, label) {
         );
       }
     }
+  }
+  // The rule's own check. It accepts this workspace's graph (the plan above
+  // was made), and refuses a graph in which `keep`'s own unit build compiles
+  // `builds` (keeping the members out of its row would then guard nothing)
+  // and a rule that names a package the workspace does not have.
+  for (const { keep, builds } of UNIT_ROWS_APART) {
+    const names = [keep, builds, "another"];
+    checkUnitRowsApart(names, new Map([[keep, new Set()], [builds, new Set([keep])], ["another", new Set([builds])]]));
+    assert.throws(
+      () => checkUnitRowsApart(names, new Map([[keep, new Set([builds])], [builds, new Set()], ["another", new Set()]])),
+      new RegExp(`UNIT_ROWS_APART: ${keep}'s own unit build compiles ${builds}, so keeping other packages out of its row guards nothing`),
+    );
+    assert.throws(() => checkUnitRowsApart([keep, "another"], new Map()), new RegExp(`UNIT_ROWS_APART names unknown package ${builds}`));
+    assert.throws(() => checkUnitRowsApart([builds, "another"], new Map()), new RegExp(`UNIT_ROWS_APART names unknown package ${keep}`));
   }
   // The packing that ran once as "core+3" (pull request run 46267426034:
   // meerkat-gemini, whose tests need meerkat-runtime, in meerkat-core's

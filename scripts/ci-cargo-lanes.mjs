@@ -372,9 +372,11 @@ export const UNIT_SOLO_PACKAGES = ["xtask"];
 // lowers each row's build; another hash partition does not.
 export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitions: 2, budgetMinutes: 24 }];
 // Packages whose unit tests never build in one row with a crate that builds
-// `builds`: a packed row holding `keep` gives every other member whose own
-// unit build compiles `builds` (read from cargo's graph: the member's build
-// closure) a row of its own; the other rows stay as packed. The rule is on
+// `builds`: a packed row holding `keep` gives `builds` itself and every
+// other member whose own unit build compiles `builds` (read from cargo's
+// graph: the member's build closure) a row apart; the other rows stay as
+// packed. `keep`'s own unit build must not compile `builds`, or the rule
+// would guard nothing: the planner refuses that. The rule is on
 // the graph and not on a list of names, because the packing regroups as
 // line counts move: a merge that changed no planner file turned the
 // pull-request row core+5 into core+3 on 2026-11-28.
@@ -2175,10 +2177,28 @@ function packShards(pkgs, weights, maxShards, model = null) {
     .sort((a, b) => b.estimated_cost - a.estimated_cost || a.name.localeCompare(b.name));
 }
 
-// The members of a UNIT_ROWS_APART rule: every package other than `keep`
-// whose unit lane's build closure holds `builds`.
+// The members of a UNIT_ROWS_APART rule: `builds` itself and every package
+// other than `keep` whose unit lane's build closure holds `builds` (a
+// package's closure does not hold the package).
 function unitRowsApartMembers(rule, names, closures) {
-  return names.filter((name) => name !== rule.keep && closures.get(name)?.has(rule.builds));
+  return names.filter((name) => name !== rule.keep && (name === rule.builds || closures.get(name)?.has(rule.builds)));
+}
+
+// A UNIT_ROWS_APART rule names two workspace packages, and `keep`'s own unit
+// build does not compile `builds`: if it did, `builds` would compile beside
+// `keep`'s unit test in every row, and keeping the members out of that row
+// would guard nothing while the plan still looked guarded.
+export function checkUnitRowsApart(names, closures) {
+  for (const rule of UNIT_ROWS_APART) {
+    for (const name of [rule.keep, rule.builds]) {
+      if (!names.includes(name)) throw new Error(`UNIT_ROWS_APART names unknown package ${name}`);
+    }
+    if (closures.get(rule.keep)?.has(rule.builds)) {
+      throw new Error(
+        `UNIT_ROWS_APART: ${rule.keep}'s own unit build compiles ${rule.builds}, so keeping other packages out of its row guards nothing`,
+      );
+    }
+  }
 }
 
 // The packed unit rows with each UNIT_ROWS_APART rule applied: a row holding
@@ -2937,11 +2957,7 @@ function plan(args) {
   result.pr_unit_budget_minutes = PR_UNIT_BUDGET_MINUTES;
   // Each UNIT_ROWS_APART rule with the packages it keeps out of `keep`'s
   // row, from this workspace's graph.
-  for (const rule of UNIT_ROWS_APART) {
-    for (const name of [rule.keep, rule.builds]) {
-      if (!byName.has(name)) throw new Error(`UNIT_ROWS_APART names unknown package ${name}`);
-    }
-  }
+  checkUnitRowsApart(allNames, closures);
   result.unit_rows_apart = UNIT_ROWS_APART.map((rule) => ({ ...rule, apart: unitRowsApartMembers(rule, allNames, closures).sort() }));
   checkUnitSplitPackages(byName, packages);
   // A split package's suites are rows of its parts (UNIT_SPLIT_PACKAGES).

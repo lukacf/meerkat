@@ -485,7 +485,7 @@
     "@@rules_rust+//crate_universe:extensions.bzl%crate": {
       "general": {
         "bzlTransitiveDigest": "SlVqD9T+cbC1b4vFYDkWM4rOnk9n6kMpJtf0Bo9QOAE=",
-        "usagesDigest": "hygbMGyE4gvOpf8WJOdG45hiiFgDROelZzNWxuCJ1qk=",
+        "usagesDigest": "oEHnwZ9z0N1e57Iyw3d61oF1UImAm5/OM5uiUG0jGVg=",
         "recordedInputs": [
           "ENV:CARGO_BAZEL_DEBUG \\0",
           "ENV:CARGO_BAZEL_GENERATOR_SHA256 \\0",
@@ -574,7 +574,8 @@
           "FILE:@@//connect/crates/toolkit-package/Cargo.toml f888a2a2ade12943b93ef8b786b969fd723ea41eb07f8beac314909940d10718",
           "FILE:@@//connect/crates/toolkit-store/Cargo.toml f21b49bb805c1b145e7b8a5a557ccd710fb998939871060a37eeb7f5f6e63d76",
           "FILE:@@//connect/crates/toolkit-mobkit/Cargo.toml 3b275ef960c387d22df2ed4ab1f87ce468472880c0c201fed9f7df47b3c7f4c4",
-          "FILE:@@//scripts/non-shipping-features.json 1e62fa19529ccd81056f70b76fb38b96c8004c7023511a40c2c25e82b197f21f"
+          "FILE:@@//scripts/non-shipping-features.json 1e62fa19529ccd81056f70b76fb38b96c8004c7023511a40c2c25e82b197f21f",
+          "FILE:@@//tools/bazel/meerkat_live_crates.Cargo.lock 3604f6d5ec5ca570305f2ac4b82695c39ab0df79d8634949652461eea33d1800"
         ],
         "generatedRepoSpecs": {
           "crates": {

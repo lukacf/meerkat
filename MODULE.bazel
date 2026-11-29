@@ -382,8 +382,9 @@ crate.from_cargo(
 # had been published since. With it, an evaluation keeps the versions the
 # file holds: cargo-bazel copies it into the spliced workspace, cargo adds
 # only what a changed `crate.spec` above newly needs, and the result is
-# written back. `make buildbuddy-lock-update` is the one command: it never
-# moves a version the file already holds. Do not edit the file by hand;
+# written back. `make buildbuddy-lock-update` is the one command: it moves
+# no version the file holds unless a changed `crate.spec` rules that version
+# out. Do not edit the file by hand;
 # MODULE.bazel.lock records its digest, and
 # scripts/check_bazel_module_lock_inputs.py refuses a crate repository
 # declared here without such a lockfile. To pin one crate of the set to a

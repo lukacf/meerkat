@@ -363,12 +363,16 @@ pub trait WorkGraphStore: Send + Sync {
     }
 
     /// `reassign_attention_cas` with who made the replacement: see
-    /// `insert_goal_created_by`. A reassignment is a new instruction: the
-    /// replacement's first record is its own. Made by another than its
-    /// target, a pursuing replacement owes its first turn whatever the
-    /// replaced binding's record weighed, also for the same target on an
-    /// unchanged item; only a replaced record that leaves a start
-    /// unresolved makes the replacement begin unresolved instead.
+    /// `insert_goal_created_by`. A reassignment is a new instruction: made
+    /// by another than its target, a pursuing replacement owes its first
+    /// turn whatever the replaced binding's record weighed, also for the
+    /// same target on an unchanged item. Whoever made it and in whatever
+    /// mode, a replacement also owes the turn the replaced binding was
+    /// owed and nobody started (its record was marked, or stood behind the
+    /// item's revision): that turn passes to the replacement. Otherwise the
+    /// replacement is baselined at the item's revision. A replaced record
+    /// that leaves a start unresolved makes the replacement begin
+    /// unresolved instead, whoever made it.
     async fn reassign_attention_cas_created_by(
         &self,
         previous: WorkAttentionBinding,
@@ -2886,12 +2890,10 @@ pub struct SqliteWorkGraphStore {
     path: PathBuf,
     // The host's continuity witness of this file's attention weighing
     // ledger, when the host gave this store one. Set at most once.
-    // The store stays unwind safe with it: the witness guards its own
-    // state, and a panic inside it leaves the ledger's file as its last
-    // committed transaction left it.
-    attention_continuity_witness: std::sync::OnceLock<
-        std::panic::AssertUnwindSafe<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
-    >,
+    // The store stays unwind safe with it: the witness trait requires the
+    // two unwind auto traits of every implementation.
+    attention_continuity_witness:
+        std::sync::OnceLock<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

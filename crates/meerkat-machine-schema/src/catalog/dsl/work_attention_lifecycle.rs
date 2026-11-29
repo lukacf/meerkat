@@ -1894,6 +1894,15 @@ machine! {
         // replacement and in whatever mode, so the owed turn is not lost
         // with the binding it was owed to. A replacement that owes its
         // first turn by its own creation is taken by the arm above.
+        // The replacement's own target is not excepted: a turn owed for a
+        // write the new target did not make is not settled by its taking
+        // the binding over, as a pursuer's own write never covers
+        // another's (WeighPursuerWrite). The arm asks no mode because no
+        // start does: which bindings a host starts turns for is the host's
+        // pursuit to say, and the record of a binding no host pursues is
+        // never asked for a start. The arm above names the pursuing mode
+        // because a creation makes a new obligation; this arm passes on one
+        // that stood.
         transition InitializeWeighingOwedByTheReplaced {
             on input InitializeAttentionWeighing {
                 origin,

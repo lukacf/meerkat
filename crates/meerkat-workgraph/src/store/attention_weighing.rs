@@ -378,14 +378,17 @@ pub(crate) trait AttentionLedgerView {
 /// the witness in the same two steps: `intend_resolution` before the ledger
 /// writes it, `resolutions_committed` after a commit that is known. At a
 /// `reading` the witness compares what it was told to expect with what the
-/// ledger holds. The ledger holds at least as many resolutions as were
-/// announced: the witness takes the ledger's count. It holds fewer: an
-/// announced resolution is missing, which is either a process that died
-/// before the ledger's commit or a state put back to before the
-/// resolution, and the witness cannot tell which. It then unseats itself
-/// durably and names nothing until a declared restore binds it again, so a
-/// later resolution cannot bring the counts level again over a record that
-/// lost its end.
+/// ledger holds. The ledger holds exactly the announced count of
+/// resolutions: the witness counts them. It holds fewer: an announced
+/// resolution is missing, which is either a process that died before the
+/// ledger's commit or a state put back to before the resolution, and the
+/// witness cannot tell which. It holds more: every resolution is announced
+/// before the ledger writes it, so no history of this witness and this
+/// ledger has that. In both cases the witness unseats itself durably and
+/// names nothing until a declared restore binds it again, so a later
+/// resolution cannot bring the counts level again over a record that lost
+/// its end. A committed count above every announcement is refused the same
+/// way.
 ///
 /// The ledger withdraws an intent (`start_not_committed`,
 /// `resolution_not_committed`) only when its transaction certainly did not
@@ -395,11 +398,19 @@ pub(crate) trait AttentionLedgerView {
 ///
 /// What this does not see: a copy of the state and of the witness from one
 /// moment.
-pub(crate) trait AttentionContinuityWitness: Send + Sync {
+///
+/// An implementation is unwind safe, by the two bounds below: a store
+/// holds its witness across a caught panic and vouches for nothing. A
+/// panic inside one of its calls must leave it answering from state no
+/// call left half written, or refusing; never a count a panicking call
+/// had begun to change.
+pub(crate) trait AttentionContinuityWitness:
+    Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe
+{
     /// The witness's values, after a pending intent is settled against
-    /// `ledger` and a higher count of resolutions is taken from it. It may
-    /// write, so it is called only inside the store's write transaction or
-    /// lock.
+    /// `ledger` and the ledger's count of resolutions is compared with the
+    /// announced one. It may write, so it is called only inside the store's
+    /// write transaction or lock.
     fn reading(&self, ledger: &dyn AttentionLedgerView) -> AttentionContinuityReading;
     /// The witness's values as they are stored. It never writes and settles
     /// nothing: the call for a read outside the write serialization.
@@ -429,8 +440,10 @@ pub(crate) trait AttentionContinuityWitness: Send + Sync {
     /// protect.
     fn intend_resolution(&self, ledger_resolutions_after: u64) -> Result<(), String>;
     /// The ledger committed a resolution; `ledger_resolutions_after` is its
-    /// count of committed resolutions since. An error undoes nothing: the
-    /// witness takes the ledger's count at its next reading.
+    /// count of committed resolutions since, which is the count it
+    /// announced. An error undoes nothing: the witness finds the ledger at
+    /// the announced count at its next reading. A count above every
+    /// announcement is refused, and the witness unseats itself.
     fn resolutions_committed(&self, ledger_resolutions_after: u64) -> Result<(), String>;
     /// The ledger did not commit the resolution it announced.
     fn resolution_not_committed(&self, ledger_resolutions_after: u64);
@@ -3756,7 +3769,6 @@ impl SqliteWorkGraphStore {
         &self,
         witness: Arc<dyn AttentionContinuityWitness>,
     ) -> Result<(), WorkGraphError> {
-        let witness = std::panic::AssertUnwindSafe(witness);
         self.attention_continuity_witness.set(witness).map_err(|_| {
             WorkGraphError::Store(
                 "this store already holds a continuity witness of its attention weighing ledger"
@@ -3767,9 +3779,7 @@ impl SqliteWorkGraphStore {
 
     /// The witness this store holds.
     fn attention_continuity_witness(&self) -> Option<&dyn AttentionContinuityWitness> {
-        self.attention_continuity_witness
-            .get()
-            .map(|witness| witness.0.as_ref())
+        self.attention_continuity_witness.get().map(Arc::as_ref)
     }
 
     /// The declared restore, for a host's restore procedure: tell the ledger
@@ -10829,5 +10839,192 @@ pub(super) mod tests {
             scene.decide(&replacement, &item, 0),
             AttentionTurnStartDecision::ContinuityNotCarried
         );
+    }
+
+    /// AN OWED TURN THROUGH TWO REPLACEMENTS. A binding that stands behind
+    /// its item is replaced, and its replacement is replaced before any
+    /// turn started: the owed turn passes on each time and starts once, on
+    /// the last binding. The replaced rows stay as they were and count no
+    /// start.
+    #[tokio::test]
+    async fn attention_owed_turn_passes_through_two_replacements_and_starts_once() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        let scene = Durable::new(true);
+        let (item, first) = scene.goal("owed, replaced twice").await;
+        let item = scene.move_item(&item).await;
+        let (first, second) = scene.reassign(&first, session_target()).await;
+        let (second, third) = scene.reassign(&second, session_target()).await;
+        assert_eq!(record_of(&scene, &first), Some(Record::Baselined));
+        assert_eq!(record_of(&scene, &second), Some(Record::NeverWeighed));
+        assert_eq!(record_of(&scene, &third), Some(Record::NeverWeighed));
+        assert_eq!(head_counts(&scene), (0, 0));
+
+        assert_eq!(
+            scene.decide(&third, &item, 0),
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        assert_eq!(
+            scene.decide(&third, &item, 1),
+            AttentionTurnStartDecision::AlreadyStarted
+        );
+        scene
+            .complete(&third, item.revision, 0)
+            .expect("the completion");
+        assert_eq!(
+            scene.decide(&third, &item, 1),
+            AttentionTurnStartDecision::UpToDate
+        );
+        assert_eq!(head_counts(&scene), (1, 1), "one start in the whole ledger");
+        assert_eq!(record_of(&scene, &first), Some(Record::Baselined));
+        assert_eq!(
+            scene.row(&second).map(|row| row.weighing),
+            Some(AttentionWeighing {
+                record: Record::NeverWeighed,
+                ..Default::default()
+            }),
+            "the replaced row in between counts no start"
+        );
+    }
+
+    /// AN INHERITED TURN WAITS FOR THE ITEM'S CLAIM. The binding is replaced
+    /// to another target while the previous target still holds the item's
+    /// claim: the turn is owed to the replacement, it is not started while
+    /// another owner's claim stands, nothing is written by the refused
+    /// decision, and it starts once after the claim is released.
+    #[tokio::test]
+    async fn attention_inherited_turn_waits_while_the_previous_target_holds_the_claim() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        let scene = Durable::new(true);
+        let (item, first) = scene
+            .goal("owed while its first target holds the claim")
+            .await;
+        let item = scene.move_item(&item).await;
+        let holder = WorkOwner::new(first.target.owner_key().expect("target key"));
+        scene.claim(&item, holder).await;
+        let (_, second) = scene.reassign(&first, session_target()).await;
+        let item = scene.item(&item).await;
+        assert!(
+            item.claim.is_some(),
+            "the previous target's claim stands across the reassignment"
+        );
+        assert_eq!(record_of(&scene, &second), Some(Record::NeverWeighed));
+        let owed = scene.row(&second);
+
+        assert_eq!(
+            scene.decide(&second, &item, 0),
+            AttentionTurnStartDecision::ClaimLost,
+            "no start beside another owner's claim"
+        );
+        assert_eq!(scene.row(&second), owed, "nothing was written");
+        assert_eq!(head_counts(&scene), (0, 0));
+
+        let item = scene.release(&item).await;
+        assert_eq!(
+            scene.decide(&second, &item, 0),
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        assert_eq!(
+            scene.decide(&second, &item, 1),
+            AttentionTurnStartDecision::AlreadyStarted
+        );
+        assert_eq!(head_counts(&scene), (1, 0));
+    }
+
+    /// WHO MADE THE REPLACEMENT, AND IN WHAT MODE. The inherited first
+    /// record asks neither. Whoever made the replacement, its own target
+    /// included, and in the pursuing mode or another, it begins never
+    /// weighed when the replaced record was marked or stood behind the
+    /// item: a turn owed for a write the new target did not make is not
+    /// settled by taking the binding over. With nothing owed to the
+    /// replaced binding the creation's own rule decides: never weighed for
+    /// a pursuing binding made by another than its target, baselined
+    /// otherwise. The machine holds no mode for a start: which bindings a
+    /// host starts turns for is its pursuit's to say, so the record of a
+    /// binding no host pursues is never asked, inherited or not.
+    #[tokio::test]
+    async fn attention_inherited_first_record_asks_neither_creator_nor_mode() {
+        use crate::store::AttentionBindingCreator as Creator;
+        use attention_dsl::AttentionWeighingOrigin as Origin;
+        use attention_dsl::AttentionWeighingRecord as Record;
+        let scene = Durable::new(true);
+        let (_, pursuing) = scene.goal("a pursuing replacement").await;
+        let (reviewed, reviewing) = scene
+            .goal_for(
+                "a reviewing replacement",
+                WorkAttentionMode::Review,
+                session_target(),
+            )
+            .await;
+        let at = 5;
+        let replaced = |record, weighed_item_revision| {
+            Some(AttentionWeighing {
+                record,
+                weighed_item_revision,
+                ..Default::default()
+            })
+        };
+        let first = |binding: &WorkAttentionBinding, creator, replaced| {
+            super::mint_first_record_created_by(
+                binding,
+                at,
+                Origin::BindingCreated,
+                creator,
+                replaced,
+            )
+            .expect("a first record")
+            .weighing
+            .record
+        };
+        for creator in [
+            Creator::NotStated,
+            Creator::Target,
+            Creator::AnotherThanTheTarget,
+        ] {
+            for binding in [&pursuing, &reviewing] {
+                for owed in [
+                    replaced(Record::NeverWeighed, 0),
+                    replaced(Record::Baselined, at - 1),
+                    replaced(Record::Weighed, at - 1),
+                ] {
+                    assert_eq!(
+                        first(binding, creator, owed),
+                        Record::NeverWeighed,
+                        "{creator:?}, {:?}, over {owed:?}",
+                        binding.mode
+                    );
+                }
+                let by_its_own_creation = creator == Creator::AnotherThanTheTarget
+                    && binding.mode == WorkAttentionMode::Pursue;
+                for owed_nothing in [
+                    None,
+                    replaced(Record::NoRecord, 0),
+                    replaced(Record::Baselined, at),
+                    replaced(Record::Weighed, at),
+                ] {
+                    assert_eq!(
+                        first(binding, creator, owed_nothing),
+                        if by_its_own_creation {
+                            Record::NeverWeighed
+                        } else {
+                            Record::Baselined
+                        },
+                        "{creator:?}, {:?}, over {owed_nothing:?}",
+                        binding.mode
+                    );
+                }
+            }
+        }
+
+        // Through the store, in a mode other than the pursuing one: the
+        // replacement of a reviewing binding behind its item inherits all
+        // the same.
+        scene.move_item(&reviewed).await;
+        let (replaced_binding, replacement) = scene.reassign(&reviewing, session_target()).await;
+        assert_eq!(replacement.mode, WorkAttentionMode::Review);
+        assert_eq!(
+            record_of(&scene, &replaced_binding),
+            Some(Record::Baselined)
+        );
+        assert_eq!(record_of(&scene, &replacement), Some(Record::NeverWeighed));
     }
 }

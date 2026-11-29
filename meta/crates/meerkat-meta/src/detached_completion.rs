@@ -27,7 +27,8 @@ pub fn is_detached_completion_entry(message: &Message) -> bool {
     notice.persisted_background_job_id().is_some()
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::panic)]
 mod tests {
     use super::*;

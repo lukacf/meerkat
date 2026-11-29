@@ -2077,7 +2077,8 @@ fn new_gating_epoch() -> Option<String> {
     Some(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod decision_state_tests {
     use super::*;

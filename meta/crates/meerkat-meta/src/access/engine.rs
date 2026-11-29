@@ -579,7 +579,8 @@ fn selectors_need_attributes(rule: &AccessRule, identity: &str) -> bool {
     role_selector || label_selector || lineage_selector
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;

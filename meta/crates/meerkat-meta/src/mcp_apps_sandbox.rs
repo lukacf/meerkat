@@ -44,7 +44,8 @@ pub fn write_mcp_apps_sandbox(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect()
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod tests {
     /// The written proxy is the console source byte for byte, and a second

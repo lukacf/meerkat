@@ -3023,7 +3023,8 @@ fn stable_suffix(title: &str, body: &str) -> String {
     format!("{hash:016x}")
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     use super::*;
     use crate::identity_first::types::{AgentAddressability, DurableAgentSpec};

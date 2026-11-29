@@ -13,11 +13,14 @@ pub use mcp_apps::ConsoleToolApplicationIngress;
 pub(crate) use mobs_selector::MobsSelector;
 use mobs_selector::{MobsParameter, MobsSelectorRefusal};
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod every_mob_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod host_lists_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mobs_selector_tests;
 
 use async_stream::stream;
@@ -1505,7 +1508,8 @@ fn gating_audit_entry_served(
     entry
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod member_keyed_gating_audit_tests {
     use super::*;
@@ -3076,7 +3080,8 @@ pub(crate) fn person_caller_scope(principal: &meerkat_core::PrincipalRef) -> Opt
     }))
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod person_caller_scope_tests {
     use super::*;
     use meerkat_core::{PrincipalKind, PrincipalRef, TrustDomainId};
@@ -5295,7 +5300,8 @@ fn log_voice_readiness(identity: &str, pre_check_ms: u64, answer: &ReadinessAnsw
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used)]
 mod voice_readiness_budget_tests {
     use super::*;
@@ -7495,27 +7501,33 @@ async fn console_send_member_lane(
     .await?)
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_request_mob_tests.rs"]
 mod console_request_mob_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_hosted_mobs_tests.rs"]
 mod console_hosted_mobs_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_host_mob_members_tests.rs"]
 mod console_host_mob_members_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_human_input_tests.rs"]
 mod console_human_input_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_human_governed_bind_tests.rs"]
 mod console_human_governed_bind_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_experience_binding_tests.rs"]
 mod console_experience_binding_tests;
 
@@ -7527,118 +7539,147 @@ mod console_side_chat_tests;
 #[path = "console_private_side_chat_tests.rs"]
 mod console_private_side_chat_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_member_mob_tests.rs"]
 mod console_member_mob_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_private_member_schedule_end_tests.rs"]
 mod console_private_member_schedule_end_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_gating_request_time_tests.rs"]
 mod console_gating_request_time_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_private_audience_tests.rs"]
 mod console_private_audience_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_absent_answer_tests.rs"]
 mod console_absent_answer_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_set_aside_memory_tests.rs"]
 mod console_set_aside_memory_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_malformed_params_tests.rs"]
 mod console_malformed_params_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_frame_witness_tests.rs"]
 mod console_frame_witness_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_role_label_list_tests.rs"]
 mod console_role_label_list_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_kept_apart_tests.rs"]
 mod console_kept_apart_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_access_save_refusal_tests.rs"]
 mod console_access_save_refusal_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_ended_member_access_tests.rs"]
 mod console_ended_member_access_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_member_memory_scope_tests.rs"]
 mod console_member_memory_scope_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_recorded_field_refusal_tests.rs"]
 mod console_recorded_field_refusal_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_stored_session_seat_tests.rs"]
 mod console_stored_session_seat_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_schedule_tests.rs"]
 mod console_schedule_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_shared_object_tests.rs"]
 mod console_shared_object_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_actor_tests.rs"]
 mod console_actor_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "console_reply_tests.rs"]
 mod console_reply_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_audit_tests.rs"]
 mod console_audit_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_attribution_tests.rs"]
 mod console_attribution_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_sign_out_tests.rs"]
 mod console_sign_out_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_flow_editor_caller_tests.rs"]
 mod console_flow_editor_caller_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_decision_caller_tests.rs"]
 mod console_decision_caller_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_approver_tests.rs"]
 mod console_approver_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_nested_mob_tests.rs"]
 mod console_nested_mob_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_announcement_audience_tests.rs"]
 mod console_announcement_audience_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_question_set_tests.rs"]
 mod console_question_set_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_request_name_tests.rs"]
 mod console_request_name_tests;
 
@@ -12641,7 +12682,8 @@ async fn handle_memory_panel_records(
     )
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod memory_panel_records_paging_tests {
     use super::*;
     use crate::StagedMemoryStore as _;
@@ -27198,7 +27240,8 @@ fn progress_with_preview_marker(
     })
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod progress_preview_marker_tests {
     use super::*;
 
@@ -27458,11 +27501,13 @@ pub async fn console_frontend_app_css_handler() -> impl IntoResponse {
     )
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "http_console_tests/query_faults.rs"]
 mod query_fault_tests;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "http_console_tests/timeline_replay.rs"]
 mod timeline_replay_tests;
 
@@ -40089,7 +40134,8 @@ comms = true
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod console_viewer_resolver_tests {
     use super::*;
@@ -41483,7 +41529,8 @@ mod console_human_admission_tests {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod console_identity_row_keys_tests {
     use super::*;
@@ -42656,7 +42703,8 @@ mod console_token_lapse_tests {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod console_human_currentness_tests {
     //! Evidence that a Console human is current: observed under the
@@ -44021,7 +44069,8 @@ mod console_human_currentness_tests {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mob_announcement_console_access_tests {
     use super::*;
 
@@ -44089,7 +44138,8 @@ mod mob_announcement_console_access_tests {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_hosting_console_access_tests {
     use super::*;
 
@@ -44122,7 +44172,8 @@ mod mob_hosting_console_access_tests {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tool_grant_console_access_tests {
     use super::*;
 
@@ -44161,7 +44212,8 @@ mod tool_grant_console_access_tests {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod identity_family_console_access_tests {
     use super::*;
     use crate::rpc::identity_methods::{
@@ -44289,7 +44341,8 @@ mod identity_family_console_access_tests {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod console_access_priming_tests {
     //! Every route records one final access value per console identity, so
@@ -44862,7 +44915,8 @@ mod console_access_priming_tests {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod console_list_lineage_access_tests {
     //! The list calls (`meta/list_members`, `meta/find_members`,

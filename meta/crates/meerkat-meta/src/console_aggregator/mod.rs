@@ -4,43 +4,57 @@ use assistant_history_refresh::AssistantHistoryRefreshReason;
 pub(crate) use assistant_history_refresh::core_status_reads;
 mod tool_application_projection;
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod assistant_message_identity_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod conflict_signal_replay_tests;
 mod council;
 mod delta_compaction;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod delta_compaction_tests;
 pub(crate) mod faults;
 mod last_activity;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod last_activity_tests;
 mod member_cut;
 #[cfg(test)]
 mod member_cut_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod member_frame_access_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_lookup_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mob_read_bound_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_registration_tests;
 pub(crate) mod mob_writers;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod provenance_search_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod provenance_store_revision_tests;
 mod query_error;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_notice_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_plane_writer_tests;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod send_mob_tests;
 mod send_recovery;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod send_recovery_tests;
 mod send_scope;
 mod state;
@@ -51,7 +65,8 @@ mod store;
 #[cfg_attr(not(test), allow(dead_code))]
 mod thread;
 mod types;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod version_4_log_tests;
 
 use member_cut::{

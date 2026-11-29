@@ -631,7 +631,8 @@ fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
         .unwrap_or_else(|error| serde_json::json!({ "unserializable": error.to_string() }))
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

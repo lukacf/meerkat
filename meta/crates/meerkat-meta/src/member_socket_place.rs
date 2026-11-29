@@ -303,7 +303,8 @@ pub(crate) const SEVERAL_DECLARED_MEMBERS_WARNING: &str = "the member socket opt
      (member_comms_address) serves one member per gateway; the first member built holds it and \
      every other declared member is refused when it is built";
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

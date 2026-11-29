@@ -146,20 +146,23 @@ reaches no Meta lane) keep current for Meta's configurations.
 `meerkat-meta`'s library test binary is one compile of the whole crate with
 every unit test, and its memory grows with the crate. CI therefore builds
 the unit tests in parts. A unit-test module that belongs to part N is
-declared at the top level of its parent file under
+declared at the top level of its parent file with a part attribute under
+its `#[cfg(test)]`
 
 ```rust
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-N")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-N"))]
 mod my_tests;
 ```
 
 and a CI unit row builds with `--features unit-split,unit-part-N`: it
-compiles part N's modules and every module that is still under a plain
-`#[cfg(test)]`, and leaves the other parts' modules out. Plain `cargo test`
-and a build with every feature compile every test, so nothing changes for a
-local run or for Clippy.
+compiles part N's modules and every module that carries no part attribute,
+and leaves the other parts' modules out. Plain `cargo test` and a build with
+every feature compile every test, so nothing changes for a local run or for
+Clippy. The `#[cfg(test)]` line stays as it is: the source checks that know
+a test module by it still do.
 
-- A new test module can start under a plain `#[cfg(test)]`: it compiles in
+- A new test module can start with `#[cfg(test)]` alone: it compiles in
   every part, and its tests run in the first part's row. The ungated modules
   have a line budget (`ungated_lines_budget` in
   `ci/meerkat-meta-unit-parts.json`).

@@ -1531,7 +1531,8 @@ fn current_time_ms() -> u64 {
         .unwrap_or_default()
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -2800,7 +2801,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod spawn_registry_settle_tests {
     use super::*;
 

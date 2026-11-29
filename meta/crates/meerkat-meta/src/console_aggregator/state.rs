@@ -314,7 +314,8 @@ impl ReplaySubscriptionState {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

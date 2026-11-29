@@ -401,8 +401,8 @@ console-test-faults = []
 # `unit-part-N` compiles the unit-test modules of part N (and the test code
 # every part needs) and leaves the other parts' modules out, so the parts
 # together compile and run every unit test, each in a smaller compile. A
-# module of part N is declared under
-#   #[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-N")))]
+# module of part N carries, under its `#[cfg(test)]`,
+#   #[cfg(any(not(feature = "unit-split"), feature = "unit-part-N"))]
 # so a build without `unit-split` (plain `cargo test`) and a build with every
 # feature both compile every test. They add no code to any build, and only
 # CI's unit rows name them (scripts/unit-test-parts.py assigns the modules;

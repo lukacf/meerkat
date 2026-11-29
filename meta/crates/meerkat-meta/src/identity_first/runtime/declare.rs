@@ -2396,6 +2396,7 @@ fn role_migration_held(
     })
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "declare_tests.rs"]
 mod tests;

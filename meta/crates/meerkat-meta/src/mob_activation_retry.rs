@@ -169,7 +169,8 @@ where
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod tests {
     use std::collections::VecDeque;
 

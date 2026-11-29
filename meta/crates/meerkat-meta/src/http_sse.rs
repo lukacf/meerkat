@@ -1852,7 +1852,8 @@ async fn mob_events_sse_handler(
     ))
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod tests {
     use super::*;
     use crate::access::{AccessControlConfig, AccessEffect, AccessRule, AgentResourceAttributes};

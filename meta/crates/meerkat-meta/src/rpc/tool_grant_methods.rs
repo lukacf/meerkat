@@ -652,7 +652,8 @@ async fn audit(surface: &ToolGrantSurface<'_>, params: &Value) -> Result<Value, 
     })
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     use super::*;
     use serde_json::json;

@@ -305,7 +305,8 @@ fn withhold_actions_not_served_per_mob(row: &mut Value) {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod tests {
     use super::*;
 

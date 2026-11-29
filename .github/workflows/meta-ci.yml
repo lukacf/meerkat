@@ -364,7 +364,7 @@ jobs:
   # job compiles Meta's crates only.
   # The harness compiles in parts (the root planner's UNIT_SPLIT_PACKAGES,
   # ci/meerkat-meta-unit-parts.json): the whole lib test binary is one rustc
-  # that held 16.5 GiB at one build job when measured, on a 16 GiB runner;
+  # that held 16.5 GiB at one build job when measured, on a runner of 15.6 GiB;
   # a part's holds about 12.1 GiB. Each leg of this job builds one part
   # (`--features unit-split,unit-part-N`: that part's unit-test modules and
   # the ungated ones) into an archive of its own, and the rust-unit legs run

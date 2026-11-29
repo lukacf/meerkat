@@ -66,7 +66,8 @@ pub mod contact_directory;
 pub mod council_wiring;
 pub mod decisions;
 pub mod detached_completion;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod detached_delivery_route_tests;
 pub(crate) mod document_mcp_marker;
 pub mod durable_decisions;
@@ -91,7 +92,8 @@ pub mod live_contracts;
 pub mod live_wiring;
 pub mod mcp_apps_sandbox;
 pub mod member_comms_id;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod member_identity_guard_tests;
 pub mod member_key;
 #[cfg(not(target_arch = "wasm32"))]
@@ -129,7 +131,8 @@ pub mod schedule_wiring;
 pub mod shutdown_signal;
 pub(crate) mod side_chat;
 pub mod spec_update_ceremony;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod sqlite_lock_profile_tests;
 pub mod state_dir_claim;
 pub mod storage_doctor;

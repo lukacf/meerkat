@@ -839,7 +839,8 @@ fn log_reconcile_failures(failures: &[EdgeReconcileFailure]) {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod reconcile_incomplete_alert_tests {
     use super::*;

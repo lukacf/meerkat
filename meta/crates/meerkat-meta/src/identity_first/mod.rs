@@ -16,7 +16,8 @@ pub mod gateway_bridges;
 pub(crate) mod held_bootstrap;
 pub mod local_lease;
 pub mod local_store;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod operator_memory_delivery_tests;
 pub mod orchestrator;
 pub mod runtime;
@@ -500,7 +501,8 @@ impl std::ops::Deref for PublicSessionBridge {
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::panic, reason = "test assertions")]
 mod public_view_forwarding_tests {
     use std::collections::BTreeSet;

@@ -9,12 +9,16 @@ a part row builds with `<split feature>,<part feature>N` and compiles the
 unit-test modules of part N plus the test code every part needs.
 
 A unit-test module of part N is declared, at the top level of its parent
-file, under
+file, with a part attribute under its `#[cfg(test)]`:
 
-    #[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-N")))]
+    #[cfg(test)]
+    #[cfg(any(not(feature = "unit-split"), feature = "unit-part-N"))]
+    mod my_tests;
 
 so a build without the split feature and a build with every feature compile
-every test. A module under a plain `#[cfg(test)]` is in every part.
+every test, and the line `#[cfg(test)]` stays what every reader of the
+source knows a test module by. A module with no part attribute is in every
+part.
 
     unit-test-parts.py check     the tree is consistent and matches the list
     unit-test-parts.py apply     assign what is unassigned, write gates + list
@@ -130,9 +134,11 @@ class Tree:
         self.split = config["split_feature"]
         self.prefix = config["part_feature_prefix"]
         self.parts = config["parts"]
+        # The part attribute: a line of its own under the module's
+        # `#[cfg(test)]`, which stays as it is for every reader of the source.
         self.gated = re.compile(
-            r"^(\s*)#\[cfg\(all\(test, any\(not\(feature = \"" + re.escape(self.split)
-            + r"\"\), feature = \"" + re.escape(self.prefix) + r"(\d+)\"\)\)\)\]\s*$"
+            r"^(\s*)#\[cfg\(any\(not\(feature = \"" + re.escape(self.split)
+            + r"\"\), feature = \"" + re.escape(self.prefix) + r"(\d+)\"\)\)\]\s*$"
         )
         self.files = {}
         for base, _dirs, names in os.walk(self.src):
@@ -157,7 +163,7 @@ class Tree:
         return os.path.relpath(path, self.src)
 
     def gate_text(self, indent, part):
-        return f'{indent}#[cfg(all(test, any(not(feature = "{self.split}"), feature = "{self.prefix}{part}")))]'
+        return f'{indent}#[cfg(any(not(feature = "{self.split}"), feature = "{self.prefix}{part}"))]'
 
     @staticmethod
     def module_dir(path):
@@ -237,6 +243,7 @@ class Tree:
                 while top > 0 and ATTR.match(lines[top - 1]):
                     top -= 1
                 gate_line = None
+                part_line = None
                 part = None
                 explicit = None
                 for at in range(top, index):
@@ -244,12 +251,17 @@ class Tree:
                         gate_line = at
                     gated = self.gated.match(lines[at])
                     if gated:
-                        gate_line = at
+                        part_line = at
                         part = int(gated.group(2))
                     attr = PATH_ATTR.match(lines[at])
                     if attr:
                         explicit = attr.group(1)
                 if gate_line is None:
+                    if part_line is not None:
+                        raise SystemExit(
+                            f"unit-test-parts: {self.rel(path)}:{part_line + 1} carries a part attribute without "
+                            "`#[cfg(test)]` on the same module: the part attribute stands under it"
+                        )
                     continue
                 name = (decl or opened).group(1)
                 if decl:
@@ -288,7 +300,7 @@ class Tree:
                     tests = sum(1 for text in lines[index:end] if TEST_ATTR.match(text))
                     tests += sum(1 for p in own for text in self.files[p] if TEST_ATTR.match(text))
                 raw.append({
-                    "path": path, "name": name, "gate_line": gate_line, "decl_line": index, "part": part,
+                    "path": path, "name": name, "gate_line": gate_line, "part_line": part_line, "decl_line": index, "part": part,
                     "own": own, "size": size, "tests": tests, "body": body,
                 })
         # Outermost only: a module declared inside another candidate's files is part of it.
@@ -545,26 +557,29 @@ def main(argv):
             part = parts_of[id(candidate)]
             why = f"  ({pinned[id(candidate)]})" if id(candidate) in pinned else ""
             print(f"  {'part ' + str(part) if part else 'every  '}  {candidate['size']:7d}  {candidate['tests']:4d} tests  {candidate['module']}{why}")
-    changed = 0
-    touched = set()
+    # The edits, per file: a part attribute written under the module's
+    # `#[cfg(test)]`, rewritten in place, or removed. Applied from the last
+    # line up, so an inserted or removed line moves no line still to edit.
+    edits = {}
     for candidate in tree.not_library:
-        lines = tree.files[candidate["path"]]
-        indent = re.match(r"^(\s*)", lines[candidate["gate_line"]]).group(1)
-        changed += 1
-        if mode == "apply":
-            lines[candidate["gate_line"]] = f"{indent}#[cfg(test)]"
-            touched.add(candidate["path"])
+        edits.setdefault(candidate["path"], []).append((candidate["gate_line"], candidate["part_line"], None))
     for candidate in tree.candidates:
-        lines = tree.files[candidate["path"]]
-        old = lines[candidate["gate_line"]]
-        indent = re.match(r"^(\s*)", old).group(1)
         part = parts_of[id(candidate)]
-        new = f"{indent}#[cfg(test)]" if part is None else tree.gate_text(indent, part)
-        if old != new:
-            changed += 1
-            if mode == "apply":
-                lines[candidate["gate_line"]] = new
-                touched.add(candidate["path"])
+        if part != candidate["part"]:
+            edits.setdefault(candidate["path"], []).append((candidate["gate_line"], candidate["part_line"], part))
+    changed = sum(len(items) for items in edits.values())
+    touched = set(edits)
+    if mode == "apply":
+        for path, items in edits.items():
+            lines = tree.files[path]
+            for gate_line, part_line, part in sorted(items, reverse=True):
+                indent = re.match(r"^(\s*)", lines[gate_line]).group(1)
+                if part is None:
+                    del lines[part_line]
+                elif part_line is None:
+                    lines.insert(gate_line + 1, tree.gate_text(indent, part))
+                else:
+                    lines[part_line] = tree.gate_text(indent, part)
     listed = modules_by_part(tree, parts_of)
     list_changed = listed != config["modules"]
     if mode == "apply":

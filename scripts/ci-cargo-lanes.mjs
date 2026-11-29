@@ -347,17 +347,30 @@ export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitio
 // processes; hosted runners (15 GiB) dropped that row on the 0.9.16 tree.
 export const UNIT_ROWS_APART = [{ keep: "meerkat-core", apart: "meerkat-comms" }];
 // Packages whose library test binary compiles in parts. A crate's lib test
-// is one rustc of the whole crate with every unit test, and its memory grows
-// with the crate. meerkat-meta's (978,000 lines, 53% of them unit tests) held
-// 17.1 GiB in that one process when measured locally, and the passed main
-// push 46173421040 had 16.99 GiB in use on its 15.98 GiB runner (2.85 GiB of
-// it in swap) a minute before that compile ended: a capacity warning for
-// every row that builds it, whatever its features (the feature sets differ
-// in a few dozen places). One build job, swap and a larger runner label do
-// not lower that process. The crate declares
-// `split` and one `part<N>` feature per part and gates each unit-test module
-// of part N as
-//   #[cfg(all(test, any(not(feature = "<split>"), feature = "<part>N")))]
+// is one rustc of the whole crate with every unit test, and its memory
+// follows the source it compiles. meerkat-meta (978,000 lines, 53% of them
+// unit tests), measured on 2026-11-29 on the tree of f6a2f92164 with one
+// build job, each rustc under /usr/bin/time: the whole lib test binary held
+// 16.51 GiB (2900 s; 3.8 GiB after expansion, 7.6 after type checking, 12.8
+// after borrow checking, 16.0 after monomorphization collection, code
+// generation under two minutes), and the passed main push 46173421040 had
+// 16.99 GiB in use on its runner of 15.61 GiB (15,983 MiB), 2.85 GiB of it
+// in swap, a minute before that compile ended: a capacity warning for every
+// row that builds it, whatever its features (the feature sets differ in a
+// few dozen places). The test profile has no debug info to drop, one build
+// job is already set, and the repository has no larger runner to name.
+// In three parts each compile held 12.06, 12.14 and 12.08 GiB (2355, 2342
+// and 2652 s): a part leaves out 30% of the crate, the other parts' test
+// modules. What every part still compiles is the floor, about 9.9 GiB: the
+// non-test half (454,000 lines) and the test modules that stay ungated
+// (76,000 lines). A fourth part would save about 0.6 GiB more. The crate
+// grows, and these figures with it: the unit jobs warn when a Meta row's
+// memory in use passes 14 GiB; then raise `parts` here, in the list, in the
+// crate's features and its lib.rs lint attribute and in Meta CI's part legs
+// (meta-ci.yml), and run scripts/unit-test-parts.py apply --rebalance.
+// The crate declares `split` and one `part<N>` feature per part, and a
+// unit-test module of part N carries, under its `#[cfg(test)]`,
+//   #[cfg(any(not(feature = "<split>"), feature = "<part>N"))]
 // so a build without `split` and a build with every feature compile every
 // test. Each unit row of such a package (its own row and each of its feature
 // suites) becomes `parts` rows, `<row> part k of n`, that add

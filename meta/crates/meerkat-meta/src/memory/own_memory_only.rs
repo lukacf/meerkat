@@ -329,7 +329,8 @@ pub fn own_memory_only_profiles_of(
     Ok(profiles)
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-2")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod tests {
     use super::*;
     use meerkat_mob::IdentityChangeRequester;

@@ -8827,7 +8827,8 @@ fn scoped_recovery_json(recovery: &crate::identity_first::ScopedRecovery) -> Val
     }
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod scoped_delivery_json_tests {
     use super::scoped_recovery_json;
     use crate::identity_first::{ScopedRecovery, ScopedRecoveryUnresolved, TurnOutput};
@@ -9367,19 +9368,23 @@ mod turn_ticket_rpc_tests;
 
 /// Rows for the addressing id of a request (`mob_id`), over the method
 /// table of both dispatchers and the event stream routes.
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_addressing_tests;
 
 /// Source guard for the handlers below the addressing seam.
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_addressing_guard_tests;
 
 /// Rows of the methods over the mobs of a host (`meta/mobs/*`).
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 pub(crate) mod mob_hosting_tests;
 
 /// Rows for the delivery methods on a host that serves more than one mob.
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod hosted_delivery_tests;
 
 /// Test-only: the identity-first member fixtures of this module's tests, for

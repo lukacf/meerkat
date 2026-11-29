@@ -53,7 +53,8 @@ pub(crate) mod gate;
 pub(crate) mod owner_check;
 pub(crate) mod placement;
 pub(crate) mod resolver;
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-3")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests;
 
 use std::collections::BTreeMap;

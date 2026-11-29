@@ -350,7 +350,8 @@ pub(super) fn durable_behind_prefix_chain<'a>(
     Ok(None)
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::panic)]
 pub(super) mod tests {
     /// Compact `session[0..end]` into one summary message as a committed

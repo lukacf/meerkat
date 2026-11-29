@@ -93,15 +93,17 @@ use chrono::{DateTime, Utc};
 #[cfg(not(target_arch = "wasm32"))]
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{MemoryWorkGraphState, MemoryWorkGraphStore, attention_key, item_key};
+use super::{
+    AttentionBindingCreator, MemoryWorkGraphState, MemoryWorkGraphStore, attention_key, item_key,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use super::{SqliteWorkGraphStore, select_attention, select_item};
 use crate::WorkGraphError;
 use crate::machine::{datetime_to_millis, work_owner_key};
 use crate::machines::work_attention_lifecycle as attention_dsl;
 use crate::types::{
-    WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionStatus, WorkItem, WorkItemId,
-    WorkNamespace, WorkOwner,
+    WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionMode, WorkAttentionStatus, WorkItem,
+    WorkItemId, WorkNamespace, WorkOwner,
 };
 
 type WeighingKey = (String, WorkNamespace, WorkAttentionBindingId);
@@ -1447,12 +1449,32 @@ pub(crate) struct AttentionFirstRecord {
     weighing: AttentionWeighing,
     origin: attention_dsl::AttentionWeighingOrigin,
     item_revision: u64,
+    creator: AttentionBindingCreator,
 }
 
+/// The first record of a binding whose creating act did not say who made
+/// it: an adoption, for one. Nothing is owed by such a creation.
 fn mint_first_record(
     binding: &WorkAttentionBinding,
     item_revision: u64,
     origin: attention_dsl::AttentionWeighingOrigin,
+) -> Result<AttentionFirstRecord, WorkGraphError> {
+    mint_first_record_created_by(
+        binding,
+        item_revision,
+        origin,
+        AttentionBindingCreator::NotStated,
+    )
+}
+
+/// The first record of a binding, with who made it as the creating act
+/// said. The creator and the binding's mode go to the machine as they are:
+/// whether the creation owes a turn is the machine's to say.
+fn mint_first_record_created_by(
+    binding: &WorkAttentionBinding,
+    item_revision: u64,
+    origin: attention_dsl::AttentionWeighingOrigin,
+    creator: AttentionBindingCreator,
 ) -> Result<AttentionFirstRecord, WorkGraphError> {
     let (weighing, _) = apply_weighing(
         binding,
@@ -1460,6 +1482,23 @@ fn mint_first_record(
         attention_dsl::WorkAttentionLifecycleInput::InitializeAttentionWeighing {
             origin,
             item_revision,
+            creator: match creator {
+                AttentionBindingCreator::NotStated => {
+                    attention_dsl::AttentionBindingCreator::NotStated
+                }
+                AttentionBindingCreator::Target => attention_dsl::AttentionBindingCreator::Target,
+                AttentionBindingCreator::AnotherThanTheTarget => {
+                    attention_dsl::AttentionBindingCreator::AnotherThanTheTarget
+                }
+            },
+            mode: match binding.mode {
+                WorkAttentionMode::Pursue => attention_dsl::WorkAttentionMode::Pursue,
+                WorkAttentionMode::Coordinate => attention_dsl::WorkAttentionMode::Coordinate,
+                WorkAttentionMode::Review => attention_dsl::WorkAttentionMode::Review,
+                WorkAttentionMode::Falsify => attention_dsl::WorkAttentionMode::Falsify,
+                WorkAttentionMode::Judge => attention_dsl::WorkAttentionMode::Judge,
+                WorkAttentionMode::Observe => attention_dsl::WorkAttentionMode::Observe,
+            },
         },
     )
     .map_err(|refusal| refused(binding, "its first weighing record", &refusal))?;
@@ -1467,6 +1506,7 @@ fn mint_first_record(
         weighing,
         origin,
         item_revision,
+        creator,
     })
 }
 
@@ -1475,7 +1515,8 @@ fn first_ledger_row(
     first: AttentionFirstRecord,
     ledger_epoch: u64,
 ) -> Result<AttentionLedgerRow, WorkGraphError> {
-    let derived = mint_first_record(binding, first.item_revision, first.origin)?;
+    let derived =
+        mint_first_record_created_by(binding, first.item_revision, first.origin, first.creator)?;
     if derived != first {
         return Err(WorkGraphError::Store(format!(
             "the first weighing record of attention binding {} is not the machine's initialization",
@@ -1654,6 +1695,7 @@ impl MemoryWorkGraphState {
         attention: &WorkAttentionBinding,
         item: &WorkItem,
         recreated: bool,
+        creator: AttentionBindingCreator,
     ) -> Option<AttentionLedgerRow> {
         let ledger_epoch = self.attention_ledger_epoch?;
         let creation = BindingCreation {
@@ -1686,7 +1728,7 @@ impl MemoryWorkGraphState {
             .cloned()
             .collect::<Vec<_>>();
         let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings, creation);
-        match mint_first_record(attention, item.revision, origin)
+        match mint_first_record_created_by(attention, item.revision, origin, creator)
             .and_then(|first| first_ledger_row(attention, first, ledger_epoch))
         {
             Ok(row) => Some(row),
@@ -2945,6 +2987,7 @@ pub(super) fn initialize_in_creating_transaction(
     attention: &WorkAttentionBinding,
     item: Option<&WorkItem>,
     recreated: bool,
+    creator: AttentionBindingCreator,
 ) {
     let ledger_epoch = match ledger_head(conn) {
         LedgerHead::Absent | LedgerHead::UnknownVersion { .. } => return,
@@ -2978,7 +3021,7 @@ pub(super) fn initialize_in_creating_transaction(
             "the re-created item was not recorded behind the ledger's boundary"
         );
     }
-    if let Err(error) = write_first_row(conn, attention, item, ledger_epoch, recreated) {
+    if let Err(error) = write_first_row(conn, attention, item, ledger_epoch, recreated, creator) {
         tracing::warn!(
             binding_id = %attention.binding_id,
             %error,
@@ -2994,6 +3037,7 @@ fn write_first_row(
     item: Option<&WorkItem>,
     ledger_epoch: u64,
     recreated: bool,
+    creator: AttentionBindingCreator,
 ) -> Result<(), WorkGraphError> {
     let work_ref = &attention.work_ref;
     let read;
@@ -3040,7 +3084,7 @@ fn write_first_row(
         item_older_than_ledger,
     };
     let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings.readable, creation);
-    let first = mint_first_record(attention, item.revision, origin)?;
+    let first = mint_first_record_created_by(attention, item.revision, origin, creator)?;
     let row = first_ledger_row(attention, first, ledger_epoch)?;
     write_ledger_row(
         conn,
@@ -5789,6 +5833,8 @@ pub(super) mod tests {
             attention_dsl::WorkAttentionLifecycleInput::InitializeAttentionWeighing {
                 origin: attention_dsl::AttentionWeighingOrigin::BindingCreated,
                 item_revision: item.revision,
+                creator: attention_dsl::AttentionBindingCreator::NotStated,
+                mode: attention_dsl::WorkAttentionMode::Pursue,
             },
         )
         .map(|(weighing, _)| weighing);
@@ -10147,5 +10193,362 @@ pub(super) mod tests {
             ),
             "{again:?}"
         );
+    }
+
+    /// The parts of a goal as the service builds them, for a creating act
+    /// that says who made the binding.
+    fn goal_parts(
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        title: &str,
+        mode: WorkAttentionMode,
+    ) -> (
+        WorkItem,
+        crate::types::WorkGraphEvent,
+        WorkAttentionBinding,
+        crate::types::WorkGraphEvent,
+    ) {
+        let now = Utc::now();
+        let (item, item_event) = crate::machine::WorkGraphMachine::create_item(
+            crate::types::CreateWorkItemRequest {
+                realm_id: Some(realm_id.to_string()),
+                namespace: Some(namespace.clone()),
+                title: title.to_string(),
+                description: None,
+                completion_policy: WorkCompletionPolicy::SelfAttest,
+                failed_child_join_policy: Default::default(),
+                cancelled_child_join_policy: Default::default(),
+                priority: Default::default(),
+                labels: Default::default(),
+                due_at: None,
+                finish_by: None,
+                not_before: None,
+                snoozed_until: None,
+                external_refs: Vec::new(),
+                evidence_refs: Vec::new(),
+                status: None,
+            },
+            realm_id.to_string(),
+            namespace.clone(),
+            now,
+        )
+        .expect("the item");
+        let (attention, attention_event) = binding_parts(&item, mode);
+        (item, item_event, attention, attention_event)
+    }
+
+    /// A new binding of `item` for a session of its own, with its event.
+    fn binding_parts(
+        item: &WorkItem,
+        mode: WorkAttentionMode,
+    ) -> (WorkAttentionBinding, crate::types::WorkGraphEvent) {
+        let now = Utc::now();
+        let attention = WorkAttentionBinding {
+            binding_id: crate::WorkAttentionBindingId::generated(),
+            work_ref: crate::types::WorkItemRef {
+                realm_id: item.realm_id.clone(),
+                namespace: item.namespace.clone(),
+                item_id: item.id.clone(),
+            },
+            target: session_target().to_attention_target(),
+            mode,
+            status: crate::types::WorkAttentionStatus::Active,
+            machine_state: Default::default(),
+            delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
+            projection_policy: AttentionProjectionPolicy::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let event = crate::types::WorkGraphEvent::graph(
+            item.realm_id.clone(),
+            item.namespace.clone(),
+            crate::types::WorkGraphEventKind::AttentionCreated,
+            now,
+            serde_json::json!({ "attention": attention }),
+        );
+        (attention, event)
+    }
+
+    /// A BINDING MADE BY ANOTHER THAN ITS TARGET OWES ITS FIRST TURN. A
+    /// host hands an idle member a goal: the binding pursues its item and
+    /// somebody other than its target made it, so its first record is
+    /// never weighed and the turn starts with no second write, once. A
+    /// binding its own target makes, a creation that does not say who made
+    /// it and a binding in another mode are baselined: nothing is owed
+    /// until the item moves. The rule opens nothing: a replayed creation
+    /// writes nothing, a binding beside a standing start and an adopted
+    /// binding begin unresolved whoever makes them, a host that has not
+    /// opted in starts nothing, and on a ledger that is not carried the
+    /// owed record starts nothing and waits, after the declared restore,
+    /// for its reconciliation.
+    #[tokio::test]
+    async fn attention_binding_made_by_another_than_its_target_owes_its_first_turn() {
+        use crate::WorkGraphStore;
+        use crate::store::AttentionBindingCreator as Creator;
+        use attention_dsl::AttentionWeighingRecord as Record;
+        async fn created(
+            scene: &Durable,
+            seed: &WorkItem,
+            title: &str,
+            mode: WorkAttentionMode,
+            creator: Creator,
+        ) -> (WorkItem, WorkAttentionBinding) {
+            let (item, item_event, attention, attention_event) =
+                goal_parts(&seed.realm_id, &seed.namespace, title, mode);
+            scene
+                .store
+                .insert_goal_created_by(item, item_event, attention, attention_event, creator)
+                .await
+                .expect("the goal")
+        }
+
+        let scene = Durable::new(true);
+        // The scene's own goal says nothing of who made it: baselined.
+        let (seed, seeded) = scene.goal("made with no word on who made it").await;
+        assert_eq!(record_of(&scene, &seeded), Some(Record::Baselined));
+
+        // A host hands an idle member a goal.
+        let (item, binding) = created(
+            &scene,
+            &seed,
+            "handed to an idle member",
+            WorkAttentionMode::Pursue,
+            Creator::AnotherThanTheTarget,
+        )
+        .await;
+        let first = scene.row(&binding).expect("the first row").weighing;
+        assert_eq!(
+            (
+                first.record,
+                first.weighed_item_revision,
+                first.starts,
+                first.bound_claimed_at_utc_ms,
+            ),
+            (Record::NeverWeighed, 0, 0, 0)
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 0),
+            AttentionTurnStartDecision::Started { starts: 1 },
+            "the creation owes the first turn, with no second write"
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::AlreadyStarted
+        );
+        // A binding beside the standing start begins unresolved, whoever
+        // makes it.
+        let (beside, beside_event) = binding_parts(&item, WorkAttentionMode::Pursue);
+        let current = scene.item(&item).await;
+        let beside = scene
+            .store
+            .insert_attention_for_existing_item_created_by(
+                beside,
+                current.revision,
+                beside_event,
+                Creator::AnotherThanTheTarget,
+            )
+            .await
+            .expect("the binding beside it");
+        assert_eq!(record_of(&scene, &beside), Some(Record::Unresolved));
+        scene
+            .complete(&binding, item.revision, 0)
+            .expect("the completion");
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::UpToDate,
+            "the creation started one turn"
+        );
+
+        // Nothing is owed by these creations.
+        for (title, mode, creator) in [
+            (
+                "made by its own target",
+                WorkAttentionMode::Pursue,
+                Creator::Target,
+            ),
+            (
+                "made by nobody who said",
+                WorkAttentionMode::Pursue,
+                Creator::NotStated,
+            ),
+            (
+                "reviewed, not pursued",
+                WorkAttentionMode::Review,
+                Creator::AnotherThanTheTarget,
+            ),
+        ] {
+            let (item, binding) = created(&scene, &seed, title, mode, creator).await;
+            assert_eq!(
+                record_of(&scene, &binding),
+                Some(Record::Baselined),
+                "{title}"
+            );
+            assert_eq!(
+                scene.decide(&binding, &item, 0),
+                AttentionTurnStartDecision::UpToDate,
+                "{title}"
+            );
+        }
+
+        // A replayed creation is refused and writes nothing: it owes
+        // nothing new and starts nothing twice.
+        let (item, item_event, attention, attention_event) = goal_parts(
+            &seed.realm_id,
+            &seed.namespace,
+            "made once",
+            WorkAttentionMode::Pursue,
+        );
+        let (made_item, made) = scene
+            .store
+            .insert_goal_created_by(
+                item.clone(),
+                item_event.clone(),
+                attention.clone(),
+                attention_event.clone(),
+                Creator::AnotherThanTheTarget,
+            )
+            .await
+            .expect("the goal");
+        assert_eq!(
+            scene.decide(&made, &made_item, 0),
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        let rows = scene.ledger_rows();
+        let counts = head_counts(&scene);
+        let replayed = scene
+            .store
+            .insert_goal_created_by(
+                item,
+                item_event,
+                attention,
+                attention_event,
+                Creator::AnotherThanTheTarget,
+            )
+            .await;
+        assert!(replayed.is_err(), "a replayed creation: {replayed:?}");
+        assert_eq!(scene.ledger_rows(), rows, "the replay writes nothing");
+        assert_eq!(head_counts(&scene), counts);
+        assert_eq!(
+            scene.decide(&made, &made_item, 1),
+            AttentionTurnStartDecision::AlreadyStarted
+        );
+
+        // An adopted binding begins unresolved, whoever is said to have
+        // made it.
+        let (_, _, adopted, _) = goal_parts(
+            &seed.realm_id,
+            &seed.namespace,
+            "older than the ledger",
+            WorkAttentionMode::Pursue,
+        );
+        let adopted_first = super::mint_first_record_created_by(
+            &adopted,
+            1,
+            attention_dsl::AttentionWeighingOrigin::EarlierStartUnresolved,
+            Creator::AnotherThanTheTarget,
+        )
+        .expect("the adopted binding's first record");
+        assert_eq!(adopted_first.weighing.record, Record::Unresolved);
+
+        // A host that has not opted in starts nothing for the owed record.
+        let (item, binding) = created(
+            &scene,
+            &seed,
+            "handed over by a host that has not opted in",
+            WorkAttentionMode::Pursue,
+            Creator::AnotherThanTheTarget,
+        )
+        .await;
+        let opted_out = scene
+            .store
+            .decide_attention_turn_start_at(
+                &binding.work_ref.realm_id,
+                &binding.work_ref.namespace,
+                &binding.binding_id,
+                AttentionTurnStartOffer {
+                    expected_binding_revision: binding.machine_state.revision,
+                    projected_item_revision: item.revision,
+                    offered_starts: 0,
+                    turn_starts_enabled: false,
+                    handover_target: TARGET.to_string(),
+                },
+                Utc::now(),
+            )
+            .expect("the decision");
+        assert_eq!(opted_out, AttentionTurnStartDecision::OptedOut);
+        assert_eq!(record_of(&scene, &binding), Some(Record::NeverWeighed));
+
+        // The state is put back: the ledger is not carried, the owed record
+        // starts nothing, and after the declared restore it is of an older
+        // epoch and waits for its reconciliation.
+        let aside = tempfile::tempdir().expect("a place aside");
+        copy_store_files(&scene, aside.path());
+        scene
+            .complete(&made, made_item.revision, 0)
+            .expect("the completion");
+        put_store_files_back(&scene, aside.path());
+        let scene = scene.reopen();
+        assert_eq!(
+            scene.decide(&binding, &item, 0),
+            AttentionTurnStartDecision::ContinuityNotCarried
+        );
+        scene
+            .store
+            .declare_attention_weighing_restored()
+            .expect("the declared restore");
+        assert_eq!(
+            scene.decide(&binding, &item, 0),
+            AttentionTurnStartDecision::Untrusted
+        );
+    }
+
+    /// The memory store records the creator through the same machine.
+    #[tokio::test]
+    async fn attention_binding_made_by_another_in_the_memory_store_owes_its_first_turn() {
+        use crate::WorkGraphStore;
+        use crate::store::AttentionBindingCreator as Creator;
+        let scene = Scene::new("the scene's own goal").await;
+        let (item, item_event, attention, attention_event) = goal_parts(
+            &scene.item.realm_id,
+            &scene.item.namespace,
+            "handed to an idle member in memory",
+            WorkAttentionMode::Pursue,
+        );
+        let (item, binding) = scene
+            .store
+            .insert_goal_created_by(
+                item,
+                item_event,
+                attention,
+                attention_event,
+                Creator::AnotherThanTheTarget,
+            )
+            .await
+            .expect("the goal");
+        assert_eq!(
+            scene
+                .store
+                .attention_weighing(&item.realm_id, &item.namespace, &binding.binding_id)
+                .await
+                .map(|weighing| weighing.record),
+            Some(attention_dsl::AttentionWeighingRecord::NeverWeighed)
+        );
+        let decision = scene
+            .store
+            .decide_attention_turn_start(
+                &item.realm_id,
+                &item.namespace,
+                &binding.binding_id,
+                AttentionTurnStartOffer {
+                    expected_binding_revision: binding.machine_state.revision,
+                    projected_item_revision: item.revision,
+                    offered_starts: 0,
+                    turn_starts_enabled: true,
+                    handover_target: TARGET.to_string(),
+                },
+            )
+            .await
+            .expect("the decision");
+        assert_eq!(decision, AttentionTurnStartDecision::Started { starts: 1 });
     }
 }

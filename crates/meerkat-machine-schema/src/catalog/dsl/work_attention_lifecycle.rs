@@ -164,6 +164,34 @@ pub enum AttentionWeighingOrigin {
     EarlierStartUnresolved,
 }
 
+/// Who made a new attention binding, as the authenticated operation that
+/// made it says. The store hands it to the machine as the creating act was
+/// given it; it is never read from a request's own fields.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionBindingCreator {
+    /// The creating act did not say: nothing is owed by the creation.
+    #[default]
+    NotStated,
+    /// The binding's own target made it, in its own turn.
+    Target,
+    /// Somebody other than the binding's target made it: a host, a person
+    /// or another member.
+    AnotherThanTheTarget,
+}
+
 /// Whether the host grants the act that reconciles an attention weighing
 /// record. The store hands it to the machine as it was given; what backs a
 /// grant is the host's to decide and is not decided here.
@@ -509,10 +537,17 @@ machine! {
             // when the store adopts it, and then only as unresolved.
             // `origin` is the fact the store holds there and `item_revision`
             // the item's revision as that transaction reads it. No caller's
-            // word brings a record into being.
+            // word brings a record into being. `creator` says who made the
+            // binding, as the authenticated creating operation says it, and
+            // `mode` is the binding's mode: a new binding that pursues its
+            // item and was made by another than its target owes its first
+            // turn at once; every other new binding owes nothing until its
+            // item moves.
             InitializeAttentionWeighing {
                 origin: Enum<AttentionWeighingOrigin>,
                 item_revision: u64,
+                creator: Enum<AttentionBindingCreator>,
+                mode: Enum<WorkAttentionMode>,
             },
             // The reconciliation of an attempt nobody can account for: a
             // record at "started" whose completion never comes, or an
@@ -1751,13 +1786,17 @@ machine! {
         // record is baselined at the item's revision: being bound owes no
         // turn; a turn is owed once the item moves and is marked.
         transition InitializeWeighingAtCreation {
-            on input InitializeAttentionWeighing { origin, item_revision }
+            on input InitializeAttentionWeighing { origin, item_revision, creator, mode }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
             guard "nothing_unresolved_before_it" {
                 origin == AttentionWeighingOrigin::BindingCreated
             }
             guard "baselines_a_real_revision" { item_revision > 0 }
+            guard "the_creation_owes_nothing" {
+                creator != AttentionBindingCreator::AnotherThanTheTarget
+                    || mode != WorkAttentionMode::Pursue
+            }
             update {
                 self.weighing_record = AttentionWeighingRecord::Baselined;
                 self.weighed_item_revision = item_revision;
@@ -1769,12 +1808,45 @@ machine! {
             }
         }
 
+        // The first record of a new binding that pursues its item and was
+        // made by another than its target (a host hands an idle member a
+        // goal): never weighed, so a turn is owed for the item as it stands
+        // and starts with no second write. It is taken only where the
+        // baselined record would be: an Active binding with no record and
+        // nothing unresolved before it. A binding its own target makes, a
+        // binding in another mode and a creation that did not say who made
+        // it are baselined above. The record carries no revision, is bound
+        // to no claim and counts no start; whether the turn then starts is
+        // the start's own question (the host's switch, continuity, the
+        // claim).
+        transition InitializeWeighingOwed {
+            on input InitializeAttentionWeighing { origin, item_revision, creator, mode }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
+            guard "nothing_unresolved_before_it" {
+                origin == AttentionWeighingOrigin::BindingCreated
+            }
+            guard "owes_at_a_real_revision" { item_revision > 0 }
+            guard "made_by_another_than_its_target" {
+                creator == AttentionBindingCreator::AnotherThanTheTarget
+            }
+            guard "pursues" { mode == WorkAttentionMode::Pursue }
+            update {
+                self.weighing_record = AttentionWeighingRecord::NeverWeighed;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::NeverWeighed,
+                item_revision: 0
+            }
+        }
+
         // The first record of a binding created while an earlier binding it
         // concerns stands at a start with no completion, has no record or has
         // a record the store does not trust: unresolved. It carries no
         // revision, is bound to no claim and counts no start.
         transition InitializeWeighingUnresolved {
-            on input InitializeAttentionWeighing { origin, item_revision }
+            on input InitializeAttentionWeighing { origin, item_revision, creator, mode }
             guard "active" { self.lifecycle_phase == Phase::Active }
             guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
             guard "an_earlier_start_is_unresolved" {
@@ -1798,7 +1870,7 @@ machine! {
         // created with the ledger is Active when its record is written.
         transition InitializeWeighingUnresolvedNotActive {
             per_phase [Paused, Superseded, Stopped]
-            on input InitializeAttentionWeighing { origin, item_revision }
+            on input InitializeAttentionWeighing { origin, item_revision, creator, mode }
             guard "no_record" { self.weighing_record == AttentionWeighingRecord::NoRecord }
             guard "an_earlier_start_is_unresolved" {
                 origin == AttentionWeighingOrigin::EarlierStartUnresolved

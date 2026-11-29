@@ -110,6 +110,25 @@ pub struct AttentionWitnessPlace {
     pub store_label: String,
 }
 
+/// Who made a new attention binding, as the authenticated operation that
+/// made it says: the value belongs to the creating act (a service value
+/// knows who its writes are attributed to), never to a field of a request
+/// or to text. A store that keeps an attention weighing ledger hands it to
+/// the ledger's machine with the binding's first record: a new binding
+/// that pursues its item and was made by another than its target owes its
+/// first turn at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AttentionBindingCreator {
+    /// The creating act did not say. Nothing is owed by the creation.
+    #[default]
+    NotStated,
+    /// The binding's own target made it.
+    Target,
+    /// Somebody other than the binding's target made it: a host, a person
+    /// or another member.
+    AnotherThanTheTarget,
+}
+
 /// What a store answers to a host's start for the attention weighing
 /// ledger: whether it took what the host handed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +327,57 @@ pub trait WorkGraphStore: Send + Sync {
         _attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         Err(unsupported(self.kind()))
+    }
+
+    /// `insert_goal` with who made the binding. A store that keeps an
+    /// attention weighing ledger overrides it and hands the creator to the
+    /// ledger with the binding's first record; the default is a store with
+    /// no ledger, for which the creator decides nothing. `insert_goal`
+    /// itself is this act with the creator not stated.
+    async fn insert_goal_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        _creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal(item, item_event, attention, attention_event)
+            .await
+    }
+
+    /// `insert_attention_for_existing_item` with who made the binding: see
+    /// `insert_goal_created_by`.
+    async fn insert_attention_for_existing_item_created_by(
+        &self,
+        attention: WorkAttentionBinding,
+        expected_item_revision: u64,
+        event: WorkGraphEvent,
+        _creator: AttentionBindingCreator,
+    ) -> Result<WorkAttentionBinding, WorkGraphError> {
+        self.insert_attention_for_existing_item(attention, expected_item_revision, event)
+            .await
+    }
+
+    /// `reassign_attention_cas` with who made the replacement: see
+    /// `insert_goal_created_by`.
+    async fn reassign_attention_cas_created_by(
+        &self,
+        previous: WorkAttentionBinding,
+        expected_previous_revision: u64,
+        previous_event: WorkGraphEvent,
+        replacement: WorkAttentionBinding,
+        replacement_event: WorkGraphEvent,
+        _creator: AttentionBindingCreator,
+    ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
+        self.reassign_attention_cas(
+            previous,
+            expected_previous_revision,
+            previous_event,
+            replacement,
+            replacement_event,
+        )
+        .await
     }
 
     /// The store's step of a host's start for the attention weighing
@@ -976,6 +1046,7 @@ impl MemoryWorkGraphStore {
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
         recreated: bool,
+        creator: AttentionBindingCreator,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let mut guard = self.inner.write().await;
@@ -1009,7 +1080,7 @@ impl MemoryWorkGraphStore {
         )?;
         // The binding's first weighing record is written with the binding,
         // and only here.
-        let first_row = guard.first_attention_ledger_row(&attention, &item, recreated);
+        let first_row = guard.first_attention_ledger_row(&attention, &item, recreated, creator);
         if recreated && guard.attention_ledger_epoch.is_some() {
             // A re-created item is behind the boundary whatever becomes of
             // its first row.
@@ -1750,7 +1821,26 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        self.insert_goal_as(item, item_event, attention, attention_event, false)
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            false,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn insert_goal_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(item, item_event, attention, attention_event, false, creator)
             .await
     }
 
@@ -1761,8 +1851,15 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        self.insert_goal_as(item, item_event, attention, attention_event, true)
-            .await
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            true,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
     }
 
     async fn insert_attention_for_existing_item(
@@ -1770,6 +1867,22 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         attention: WorkAttentionBinding,
         expected_item_revision: u64,
         event: WorkGraphEvent,
+    ) -> Result<WorkAttentionBinding, WorkGraphError> {
+        self.insert_attention_for_existing_item_created_by(
+            attention,
+            expected_item_revision,
+            event,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn insert_attention_for_existing_item_created_by(
+        &self,
+        attention: WorkAttentionBinding,
+        expected_item_revision: u64,
+        event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
     ) -> Result<WorkAttentionBinding, WorkGraphError> {
         let mut guard = self.inner.write().await;
         let work_key = item_key(
@@ -1813,7 +1926,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         }
         // The binding's first weighing record is written with the binding,
         // and only here.
-        let first_row = guard.first_attention_ledger_row(&attention, item, false);
+        let first_row = guard.first_attention_ledger_row(&attention, item, false, creator);
         guard.attention.insert(key.clone(), attention.clone());
         if let Some(first_row) = first_row {
             guard.attention_weighing.insert(key, first_row);
@@ -1863,6 +1976,26 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         previous_event: WorkGraphEvent,
         replacement: WorkAttentionBinding,
         replacement_event: WorkGraphEvent,
+    ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
+        self.reassign_attention_cas_created_by(
+            previous,
+            expected_previous_revision,
+            previous_event,
+            replacement,
+            replacement_event,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn reassign_attention_cas_created_by(
+        &self,
+        previous: WorkAttentionBinding,
+        expected_previous_revision: u64,
+        previous_event: WorkGraphEvent,
+        replacement: WorkAttentionBinding,
+        replacement_event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
     ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
         let mut guard = self.inner.write().await;
         let previous_key = attention_key(
@@ -1919,7 +2052,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                     &work_ref.namespace,
                     &work_ref.item_id,
                 ))
-                .and_then(|item| guard.first_attention_ledger_row(&replacement, item, false))
+                .and_then(|item| {
+                    guard.first_attention_ledger_row(&replacement, item, false, creator)
+                })
         };
         guard.attention.insert(previous_key, previous.clone());
         guard
@@ -3070,6 +3205,7 @@ impl SqliteWorkGraphStore {
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
         recreated: bool,
+        creator: AttentionBindingCreator,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         self.with_connection(|conn| {
@@ -3105,6 +3241,7 @@ impl SqliteWorkGraphStore {
                 &attention,
                 Some(&item),
                 recreated,
+                creator,
             );
             insert_event_tx(&tx, &item_event)?;
             insert_event_tx(&tx, &attention_event)?;
@@ -3867,7 +4004,26 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        self.insert_goal_as(item, item_event, attention, attention_event, false)
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            false,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn insert_goal_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(item, item_event, attention, attention_event, false, creator)
             .await
     }
 
@@ -3878,8 +4034,15 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        self.insert_goal_as(item, item_event, attention, attention_event, true)
-            .await
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            true,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
     }
 
     async fn insert_attention_for_existing_item(
@@ -3887,6 +4050,22 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         attention: WorkAttentionBinding,
         expected_item_revision: u64,
         event: WorkGraphEvent,
+    ) -> Result<WorkAttentionBinding, WorkGraphError> {
+        self.insert_attention_for_existing_item_created_by(
+            attention,
+            expected_item_revision,
+            event,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn insert_attention_for_existing_item_created_by(
+        &self,
+        attention: WorkAttentionBinding,
+        expected_item_revision: u64,
+        event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
     ) -> Result<WorkAttentionBinding, WorkGraphError> {
         self.with_connection(|conn| {
             let tx = conn
@@ -3929,6 +4108,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 &attention,
                 Some(&item),
                 false,
+                creator,
             );
             insert_event_tx(&tx, &event)?;
             tx.commit()
@@ -3989,6 +4169,26 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         replacement: WorkAttentionBinding,
         replacement_event: WorkGraphEvent,
     ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
+        self.reassign_attention_cas_created_by(
+            previous,
+            expected_previous_revision,
+            previous_event,
+            replacement,
+            replacement_event,
+            AttentionBindingCreator::NotStated,
+        )
+        .await
+    }
+
+    async fn reassign_attention_cas_created_by(
+        &self,
+        previous: WorkAttentionBinding,
+        expected_previous_revision: u64,
+        previous_event: WorkGraphEvent,
+        replacement: WorkAttentionBinding,
+        replacement_event: WorkGraphEvent,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkAttentionBinding, WorkAttentionBinding), WorkGraphError> {
         self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4024,7 +4224,13 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             // The replacement's first weighing record, in this transaction
             // and only when the file has the ledger. The replaced binding's
             // row stays as it is.
-            attention_weighing::initialize_in_creating_transaction(&tx, &replacement, None, false);
+            attention_weighing::initialize_in_creating_transaction(
+                &tx,
+                &replacement,
+                None,
+                false,
+                creator,
+            );
             insert_event_tx(&tx, &previous_event)?;
             insert_event_tx(&tx, &replacement_event)?;
             tx.commit()

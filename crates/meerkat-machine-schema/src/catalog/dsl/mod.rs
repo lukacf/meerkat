@@ -6408,6 +6408,10 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                 &["NamedRecord", "RecordsBehindTheBoundary"],
             ),
             NamedTypeBinding::string_enum(
+                "AttentionBindingCreator",
+                &["NotStated", "Target", "AnotherThanTheTarget"],
+            ),
+            NamedTypeBinding::string_enum(
                 "AttentionHandoverDeduplication",
                 &["NotStated", "DurableForTheTarget"],
             ),

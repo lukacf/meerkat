@@ -93,6 +93,60 @@ impl std::fmt::Display for AttentionAttemptVerdict {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum AttentionBindingCreator {
+    #[default]
+    #[serde(rename = "NotStated")]
+    NotStated,
+    #[serde(rename = "Target")]
+    Target,
+    #[serde(rename = "AnotherThanTheTarget")]
+    AnotherThanTheTarget,
+}
+impl AttentionBindingCreator {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStated => "NotStated",
+            Self::Target => "Target",
+            Self::AnotherThanTheTarget => "AnotherThanTheTarget",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionBindingCreator {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotStated" => Ok(Self::NotStated),
+            "Target" => Ok(Self::Target),
+            "AnotherThanTheTarget" => Ok(Self::AnotherThanTheTarget),
+            other => Err(format!("invalid AttentionBindingCreator value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionBindingCreator {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionBindingCreator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum AttentionDelegatedAuthority {
     #[default]
     #[serde(rename = "AddEvidence")]
@@ -731,6 +785,8 @@ pub mod inputs {
     pub struct InitializeAttentionWeighing {
         pub origin: AttentionWeighingOrigin,
         pub item_revision: u64,
+        pub creator: AttentionBindingCreator,
+        pub mode: WorkAttentionMode,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct WithdrawAttentionTurnStart {
@@ -998,6 +1054,7 @@ pub enum TransitionId {
     ClassifyAttemptNotActiveSuperseded,
     ClassifyAttemptNotActiveStopped,
     InitializeWeighingAtCreation,
+    InitializeWeighingOwed,
     InitializeWeighingUnresolved,
     InitializeWeighingUnresolvedNotActivePaused,
     InitializeWeighingUnresolvedNotActiveSuperseded,

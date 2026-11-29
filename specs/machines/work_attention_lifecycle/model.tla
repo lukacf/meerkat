@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for WorkAttentionLifecycleMachine.
 
-CONSTANTS AttentionAttemptVerdictValues, AttentionDelegatedAuthorityValues, AttentionHandoverDeduplicationValues, AttentionReconciliationGrantValues, AttentionReconciliationScopeValues, AttentionWeighingOriginValues, AttentionWeighingRecordValues, AttentionWeighingVerdictValues, BooleanValues, NatValues, WorkAttentionBindingKeyValues, WorkAttentionModeValues
+CONSTANTS AttentionAttemptVerdictValues, AttentionBindingCreatorValues, AttentionDelegatedAuthorityValues, AttentionHandoverDeduplicationValues, AttentionReconciliationGrantValues, AttentionReconciliationScopeValues, AttentionWeighingOriginValues, AttentionWeighingRecordValues, AttentionWeighingVerdictValues, BooleanValues, NatValues, WorkAttentionBindingKeyValues, WorkAttentionModeValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -589,11 +589,12 @@ ClassifyAttemptNotActiveStopped(attempt_starts, handover_target_is_recorded, ded
     /\ UnchangedFrame_c3601c1e495200b8
 
 
-InitializeWeighingAtCreation(origin, item_revision) ==
+InitializeWeighingAtCreation(origin, item_revision, creator, mode) ==
     /\ phase = "Active"
     /\ (weighing_record = "NoRecord")
     /\ (origin = "BindingCreated")
     /\ (item_revision > 0)
+    /\ (IF (creator # "AnotherThanTheTarget") THEN TRUE ELSE (mode # "Pursue"))
     /\ phase' = "Active"
     /\ model_step_count' = model_step_count + 1
     /\ weighing_record' = "Baselined"
@@ -601,7 +602,20 @@ InitializeWeighingAtCreation(origin, item_revision) ==
     /\ UnchangedFrame_dc18488faa21fb23
 
 
-InitializeWeighingUnresolved(origin, item_revision) ==
+InitializeWeighingOwed(origin, item_revision, creator, mode) ==
+    /\ phase = "Active"
+    /\ (weighing_record = "NoRecord")
+    /\ (origin = "BindingCreated")
+    /\ (item_revision > 0)
+    /\ (creator = "AnotherThanTheTarget")
+    /\ (mode = "Pursue")
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ weighing_record' = "NeverWeighed"
+    /\ UnchangedFrame_f738fe243854d7cc
+
+
+InitializeWeighingUnresolved(origin, item_revision, creator, mode) ==
     /\ phase = "Active"
     /\ (weighing_record = "NoRecord")
     /\ (origin = "EarlierStartUnresolved")
@@ -612,7 +626,7 @@ InitializeWeighingUnresolved(origin, item_revision) ==
     /\ UnchangedFrame_f738fe243854d7cc
 
 
-InitializeWeighingUnresolvedNotActivePaused(origin, item_revision) ==
+InitializeWeighingUnresolvedNotActivePaused(origin, item_revision, creator, mode) ==
     /\ phase = "Paused"
     /\ (weighing_record = "NoRecord")
     /\ (origin = "EarlierStartUnresolved")
@@ -623,7 +637,7 @@ InitializeWeighingUnresolvedNotActivePaused(origin, item_revision) ==
     /\ UnchangedFrame_f738fe243854d7cc
 
 
-InitializeWeighingUnresolvedNotActiveSuperseded(origin, item_revision) ==
+InitializeWeighingUnresolvedNotActiveSuperseded(origin, item_revision, creator, mode) ==
     /\ phase = "Superseded"
     /\ (weighing_record = "NoRecord")
     /\ (origin = "EarlierStartUnresolved")
@@ -634,7 +648,7 @@ InitializeWeighingUnresolvedNotActiveSuperseded(origin, item_revision) ==
     /\ UnchangedFrame_f738fe243854d7cc
 
 
-InitializeWeighingUnresolvedNotActiveStopped(origin, item_revision) ==
+InitializeWeighingUnresolvedNotActiveStopped(origin, item_revision, creator, mode) ==
     /\ phase = "Stopped"
     /\ (weighing_record = "NoRecord")
     /\ (origin = "EarlierStartUnresolved")
@@ -1040,11 +1054,12 @@ Next ==
     \/ (phase = "Paused") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E continuity_carried \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptNotActivePaused(attempt_starts, handover_target_is_recorded, deduplication, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Superseded") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E continuity_carried \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptNotActiveSuperseded(attempt_starts, handover_target_is_recorded, deduplication, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
     \/ (phase = "Stopped") /\ \E attempt_starts \in 0..2 : \E handover_target_is_recorded \in BOOLEAN : \E deduplication \in AttentionHandoverDeduplicationValues : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E claim_held_elsewhere \in BOOLEAN : \E turn_starts_enabled \in BOOLEAN : \E continuity_carried \in BOOLEAN : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E record_names_binding \in BOOLEAN : ClassifyAttemptNotActiveStopped(attempt_starts, handover_target_is_recorded, deduplication, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere, turn_starts_enabled, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
-    \/ (phase = "Active") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingAtCreation(origin, item_revision)
-    \/ (phase = "Active") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingUnresolved(origin, item_revision)
-    \/ (phase = "Paused") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingUnresolvedNotActivePaused(origin, item_revision)
-    \/ (phase = "Superseded") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingUnresolvedNotActiveSuperseded(origin, item_revision)
-    \/ (phase = "Stopped") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : InitializeWeighingUnresolvedNotActiveStopped(origin, item_revision)
+    \/ (phase = "Active") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : \E creator \in AttentionBindingCreatorValues : \E mode \in WorkAttentionModeValues : InitializeWeighingAtCreation(origin, item_revision, creator, mode)
+    \/ (phase = "Active") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : \E creator \in AttentionBindingCreatorValues : \E mode \in WorkAttentionModeValues : InitializeWeighingOwed(origin, item_revision, creator, mode)
+    \/ (phase = "Active") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : \E creator \in AttentionBindingCreatorValues : \E mode \in WorkAttentionModeValues : InitializeWeighingUnresolved(origin, item_revision, creator, mode)
+    \/ (phase = "Paused") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : \E creator \in AttentionBindingCreatorValues : \E mode \in WorkAttentionModeValues : InitializeWeighingUnresolvedNotActivePaused(origin, item_revision, creator, mode)
+    \/ (phase = "Superseded") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : \E creator \in AttentionBindingCreatorValues : \E mode \in WorkAttentionModeValues : InitializeWeighingUnresolvedNotActiveSuperseded(origin, item_revision, creator, mode)
+    \/ (phase = "Stopped") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : \E creator \in AttentionBindingCreatorValues : \E mode \in WorkAttentionModeValues : InitializeWeighingUnresolvedNotActiveStopped(origin, item_revision, creator, mode)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : MarkUnweighedClaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : MarkUnweighedUnclaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E written_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : WeighPursuerWriteBaselinedActive(expected_revision, item_revision, written_item_revision, record_epoch, ledger_epoch, TRUE)

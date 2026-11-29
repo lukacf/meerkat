@@ -16,8 +16,11 @@
 \* row names this binding). It owns what they mean:
 \*
 \*   - a record begins by one input only: baselined at the item's revision
-\*     (an Active binding only), or unresolved; nothing else leaves "no
-\*     record";
+\*     (an Active binding only), never weighed (an Active binding that
+\*     pursues its item and was made by another than its target: its first
+\*     turn is owed for the item as it stands), or unresolved; nothing
+\*     else leaves "no record"; who made the binding is the creating act's
+\*     word;
 \*   - the claim is live when it is in the target's key and its lease has not
 \*     ended by the clock;
 \*   - the record's claim stands when the record was never bound and nobody
@@ -284,7 +287,12 @@ AuditBindingKey == "workattentionbindingkey_1"
 AuditItemRevisions == 1..3
 AuditOfferedCounts == 0..2
 AuditGrants == {"NotGranted", "HostOperator"}
+AuditOrigins == {"BindingCreated", "EarlierStartUnresolved"}
 AuditScopes == {"NamedRecord", "RecordsBehindTheBoundary"}
+\* Who made the binding, and two modes: the one that pursues and one that
+\* does not.
+AuditCreators == {"NotStated", "Target", "AnotherThanTheTarget"}
+AuditModes == {"Pursue", "Review"}
 AuditClockMax == 6
 AuditLeaseEnd == 4
 AuditMaxClaims == 2
@@ -459,12 +467,13 @@ AuditLedgerStep ==
 \* binding's phase. Its row is written in the ledger's epoch and names this
 \* binding.
 AuditInitialize ==
-    /\ \E origin \in {"BindingCreated", "EarlierStartUnresolved"} :
-         \/ InitializeWeighingAtCreation(origin, audit_item_revision)
-         \/ InitializeWeighingUnresolved(origin, audit_item_revision)
-         \/ InitializeWeighingUnresolvedNotActivePaused(origin, audit_item_revision)
-         \/ InitializeWeighingUnresolvedNotActiveSuperseded(origin, audit_item_revision)
-         \/ InitializeWeighingUnresolvedNotActiveStopped(origin, audit_item_revision)
+    /\ \E origin \in AuditOrigins : \E creator \in AuditCreators : \E mode \in AuditModes :
+         \/ InitializeWeighingAtCreation(origin, audit_item_revision, creator, mode)
+         \/ InitializeWeighingOwed(origin, audit_item_revision, creator, mode)
+         \/ InitializeWeighingUnresolved(origin, audit_item_revision, creator, mode)
+         \/ InitializeWeighingUnresolvedNotActivePaused(origin, audit_item_revision, creator, mode)
+         \/ InitializeWeighingUnresolvedNotActiveSuperseded(origin, audit_item_revision, creator, mode)
+         \/ InitializeWeighingUnresolvedNotActiveStopped(origin, audit_item_revision, creator, mode)
     /\ audit_row_epoch' = audit_ledger_epoch
     /\ audit_row_names_binding' = TRUE
     /\ UNCHANGED audit_ledger_epoch
@@ -478,6 +487,24 @@ AuditMark ==
                                  audit_clock, audit_row_epoch, audit_ledger_epoch,
                                  audit_row_names_binding)
     /\ UNCHANGED historyVars
+
+\* When a creation owes a turn, stated on the arms themselves: no history
+\* of who made the binding is kept. The owed first record is enabled only
+\* for a new binding (nothing unresolved before it) made by another than
+\* its target in the pursuing mode. That it is taken only in an Active
+\* binding is AuditFirstRecordOffActiveIsUnresolved's to say.
+AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit ==
+    \A origin \in AuditOrigins : \A creator \in AuditCreators : \A mode \in AuditModes :
+      ENABLED InitializeWeighingOwed(origin, audit_item_revision, creator, mode) =>
+        /\ origin = "BindingCreated"
+        /\ creator = "AnotherThanTheTarget"
+        /\ mode = "Pursue"
+\* And the baselined first record is never enabled where the owed one is.
+AuditCreationBaselinesOnlyWhenItOwesNothing ==
+    \A origin \in AuditOrigins : \A creator \in AuditCreators : \A mode \in AuditModes :
+      ENABLED InitializeWeighingAtCreation(origin, audit_item_revision, creator, mode) =>
+        /\ origin = "BindingCreated"
+        /\ ~(creator = "AnotherThanTheTarget" /\ mode = "Pursue")
 
 \* The claim binding.
 AuditBind ==
@@ -758,8 +785,12 @@ AuditWithdrawalOnlyOfItsOwnStart ==
 AuditNoSecondStartAtARevision ==
     [][AuditStartStep => audit_item_revision \notin audit_started_revisions]_<<vars, auditVars>>
 
+\* A first record that begins never weighed is not a mark: when a creation
+\* owes its first turn is AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit's
+\* to say.
 AuditNoMarkAtAnUnchangedRevision ==
-    [][(weighing_record # "NeverWeighed" /\ weighing_record' = "NeverWeighed") =>
+    [][(weighing_record # "NeverWeighed" /\ weighing_record # "NoRecord"
+          /\ weighing_record' = "NeverWeighed") =>
          (AuditWithdrawalStep \/ AuditStandsBehindTheItem)]_<<vars, auditVars>>
 
 AuditOnlyAStartWritesItsClaim ==
@@ -772,7 +803,7 @@ AuditStartedRecordTakesNoBind ==
 
 AuditFirstRecordIsBaselinedOrUnresolved ==
     [][(weighing_record = "NoRecord" /\ weighing_record' # "NoRecord") =>
-         /\ weighing_record' \in {"Baselined", "Unresolved"}
+         /\ weighing_record' \in {"Baselined", "NeverWeighed", "Unresolved"}
          /\ bound_claimed_at_utc_ms' = 0
          /\ weighing_starts' = 0]_<<vars, auditVars>>
 
@@ -1424,6 +1455,18 @@ NotAuditWitnessPursuerWriteMovesOneRevisionAtATime ==
     ~AuditWitnessPursuerWriteMovesOneRevisionAtATime
 NotAuditWitnessStartedRecordTakesNoPursuerWrite ==
     ~AuditWitnessStartedRecordTakesNoPursuerWrite
+\* A turn stands started while the item was never written since it was
+\* made: only a creation that owed its first turn gets there.
+AuditWitnessCreationByAnotherStartsWithNoSecondWrite ==
+    /\ phase = "Active"
+    /\ weighing_record = "Started"
+    /\ weighing_starts = 1
+    /\ weighed_item_revision = 1
+    /\ audit_item_revision = 1
+    /\ audit_reconciled = 0
+
+NotAuditWitnessCreationByAnotherStartsWithNoSecondWrite ==
+    ~AuditWitnessCreationByAnotherStartsWithNoSecondWrite
 NotAuditWitnessStartUnderALiveClaim == ~AuditWitnessStartUnderALiveClaim
 NotAuditWitnessLapsedLeaseReadAsClaimLost == ~AuditWitnessLapsedLeaseReadAsClaimLost
 NotAuditWitnessReleasedClaimReadAsClaimLost == ~AuditWitnessReleasedClaimReadAsClaimLost

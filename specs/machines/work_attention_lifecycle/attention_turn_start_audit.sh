@@ -99,7 +99,7 @@ arms = [
     "ClassifyWeighingStartedCurrent", "ClassifyWeighingBehind", "ClassifyWeighingCurrent",
     "ClassifyWeighingNotActivePaused", "ClassifyWeighingNotActiveSuperseded",
     "ClassifyWeighingNotActiveStopped",
-    "InitializeWeighingAtCreation", "InitializeWeighingUnresolved",
+    "InitializeWeighingAtCreation", "InitializeWeighingOwed", "InitializeWeighingUnresolved",
     "InitializeWeighingUnresolvedNotActivePaused",
     "InitializeWeighingUnresolvedNotActiveSuperseded",
     "InitializeWeighingUnresolvedNotActiveStopped",
@@ -156,6 +156,8 @@ audit_invariants=(
   AuditHandOverAgainOnlyForTheStandingAttempt
   AuditBindOnlyWhileContinuityIsCarried
   AuditBoundaryReconciliationNeverTakesAStandingStart
+  AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit
+  AuditCreationBaselinesOnlyWhenItOwesNothing
 )
 audit_action_properties=(
   AuditStartOnlyWhileTheClaimStands
@@ -322,7 +324,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   AttemptOfATargetThatClaimedAfterItsStart StandingStartIsReconciledOnlyByName \
   StartOfAnotherEpochIsBehindTheBoundary BindOnlyUnderTheCarriedReading \
   CompletionWeighsThroughTheTurnsOwnWrite \
-  PursuerWriteMovesOneRevisionAtATime StartedRecordTakesNoPursuerWrite; do
+  PursuerWriteMovesOneRevisionAtATime StartedRecordTakesNoPursuerWrite \
+  CreationByAnotherStartsWithNoSecondWrite; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -821,6 +824,39 @@ PY
     "Action property AuditUnresolvedLeavesOnlyByAReconciliation" <<'PY'
 replace_arm_line(
     "MarkUnweighedUnclaimed", "    /\\ (weighing_record # \"Unresolved\")", "    /\\ TRUE", whole_line=True
+)
+PY
+
+  # A creation that owes a turn although the binding's own target made
+  # it, one that owes a turn in a mode that does not pursue, and one that
+  # is baselined although another than the target made a pursuing binding.
+  mutate creation_by_the_target_owes_a_turn \
+    AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit \
+    "Invariant AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit" <<'PY'
+replace_arm_line(
+    "InitializeWeighingOwed", '    /\\ (creator = "AnotherThanTheTarget")', "    /\\ TRUE", whole_line=True
+)
+PY
+  mutate creation_in_another_mode_owes_a_turn \
+    AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit \
+    "Invariant AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit" <<'PY'
+replace_arm_line(
+    "InitializeWeighingOwed", '    /\\ (mode = "Pursue")', "    /\\ TRUE", whole_line=True
+)
+PY
+  mutate creation_by_another_is_baselined \
+    AuditCreationBaselinesOnlyWhenItOwesNothing \
+    "Invariant AuditCreationBaselinesOnlyWhenItOwesNothing" <<'PY'
+replace_arm_line(
+    "InitializeWeighingAtCreation", '(IF (creator # "AnotherThanTheTarget")', "    /\\ TRUE"
+)
+PY
+
+  # An owed first record for a binding that is not Active.
+  mutate owed_first_record_off_active AuditFirstRecordOffActiveIsUnresolved \
+    "Action property AuditFirstRecordOffActiveIsUnresolved" <<'PY'
+replace_arm_line(
+    "InitializeWeighingOwed", '    /\\ phase = "Active"', "    /\\ TRUE", whole_line=True
 )
 PY
 

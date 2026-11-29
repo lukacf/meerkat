@@ -229,6 +229,9 @@ CROSS_AREA_READS = {
     ("Makefile", "sdk/python/"): {"python"},
     ("Makefile", "sdk/typescript/"): set(),
     ("Makefile", "scripts/"): set(),
+    # make test-sdk-held-question-rows is the local form of the step the
+    # rust-integration shard runs; no CI lane runs the Makefile target.
+    ("Makefile", "scripts/run-sdk-held-question-rows.sh"): set(),
     ("Makefile", "skippable"): set(),
     (".pre-commit-config.yaml", "scripts/"): set(),
     # Contract tests, the classifier and release scripts run in fmt-lint,
@@ -241,6 +244,9 @@ CROSS_AREA_READS = {
     ("scripts/", "sdk/typescript/"): set(),
     ("scripts/", "scripts/"): set(),
     ("scripts/", "scripts/memory-evals"): set(),
+    # The classifier names the script and the workflow contract test reads
+    # it; both run in meta-checks, which always runs.
+    ("scripts/", "scripts/run-sdk-held-question-rows.sh"): set(),
     ("scripts/", "docs/"): set(),
     ("scripts/", "skippable"): set(),
     # The same holds for their reads of release.yml and meta-release.yml (the
@@ -916,6 +922,9 @@ class CiChangesTests(unittest.TestCase):
             (("Makefile",), {"python", "flow_editor"}),
             ((".config/nextest.toml",), {"rust", "integration"}),
             (("scripts/memory-evals",), {"integration", "console"}),
+            # The rust-integration shard that builds the seed step's test
+            # target runs the SDKs' held-question rows with this script.
+            (("scripts/run-sdk-held-question-rows.sh",), {"integration", "console"}),
             # The SQLite lock profile rows, lib tests the test job runs, read
             # release.yml's shipped binaries and MODULE.bazel's SQLite flags.
             ((".github/workflows/release.yml",), {"rust"}),

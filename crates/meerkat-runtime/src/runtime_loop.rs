@@ -7363,13 +7363,14 @@ enum RetainedHandOver {
 ///
 /// The chain counts such turns. The wake's place is reserved first, on the
 /// session's driver, under the job-end continuation arm's bound: below the
-/// bound with no turn active the chain grows by one; at the bound nothing
-/// is handed over; with a turn active the reservation is refused and the
-/// wake asks again. A wake that committed no new delivery gives its place
-/// back, so the attempt after a failed hand-over takes the same place and
-/// not a second one. Without a carrier, and at the bound, the ordinary
-/// notice-only continuation is offered, which a governed runtime refuses
-/// as before.
+/// bound with no turn active the chain grows by one and the reservation is
+/// open; at the bound nothing is handed over; with a turn active the
+/// reservation is refused and the wake asks again. The wake then settles
+/// its reservation with one fact: it committed a new delivery (the place is
+/// kept) or it did not (the place is given back, so the attempt after a
+/// failed hand-over takes the same place and not a second one). Without a
+/// carrier, and at the bound, the ordinary notice-only continuation is
+/// offered, which a governed runtime refuses as before.
 async fn hand_over_retained_starter_job_end(
     driver: &crate::meerkat_machine::SharedDriver,
     ended: Vec<EndedStarterJob>,
@@ -7403,9 +7404,9 @@ async fn hand_over_retained_starter_job_end(
         let mut d = driver.lock().await;
         d.reserve_starter_job_ended_turn()
     };
-    match reserved {
-        Ok(true) => {}
-        Ok(false) => return RetainedHandOver::Ordinary(offer_ordinary_wake(driver).await),
+    let reservation = match reserved {
+        Ok(Some(reservation)) => reservation,
+        Ok(None) => return RetainedHandOver::Ordinary(offer_ordinary_wake(driver).await),
         Err(error) => {
             tracing::debug!(
                 %error,
@@ -7413,7 +7414,7 @@ async fn hand_over_retained_starter_job_end(
             );
             return RetainedHandOver::AskAgain;
         }
-    }
+    };
     let seq = job.seq;
     let job_id = job.job_id.clone();
     let record = starter_job_record(job);
@@ -7433,28 +7434,32 @@ async fn hand_over_retained_starter_job_end(
         }
         Err(error) => Err(format!("its record could not be digested: {error}")),
     };
-    let outcome = match delivered {
-        Ok(StarterJobEndDelivery::Committed) => return RetainedHandOver::Through(seq),
-        Ok(StarterJobEndDelivery::AlreadyCommitted) => RetainedHandOver::Through(seq),
-        Ok(StarterJobEndDelivery::EarlierPending) => RetainedHandOver::AskAgain,
+    // Whether this wake committed a new delivery (one governed turn comes
+    // of it), and what the wake does next.
+    let (committed, outcome) = match delivered {
+        Ok(StarterJobEndDelivery::Committed) => (true, RetainedHandOver::Through(seq)),
+        Ok(StarterJobEndDelivery::AlreadyCommitted) => (false, RetainedHandOver::Through(seq)),
+        Ok(StarterJobEndDelivery::EarlierPending) => (false, RetainedHandOver::AskAgain),
         Err(error) => {
             tracing::warn!(
                 %job_id,
                 %error,
                 "a starter job's end could not be handed to the retained-work carrier; the wake asks again"
             );
-            RetainedHandOver::AskAgain
+            (false, RetainedHandOver::AskAgain)
         }
     };
-    // No governed turn comes of this wake: its place is given back.
-    let released = {
+    // The wake settles the reservation it opened: kept when it committed,
+    // given back when it did not.
+    let settled = {
         let mut d = driver.lock().await;
-        d.release_starter_job_ended_turn()
+        d.settle_starter_job_ended_turn_reservation(reservation, committed)
     };
-    if let Err(error) = released {
+    if let Err(error) = settled {
         tracing::warn!(
             %error,
-            "a job-end turn's reserved place was not given back; the chain counts one wake too many"
+            committed,
+            "a job-end turn's reservation was not settled; its place stays counted"
         );
     }
     outcome
@@ -7703,10 +7708,18 @@ enum FailedBatchBacklogOutcome {
 /// Canonical post-failure backlog handling for a terminally failed batch.
 ///
 /// The machine's failure realization may have resolved individual batch
-/// members past the queued world (max-attempts abandonment, boundary-applied
-/// members) — the defer sweep is total over those via the machine's
-/// `DeferInputBehindBacklogAlreadyResolved` no-op arm, so a defer error here
-/// is projection corruption, never a machine-owned resolution.
+/// members past the queued world: its staged rollback resolution ends a
+/// member at the attempt cap (`ResolveStagedRollbackMaxAttemptsExhausted`)
+/// or for a stop of the member's run (`ResolveStagedRollbackRunStopped`),
+/// and boundary-applied members sit in no lane. The defer sweep is total
+/// over those through the machine's no-op arms:
+/// `DeferInputBehindBacklogAlreadyResolved` while the member is still
+/// tracked, and `DeferInputBehindBacklogEndedByStagedRollback` once a
+/// persistent driver has archived an ended member with its receipt (the
+/// machine answers from the record that resolution wrote for this run).
+/// The arms for an exactly cancelled run and for a refused request cover
+/// their archived members. So a defer error here is projection corruption,
+/// never a machine-owned resolution.
 ///
 /// Callers must drop any driver-authority guard before invoking this: a stop
 /// hook may re-enter machine control, while required cleanup is handed off

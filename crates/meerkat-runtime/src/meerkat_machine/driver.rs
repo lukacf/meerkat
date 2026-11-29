@@ -5133,19 +5133,29 @@ impl DriverEntry {
 
     /// Reserve a job-end turn that the retained-work carrier delivers; see
     /// [`EphemeralRuntimeDriver::reserve_starter_job_ended_turn`].
-    pub(crate) fn reserve_starter_job_ended_turn(&mut self) -> Result<bool, RuntimeDriverError> {
+    pub(crate) fn reserve_starter_job_ended_turn(
+        &mut self,
+    ) -> Result<Option<u64>, RuntimeDriverError> {
         match self {
             DriverEntry::Ephemeral(d) => d.reserve_starter_job_ended_turn(),
             DriverEntry::Persistent(d) => d.inner_mut().reserve_starter_job_ended_turn(),
         }
     }
 
-    /// Give back the place a reserved job-end turn took in the chain; see
-    /// [`EphemeralRuntimeDriver::release_starter_job_ended_turn`].
-    pub(crate) fn release_starter_job_ended_turn(&mut self) -> Result<(), RuntimeDriverError> {
+    /// Settle the open reservation of a job-end turn; see
+    /// [`EphemeralRuntimeDriver::settle_starter_job_ended_turn_reservation`].
+    pub(crate) fn settle_starter_job_ended_turn_reservation(
+        &mut self,
+        reservation: u64,
+        committed: bool,
+    ) -> Result<(), RuntimeDriverError> {
         match self {
-            DriverEntry::Ephemeral(d) => d.release_starter_job_ended_turn(),
-            DriverEntry::Persistent(d) => d.inner_mut().release_starter_job_ended_turn(),
+            DriverEntry::Ephemeral(d) => {
+                d.settle_starter_job_ended_turn_reservation(reservation, committed)
+            }
+            DriverEntry::Persistent(d) => d
+                .inner_mut()
+                .settle_starter_job_ended_turn_reservation(reservation, committed),
         }
     }
 

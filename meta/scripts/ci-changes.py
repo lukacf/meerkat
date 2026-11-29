@@ -177,6 +177,10 @@ AREA_FILES = {
     # The memory eval harness integration tests run it; the console fixture
     # test greps it like every script.
     "scripts/memory-evals": frozenset({"integration", "console"}),
+    # The rust-integration shard that builds decision_notice_at_opening runs
+    # it: the SDKs' held-question rows on seeded directories. The console
+    # fixture test greps it like every script.
+    "scripts/run-sdk-held-question-rows.sh": frozenset({"integration", "console"}),
     # meerkat-meta's SQLite lock profile rows (src/sqlite_lock_profile_tests.rs,
     # lib tests) read the release workflow's shipped --bin list (the
     # monorepo's meta-release.yml; release.yml before it) and MODULE.bazel's

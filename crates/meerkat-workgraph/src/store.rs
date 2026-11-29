@@ -110,6 +110,19 @@ pub struct AttentionWitnessPlace {
     pub store_label: String,
 }
 
+/// What a store answers to a host's start for the attention weighing
+/// ledger: whether it took what the host handed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionLedgerHostStartOutcome {
+    /// The store keeps no attention weighing ledger of its own and took
+    /// nothing: the host's opt-in was not read and no witness is held. A
+    /// host that opted in over such a store starts no attention turn.
+    NotTaken,
+    /// The store took the host's statement and ran its own start step with
+    /// it. For a host that did not opt in that step does nothing.
+    Taken,
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait WorkGraphStore: Send + Sync {
@@ -300,15 +313,18 @@ pub trait WorkGraphStore: Send + Sync {
     /// The store's step of a host's start for the attention weighing
     /// ledger, called once per start, after every step that moves or
     /// re-creates attention bindings and before anything that can start a
-    /// turn. A store with no durable ledger of its own does nothing and
-    /// answers `Ok`: nothing is read, nothing is written, and every later
-    /// decision answers by the ledger's own verdicts. A durable store
-    /// overrides it.
+    /// turn. The default is a store that keeps no ledger of its own: it
+    /// reads nothing, writes nothing and answers `NotTaken`, so a host is
+    /// never told that a store which ignores the call took its opt-in or
+    /// its witness. A store that keeps a durable ledger overrides it and
+    /// answers `Taken`. Nothing reads `opted_in` after the start: every
+    /// decision is handed the host's statement again with its own offer,
+    /// and the machine decides from it.
     async fn attention_ledger_host_start(
         &self,
         _start: &AttentionLedgerHostStart,
-    ) -> Result<(), WorkGraphError> {
-        Ok(())
+    ) -> Result<AttentionLedgerHostStartOutcome, WorkGraphError> {
+        Ok(AttentionLedgerHostStartOutcome::NotTaken)
     }
 
     /// Insert attention for an existing item after proving its revision and

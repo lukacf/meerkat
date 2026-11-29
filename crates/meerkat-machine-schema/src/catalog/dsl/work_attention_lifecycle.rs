@@ -240,7 +240,6 @@ pub enum AttentionAttemptVerdict {
     /// this attempt's count: the turn ended, its start was withdrawn or
     /// reconciled, or the record moved on. The attempt is no longer
     /// outstanding and nothing is handed over.
-    #[default]
     NotThisAttempt,
     /// The attempt is the outstanding start, and the hand-over target that
     /// is offered now is not the one the start was recorded for: nothing is
@@ -264,7 +263,9 @@ pub enum AttentionAttemptVerdict {
     /// Nothing is said about the attempt: the binding is not Active, the
     /// host has not opted in, continuity is not carried or the ledger's
     /// evidence does not carry the record. Nothing is handed over, and the
-    /// attempt is not thereby known to be over.
+    /// attempt is not thereby known to be over. It is the default: the one
+    /// answer that claims nothing.
+    #[default]
     Closed,
 }
 

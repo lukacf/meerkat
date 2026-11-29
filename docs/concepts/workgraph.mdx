@@ -155,6 +155,42 @@ The [reference](/reference/workgraph-reference#activation-and-completion-targets
 describes update semantics and the rollback limit: an older writer ignores
 the new field and loses it when rewriting the item.
 
+## Attention Ledger: What Closes It
+
+A host that opts in to starting attention turns keeps a weighing ledger in
+the WorkGraph store, and a continuity witness outside the data a restore
+puts back. A turn starts, and a turn's end is recorded, only while the
+witness carries the ledger: both name the same ledger and epoch and count
+the same starts and the same resolutions (a completed turn, a withdrawn
+start, a reconciliation).
+
+Two things close the ledger:
+
+- A put-back: the store's files are replaced by an older copy.
+- A process killed between announcing a resolution to the witness and
+  committing it to the ledger. From outside, that reads the same as a commit
+  followed by a put-back, so it is treated the same way.
+
+While the ledger is closed nothing starts, no turn's end is recorded and no
+turn is handed over again.
+
+An ordinary restart does not close it. A host that stops and starts with
+nothing announced carries on, and so does one killed after the ledger
+committed a resolution and before the witness counted it: the witness takes
+the ledger's count at the next reading.
+
+An operator reopens a closed ledger in two steps, in this order:
+
+1. Declare the restore, with the witness held. This begins a new epoch and
+   binds the witness to the ledger again.
+2. Reconcile the records. Every record written before the restore is of an
+   older epoch and starts nothing until it is reconciled. The store lists
+   the namespaces that hold records and, per namespace, the records that
+   await a reconciliation; each reconciliation is one attributed act that
+   names one record.
+
+Reconciling first does not work: a closed ledger takes no reconciliation.
+
 ## Surfaces
 
 Agents mutate general WorkGraph items through WorkGraph tools. Host APIs, REST,

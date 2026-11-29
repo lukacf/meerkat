@@ -609,6 +609,48 @@ fn observe_continuity_carried(
     })
 }
 
+/// The machine's answer whether a continuity observation carries the
+/// ledger, asked for the ledger itself and not for one binding: for a read
+/// that must refuse before any row. The comparison reads no member of a
+/// binding's state, so a machine in its first state gives the same answer
+/// every binding's machine gives.
+fn ledger_continuity_carried(
+    continuity: ContinuityObservation,
+    ledger_epoch: u64,
+) -> Result<bool, WorkGraphError> {
+    let input = attention_dsl::WorkAttentionLifecycleInput::ObserveAttentionContinuity {
+        witness_names_ledger: continuity.reading.names_ledger,
+        witness_epoch: continuity.reading.epoch,
+        ledger_epoch,
+        witness_starts: continuity.reading.starts,
+        ledger_starts: continuity.ledger_starts,
+        witness_resolutions: continuity.reading.resolutions,
+        ledger_resolutions: continuity.ledger_resolutions,
+    };
+    let failed = |what: String| {
+        WorkGraphError::Store(format!(
+            "the attention ledger's continuity observation {what}"
+        ))
+    };
+    let mut authority = attention_dsl::WorkAttentionLifecycleMachineAuthority::recover_from_state(
+        crate::types::WorkAttentionMachineState::default(),
+    )
+    .map_err(|refusal| failed(format!("found no machine: {refusal:?}")))?;
+    let transition =
+        attention_dsl::WorkAttentionLifecycleMachineMutator::apply(&mut authority, input)
+            .map_err(|refusal| failed(format!("was refused: {refusal:?}")))?;
+    let mut observed = None;
+    for effect in transition.effects() {
+        if let attention_dsl::WorkAttentionLifecycleEffect::AttentionContinuityObserved { carried } =
+            effect
+            && observed.replace(*carried).is_some()
+        {
+            return Err(failed("was answered more than once".to_string()));
+        }
+    }
+    observed.ok_or_else(|| failed("was not answered".to_string()))
+}
+
 /// Read the item's stored claim as the binding's target sees it: the claim's
 /// time and lease end when the item is claimed under the target's owner key,
 /// zeros otherwise, and whether another owner key holds the item. Whether a
@@ -1171,6 +1213,45 @@ pub(crate) struct AttentionRecordAwaiting {
     pub(crate) verdict: attention_dsl::AttentionWeighingVerdict,
 }
 
+/// One namespace that holds ledger rows, with how many it holds and how
+/// many of them no reconciliation can take: the binding or its item is
+/// gone, or the row names another item or target than its binding's. Those
+/// rows are in no list of records that await a reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttentionLedgerNamespace {
+    pub(crate) realm_id: String,
+    pub(crate) namespace: WorkNamespace,
+    pub(crate) rows: u64,
+    pub(crate) unreachable_rows: u64,
+}
+
+/// Count one row into the listing of namespaces. The rows arrive in the
+/// order of their realm and namespace.
+fn count_ledger_row(
+    listed: &mut Vec<AttentionLedgerNamespace>,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    reachable: bool,
+) {
+    let same = listed
+        .last()
+        .is_some_and(|last| last.realm_id == realm_id && &last.namespace == namespace);
+    if !same {
+        listed.push(AttentionLedgerNamespace {
+            realm_id: realm_id.to_string(),
+            namespace: namespace.clone(),
+            rows: 0,
+            unreachable_rows: 0,
+        });
+    }
+    if let Some(last) = listed.last_mut() {
+        last.rows += 1;
+        if !reachable {
+            last.unreachable_rows += 1;
+        }
+    }
+}
+
 /// Whether a record awaits a reconciliation under `scope`: the machine's
 /// own reconciliation arm is asked, as a dry run on a copy of the record,
 /// with a grant, the binding's revision, the item's revision as the fence
@@ -1191,8 +1272,24 @@ fn record_awaiting(
         principal: String::new(),
         reason: String::new(),
     };
-    if apply_weighing(binding, scene.weighing, reconcile_input(scene, &dry_run)).is_err() {
-        return Ok(None);
+    match apply_weighing(binding, scene.weighing, reconcile_input(scene, &dry_run)) {
+        Ok(_) => {}
+        // The machine's own refusal of the input: the record does not await
+        // a reconciliation under this scope.
+        Err(
+            WeighingRefusal::GuardRejected { .. } | WeighingRefusal::NoMatchingTransition { .. },
+        ) => {
+            return Ok(None);
+        }
+        // Anything else (a stored state the machine cannot recover, for
+        // one) says nothing about the record: the read fails, it does not
+        // leave the record out.
+        Err(other) => {
+            return Err(WorkGraphError::Store(format!(
+                "attention binding {} could not be asked whether its record awaits a reconciliation: {other:?}",
+                binding.binding_id
+            )));
+        }
     }
     Ok(Some(AttentionRecordAwaiting {
         binding_id: binding.binding_id.clone(),
@@ -1591,19 +1688,7 @@ impl MemoryWorkGraphState {
         scope: attention_dsl::AttentionReconciliationScope,
         now: DateTime<Utc>,
     ) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
-        let ledger_epoch = self
-            .attention_ledger_epoch
-            .ok_or(AttentionLedgerError::NoLedger)?;
-        self.resolution_needs_the_witness()?;
-        let reading = match &self.attention_continuity_witness {
-            Some(witness) => witness.observed_reading(&MemoryLedgerView { state: self }),
-            None => AttentionContinuityReading::names_nothing(),
-        };
-        let continuity = ContinuityObservation {
-            reading,
-            ledger_starts: self.attention_ledger_committed_starts,
-            ledger_resolutions: self.attention_ledger_committed_resolutions,
-        };
+        let (ledger_epoch, continuity) = self.carried_continuity_for_a_read()?;
         let mut binding_ids: Vec<&WorkAttentionBindingId> = self
             .attention_weighing
             .keys()
@@ -1642,6 +1727,63 @@ impl MemoryWorkGraphState {
             }
         }
         Ok(awaiting)
+    }
+
+    /// The head of a read of the ledger's records: the ledger's epoch and
+    /// the continuity observation, taken with the witness's reading that
+    /// settles nothing. Refused typed before any row: no ledger, a handle
+    /// with no witness on an enrolled ledger, and a ledger the machine says
+    /// the witness does not carry.
+    fn carried_continuity_for_a_read(
+        &self,
+    ) -> Result<(u64, ContinuityObservation), AttentionLedgerError> {
+        let ledger_epoch = self
+            .attention_ledger_epoch
+            .ok_or(AttentionLedgerError::NoLedger)?;
+        self.resolution_needs_the_witness()?;
+        let reading = match &self.attention_continuity_witness {
+            Some(witness) => witness.observed_reading(&MemoryLedgerView { state: self }),
+            None => AttentionContinuityReading::names_nothing(),
+        };
+        let continuity = ContinuityObservation {
+            reading,
+            ledger_starts: self.attention_ledger_committed_starts,
+            ledger_resolutions: self.attention_ledger_committed_resolutions,
+        };
+        if !ledger_continuity_carried(continuity, ledger_epoch)? {
+            return Err(AttentionLedgerError::ContinuityNotCarried);
+        }
+        Ok((ledger_epoch, continuity))
+    }
+
+    /// The namespaces that hold ledger rows, in the order of their realm
+    /// and namespace, each with its count of rows and of rows no
+    /// reconciliation can take. One snapshot under the store's lock,
+    /// writing nothing; refused as the read of the records is.
+    fn attention_ledger_namespaces(
+        &self,
+    ) -> Result<Vec<AttentionLedgerNamespace>, AttentionLedgerError> {
+        self.carried_continuity_for_a_read()?;
+        let mut keys: Vec<&WeighingKey> = self.attention_weighing.keys().collect();
+        keys.sort();
+        let mut listed = Vec::new();
+        for key in keys {
+            let (realm_id, namespace, _) = key;
+            let reachable = match (self.attention.get(key), self.attention_weighing.get(key)) {
+                (Some(binding), Some(row)) => {
+                    let work_ref = &binding.work_ref;
+                    self.items.contains_key(&item_key(
+                        &work_ref.realm_id,
+                        &work_ref.namespace,
+                        &work_ref.item_id,
+                    )) && row.item_id == work_ref.item_id.as_str()
+                        && row.target_key == binding.target.target_key()
+                }
+                _ => false,
+            };
+            count_ledger_row(&mut listed, realm_id, namespace, reachable);
+        }
+        Ok(listed)
     }
 
     fn resolution_needs_the_witness(&self) -> Result<(), AttentionLedgerError> {
@@ -2068,6 +2210,14 @@ impl MemoryWorkGraphStore {
     ) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
         let guard = self.inner.read().await;
         guard.attention_records_awaiting_reconciliation(realm_id, namespace, scope, Utc::now())
+    }
+
+    /// The namespaces that hold ledger rows: see the state's method of the
+    /// same name.
+    pub(crate) async fn attention_ledger_namespaces(
+        &self,
+    ) -> Result<Vec<AttentionLedgerNamespace>, AttentionLedgerError> {
+        self.inner.read().await.attention_ledger_namespaces()
     }
 
     /// Every reconciliation's receipt, in the order they were made.
@@ -2905,23 +3055,16 @@ fn ledger_head_facts(conn: &Connection) -> Result<AttentionLedgerHeadFacts, Atte
     })
 }
 
-/// The durable store's read of the records the machine would take a
-/// reconciliation on under `scope`, inside one read transaction: the
-/// ledger's rows of the namespace in the order of their binding ids. The
-/// witness is read with the reading that settles nothing. On an enrolled
-/// ledger a handle with no witness is refused; a ledger the witness does
-/// not carry lists nothing and says so; a row that cannot be read is an
-/// error, never a record left out; a row whose binding or item is gone is
-/// no act's to reconcile and is left out.
+/// The head of a read of the durable ledger's records: the ledger's epoch
+/// and the continuity observation, taken with the witness's reading that
+/// settles nothing. Refused typed before any row: no ledger, a handle with
+/// no witness on an enrolled ledger, and a ledger the machine says the
+/// witness does not carry.
 #[cfg(not(target_arch = "wasm32"))]
-fn records_awaiting_in(
+fn carried_continuity_for_a_read_in(
     conn: &Connection,
-    realm_id: &str,
-    namespace: &WorkNamespace,
-    scope: attention_dsl::AttentionReconciliationScope,
-    now: DateTime<Utc>,
     witness: Option<&dyn AttentionContinuityWitness>,
-) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
+) -> Result<(u64, ContinuityObservation), AttentionLedgerError> {
     let ledger_epoch = require_ledger_epoch(conn)?;
     let head = ledger_head_facts(conn)?;
     if head.enrolled && witness.is_none() {
@@ -2939,6 +3082,85 @@ fn records_awaiting_in(
         ledger_starts: head.committed_starts,
         ledger_resolutions: head.committed_resolutions,
     };
+    if !ledger_continuity_carried(continuity, ledger_epoch)? {
+        return Err(AttentionLedgerError::ContinuityNotCarried);
+    }
+    Ok((ledger_epoch, continuity))
+}
+
+/// The durable store's listing of the namespaces that hold ledger rows,
+/// inside one read transaction, in the order of their realm and namespace:
+/// each with its count of rows and of rows no reconciliation can take (the
+/// binding or its item is gone, or the row names another item or target
+/// than its binding's). Refused as the read of the records is.
+#[cfg(not(target_arch = "wasm32"))]
+fn ledger_namespaces_in(
+    conn: &Connection,
+    witness: Option<&dyn AttentionContinuityWitness>,
+) -> Result<Vec<AttentionLedgerNamespace>, AttentionLedgerError> {
+    carried_continuity_for_a_read_in(conn, witness)?;
+    let mut statement = conn
+        .prepare(
+            "SELECT realm_id, namespace, binding_id, item_id, target_key
+             FROM workgraph_attention_weighing
+             ORDER BY realm_id ASC, namespace ASC, binding_id ASC",
+        )
+        .map_err(ledger_store_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(ledger_store_error)?;
+    let mut listed = Vec::new();
+    for row in rows {
+        let (realm_id, namespace, binding_id, item_id, target_key) =
+            row.map_err(ledger_store_error)?;
+        let namespace = WorkNamespace::new(namespace)?;
+        let binding_id = WorkAttentionBindingId::new(binding_id)?;
+        let reachable = match select_attention(conn, &realm_id, &namespace, &binding_id)? {
+            Some(binding) => {
+                let work_ref = &binding.work_ref;
+                select_item(
+                    conn,
+                    &work_ref.realm_id,
+                    &work_ref.namespace,
+                    &work_ref.item_id,
+                )?
+                .is_some()
+                    && item_id == work_ref.item_id.as_str()
+                    && target_key == binding.target.target_key()
+            }
+            None => false,
+        };
+        count_ledger_row(&mut listed, &realm_id, &namespace, reachable);
+    }
+    Ok(listed)
+}
+
+/// The durable store's read of the records the machine would take a
+/// reconciliation on under `scope`, inside one read transaction: the
+/// ledger's rows of the namespace in the order of their binding ids. The
+/// witness is read with the reading that settles nothing. On an enrolled
+/// ledger a handle with no witness is refused; a ledger the witness does
+/// not carry lists nothing and says so; a row that cannot be read is an
+/// error, never a record left out; a row whose binding or item is gone is
+/// no act's to reconcile and is left out.
+#[cfg(not(target_arch = "wasm32"))]
+fn records_awaiting_in(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    scope: attention_dsl::AttentionReconciliationScope,
+    now: DateTime<Utc>,
+    witness: Option<&dyn AttentionContinuityWitness>,
+) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
+    let (ledger_epoch, continuity) = carried_continuity_for_a_read_in(conn, witness)?;
     let mut statement = conn
         .prepare(
             "SELECT binding_id, item_id, target_key, epoch, row_revision, weighing_json
@@ -3646,6 +3868,18 @@ impl SqliteWorkGraphStore {
             Ok(records_awaiting_in(
                 &tx, realm_id, namespace, scope, now, witness,
             ))
+        })?
+    }
+
+    /// The namespaces that hold ledger rows: see `ledger_namespaces_in`.
+    /// One read transaction; nothing is written.
+    pub(crate) fn attention_ledger_namespaces(
+        &self,
+    ) -> Result<Vec<AttentionLedgerNamespace>, AttentionLedgerError> {
+        let witness = self.attention_continuity_witness();
+        self.with_connection(|conn| {
+            let tx = conn.transaction().map_err(ledger_store_error)?;
+            Ok(ledger_namespaces_in(&tx, witness))
         })?
     }
 
@@ -9483,6 +9717,168 @@ pub(super) mod tests {
         assert_eq!(
             (weighed.record, weighed.weighed_item_revision),
             (attention_dsl::AttentionWeighingRecord::Weighed, started)
+        );
+    }
+
+    /// THE LEDGER'S READS REFUSE BEFORE ANY ROW, AND THE NAMESPACES ARE
+    /// LISTED. The listing names every namespace that holds ledger rows
+    /// with its count of rows, and writes nothing. On a ledger the witness
+    /// does not carry, the listing and the read of a namespace that holds
+    /// no row at all are refused with the same typed answer as a namespace
+    /// with rows: the machine is asked once for the ledger, not once per
+    /// row. After the declared restore both answer, and a namespace with no
+    /// row lists no record.
+    #[tokio::test]
+    async fn attention_ledger_reads_refuse_an_uncarried_ledger_before_any_row() {
+        use attention_dsl::AttentionReconciliationScope as Scope;
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("one namespace with two rows").await;
+        let empty = WorkNamespace::new("holds-no-row").expect("namespace");
+        let started = scene.start_a_turn(&binding, &item).await;
+        let _beside = scene.bind(&started, session_target()).await;
+        let rows = scene.ledger_rows();
+
+        let listed = scene
+            .store
+            .attention_ledger_namespaces()
+            .expect("the listing");
+        assert_eq!(
+            listed,
+            vec![super::AttentionLedgerNamespace {
+                realm_id: item.realm_id.clone(),
+                namespace: item.namespace.clone(),
+                rows: 2,
+                unreachable_rows: 0,
+            }]
+        );
+        assert!(
+            scene
+                .store
+                .attention_records_awaiting_reconciliation_at(
+                    &item.realm_id,
+                    &empty,
+                    Scope::NamedRecord,
+                    Utc::now(),
+                )
+                .expect("the read of a namespace with no row")
+                .is_empty()
+        );
+        assert_eq!(scene.ledger_rows(), rows, "the reads write nothing");
+
+        // The state is put back to before the turn's end.
+        let aside = tempfile::tempdir().expect("a place aside");
+        copy_store_files(&scene, aside.path());
+        scene
+            .complete(&binding, started.revision, 0)
+            .expect("the completion");
+        put_store_files_back(&scene, aside.path());
+        let scene = scene.reopen();
+        let read = scene.store.attention_records_awaiting_reconciliation_at(
+            &item.realm_id,
+            &empty,
+            Scope::NamedRecord,
+            Utc::now(),
+        );
+        assert!(
+            matches!(read, Err(AttentionLedgerError::ContinuityNotCarried)),
+            "a namespace with no row: {read:?}"
+        );
+        let listed = scene.store.attention_ledger_namespaces();
+        assert!(
+            matches!(listed, Err(AttentionLedgerError::ContinuityNotCarried)),
+            "{listed:?}"
+        );
+        assert!(!scene.witness.unseated(), "the reads unseat nothing");
+
+        // A handle that holds no witness, on the enrolled ledger.
+        let elsewhere =
+            SqliteWorkGraphStore::open(Durable::path(&scene.dir)).expect("open elsewhere");
+        let listed = elsewhere.attention_ledger_namespaces();
+        assert!(
+            matches!(listed, Err(AttentionLedgerError::WitnessNotHeld)),
+            "{listed:?}"
+        );
+        drop(elsewhere);
+
+        scene
+            .store
+            .declare_attention_weighing_restored()
+            .expect("the declared restore");
+        let listed = scene
+            .store
+            .attention_ledger_namespaces()
+            .expect("the listing");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|listed| (listed.namespace.clone(), listed.rows))
+                .collect::<Vec<_>>(),
+            vec![(item.namespace.clone(), 2)]
+        );
+        assert!(
+            scene
+                .store
+                .attention_records_awaiting_reconciliation_at(
+                    &item.realm_id,
+                    &empty,
+                    Scope::NamedRecord,
+                    Utc::now(),
+                )
+                .expect("the read of a namespace with no row")
+                .is_empty()
+        );
+    }
+
+    /// The memory store lists its namespaces through the same head, and a
+    /// store with no ledger is refused.
+    #[tokio::test]
+    async fn attention_ledger_namespaces_in_the_memory_store() {
+        let scene = Scene::new("listed in memory").await;
+        assert_eq!(
+            scene
+                .store
+                .attention_ledger_namespaces()
+                .await
+                .expect("the listing"),
+            vec![super::AttentionLedgerNamespace {
+                realm_id: scene.item.realm_id.clone(),
+                namespace: scene.item.namespace.clone(),
+                rows: 1,
+                unreachable_rows: 0,
+            }]
+        );
+        let no_ledger = MemoryWorkGraphStore::new();
+        let listed = no_ledger.attention_ledger_namespaces().await;
+        assert!(
+            matches!(listed, Err(AttentionLedgerError::NoLedger)),
+            "{listed:?}"
+        );
+    }
+
+    /// A STORE THAT TAKES NO HOST START SAYS SO. The trait's default
+    /// answers "not taken": a host is never told that a store which
+    /// ignores the call took its opt-in or its witness. The answer that
+    /// claims nothing is also the attempt verdict's default.
+    #[tokio::test]
+    async fn attention_ledger_host_start_default_takes_nothing() {
+        use crate::WorkGraphStore;
+        use crate::store::{AttentionLedgerHostStart, AttentionLedgerHostStartOutcome};
+        let opted_in = AttentionLedgerHostStart {
+            opted_in: true,
+            witness_place: None,
+        };
+        let memory = MemoryWorkGraphStore::new();
+        assert_eq!(
+            memory
+                .attention_ledger_host_start(&opted_in)
+                .await
+                .expect("the default"),
+            AttentionLedgerHostStartOutcome::NotTaken
+        );
+        assert!(memory.attention_ledger_head().await.is_none());
+        assert_eq!(
+            attention_dsl::AttentionAttemptVerdict::default(),
+            attention_dsl::AttentionAttemptVerdict::Closed
         );
     }
 }

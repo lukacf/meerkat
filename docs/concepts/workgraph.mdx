@@ -193,11 +193,11 @@ Reconciling first does not work: a closed ledger takes no reconciliation.
 
 ### A Turn Cut By A Stop Or A Kill
 
-A host that is stopped or killed while an attention turn's model request is
-in flight leaves that turn's start on record. After the restart the old
-request is not sent again: what the run did before it was cut is not known.
-Once the runtime's receipt says how the turn's input ended, the ledger
-records the end:
+A host that is stopped or killed while an attention turn is running leaves
+that turn's start on record. After the restart the turn is not run again and
+its old request is not sent again: what the run did before it was cut is not
+known. Once the runtime's receipt says how the turn's input ended, the
+ledger records the end:
 
 - A request was staged at least once: the record reads "ended incomplete".
   Nothing starts for that binding until somebody other than the goal's own
@@ -207,11 +207,24 @@ records the end:
   nothing, and the turn is owed again.
 
 The cost is availability. A deploy, a stop or a crash that lands inside an
-attention turn's model request, before the turn's first round is committed,
-stalls that goal until somebody acts, and a goal nobody else writes waits
-for an operator. A write made while no host was running is not attributed
-to anybody and starts no turn. Until the receipt can be read the record
-stays started; if it never can, only a reconciliation opens it.
+attention turn stalls that goal until somebody acts, and a goal nobody else
+writes waits for an operator. That holds wherever in the turn the stop
+lands: a turn that was cut is not resumed, whether or not it had committed
+a round. A write made while no host was running is not attributed to
+anybody and starts no turn. Until the receipt can be read the record stays
+started; if it never can, only a reconciliation opens it.
+
+Not shown yet: what the record reads for a turn that had committed one or
+more rounds before it was cut. The two cases above are shown for a turn cut
+inside its first model request.
+
+A host's own start has a smaller cost of the same kind. A host that opted
+in asks the ledger at every start whether its witness carries it. When the
+ledger is settled, that start only reads. It takes the store's write lock
+once, and waits for it, when the witness does not carry the ledger, when
+the witness holds a start it was told of and has not settled, or when the
+witness cannot say whether it holds one. Behind a writer that keeps the
+lock longer than the store waits, that start fails.
 
 An operator has three choices for such a record: wait for the next write by
 another; write the item, which is a new instruction; or reconcile the named

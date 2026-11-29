@@ -62,13 +62,19 @@
 \*     "continuity not carried" otherwise, whatever its record says; a
 \*     completion, a withdrawal and a reconciliation are taken only while
 \*     it is carried, so nothing leaves "started" or "unresolved" on a
-\*     ledger the witness does not carry; a mark does not ask it;
+\*     ledger the witness does not carry; a record is bound to a claim
+\*     only while it is carried; a mark does not ask it;
+\*   - a reconciliation states what it reaches for: under the scope of the
+\*     records behind a boundary it is refused on a record started in the
+\*     ledger's current epoch, which only the named act takes;
 \*   - asked whether one attempt may be handed over again, the machine
 \*     answers "hand over again" only when the binding is Active, the host
 \*     has opted in, continuity is carried, the record is trusted and
-\*     started at that attempt's count, the record's claim still stands,
-\*     the target offered is the one the start was recorded for, and the
-\*     caller states a de-duplication; the ask writes nothing.
+\*     started at that attempt's count, the record's claim is not lost
+\*     (the target holds a live claim, or the record was never bound and
+\*     nobody holds the item), the target offered is the one the start was
+\*     recorded for, and the caller states a de-duplication; the ask
+\*     writes nothing.
 \*
 \* Which origin a first record is given (baselined or unresolved) is
 \* derived by the store, from the item's rows, the ledger's boundary and
@@ -109,6 +115,16 @@
 \* pause, a resume and a supersede). The start, the completion, the
 \* withdrawal and the reconciliation are offered in every state, whatever a
 \* shell would have asked first: the properties are the machine's own.
+\*
+\* CONTINUITY IS THE ONE PROPERTY THAT RESTS ON AN ORDER. The start, the
+\* bind, the three resolutions and the attempt ask do not compare the
+\* witness's values themselves: they take a boolean, the machine's answer
+\* to the continuity observation. That the boolean handed to an act is the
+\* answer for the values of that act's own transaction is the order
+\* observe-then-act, kept by the store (one function sets the member, and
+\* a reading that asked no witness is not carried) and stated here by
+\* AuditCarried, which derives the boolean from the Observe arms being
+\* enabled on the audit's own values. No arm can refuse a stale answer.
 \*
 \* The fourteen generated classification arms (twelve in the catalog, one of
 \* them for each of three phases) never change state, so the audit takes no
@@ -257,6 +273,7 @@ AuditBindingKey == "workattentionbindingkey_1"
 AuditItemRevisions == 1..3
 AuditOfferedCounts == 0..2
 AuditGrants == {"NotGranted", "HostOperator"}
+AuditScopes == {"NamedRecord", "RecordsBehindTheBoundary"}
 AuditClockMax == 6
 AuditLeaseEnd == 4
 AuditMaxClaims == 2
@@ -306,6 +323,13 @@ ObsHeldElsewhere == audit_item_claim = "other"
 AuditClaimLive ==
     /\ audit_item_claim = "target"
     /\ (audit_lease = 0 \/ audit_lease > audit_clock)
+
+\* The record's claim is not lost when the target holds a live claim, or
+\* when nothing says a claim was or is there: the record was never bound
+\* and nobody holds the item.
+AuditClaimNotLost ==
+    \/ AuditClaimLive
+    \/ (bound_claimed_at_utc_ms = 0 /\ audit_item_claim = "none")
 
 AuditClaimStands ==
     \/ (bound_claimed_at_utc_ms = 0 /\ audit_item_claim = "none")
@@ -446,8 +470,10 @@ AuditMark ==
 
 \* The claim binding.
 AuditBind ==
-    /\ BindClaimActive(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                       audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    /\ \E continuity \in AuditContinuities :
+         BindClaimActive(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                         AuditCarried(continuity),
+                         audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     /\ UNCHANGED historyVars
 
 \* The committed start, under any offered count, for a projection at or one
@@ -515,11 +541,11 @@ AuditReconcile ==
     /\ \E grant \in AuditGrants :
          \E fence \in AuditItemRevisions :
            \E offered \in AuditOfferedCounts :
-             \E continuity \in AuditContinuities :
-               /\ \/ ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                  \/ ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                  \/ ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                  \/ ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+             \E continuity \in AuditContinuities : \E scope \in AuditScopes :
+               /\ \/ ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                  \/ ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                  \/ ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                  \/ ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
                /\ audit_reconcile_grant' = grant
                /\ audit_reconcile_fence' = fence
                /\ audit_reconcile_offered' = offered
@@ -815,10 +841,11 @@ AuditAttemptReadsAnotherTarget(attempt, recorded, deduplication, continuity) ==
 AuditAttemptReadsClaimLost(attempt, recorded, deduplication, continuity) ==
     ENABLED ClassifyAttemptClaimLost(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditAttemptReadsNotThisAttempt(attempt, recorded, deduplication, continuity) ==
+    ENABLED ClassifyAttemptNotTheStandingStart(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+AuditAttemptReadsClosed(attempt, recorded, deduplication, continuity) ==
     \/ ENABLED ClassifyAttemptOptedOut(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     \/ ENABLED ClassifyAttemptContinuityNotCarried(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     \/ ENABLED ClassifyAttemptUntrusted(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-    \/ ENABLED ClassifyAttemptNotTheStandingStart(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     \/ ENABLED ClassifyAttemptNotActivePaused(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     \/ ENABLED ClassifyAttemptNotActiveSuperseded(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     \/ ENABLED ClassifyAttemptNotActiveStopped(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
@@ -862,7 +889,7 @@ AuditHandOverAgainOnlyForTheStandingAttempt ==
               /\ weighing_record = "Started"
               /\ weighing_starts = attempt
               /\ AuditRecordTrusted
-              /\ AuditClaimStands
+              /\ AuditClaimNotLost
               /\ recorded
               /\ deduplication = "DurableForTheTarget"
 
@@ -896,16 +923,42 @@ AuditMarkEnabled ==
                                       audit_row_names_binding)
 
 \* The claim bind is enabled now.
-AuditBindEnabled ==
+AuditBindEnabledWith(continuity) ==
     ENABLED BindClaimActive(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                            AuditCarried(continuity),
                             audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+AuditBindEnabled == AuditBindEnabledWith("carried")
+
+\* A record is bound to a claim only under the reading that carries the
+\* ledger.
+AuditBindOnlyWhileContinuityIsCarried ==
+    \A continuity \in AuditContinuities :
+      AuditBindEnabledWith(continuity) => continuity = "carried"
 
 \* A reconciliation of an Active binding's record is enabled now under
 \* `grant`, with `fence` and for `offered`.
 AuditReconcileEnabled(grant, fence, offered) ==
     ENABLED ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant,
-                                    TRUE,
+                                    "NamedRecord", TRUE,
                                     audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+\* A reconciliation behind the boundary is enabled now, in some phase, under
+\* some grant, fence, count and reading of the witness.
+AuditBoundaryReconcileEnabled ==
+    \E grant \in AuditGrants :
+      \E fence \in AuditItemRevisions :
+        \E offered \in AuditOfferedCounts :
+          \E continuity \in AuditContinuities :
+            \/ ENABLED ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+            \/ ENABLED ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+            \/ ENABLED ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+            \/ ENABLED ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+\* A record started in the ledger's current epoch is never reconciled
+\* behind the boundary, in any phase and whatever is granted or named.
+AuditBoundaryReconciliationNeverTakesAStandingStart ==
+    (weighing_record = "Started" /\ audit_row_epoch = audit_ledger_epoch) =>
+      ~AuditBoundaryReconcileEnabled
 
 \* Reachability goals, each checked as an expected violation of its negation.
 \* A start commits under a live claim in the target's key.
@@ -1000,19 +1053,18 @@ AuditWitnessStartedAttemptAndItsFourAnswers ==
     /\ AuditAttemptReadsHandOverAgain(weighing_starts, TRUE, "DurableForTheTarget", "carried")
     /\ AuditAttemptReadsDoNotResubmit(weighing_starts, TRUE, "NotStated", "carried")
     /\ AuditAttemptReadsAnotherTarget(weighing_starts, FALSE, "DurableForTheTarget", "carried")
-    /\ AuditAttemptReadsNotThisAttempt(weighing_starts, TRUE, "DurableForTheTarget",
-                                       "names_nothing")
+    /\ AuditAttemptReadsClosed(weighing_starts, TRUE, "DurableForTheTarget", "names_nothing")
     /\ AuditAttemptReadsNotThisAttempt(weighing_starts + 1, TRUE, "DurableForTheTarget",
                                        "carried")
-\* The claim a turn was started under no longer stands (the target let the
-\* item go, its lease ended, or another owner holds the item): the standing
+\* The record's claim is lost (the target let go of a claim the record was
+\* bound to, its lease ended, or another owner holds the item): the standing
 \* attempt answers "claim lost" and is not handed over again.
 AuditWitnessAttemptBesideALostClaim ==
     /\ phase = "Active"
     /\ audit_enabled
     /\ weighing_record = "Started"
     /\ AuditRecordTrusted
-    /\ ~AuditClaimStands
+    /\ ~AuditClaimNotLost
     /\ AuditAttemptReadsClaimLost(weighing_starts, TRUE, "DurableForTheTarget", "carried")
     /\ ~AuditAttemptReadsHandOverAgain(weighing_starts, TRUE, "DurableForTheTarget", "carried")
 \* Continuity alone withholds a turn's end. A completion of the outstanding
@@ -1032,7 +1084,7 @@ AuditWitnessPausedAttemptIsNotHandedOverAgain ==
     /\ phase = "Paused"
     /\ weighing_record = "Started"
     /\ AuditRecordTrusted
-    /\ AuditAttemptReadsNotThisAttempt(weighing_starts, TRUE, "DurableForTheTarget", "carried")
+    /\ AuditAttemptReadsClosed(weighing_starts, TRUE, "DurableForTheTarget", "carried")
     /\ ~AuditAttemptReadsHandOverAgain(weighing_starts, TRUE, "DurableForTheTarget", "carried")
 \* The switch is turned off while a turn is outstanding: the turn's own
 \* completion is still enabled.
@@ -1245,6 +1297,42 @@ AuditWitnessSupersededRecordReconciled ==
     /\ weighing_record = "Baselined"
     /\ weighing_starts = 1
 
+\* A start made with no claim, and the target claims afterwards: nothing
+\* is lost, and the standing attempt may be handed over again.
+AuditWitnessAttemptOfATargetThatClaimedAfterItsStart ==
+    /\ phase = "Active"
+    /\ audit_enabled
+    /\ weighing_record = "Started"
+    /\ AuditRecordTrusted
+    /\ bound_claimed_at_utc_ms = 0
+    /\ AuditClaimLive
+    /\ AuditAttemptReadsHandOverAgain(weighing_starts, TRUE, "DurableForTheTarget", "carried")
+\* A standing start of the ledger's epoch: the named act takes it, a
+\* reconciliation behind the boundary does not.
+AuditWitnessStandingStartIsReconciledOnlyByName ==
+    /\ phase = "Active"
+    /\ weighing_record = "Started"
+    /\ audit_row_epoch = audit_ledger_epoch
+    /\ AuditReconcileEnabled("HostOperator", audit_item_revision, weighing_starts)
+    /\ ~AuditBoundaryReconcileEnabled
+\* A start of another epoch than the ledger's is behind the boundary.
+AuditWitnessStartOfAnotherEpochIsBehindTheBoundary ==
+    /\ weighing_record = "Started"
+    /\ audit_row_epoch # audit_ledger_epoch
+    /\ AuditBoundaryReconcileEnabled
+\* A live claim the record is not bound to takes a bind under the reading
+\* that carries the ledger and under none of the four others.
+AuditWitnessBindOnlyUnderTheCarriedReading ==
+    /\ AuditBindEnabledWith("carried")
+    /\ \A continuity \in AuditContinuities \ {"carried"} : ~AuditBindEnabledWith(continuity)
+
+NotAuditWitnessAttemptOfATargetThatClaimedAfterItsStart ==
+    ~AuditWitnessAttemptOfATargetThatClaimedAfterItsStart
+NotAuditWitnessStandingStartIsReconciledOnlyByName ==
+    ~AuditWitnessStandingStartIsReconciledOnlyByName
+NotAuditWitnessStartOfAnotherEpochIsBehindTheBoundary ==
+    ~AuditWitnessStartOfAnotherEpochIsBehindTheBoundary
+NotAuditWitnessBindOnlyUnderTheCarriedReading == ~AuditWitnessBindOnlyUnderTheCarriedReading
 NotAuditWitnessStartUnderALiveClaim == ~AuditWitnessStartUnderALiveClaim
 NotAuditWitnessLapsedLeaseReadAsClaimLost == ~AuditWitnessLapsedLeaseReadAsClaimLost
 NotAuditWitnessReleasedClaimReadAsClaimLost == ~AuditWitnessReleasedClaimReadAsClaimLost

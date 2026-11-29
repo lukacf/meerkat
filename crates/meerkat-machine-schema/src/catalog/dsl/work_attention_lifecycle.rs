@@ -189,6 +189,35 @@ pub enum AttentionReconciliationGrant {
     HostOperator,
 }
 
+/// What a reconciliation reaches for. The store hands it to the machine as
+/// the actor gave it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionReconciliationScope {
+    /// One record the actor names and judges: any record a reconciliation
+    /// takes, a standing start included.
+    #[default]
+    NamedRecord,
+    /// One of the records a ledger left behind a boundary (an opt-in over
+    /// older goals, a declared restore): unresolved records and records the
+    /// ledger's evidence does not carry. A record started in the ledger's
+    /// current epoch is an attempt whose end only its own actor can judge,
+    /// and is refused here.
+    RecordsBehindTheBoundary,
+}
+
 /// What the machine answers when asked whether one attempt (a binding and
 /// the count its start brought the record to) is still the binding's
 /// outstanding start and may be handed over again.
@@ -207,10 +236,10 @@ pub enum AttentionReconciliationGrant {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionAttemptVerdict {
-    /// The record is not started at this attempt's count, or the binding is
-    /// not Active, the host has not opted in, continuity is not carried or
-    /// the ledger's evidence does not carry the record: nothing is handed
-    /// over.
+    /// The record is carried by the ledger's evidence and is not started at
+    /// this attempt's count: the turn ended, its start was withdrawn or
+    /// reconciled, or the record moved on. The attempt is no longer
+    /// outstanding and nothing is handed over.
     #[default]
     NotThisAttempt,
     /// The attempt is the outstanding start, and the hand-over target that
@@ -225,11 +254,18 @@ pub enum AttentionAttemptVerdict {
     /// caller states a de-duplication that holds for that target: the same
     /// attempt may be handed over again. No start is recorded.
     HandOverAgain,
-    /// The attempt is the outstanding start, and the claim it was started
-    /// under no longer stands: handing it over again could start the turn
+    /// The attempt is the outstanding start, and the record's claim is lost
+    /// as the weighing classification reads it (the target's lease ended,
+    /// the target released a claim the record was bound to, or another
+    /// owner holds the item): handing it over again could start the turn
     /// beside another owner's claim, so nothing is handed over and the
     /// record waits for its end or its reconciliation.
     ClaimLost,
+    /// Nothing is said about the attempt: the binding is not Active, the
+    /// host has not opted in, continuity is not carried or the ledger's
+    /// evidence does not carry the record. Nothing is handed over, and the
+    /// attempt is not thereby known to be over.
+    Closed,
 }
 
 /// The de-duplication a caller states it relies on when it asks whether an
@@ -392,11 +428,17 @@ machine! {
                 ledger_epoch: u64,
                 record_names_binding: bool,
             },
+            // The bind of a record to the target's live claim, inside a
+            // decision. `continuity_carried` is the machine's own answer to
+            // the continuity observation of the same decision: a record is
+            // bound for a start, and nothing starts on a ledger the host's
+            // witness does not carry.
             BindAttentionClaim {
                 item_revision: u64,
                 claimed_at_utc_ms: u64,
                 lease_expires_at_utc_ms: u64,
                 now_utc_ms: u64,
+                continuity_carried: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
@@ -458,7 +500,9 @@ machine! {
             // and `offered_starts` the count of the attempt the actor names.
             // The machine refuses a reconciliation with no grant, one whose
             // fence is not the item's revision and one that names another
-            // attempt than the record's.
+            // attempt than the record's. `scope` is what the actor reaches
+            // for: under the scope of the records behind a boundary the
+            // machine also refuses a record started in the current epoch.
             // The withdrawal of a start whose hand-over was refused. The
             // store sends it only when the admission that was to take the
             // turn answered, in the same call, that it did not take it: the
@@ -481,6 +525,7 @@ machine! {
                 fenced_item_revision: u64,
                 offered_starts: u64,
                 grant: Enum<AttentionReconciliationGrant>,
+                scope: Enum<AttentionReconciliationScope>,
                 continuity_carried: bool,
                 record_epoch: u64,
                 ledger_epoch: u64,
@@ -1416,14 +1461,18 @@ machine! {
         // again. It writes nothing and records no start. Exactly one of the
         // nine arms below is enabled in every state for every argument, in
         // this order: a binding that is not Active, a host that has not
-        // opted in, a ledger the witness does not carry, a record the
-        // ledger's evidence does not carry, and a record that is not started
-        // at the attempt's count all answer "not this attempt". Then the
-        // attempt stands. Handing it over again may be the turn's real
-        // start, when the first hand-over never arrived, so it asks what a
-        // start asks of the claim: when the record's claim no longer stands
-        // (the target's lease ended, the target released the item, another
-        // owner holds it) the answer is "claim lost". A start that was
+        // opted in, a ledger the witness does not carry and a record the
+        // ledger's evidence does not carry all answer "closed": nothing is
+        // said about the attempt. A carried record that is not started at
+        // the attempt's count answers "not this attempt": the attempt is
+        // over. Then the attempt stands. Handing it over again may be the
+        // turn's real start, when the first hand-over never arrived, so it
+        // is never done beside a lost claim: when the record's claim is
+        // lost as the weighing classification reads it (the target's lease
+        // ended, the target released a claim the record was bound to,
+        // another owner holds the item) the answer is "claim lost". A
+        // target that holds a live claim of its own, taken before or after
+        // the start, has not lost it. A start that was
         // recorded may have been handed
         // over already, and nothing in the record says whether it arrived:
         // the same attempt is handed over again only to the target the
@@ -1444,7 +1493,7 @@ machine! {
             update {}
             to Active
             emit AttentionAttemptClassified {
-                verdict: AttentionAttemptVerdict::NotThisAttempt
+                verdict: AttentionAttemptVerdict::Closed
             }
         }
 
@@ -1461,7 +1510,7 @@ machine! {
             update {}
             to Active
             emit AttentionAttemptClassified {
-                verdict: AttentionAttemptVerdict::NotThisAttempt
+                verdict: AttentionAttemptVerdict::Closed
             }
         }
 
@@ -1483,7 +1532,7 @@ machine! {
             update {}
             to Active
             emit AttentionAttemptClassified {
-                verdict: AttentionAttemptVerdict::NotThisAttempt
+                verdict: AttentionAttemptVerdict::Closed
             }
         }
 
@@ -1530,8 +1579,8 @@ machine! {
             }
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
-            guard "claim_does_not_stand" {
-                attention_claim_stands(
+            guard "claim_lost" {
+                attention_claim_not_lost(
                     self.bound_claimed_at_utc_ms,
                     claimed_at_utc_ms,
                     lease_expires_at_utc_ms,
@@ -1563,8 +1612,8 @@ machine! {
             }
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
-            guard "claim_stands" {
-                attention_claim_stands(
+            guard "claim_not_lost" {
+                attention_claim_not_lost(
                     self.bound_claimed_at_utc_ms,
                     claimed_at_utc_ms,
                     lease_expires_at_utc_ms,
@@ -1597,8 +1646,8 @@ machine! {
             }
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
-            guard "claim_stands" {
-                attention_claim_stands(
+            guard "claim_not_lost" {
+                attention_claim_not_lost(
                     self.bound_claimed_at_utc_ms,
                     claimed_at_utc_ms,
                     lease_expires_at_utc_ms,
@@ -1634,8 +1683,8 @@ machine! {
             }
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "at_the_attempts_count" { self.weighing_starts == attempt_starts }
-            guard "claim_stands" {
-                attention_claim_stands(
+            guard "claim_not_lost" {
+                attention_claim_not_lost(
                     self.bound_claimed_at_utc_ms,
                     claimed_at_utc_ms,
                     lease_expires_at_utc_ms,
@@ -1665,7 +1714,7 @@ machine! {
             update {}
             to Paused
             emit AttentionAttemptClassified {
-                verdict: AttentionAttemptVerdict::NotThisAttempt
+                verdict: AttentionAttemptVerdict::Closed
             }
         }
 
@@ -1844,9 +1893,10 @@ machine! {
         transition BindClaimActive {
             on input BindAttentionClaim {
                 item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms,
-                record_epoch, ledger_epoch, record_names_binding
+                continuity_carried, record_epoch, ledger_epoch, record_names_binding
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
             guard "record_names_this_binding" { record_names_binding == true }
             guard "record_not_ahead_of_the_item" {
@@ -2037,6 +2087,7 @@ machine! {
                 fenced_item_revision,
                 offered_starts,
                 grant,
+                scope,
                 continuity_carried,
                 record_epoch,
                 ledger_epoch,
@@ -2051,6 +2102,11 @@ machine! {
                     || self.weighing_record == AttentionWeighingRecord::Unresolved
                     || record_epoch != ledger_epoch
                     || item_revision < self.weighed_item_revision
+            }
+            guard "a_standing_start_is_named_singly" {
+                scope == AttentionReconciliationScope::NamedRecord
+                    || self.weighing_record != AttentionWeighingRecord::Started
+                    || record_epoch != ledger_epoch
             }
             guard "granted" { grant == AttentionReconciliationGrant::HostOperator }
             guard "fence_is_the_item_revision" { fenced_item_revision == item_revision }

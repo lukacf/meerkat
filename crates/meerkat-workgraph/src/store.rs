@@ -86,6 +86,30 @@ pub struct WorkGraphNamespaceRead {
     pub attention: Vec<WorkAttentionBinding>,
 }
 
+/// What a host hands its WorkGraph store once in its start, for the
+/// attention weighing ledger: its opt-in as the raw fact it read from its
+/// configuration, and the place it keeps its continuity witness when it
+/// configured one. The default is a host that stated nothing: opted out, no
+/// place.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttentionLedgerHostStart {
+    /// `true` when the host opted in to starting attention turns. The store
+    /// hands the fact on; whether anything starts is the machine's to say.
+    pub opted_in: bool,
+    /// Where the host keeps its continuity witness.
+    pub witness_place: Option<AttentionWitnessPlace>,
+}
+
+/// The place of a host's continuity witness: the host's state root, the
+/// witness's own directory (outside the data a restore puts back) and the
+/// label the host gives this store there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionWitnessPlace {
+    pub state_root: std::path::PathBuf,
+    pub directory: std::path::PathBuf,
+    pub store_label: String,
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait WorkGraphStore: Send + Sync {
@@ -271,6 +295,20 @@ pub trait WorkGraphStore: Send + Sync {
         _attention_event: WorkGraphEvent,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         Err(unsupported(self.kind()))
+    }
+
+    /// The store's step of a host's start for the attention weighing
+    /// ledger, called once per start, after every step that moves or
+    /// re-creates attention bindings and before anything that can start a
+    /// turn. A store with no durable ledger of its own does nothing and
+    /// answers `Ok`: nothing is read, nothing is written, and every later
+    /// decision answers by the ledger's own verdicts. A durable store
+    /// overrides it.
+    async fn attention_ledger_host_start(
+        &self,
+        _start: &AttentionLedgerHostStart,
+    ) -> Result<(), WorkGraphError> {
+        Ok(())
     }
 
     /// Insert attention for an existing item after proving its revision and

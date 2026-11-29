@@ -26,12 +26,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyAttentionAuthority`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority)
 - `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
-- `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnStart`(expected_revision: u64, projected_item_revision: u64, item_revision: u64, offered_starts: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `RecordAttentionTurnCompleted`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `InitializeAttentionWeighing`(origin: AttentionWeighingOrigin, item_revision: u64)
 - `WithdrawAttentionTurnStart`(item_revision: u64, offered_starts: u64, observed_item_revision: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
-- `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `ReconcileAttentionWeighing`(expected_revision: u64, item_revision: u64, fenced_item_revision: u64, offered_starts: u64, grant: AttentionReconciliationGrant, scope: AttentionReconciliationScope, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `ClassifyAttentionAttempt`(attempt_starts: u64, handover_target_is_recorded: Bool, deduplication: AttentionHandoverDeduplication, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `ObserveAttentionContinuity`(witness_names_ledger: Bool, witness_epoch: u64, ledger_epoch: u64, witness_starts: u64, ledger_starts: u64, witness_resolutions: u64, ledger_resolutions: u64)
 
@@ -487,7 +487,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `record_not_ahead_of_the_item`
   - `started`
   - `at_the_attempts_count`
-  - `claim_does_not_stand`
+  - `claim_lost`
 - Emits: `AttentionAttemptClassified`
 - To: `Active`
 
@@ -502,7 +502,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `record_not_ahead_of_the_item`
   - `started`
   - `at_the_attempts_count`
-  - `claim_stands`
+  - `claim_not_lost`
   - `another_target`
 - Emits: `AttentionAttemptClassified`
 - To: `Active`
@@ -518,7 +518,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `record_not_ahead_of_the_item`
   - `started`
   - `at_the_attempts_count`
-  - `claim_stands`
+  - `claim_not_lost`
   - `the_recorded_target`
   - `no_deduplication_stated`
 - Emits: `AttentionAttemptClassified`
@@ -535,7 +535,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `record_not_ahead_of_the_item`
   - `started`
   - `at_the_attempts_count`
-  - `claim_stands`
+  - `claim_not_lost`
   - `the_recorded_target`
   - `deduplication_stated`
 - Emits: `AttentionAttemptClassified`
@@ -643,8 +643,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `BindClaimActive`
 - From: `Active`
-- On: `BindAttentionClaim`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
+- On: `BindAttentionClaim`(item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
+  - `continuity_carried`
   - `record_epoch_current`
   - `record_names_this_binding`
   - `record_not_ahead_of_the_item`
@@ -788,13 +789,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReconcileWeighingActive`
 - From: `Active`
-- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `continuity_carried`
   - `record_names_this_binding`
   - `revision_current`
   - `has_record`
   - `attempt_unaccounted_for_or_record_not_carried`
+  - `a_standing_start_is_named_singly`
   - `granted`
   - `fence_is_the_item_revision`
   - `reconciles_a_real_revision`
@@ -804,13 +806,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReconcileWeighingPaused`
 - From: `Paused`
-- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `continuity_carried`
   - `record_names_this_binding`
   - `revision_current`
   - `has_record`
   - `attempt_unaccounted_for_or_record_not_carried`
+  - `a_standing_start_is_named_singly`
   - `granted`
   - `fence_is_the_item_revision`
   - `reconciles_a_real_revision`
@@ -820,13 +823,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReconcileWeighingSuperseded`
 - From: `Superseded`
-- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `continuity_carried`
   - `record_names_this_binding`
   - `revision_current`
   - `has_record`
   - `attempt_unaccounted_for_or_record_not_carried`
+  - `a_standing_start_is_named_singly`
   - `granted`
   - `fence_is_the_item_revision`
   - `reconciles_a_real_revision`
@@ -836,13 +840,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ReconcileWeighingStopped`
 - From: `Stopped`
-- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- On: `ReconcileAttentionWeighing`(expected_revision, item_revision, fenced_item_revision, offered_starts, grant, scope, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
 - Guards:
   - `continuity_carried`
   - `record_names_this_binding`
   - `revision_current`
   - `has_record`
   - `attempt_unaccounted_for_or_record_not_carried`
+  - `a_standing_start_is_named_singly`
   - `granted`
   - `fence_is_the_item_revision`
   - `reconciles_a_real_revision`

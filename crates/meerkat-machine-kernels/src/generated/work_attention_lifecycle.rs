@@ -39,6 +39,8 @@ pub enum AttentionAttemptVerdict {
     HandOverAgain,
     #[serde(rename = "ClaimLost")]
     ClaimLost,
+    #[serde(rename = "Closed")]
+    Closed,
 }
 impl AttentionAttemptVerdict {
     pub fn as_str(&self) -> &'static str {
@@ -48,6 +50,7 @@ impl AttentionAttemptVerdict {
             Self::DoNotResubmit => "DoNotResubmit",
             Self::HandOverAgain => "HandOverAgain",
             Self::ClaimLost => "ClaimLost",
+            Self::Closed => "Closed",
         }
     }
 }
@@ -60,6 +63,7 @@ impl std::convert::TryFrom<&str> for AttentionAttemptVerdict {
             "DoNotResubmit" => Ok(Self::DoNotResubmit),
             "HandOverAgain" => Ok(Self::HandOverAgain),
             "ClaimLost" => Ok(Self::ClaimLost),
+            "Closed" => Ok(Self::Closed),
             other => Err(format!("invalid AttentionAttemptVerdict value `{other}`")),
         }
     }
@@ -235,6 +239,58 @@ impl std::convert::TryFrom<String> for AttentionReconciliationGrant {
     }
 }
 impl std::fmt::Display for AttentionReconciliationGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum AttentionReconciliationScope {
+    #[default]
+    #[serde(rename = "NamedRecord")]
+    NamedRecord,
+    #[serde(rename = "RecordsBehindTheBoundary")]
+    RecordsBehindTheBoundary,
+}
+impl AttentionReconciliationScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NamedRecord => "NamedRecord",
+            Self::RecordsBehindTheBoundary => "RecordsBehindTheBoundary",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionReconciliationScope {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NamedRecord" => Ok(Self::NamedRecord),
+            "RecordsBehindTheBoundary" => Ok(Self::RecordsBehindTheBoundary),
+            other => Err(format!(
+                "invalid AttentionReconciliationScope value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionReconciliationScope {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionReconciliationScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -630,6 +686,7 @@ pub mod inputs {
         pub claimed_at_utc_ms: u64,
         pub lease_expires_at_utc_ms: u64,
         pub now_utc_ms: u64,
+        pub continuity_carried: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
@@ -682,6 +739,7 @@ pub mod inputs {
         pub fenced_item_revision: u64,
         pub offered_starts: u64,
         pub grant: AttentionReconciliationGrant,
+        pub scope: AttentionReconciliationScope,
         pub continuity_carried: bool,
         pub record_epoch: u64,
         pub ledger_epoch: u64,

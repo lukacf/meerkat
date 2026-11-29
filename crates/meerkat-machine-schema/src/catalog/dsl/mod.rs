@@ -6400,7 +6400,12 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "DoNotResubmit",
                     "HandOverAgain",
                     "ClaimLost",
+                    "Closed",
                 ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionReconciliationScope",
+                &["NamedRecord", "RecordsBehindTheBoundary"],
             ),
             NamedTypeBinding::string_enum(
                 "AttentionHandoverDeduplication",

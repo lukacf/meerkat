@@ -152,6 +152,8 @@ audit_invariants=(
   AuditContinuityAnswersTheComparison
   AuditAttemptVerdictExactlyOne
   AuditHandOverAgainOnlyForTheStandingAttempt
+  AuditBindOnlyWhileContinuityIsCarried
+  AuditBoundaryReconciliationNeverTakesAStandingStart
 )
 audit_action_properties=(
   AuditStartOnlyWhileTheClaimStands
@@ -312,7 +314,9 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   ReconciledUnresolvedRecordStartsOnceTheItemMoved SupersededRecordReconciled \
   ContinuityNotCarriedStartsNothing OptedOutIsAnsweredBeforeContinuity \
   StartedAttemptAndItsFourAnswers PausedAttemptIsNotHandedOverAgain \
-  AttemptBesideALostClaim UncarriedLedgerTakesNoCompletion; do
+  AttemptBesideALostClaim UncarriedLedgerTakesNoCompletion \
+  AttemptOfATargetThatClaimedAfterItsStart StandingStartIsReconciledOnlyByName \
+  StartOfAnotherEpochIsBehindTheBoundary BindOnlyUnderTheCarriedReading; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
@@ -699,7 +703,22 @@ PY
     '    /\ (weighing_starts = attempt_starts)'
 
   hand_over_defect hand_over_again_beside_a_lost_claim \
-    '    /\ attention_claim_stands(bound_claimed_at_utc_ms, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere)'
+    '    /\ attention_claim_not_lost(bound_claimed_at_utc_ms, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere)'
+
+  # A bind on a ledger the witness does not carry.
+  mutate bind_without_continuity AuditBindOnlyWhileContinuityIsCarried \
+    "Invariant AuditBindOnlyWhileContinuityIsCarried" <<'PY'
+replace_arm_line(
+    "BindClaimActive", os.environ["CONTINUITY_GUARD"], "    /\\ TRUE", whole_line=True
+)
+PY
+
+  # A reconciliation behind the boundary that takes a standing start.
+  mutate reconciliation_behind_the_boundary_of_a_standing_start \
+    AuditBoundaryReconciliationNeverTakesAStandingStart \
+    "Invariant AuditBoundaryReconciliationNeverTakesAStandingStart" <<'PY'
+replace_arm_line("ReconcileWeighingActive", '(IF (scope = "NamedRecord")', "    /\\ TRUE")
+PY
 
   # A resolution on a ledger the witness does not carry, one defect for
   # each: a completion, a withdrawal and a reconciliation that do not ask

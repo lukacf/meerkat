@@ -51,16 +51,23 @@
 //! nothing starts and nothing is resolved; a declared restore opens it, and
 //! every record then waits for its reconciliation, whatever it said.
 //!
-//! Three rules sit outside the machine, by their nature. That a handle
+//! Two rules sit outside the machine, by their nature. That a handle
 //! holds a witness at all is a fact about the handle, as "the store has a
 //! ledger" is: the store refuses with its own typed error. How a witness
 //! settles a pending start and when it unseats itself are the witness's,
 //! outside the state the machine's facts live in: the trait states them
 //! and the rows of the witness kept in the rows' memory are the checklist
 //! a host's witness is run against. That no claim is bound on a ledger
-//! that is not carried is the decision's order: it binds only on the
-//! verdict "claim changed", which the machine gives only when continuity
-//! is carried; a mark asks no continuity and starts nothing.
+//! that is not carried is the machine's: the bind takes its continuity
+//! answer and its arm guards on it. A mark asks no continuity: it starts
+//! nothing, raises neither count, and binds only the item's own claim as
+//! the item's transaction reads it.
+//!
+//! The acts take the machine's continuity answer as a boolean. That the
+//! boolean is the answer for the values of the act's own transaction is
+//! the order observe-then-act, kept here: one function sets the member,
+//! from the witness's reading and the head read in that transaction, and
+//! a reading that asked no witness is not carried.
 //!
 //! Every start and every resolution is bracketed by the witness: an intent
 //! before the ledger writes, the count after a commit that is known. An
@@ -93,7 +100,8 @@ use crate::WorkGraphError;
 use crate::machine::{datetime_to_millis, work_owner_key};
 use crate::machines::work_attention_lifecycle as attention_dsl;
 use crate::types::{
-    WorkAttentionBinding, WorkAttentionBindingId, WorkItem, WorkNamespace, WorkOwner,
+    WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionStatus, WorkItem, WorkItemId,
+    WorkNamespace, WorkOwner,
 };
 
 type WeighingKey = (String, WorkNamespace, WorkAttentionBindingId);
@@ -208,6 +216,11 @@ pub(crate) enum AttentionLedgerError {
     /// witness holder's, and a turn whose end this handle could not record
     /// is not this handle's to run.
     WitnessNotHeld,
+    /// The read of the records that await a reconciliation was asked on a
+    /// ledger the host's continuity witness does not carry. No record is
+    /// listed: a reconciliation is taken only on a carried ledger, so the
+    /// declared restore comes first.
+    ContinuityNotCarried,
     Store(Box<WorkGraphError>),
 }
 
@@ -444,6 +457,21 @@ struct ContinuityObservation {
 impl ContinuityObservation {
     /// The acts that do not ask the witness (a mark, a completion, a
     /// withdrawal, a reconciliation) read none.
+    /// A made-up observation the machine answers "carried" for, at the
+    /// given epoch: for `record_verdict_if_carried` and rows.
+    fn carried_at(ledger_epoch: u64) -> Self {
+        Self {
+            reading: AttentionContinuityReading {
+                names_ledger: true,
+                epoch: ledger_epoch,
+                starts: 0,
+                resolutions: 0,
+            },
+            ledger_starts: 0,
+            ledger_resolutions: 0,
+        }
+    }
+
     const NOT_READ: Self = Self {
         reading: AttentionContinuityReading::names_nothing(),
         ledger_starts: 0,
@@ -519,22 +547,25 @@ impl WeighingScene {
         Ok(self)
     }
 
-    /// The same reading as if the host's witness carried the ledger: for a
-    /// read that shows the record's own verdict beside the witness's
-    /// values, never for a decision. The machine still gives the answer.
+    /// The same reading as if the host's witness carried the ledger. For
+    /// rows only: an act built on it would run on made-up counts.
+    #[cfg(test)]
     fn assuming_continuity(self) -> Result<Self, WorkGraphError> {
-        let ledger_epoch = self.evidence.ledger_epoch;
-        self.with_continuity(ContinuityObservation {
-            reading: AttentionContinuityReading {
-                names_ledger: true,
-                epoch: ledger_epoch,
-                starts: 0,
-                resolutions: 0,
-            },
-            ledger_starts: 0,
-            ledger_resolutions: 0,
-        })
+        let assumed = ContinuityObservation::carried_at(self.evidence.ledger_epoch);
+        self.with_continuity(assumed)
     }
+}
+
+/// The record's own verdict as it would read on a carried ledger with the
+/// host's switch on: for a read that shows the record beside the witness's
+/// values. Only the verdict comes back, never a reading an act could be
+/// built on. The machine gives both answers.
+fn record_verdict_if_carried(
+    scene: &WeighingScene,
+) -> Result<attention_dsl::AttentionWeighingVerdict, WorkGraphError> {
+    let assumed = ContinuityObservation::carried_at(scene.evidence.ledger_epoch);
+    let carried = scene.clone().with_continuity(assumed)?;
+    classify_weighing(&carried, carried.weighing, true)
 }
 
 /// Ask the machine whether a continuity observation carries the ledger: the
@@ -746,6 +777,7 @@ fn bind_input(scene: &WeighingScene) -> attention_dsl::WorkAttentionLifecycleInp
         claimed_at_utc_ms: scene.claim.claimed_at_utc_ms,
         lease_expires_at_utc_ms: scene.claim.lease_expires_at_utc_ms,
         now_utc_ms: scene.claim.now_utc_ms,
+        continuity_carried: scene.continuity_carried,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
@@ -1058,6 +1090,11 @@ pub(crate) struct AttentionReconciliation {
     /// The host's word that the actor may reconcile. The machine refuses
     /// anything but a grant; what backs a grant is not decided here.
     pub(crate) grant: attention_dsl::AttentionReconciliationGrant,
+    /// What the actor reaches for: one record it names and judges, or one
+    /// of the records a ledger left behind a boundary. Handed to the
+    /// machine as given: under the second the machine refuses a record
+    /// started in the ledger's current epoch.
+    pub(crate) scope: attention_dsl::AttentionReconciliationScope,
     /// Who reconciles. Kept in the receipt; it decides nothing.
     pub(crate) principal: String,
     /// Why. Kept in the receipt; it decides nothing.
@@ -1091,11 +1128,68 @@ fn reconcile_input(
         fenced_item_revision: reconciliation.fenced_item_revision,
         offered_starts: reconciliation.offered_starts,
         grant: reconciliation.grant,
+        scope: reconciliation.scope,
         continuity_carried: scene.continuity_carried,
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
     }
+}
+
+/// One record the machine would take a reconciliation on, as one snapshot
+/// read it: what a reconciliation of it names (the binding's revision, the
+/// item's revision as the fence, the record's count), the record's value
+/// and epoch beside the ledger's, and the machine's weighing verdict for
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttentionRecordAwaiting {
+    pub(crate) binding_id: WorkAttentionBindingId,
+    pub(crate) binding_revision: u64,
+    pub(crate) binding_status: WorkAttentionStatus,
+    pub(crate) item_id: WorkItemId,
+    pub(crate) item_revision: u64,
+    pub(crate) starts: u64,
+    pub(crate) record: attention_dsl::AttentionWeighingRecord,
+    pub(crate) record_epoch: u64,
+    pub(crate) ledger_epoch: u64,
+    pub(crate) verdict: attention_dsl::AttentionWeighingVerdict,
+}
+
+/// Whether a record awaits a reconciliation under `scope`: the machine's
+/// own reconciliation arm is asked, as a dry run on a copy of the record,
+/// with a grant, the binding's revision, the item's revision as the fence
+/// and the record's own count. Nothing here says which records qualify:
+/// the arm's guards do. A record the machine takes is returned with the
+/// machine's weighing verdict for it.
+fn record_awaiting(
+    scene: &WeighingScene,
+    scope: attention_dsl::AttentionReconciliationScope,
+) -> Result<Option<AttentionRecordAwaiting>, WorkGraphError> {
+    let binding = &scene.binding;
+    let dry_run = AttentionReconciliation {
+        expected_binding_revision: binding.machine_state.revision,
+        fenced_item_revision: scene.item_revision,
+        offered_starts: scene.weighing.starts,
+        grant: attention_dsl::AttentionReconciliationGrant::HostOperator,
+        scope,
+        principal: String::new(),
+        reason: String::new(),
+    };
+    if apply_weighing(binding, scene.weighing, reconcile_input(scene, &dry_run)).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(AttentionRecordAwaiting {
+        binding_id: binding.binding_id.clone(),
+        binding_revision: binding.machine_state.revision,
+        binding_status: binding.status.clone(),
+        item_id: binding.work_ref.item_id.clone(),
+        item_revision: scene.item_revision,
+        starts: scene.weighing.starts,
+        record: scene.weighing.record,
+        record_epoch: scene.evidence.record_epoch,
+        ledger_epoch: scene.evidence.ledger_epoch,
+        verdict: classify_weighing(scene, scene.weighing, true)?,
+    }))
 }
 
 /// The reconciliation: the attributed act that takes a record out of
@@ -1468,6 +1562,72 @@ impl MemoryWorkGraphState {
 
     /// On an enrolled ledger a resolution, and the ask whether an attempt
     /// may be handed over again, are the witness holder's.
+    /// The records of one namespace the machine would take a reconciliation
+    /// on under `scope`, in the order of their binding ids: one snapshot
+    /// under the store's lock, writing nothing. The witness is read with
+    /// the reading that settles nothing. A ledger the witness does not
+    /// carry lists nothing and says so; a row whose binding or item is
+    /// gone is no act's to reconcile and is left out.
+    fn attention_records_awaiting_reconciliation(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        scope: attention_dsl::AttentionReconciliationScope,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
+        let ledger_epoch = self
+            .attention_ledger_epoch
+            .ok_or(AttentionLedgerError::NoLedger)?;
+        self.resolution_needs_the_witness()?;
+        let reading = match &self.attention_continuity_witness {
+            Some(witness) => witness.observed_reading(&MemoryLedgerView { state: self }),
+            None => AttentionContinuityReading::names_nothing(),
+        };
+        let continuity = ContinuityObservation {
+            reading,
+            ledger_starts: self.attention_ledger_committed_starts,
+            ledger_resolutions: self.attention_ledger_committed_resolutions,
+        };
+        let mut binding_ids: Vec<&WorkAttentionBindingId> = self
+            .attention_weighing
+            .keys()
+            .filter(|(row_realm, row_namespace, _)| {
+                row_realm == realm_id && row_namespace == namespace
+            })
+            .map(|(_, _, binding_id)| binding_id)
+            .collect();
+        binding_ids.sort();
+        let mut awaiting = Vec::new();
+        for binding_id in binding_ids {
+            let scene = match self.weighing_reading_at(
+                realm_id,
+                namespace,
+                binding_id,
+                now,
+                ledger_epoch,
+            ) {
+                Ok(reading) => reading.scene,
+                Err(AttentionLedgerError::Store(error))
+                    if matches!(
+                        *error,
+                        WorkGraphError::AttentionNotFound { .. } | WorkGraphError::NotFound { .. }
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let scene = scene.with_continuity(continuity)?;
+            if !scene.continuity_carried {
+                return Err(AttentionLedgerError::ContinuityNotCarried);
+            }
+            if let Some(record) = record_awaiting(&scene, scope)? {
+                awaiting.push(record);
+            }
+        }
+        Ok(awaiting)
+    }
+
     fn resolution_needs_the_witness(&self) -> Result<(), AttentionLedgerError> {
         if self.attention_ledger_enrolled && self.attention_continuity_witness.is_none() {
             Err(AttentionLedgerError::WitnessNotHeld)
@@ -1872,6 +2032,18 @@ impl MemoryWorkGraphStore {
         let mut guard = self.inner.write().await;
         let now = Utc::now();
         guard.reconcile_attention_weighing(realm_id, namespace, binding_id, reconciliation, now)
+    }
+
+    /// The records of one namespace that await a reconciliation under
+    /// `scope`: see the state's method of the same name.
+    pub(crate) async fn attention_records_awaiting_reconciliation(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        scope: attention_dsl::AttentionReconciliationScope,
+    ) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
+        let guard = self.inner.read().await;
+        guard.attention_records_awaiting_reconciliation(realm_id, namespace, scope, Utc::now())
     }
 
     /// Every reconciliation's receipt, in the order they were made.
@@ -2709,6 +2881,96 @@ fn ledger_head_facts(conn: &Connection) -> Result<AttentionLedgerHeadFacts, Atte
     })
 }
 
+/// The durable store's read of the records the machine would take a
+/// reconciliation on under `scope`, inside one read transaction: the
+/// ledger's rows of the namespace in the order of their binding ids. The
+/// witness is read with the reading that settles nothing. On an enrolled
+/// ledger a handle with no witness is refused; a ledger the witness does
+/// not carry lists nothing and says so; a row that cannot be read is an
+/// error, never a record left out; a row whose binding or item is gone is
+/// no act's to reconcile and is left out.
+#[cfg(not(target_arch = "wasm32"))]
+fn records_awaiting_in(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    scope: attention_dsl::AttentionReconciliationScope,
+    now: DateTime<Utc>,
+    witness: Option<&dyn AttentionContinuityWitness>,
+) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
+    let ledger_epoch = require_ledger_epoch(conn)?;
+    let head = ledger_head_facts(conn)?;
+    if head.enrolled && witness.is_none() {
+        return Err(AttentionLedgerError::WitnessNotHeld);
+    }
+    let reading = match witness {
+        Some(witness) => witness.observed_reading(&ConnectionLedgerView {
+            conn,
+            head: head.clone(),
+        }),
+        None => AttentionContinuityReading::names_nothing(),
+    };
+    let continuity = ContinuityObservation {
+        reading,
+        ledger_starts: head.committed_starts,
+        ledger_resolutions: head.committed_resolutions,
+    };
+    let mut statement = conn
+        .prepare(
+            "SELECT binding_id, item_id, target_key, epoch, row_revision, weighing_json
+             FROM workgraph_attention_weighing
+             WHERE realm_id = ?1 AND namespace = ?2
+             ORDER BY binding_id ASC",
+        )
+        .map_err(ledger_store_error)?;
+    let rows = statement
+        .query_map(params![realm_id, namespace.as_str()], |row| {
+            let binding_id: String = row.get(0)?;
+            let raw: RawLedgerRow = (
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            );
+            Ok((binding_id, raw))
+        })
+        .map_err(ledger_store_error)?;
+    let mut awaiting = Vec::new();
+    for row in rows {
+        let (binding_id, raw) = row.map_err(ledger_store_error)?;
+        let row = match parse_ledger_row(&binding_id, raw) {
+            Ok(row) => row,
+            Err(detail) => {
+                return Err(AttentionLedgerError::UnreadableRow { binding_id, detail });
+            }
+        };
+        let binding_id = WorkAttentionBindingId::new(binding_id)?;
+        let Some(binding) = select_attention(conn, realm_id, namespace, &binding_id)? else {
+            continue;
+        };
+        let work_ref = &binding.work_ref;
+        let Some(item) = select_item(
+            conn,
+            &work_ref.realm_id,
+            &work_ref.namespace,
+            &work_ref.item_id,
+        )?
+        else {
+            continue;
+        };
+        let scene = weighing_scene(&binding, &item, Some(&row), ledger_epoch, now)?
+            .with_continuity(continuity)?;
+        if !scene.continuity_carried {
+            return Err(AttentionLedgerError::ContinuityNotCarried);
+        }
+        if let Some(record) = record_awaiting(&scene, scope)? {
+            awaiting.push(record);
+        }
+    }
+    Ok(awaiting)
+}
+
 /// The durable ledger as the witness reads it, inside the calling
 /// transaction.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3336,6 +3598,25 @@ impl SqliteWorkGraphStore {
             })
             .unwrap_or_else(|error| Err(error.into()));
         tell_witness(witness, movement, answer)
+    }
+
+    /// The records of one namespace that await a reconciliation under
+    /// `scope`: see `records_awaiting_in`. One read transaction; nothing is
+    /// written.
+    pub(crate) fn attention_records_awaiting_reconciliation_at(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        scope: attention_dsl::AttentionReconciliationScope,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
+        let witness = self.attention_continuity_witness();
+        self.with_connection(|conn| {
+            let tx = conn.transaction().map_err(ledger_store_error)?;
+            Ok(records_awaiting_in(
+                &tx, realm_id, namespace, scope, now, witness,
+            ))
+        })?
     }
 
     /// Every reconciliation's receipt, in the order they were made.
@@ -5838,6 +6119,7 @@ pub(super) mod tests {
             fenced_item_revision: item.revision,
             offered_starts,
             grant: attention_dsl::AttentionReconciliationGrant::HostOperator,
+            scope: attention_dsl::AttentionReconciliationScope::NamedRecord,
             principal: "operator".to_string(),
             reason: "the row reconciles the attempt".to_string(),
         }
@@ -5911,6 +6193,7 @@ pub(super) mod tests {
                 "no grant",
                 AttentionReconciliation {
                     grant: attention_dsl::AttentionReconciliationGrant::NotGranted,
+                    scope: attention_dsl::AttentionReconciliationScope::NamedRecord,
                     ..good.clone()
                 },
             ),
@@ -6198,11 +6481,13 @@ pub(super) mod tests {
             fenced_item_revision: scene.item.revision,
             offered_starts: 1,
             grant: attention_dsl::AttentionReconciliationGrant::HostOperator,
+            scope: attention_dsl::AttentionReconciliationScope::NamedRecord,
             principal: "operator".to_string(),
             reason: "the row reconciles the attempt".to_string(),
         };
         let not_granted = AttentionReconciliation {
             grant: attention_dsl::AttentionReconciliationGrant::NotGranted,
+            scope: attention_dsl::AttentionReconciliationScope::NamedRecord,
             ..good.clone()
         };
         let refused = scene
@@ -6289,6 +6574,7 @@ pub(super) mod tests {
         let act = reconciliation(&binding, &moved, 1);
         let not_granted = AttentionReconciliation {
             grant: attention_dsl::AttentionReconciliationGrant::NotGranted,
+            scope: attention_dsl::AttentionReconciliationScope::NamedRecord,
             ..act.clone()
         };
         assert!(
@@ -7375,7 +7661,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             attempt(&scene, &binding, 1, TARGET, STATED),
-            attention_dsl::AttentionAttemptVerdict::NotThisAttempt
+            attention_dsl::AttentionAttemptVerdict::Closed
         );
         let item = scene.item(&item).await;
         assert_eq!(
@@ -7396,7 +7682,7 @@ pub(super) mod tests {
         let scene = scene.reopen();
         assert_eq!(
             attempt(&scene, &binding, 1, TARGET, STATED),
-            attention_dsl::AttentionAttemptVerdict::NotThisAttempt
+            attention_dsl::AttentionAttemptVerdict::Closed
         );
         assert!(scene.witness.unseated());
     }
@@ -8203,7 +8489,7 @@ pub(super) mod tests {
                 Utc::now(),
             )
             .expect("the attempt's reading");
-        assert_eq!(opted_out.verdict, Verdict::NotThisAttempt);
+        assert_eq!(opted_out.verdict, Verdict::Closed);
         // The reading carries the attempt's own values.
         assert_eq!(
             (
@@ -8560,7 +8846,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             attempt(&scene, &binding, 1, TARGET, STATED),
-            Verdict::NotThisAttempt,
+            Verdict::Closed,
             "the ended turn is not handed over again"
         );
         assert!(scene.witness.unseated());
@@ -8574,7 +8860,8 @@ pub(super) mod tests {
             .expect("the declared restore");
         assert_eq!(
             attempt(&scene, &binding, 1, TARGET, STATED),
-            Verdict::NotThisAttempt
+            Verdict::Closed,
+            "a record of another epoch says nothing about the attempt"
         );
         reconcile(&scene, &binding, &reconciliation(&binding, &item, 1)).expect("reconciled");
         assert_eq!(
@@ -8582,14 +8869,16 @@ pub(super) mod tests {
             AttentionTurnStartDecision::UpToDate
         );
     }
-    /// "HAND OVER AGAIN" ASKS WHAT A START ASKS OF THE CLAIM. When the first
-    /// hand-over never arrived, handing the attempt over again is the
+    /// "HAND OVER AGAIN" IS NEVER ANSWERED BESIDE A LOST CLAIM. When the
+    /// first hand-over never arrived, handing the attempt over again is the
     /// turn's real start. A turn is started under the target's live claim
-    /// and its record is bound to it. While that claim stands, the attempt
-    /// may be handed over again. Once the target released the item, and
-    /// while another owner holds it, the answer is "claim lost" whatever
+    /// and its record is bound to it. While the claim is not lost, the
+    /// attempt may be handed over again. Once the target released the item,
+    /// and while another owner holds it, the answer is "claim lost" whatever
     /// target is offered and whatever is stated; nothing is handed over,
-    /// the record stays started, and its reconciliation resolves it.
+    /// the record stays started, and its reconciliation resolves it. The
+    /// test is the weighing's own: a target that takes a claim after a
+    /// start made with none has lost nothing.
     #[tokio::test]
     async fn attention_attempt_is_not_handed_over_again_beside_a_claim_that_no_longer_stands() {
         use attention_dsl::AttentionAttemptVerdict as Verdict;
@@ -8650,6 +8939,367 @@ pub(super) mod tests {
             scene.weighing().await.record,
             attention_dsl::AttentionWeighingRecord::Started,
             "the record stays started"
+        );
+
+        // A start made with no claim, and the target claims afterwards (the
+        // first hand-over arrived and the turn took the item): nothing is
+        // lost, and the weighing reads "started".
+        let mut scene = Scene::new("started unclaimed, claimed by its turn").await;
+        let now = Utc::now();
+        scene.mark_at(now).await;
+        assert_eq!(
+            scene.decide_at(scene.item.revision, 0, now).await,
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        assert_eq!(scene.weighing().await.started_claimed_at_utc_ms, 0);
+        scene.claim(scene.target.clone(), None).await;
+        assert_eq!(asked(&scene, TARGET, STATED).await, Verdict::HandOverAgain);
+        assert_eq!(
+            asked(&scene, TARGET, NOT_STATED).await,
+            Verdict::DoNotResubmit
+        );
+        // Beside another owner's claim it is lost, bound or not.
+        scene.release().await;
+        let another = WorkOwner::new(WorkOwnerKey::agent("another").expect("owner key"));
+        scene.claim(another, None).await;
+        assert_eq!(asked(&scene, TARGET, STATED).await, Verdict::ClaimLost);
+    }
+
+    /// THE BIND ASKS CONTINUITY. A record is bound to the target's live
+    /// claim for a start, inside a decision. The machine takes the bind
+    /// only with its own answer that the host's witness carries the
+    /// ledger: a reading that asked no witness binds nothing.
+    #[tokio::test]
+    async fn attention_claim_is_bound_only_on_a_carried_ledger() {
+        let mut scene = Scene::new("bound only while carried").await;
+        scene.claim(scene.target.clone(), None).await;
+        let guard = scene.store.inner.read().await;
+        let reading = guard
+            .weighing_reading(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                &scene.binding.binding_id,
+                Utc::now(),
+            )
+            .expect("the reading");
+        let asked_no_witness = reading.scene.clone();
+        assert!(!asked_no_witness.continuity_carried);
+        let refused = super::apply_weighing(
+            &asked_no_witness.binding,
+            asked_no_witness.weighing,
+            super::bind_input(&asked_no_witness),
+        );
+        assert!(refused.is_err(), "bound on a ledger that is not carried");
+
+        let carried = reading
+            .scene
+            .assuming_continuity()
+            .expect("the machine's answer");
+        assert!(carried.continuity_carried);
+        let (bound, _) = super::apply_weighing(
+            &carried.binding,
+            carried.weighing,
+            super::bind_input(&carried),
+        )
+        .expect("bound on a carried ledger");
+        assert_ne!(bound.bound_claimed_at_utc_ms, 0);
+    }
+
+    /// A RECONCILIATION BEHIND THE BOUNDARY NEVER TAKES A STANDING START.
+    /// The scope is the actor's and the machine guards it. Under the scope
+    /// of the records behind a boundary a record started in the ledger's
+    /// current epoch is refused and nothing is written; an unresolved
+    /// record is taken. The named act takes the standing start. After a
+    /// declared restore a started record is of another epoch, and is then
+    /// behind the boundary.
+    #[tokio::test]
+    async fn attention_reconciliation_behind_the_boundary_refuses_a_standing_start() {
+        fn behind(
+            binding: &WorkAttentionBinding,
+            item: &WorkItem,
+            starts: u64,
+        ) -> AttentionReconciliation {
+            AttentionReconciliation {
+                scope: attention_dsl::AttentionReconciliationScope::RecordsBehindTheBoundary,
+                ..reconciliation(binding, item, starts)
+            }
+        }
+
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("a standing start and a record beside it").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let beside = scene.bind(&item, session_target()).await;
+        let item = scene.item(&item).await;
+        let rows = scene.ledger_rows();
+
+        let refused = reconcile(&scene, &binding, &behind(&binding, &item, 1));
+        assert!(
+            matches!(
+                refused,
+                Err(AttentionLedgerError::Refused {
+                    act: "the reconciliation",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(scene.ledger_rows(), rows, "a refusal writes nothing");
+        assert!(receipts(&scene).is_empty());
+
+        reconcile(&scene, &beside, &behind(&beside, &item, 0)).expect("the unresolved record");
+        assert_eq!(
+            record_of(&scene, &beside),
+            Some(attention_dsl::AttentionWeighingRecord::Baselined)
+        );
+        reconcile(&scene, &binding, &reconciliation(&binding, &item, 1))
+            .expect("the named act takes the standing start");
+
+        let item = scene.start_a_turn(&binding, &item).await;
+        scene
+            .store
+            .declare_attention_weighing_restored()
+            .expect("the declared restore");
+        reconcile(&scene, &binding, &behind(&binding, &item, 2))
+            .expect("a start of another epoch is behind the boundary");
+        assert_eq!(
+            record_of(&scene, &binding),
+            Some(attention_dsl::AttentionWeighingRecord::Baselined)
+        );
+    }
+
+    /// THE RECORDS THAT AWAIT A RECONCILIATION ARE THE ONES THE MACHINE
+    /// WOULD TAKE. The read lists, for one namespace, every record the
+    /// machine's own reconciliation arm accepts as a dry run under the
+    /// scope that is asked, with what a reconciliation of it names, and
+    /// writes nothing. Baselined records await nothing. A standing start is
+    /// listed for the named act and not behind the boundary; an unresolved
+    /// record is listed for both, and each entry reconciles as it is
+    /// listed. A file with no ledger, a handle with no witness on an
+    /// enrolled ledger and a ledger the witness does not carry are each
+    /// refused typed before any record, and the read never unseats the
+    /// witness. After the declared restore every record is of another
+    /// epoch and is listed.
+    #[tokio::test]
+    async fn attention_records_awaiting_reconciliation_are_the_ones_the_machine_would_take() {
+        use attention_dsl::AttentionReconciliationScope as Scope;
+        fn awaiting(
+            scene: &Durable,
+            item: &WorkItem,
+            scope: Scope,
+        ) -> Result<Vec<super::AttentionRecordAwaiting>, AttentionLedgerError> {
+            scene.store.attention_records_awaiting_reconciliation_at(
+                &item.realm_id,
+                &item.namespace,
+                scope,
+                Utc::now(),
+            )
+        }
+        fn ids(records: &[super::AttentionRecordAwaiting]) -> Vec<String> {
+            records
+                .iter()
+                .map(|record| record.binding_id.as_str().to_string())
+                .collect()
+        }
+        fn sorted(bindings: &[&WorkAttentionBinding]) -> Vec<String> {
+            let mut ids: Vec<String> = bindings
+                .iter()
+                .map(|binding| binding.binding_id.as_str().to_string())
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        let no_ledger = Durable::new(false);
+        let (item, _) = no_ledger.goal("no ledger").await;
+        let read = awaiting(&no_ledger, &item, Scope::NamedRecord);
+        assert!(
+            matches!(read, Err(AttentionLedgerError::NoLedger)),
+            "{read:?}"
+        );
+
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("started, with a record beside it").await;
+        let (_, settled) = scene.goal("settled").await;
+        assert!(
+            awaiting(&scene, &item, Scope::NamedRecord)
+                .expect("the read")
+                .is_empty(),
+            "baselined records await nothing"
+        );
+        let started_item = scene.start_a_turn(&binding, &item).await;
+        let beside = scene.bind(&started_item, session_target()).await;
+        let item = scene.item(&started_item).await;
+        let rows = scene.ledger_rows();
+        let counts = scene.witness.counts();
+
+        let named = awaiting(&scene, &item, Scope::NamedRecord).expect("the read");
+        assert_eq!(ids(&named), sorted(&[&binding, &beside]));
+        let started = named
+            .iter()
+            .find(|record| record.binding_id == binding.binding_id)
+            .expect("the standing start");
+        assert_eq!(
+            (
+                started.record,
+                started.starts,
+                started.item_revision,
+                started.binding_revision,
+                started.record_epoch == started.ledger_epoch,
+            ),
+            (
+                attention_dsl::AttentionWeighingRecord::Started,
+                1,
+                item.revision,
+                binding.machine_state.revision,
+                true,
+            )
+        );
+
+        let behind = awaiting(&scene, &item, Scope::RecordsBehindTheBoundary).expect("the read");
+        assert_eq!(
+            ids(&behind),
+            sorted(&[&beside]),
+            "a standing start is named singly"
+        );
+        assert_eq!(
+            (behind[0].record, behind[0].starts, behind[0].verdict),
+            (
+                attention_dsl::AttentionWeighingRecord::Unresolved,
+                0,
+                attention_dsl::AttentionWeighingVerdict::Unresolved,
+            )
+        );
+        assert_eq!(scene.ledger_rows(), rows, "the read writes nothing");
+        assert_eq!(scene.witness.counts(), counts);
+
+        // Each entry reconciles as it is listed.
+        for record in &behind {
+            reconcile(
+                &scene,
+                &beside,
+                &AttentionReconciliation {
+                    expected_binding_revision: record.binding_revision,
+                    fenced_item_revision: record.item_revision,
+                    offered_starts: record.starts,
+                    grant: attention_dsl::AttentionReconciliationGrant::HostOperator,
+                    scope: Scope::RecordsBehindTheBoundary,
+                    principal: "operator".to_string(),
+                    reason: "listed behind the boundary".to_string(),
+                },
+            )
+            .expect("the listed record");
+        }
+        assert!(
+            awaiting(&scene, &item, Scope::RecordsBehindTheBoundary)
+                .expect("the read")
+                .is_empty()
+        );
+
+        // A handle that holds no witness, on the enrolled ledger.
+        let elsewhere =
+            SqliteWorkGraphStore::open(Durable::path(&scene.dir)).expect("open elsewhere");
+        let read = elsewhere.attention_records_awaiting_reconciliation_at(
+            &item.realm_id,
+            &item.namespace,
+            Scope::NamedRecord,
+            Utc::now(),
+        );
+        assert!(
+            matches!(read, Err(AttentionLedgerError::WitnessNotHeld)),
+            "{read:?}"
+        );
+        drop(elsewhere);
+
+        // The state is put back to before the turn's end: the witness does
+        // not carry the ledger, nothing is listed, and the read settles and
+        // unseats nothing.
+        let aside = tempfile::tempdir().expect("a place aside");
+        copy_store_files(&scene, aside.path());
+        scene
+            .complete(&binding, started_item.revision, 0)
+            .expect("the completion");
+        put_store_files_back(&scene, aside.path());
+        let scene = scene.reopen();
+        let read = awaiting(&scene, &item, Scope::RecordsBehindTheBoundary);
+        assert!(
+            matches!(read, Err(AttentionLedgerError::ContinuityNotCarried)),
+            "{read:?}"
+        );
+        assert!(!scene.witness.unseated(), "the read unseats nothing");
+
+        // The operator's order: the declared restore, then the list.
+        scene
+            .store
+            .declare_attention_weighing_restored()
+            .expect("the declared restore");
+        let everything = sorted(&[&binding, &beside, &settled]);
+        assert_eq!(
+            ids(&awaiting(&scene, &item, Scope::RecordsBehindTheBoundary).expect("the read")),
+            everything,
+            "every record of another epoch is behind the boundary"
+        );
+        assert_eq!(
+            ids(&awaiting(&scene, &item, Scope::NamedRecord).expect("the read")),
+            everything
+        );
+    }
+
+    /// The memory store lists through the same machine: nothing while the
+    /// record is baselined, the standing start for the named act and not
+    /// behind the boundary, and a store with no ledger is refused.
+    #[tokio::test]
+    async fn attention_records_awaiting_reconciliation_in_the_memory_store_follow_the_same_machine()
+    {
+        use attention_dsl::AttentionReconciliationScope as Scope;
+        let scene = Scene::new("awaiting in memory").await;
+        let read = |scope| {
+            scene.store.attention_records_awaiting_reconciliation(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                scope,
+            )
+        };
+        assert!(read(Scope::NamedRecord).await.expect("the read").is_empty());
+        let now = Utc::now();
+        scene.mark_at(now).await;
+        assert_eq!(
+            scene.decide_at(scene.item.revision, 0, now).await,
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        let named = read(Scope::NamedRecord).await.expect("the read");
+        assert_eq!(named.len(), 1);
+        assert_eq!(
+            (
+                named[0].binding_id.clone(),
+                named[0].record,
+                named[0].starts,
+                named[0].item_revision,
+            ),
+            (
+                scene.binding.binding_id.clone(),
+                attention_dsl::AttentionWeighingRecord::Started,
+                1,
+                scene.item.revision,
+            )
+        );
+        assert!(
+            read(Scope::RecordsBehindTheBoundary)
+                .await
+                .expect("the read")
+                .is_empty()
+        );
+
+        let no_ledger = MemoryWorkGraphStore::new();
+        let read = no_ledger
+            .attention_records_awaiting_reconciliation(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                Scope::NamedRecord,
+            )
+            .await;
+        assert!(
+            matches!(read, Err(AttentionLedgerError::NoLedger)),
+            "{read:?}"
         );
     }
 }

@@ -2641,6 +2641,21 @@ for (const path of [
   const realtime = (suites) => suites.filter((suite) => suite.packages[0] === "meerkat-openai" && suite.features.includes("realtime"));
   assert.equal(realtime(unitOf(openai).suites).length, 1, "a pull request that changes meerkat-openai runs its realtime suite");
   assert.equal(realtime(facade.main_feature_unit_shards).length, 1, "main runs meerkat-openai's realtime suite");
+  // meerkat-contracts' schema tests (emit.rs and the schema rows of its wire
+  // modules) are behind `schema`, which its own unit row leaves off: its
+  // suite runs them in the pull request and on main, beside that row.
+  const contracts = planFor(["crates/meerkat-contracts/src/wire/mob.rs"], ["--event", "pull_request"]);
+  const schema = (suites) => suites.filter((suite) => suite.packages[0] === "meerkat-contracts" && suite.features.includes("schema"));
+  assert.deepEqual(
+    schema(unitOf(contracts).suites).map((suite) => [suite.name, suite.package_flags, suite.targets]),
+    [["contracts[schema]", "-p meerkat-contracts --features schema", "--lib --bins"]],
+    "a pull request that changes meerkat-contracts runs its schema suite",
+  );
+  assert.ok(
+    unitOf(contracts).shards.some((shard) => shard.packages.includes("meerkat-contracts")),
+    "and keeps the package's own unit row, the default-feature build",
+  );
+  assert.equal(schema(facade.main_feature_unit_shards).length, 1, "main runs meerkat-contracts' schema suite");
   for (const suite of unitOf(facade).suites) {
     assert.ok(suite.estimated_minutes <= facade.pr_unit_budget_minutes, `${suite.name} fits the pull-request budget`);
   }

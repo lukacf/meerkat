@@ -93,6 +93,67 @@ credentials are configured.
 The Make targets delegate through `scripts/run-build-backend-lane`; when
 BuildBuddy is enabled, that switch calls `scripts/buildbuddy-dev`.
 
+## Bazel Module Lock
+
+`MODULE.bazel.lock` records what Bazel's module extensions produced. For the
+crate extension that is two crate repositories and the files they were
+resolved from:
+
+| Repository | Declared by | Cargo lockfile |
+| --- | --- | --- |
+| `crates` | `crate.from_cargo` over the workspace manifests | `Cargo.lock` |
+| `meerkat_live_crates` (the optional WebRTC stack, which only the Bazel graph builds) | `crate.from_specs` over the `crate.spec` lines in `MODULE.bazel` | `tools/bazel/meerkat_live_crates.Cargo.lock` |
+
+Every BuildBuddy lane reads the module lock in error mode, so it has to be
+refreshed whenever a recorded input changes: `Cargo.lock`, a member manifest,
+`scripts/non-shipping-features.json`, or the second repository's lockfile.
+
+```bash
+make buildbuddy-lock-update   # refresh; needs the pinned bb CLI and the registry
+make verify-bazel-locks       # prove it (the pre-push hook runs the same gates)
+```
+
+The second repository has a Cargo lockfile of its own so that a refresh keeps
+its crates where they are. Without one, every evaluation of the extension
+resolved that repository's transitive crates from the registry as it stood,
+and a refresh made for an unrelated change carried whatever had been published
+since. With it, cargo keeps each version the file holds and adds only what a
+changed `crate.spec` newly needs. The file changes only then, and it is
+committed together with `MODULE.bazel.lock`. Do not edit it by hand.
+
+`make buildbuddy-lock-update` runs `scripts/buildbuddy-module-lock-update`,
+which makes two passes of `bb mod deps --lockfile_mode=update`:
+
+- **Why two.** That lockfile is an input of the extension and also its
+  output. The extension records the file's digest when it starts, and the
+  file is written back at the end. The first evaluation that completes the
+  file therefore leaves a module lock that records the file as it was
+  before. The second pass evaluates again with the complete file, changes
+  nothing in it, and records its digest.
+- **What the second pass may not hide.** When the first pass did not rewrite
+  that lockfile, it was already complete and one pass has to be final: the
+  command fails unless the second pass left `MODULE.bazel.lock` and the
+  lockfile byte-equal to what the first left. When the first pass did
+  rewrite it, the command fails if the second pass rewrites it again. In
+  both cases a result that does not settle is refused, not committed.
+
+Two procedures change the versions that lockfile holds, both through the same
+command:
+
+- **Pin one crate.** Add a `crate.spec` for it with the exact version
+  (`version = "=1.2.3"`, `repositories = ["meerkat_live_crates"]`), run the
+  command, remove the spec, run the command again. Cargo keeps the version.
+- **Take the registry's current answer for the whole repository.** Cut the
+  file down to its three header lines and run the command.
+
+The offline gate (`make verify-bazel-module-lock-inputs`,
+`scripts/check_bazel_module_lock_inputs.py`) refuses a module lock whose
+recorded digest of either Cargo lockfile no longer matches the file, a crate
+repository in `MODULE.bazel` that names no `cargo_lockfile`, and a module lock
+that does not record the one it names.
+`scripts/test-bazel-module-lock-gate.sh` holds the gate and the refresh
+command to these cases.
+
 ## Test Lanes
 
 | Lane | Scope |

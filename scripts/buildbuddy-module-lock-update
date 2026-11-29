@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# buildbuddy-module-lock-update - refresh MODULE.bazel.lock (and, when a
+# changed crate.spec requires it, the Bazel-only crate set's own Cargo
+# lockfile), and prove the result is settled. `make buildbuddy-lock-update`
+# runs this.
+#
+# Why two passes. tools/bazel/meerkat_live_crates.Cargo.lock is a recorded
+# input of the crate extension and also its output. The extension records the
+# file's digest when it starts, and cargo-bazel writes the file back at the
+# end. An evaluation that has to complete the file (a crate.spec of that set
+# changed, or the file was cut down to be resolved anew) therefore leaves a
+# module lock that records the digest of the file as it was BEFORE that
+# evaluation. The second pass sees the mismatch, evaluates again with the now
+# complete file, changes nothing in it, and records its digest.
+#
+# Why the second pass may not hide anything. When the first pass did not
+# rewrite the dedicated lockfile, the lockfile was already complete, and one
+# pass must be final: the second pass has to leave both files byte-equal to
+# what the first left. If it does not, the extension's output is not stable,
+# and this command fails instead of settling on whatever the second pass
+# wrote. When the first pass did rewrite the dedicated lockfile, the second
+# pass may change MODULE.bazel.lock (that is its job) but must not rewrite
+# the dedicated lockfile again.
+#
+# Usage: buildbuddy-module-lock-update [--root DIR]
+#   BUILDBUDDY_BB names the bb binary (default: the pinned CLI that
+#   scripts/install-buildbuddy-cli installs). --root DIR refreshes another
+#   checkout: the contract test's seam (scripts/test-bazel-module-lock-gate.sh).
+# Exit 0 = both locks are settled, 1 = a pass failed or the result is not
+# stable, 2 = usage.
+
+set -euo pipefail
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "${1-}" == "--root" ]]; then
+  [[ $# -ge 2 && -d "$2" ]] || { echo "buildbuddy-module-lock-update: --root needs a directory" >&2; exit 2; }
+  root="$(cd -- "$2" && pwd)"
+  shift 2
+fi
+if [[ $# -ne 0 ]]; then
+  echo "usage: buildbuddy-module-lock-update [--root DIR]" >&2
+  exit 2
+fi
+
+module_lock="MODULE.bazel.lock"
+live_lock="tools/bazel/meerkat_live_crates.Cargo.lock"
+
+cd "${root}"
+
+if [[ -n "${BUILDBUDDY_BB:-}" ]]; then
+  bb_bin="${BUILDBUDDY_BB}"
+else
+  bb_bin="$("$(dirname -- "${BASH_SOURCE[0]}")/install-buildbuddy-cli")"
+fi
+
+if [[ ! -f "${live_lock}" ]]; then
+  echo "buildbuddy-module-lock-update: ${live_lock} is missing." >&2
+  echo "  MODULE.bazel names it as the Cargo lockfile of meerkat_live_crates; restore it from git." >&2
+  exit 1
+fi
+
+snapshots="$(mktemp -d "${TMPDIR:-/tmp}/meerkat-module-lock-update.XXXXXX")"
+trap 'rm -rf "${snapshots}"' EXIT
+
+cp "${live_lock}" "${snapshots}/live.before"
+
+"${bb_bin}" mod deps --lockfile_mode=update
+
+cp "${live_lock}" "${snapshots}/live.pass1"
+cp "${module_lock}" "${snapshots}/module.pass1"
+
+"${bb_bin}" mod deps --lockfile_mode=update >/dev/null
+
+if ! cmp -s "${live_lock}" "${snapshots}/live.pass1"; then
+  echo "buildbuddy-module-lock-update: the second pass rewrote ${live_lock}." >&2
+  echo "  A complete Cargo lockfile must come back unchanged: the Bazel-only crate set's" >&2
+  echo "  resolution is not stable. Both files are left as the second pass wrote them;" >&2
+  echo "  do not commit them." >&2
+  exit 1
+fi
+
+if cmp -s "${snapshots}/live.before" "${snapshots}/live.pass1"; then
+  # The dedicated lockfile was complete: one pass has to be final.
+  if ! cmp -s "${module_lock}" "${snapshots}/module.pass1"; then
+    echo "buildbuddy-module-lock-update: ${live_lock} was complete, yet the second pass" >&2
+    echo "  changed ${module_lock}. One pass must be final there: the crate extension's" >&2
+    echo "  output is not stable. Both files are left as the second pass wrote them;" >&2
+    echo "  do not commit them." >&2
+    exit 1
+  fi
+  echo "Module lock settled in one pass; the second pass changed nothing (${live_lock} was complete)."
+else
+  echo "The first pass completed ${live_lock}; the second pass recorded it in ${module_lock}."
+  echo "Commit both files together."
+fi

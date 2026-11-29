@@ -19,8 +19,21 @@ leaves every other crate in the job the census's own stride puts it in:
       has fails this job, so the stale name is seen; the partitions are
       then whole and still test every crate once.
 
+  published_crates_standalone_jobs.py run --job isolated --partitions N
+      --isolate NAME --out DIR --phase PHASE
+      One command of NAME's census (`census --phase PHASE`): the workflow
+      runs the isolated job's census as one step per phase, in the census's
+      order and with one DIR, and uploads DIR's parts and logs after each,
+      so a runner lost under a later phase leaves the earlier phases'
+      results. The phases together run the commands the unphased job runs
+      and the last writes the same census.json. It also prints one line of
+      the runner's free memory, free disk and load when the phase starts,
+      every minute while it runs and when it ends, and appends the phase's
+      lines to DIR/logs/resources.log. Only the isolated job has phases.
+
   published_crates_standalone_jobs.py plan --partitions N --isolate NAME
-      Print every job's crates, one job per line. It runs nothing.
+      Print every job's crates, one job per line, and then the phases of
+      the isolated job. It runs nothing.
 
 `run` hands the job's crates to `make published-crates-standalone-census`
 as `--crate` arguments and passes no `--shard`: the stride is applied here,
@@ -29,23 +42,33 @@ its partition, or the list is shorter than N) does not start the census,
 because a census without `--crate` tests every release crate: it says that
 it has nothing to test and exits 0, as a census of an empty partition does.
 
-Exit: `run` is non-zero when the census fails (make's status); 2 = usage
-error (an unknown job, a NAME that is not a crate name, a release list with
-a repeated or malformed name).
+Exit: `run` is non-zero when the census fails (make's status); with
+`--phase` that is the last phase's status, and an earlier phase is non-zero
+only when it could not run its command (a usage error, a failed packaging).
+2 = usage error (an unknown job or phase, a phase for a partition job, a
+NAME that is not a crate name, a release list with a repeated or malformed
+name).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime
 import importlib.util
+import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
+import threading
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ISOLATED = "isolated"
 CRATE_NAME = re.compile(r"[a-z][a-z0-9-]*")
+# How often a phase prints the runner's resources while its command runs.
+RESOURCE_INTERVAL_SECONDS = 60.0
 
 
 class UsageError(Exception):
@@ -101,20 +124,22 @@ def jobs(partitions: int) -> list[str]:
     return [str(k) for k in range(1, partitions + 1)] + [ISOLATED]
 
 
-def census_arguments(names: list[str]) -> list[str]:
-    """The census's selection of exactly `names`. Never empty: a census
-    without `--crate` tests every release crate."""
+def census_arguments(names: list[str], phase: str | None = None) -> list[str]:
+    """The census's selection of exactly `names`, and of the one command
+    `phase` names when there is one. Never empty: a census without `--crate`
+    tests every release crate."""
     if not names:
         raise UsageError("a census needs at least one crate to select")
-    return [word for name in names for word in ("--crate", name)]
+    words = [word for name in names for word in ("--crate", name)]
+    return words if phase is None else [*words, "--phase", phase]
 
 
-def census_command(names: list[str], out: pathlib.Path) -> list[str]:
+def census_command(names: list[str], out: pathlib.Path, phase: str | None = None) -> list[str]:
     return [
         "make",
         "published-crates-standalone-census",
         f"STANDALONE_CENSUS_OUT={out}",
-        f"STANDALONE_CENSUS_ARGS={' '.join(census_arguments(names))}",
+        f"STANDALONE_CENSUS_ARGS={' '.join(census_arguments(names, phase))}",
     ]
 
 
@@ -122,8 +147,76 @@ def start_census(command: list[str]) -> int:
     return subprocess.run(command, cwd=ROOT).returncode
 
 
-def run(crates: list[str], job: str, partitions: int, isolate: str, out: pathlib.Path) -> int:
+def resource_reading(out: pathlib.Path) -> str:
+    """The runner's resources now, as `name=value` words: the memory and swap
+    the kernel reports available, the free space of the file system that
+    holds `out` (the census's builds are written there), and the load
+    averages. A value this cannot read is `unknown`."""
+    try:
+        meminfo = pathlib.Path("/proc/meminfo").read_text()
+    except OSError:
+        meminfo = ""
+    words = []
+    for word, name in (("mem_available_mib", "MemAvailable"), ("swap_free_mib", "SwapFree")):
+        match = re.search(rf"^{name}:\s+(\d+) kB$", meminfo, re.M)
+        words.append(f"{word}={int(match.group(1)) // 1024 if match else 'unknown'}")
+    try:
+        existing = next(path for path in (out, *out.parents) if path.exists())
+        words.append(f"disk_free_mib={shutil.disk_usage(existing).free // (1024 * 1024)}")
+    except (OSError, StopIteration):
+        words.append("disk_free_mib=unknown")
+    try:
+        words.append("load=" + ",".join(f"{value:.2f}" for value in os.getloadavg()))
+    except OSError:
+        words.append("load=unknown")
+    return " ".join(words)
+
+
+@contextlib.contextmanager
+def resource_readings(phase: str, out: pathlib.Path, interval: float):
+    """Print one resource line when the phase starts, one every `interval`
+    seconds while it runs and one when it ends, and then append the phase's
+    lines to out/logs/resources.log when the census made that directory: the
+    job log shows them as they happen, and the phase's upload keeps them.
+    (scripts/ci-resource-readings.sh, Meta CI's sampler, prints into a step's
+    log only; a lost runner's log is not always kept, the earlier phases'
+    uploads are.) Readings only: no cause is claimed from them."""
+    lines: list[str] = []
+
+    def emit(at: str) -> None:
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines.append(f"resources phase={phase} at={at} utc={now} {resource_reading(out)}")
+        print(lines[-1], flush=True)
+
+    stop = threading.Event()
+
+    def every_interval() -> None:
+        while not stop.wait(interval):
+            emit("running")
+
+    emit("start")
+    sampler = threading.Thread(target=every_interval, daemon=True)
+    sampler.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        sampler.join()
+        emit("end")
+        logs = out / "logs"
+        if logs.is_dir():
+            with (logs / "resources.log").open("a") as kept:
+                kept.write("\n".join(lines) + "\n")
+
+
+def run(crates: list[str], job: str, partitions: int, isolate: str, out: pathlib.Path,
+        phase: str | None = None, phases: tuple[str, ...] = ()) -> int:
     names = job_crates(crates, job, partitions, isolate)
+    if phase is not None:
+        if job != ISOLATED:
+            raise UsageError(f"--phase belongs to the {ISOLATED} job: job {job} runs its census whole")
+        if phase not in phases:
+            raise UsageError(f"--phase must be one of {', '.join(phases)}, got {phase!r}")
     if not names:
         print(
             f"job {job} of {partitions}: no crate in this partition to test; "
@@ -131,17 +224,22 @@ def run(crates: list[str], job: str, partitions: int, isolate: str, out: pathlib
             flush=True,
         )
         return 0
-    print(f"job {job} of {partitions}: {' '.join(names)}", flush=True)
-    return start_census(census_command(names, out))
+    if phase is None:
+        print(f"job {job} of {partitions}: {' '.join(names)}", flush=True)
+        return start_census(census_command(names, out))
+    print(f"job {job} of {partitions}: {' '.join(names)}, phase {phase}", flush=True)
+    with resource_readings(phase, out, RESOURCE_INTERVAL_SECONDS):
+        return start_census(census_command(names, out, phase))
 
 
-def plan(crates: list[str], partitions: int, isolate: str) -> int:
+def plan(crates: list[str], partitions: int, isolate: str, phases: tuple[str, ...] = ()) -> int:
     for job in jobs(partitions):
         try:
             names = " ".join(job_crates(crates, job, partitions, isolate)) or "(no crate)"
         except UsageError as err:
             names = f"(fails: {err})"
         print(f"{job}: {names}")
+    print(f"{ISOLATED} phases, one step each, in this order: {' '.join(phases)}")
     return 0
 
 
@@ -155,12 +253,16 @@ def main(argv: list[str]) -> int:
         if name == "run":
             command.add_argument("--job", required=True)
             command.add_argument("--out", required=True, type=pathlib.Path)
+            command.add_argument("--phase")
     args = parser.parse_args(argv)
     try:
-        crates = census_module().release_crates(ROOT)
+        census = census_module()
+        crates = census.release_crates(ROOT)
         if args.command == "plan":
-            return plan(crates, args.partitions, args.isolate)
-        return run(crates, args.job, args.partitions, args.isolate, args.out)
+            return plan(crates, args.partitions, args.isolate, census.CENSUS_PHASES)
+        if args.phase is None:
+            return run(crates, args.job, args.partitions, args.isolate, args.out)
+        return run(crates, args.job, args.partitions, args.isolate, args.out, args.phase, census.CENSUS_PHASES)
     except UsageError as err:
         print(f"published_crates_standalone_jobs: {err}", file=sys.stderr)
         return 2

@@ -333,7 +333,10 @@ pub trait WorkGraphStore: Send + Sync {
     /// attention weighing ledger overrides it and hands the creator to the
     /// ledger with the binding's first record; the default is a store with
     /// no ledger, for which the creator decides nothing. `insert_goal`
-    /// itself is this act with the creator not stated.
+    /// itself is this act with the creator not stated. The default drops
+    /// the creator: a store that wraps a store with a ledger must forward
+    /// this method and its two siblings below, or every creation through
+    /// it is recorded as not stated.
     async fn insert_goal_created_by(
         &self,
         item: WorkItem,
@@ -360,7 +363,12 @@ pub trait WorkGraphStore: Send + Sync {
     }
 
     /// `reassign_attention_cas` with who made the replacement: see
-    /// `insert_goal_created_by`.
+    /// `insert_goal_created_by`. A reassignment is a new instruction: the
+    /// replacement's first record is its own. Made by another than its
+    /// target, a pursuing replacement owes its first turn whatever the
+    /// replaced binding's record weighed, also for the same target on an
+    /// unchanged item; only a replaced record that leaves a start
+    /// unresolved makes the replacement begin unresolved instead.
     async fn reassign_attention_cas_created_by(
         &self,
         previous: WorkAttentionBinding,

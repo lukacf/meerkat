@@ -1001,7 +1001,9 @@ fn classify_weighing(
 /// completion; a marked record's turn is owed; a broken chain passes over
 /// somebody's write. A refusal writes nothing and is to be read as a
 /// refused mark is: there is nothing to do. Who wrote is the pursuit's
-/// word.
+/// word. The chain takes exactly the next revision: an act that moves the
+/// item by more than one revision at once is told with the revision it
+/// left the item at and is refused, and one more turn is owed for it.
 fn weigh_pursuer_write_in(
     scene: &WeighingScene,
     expected_binding_revision: u64,
@@ -1459,7 +1461,8 @@ pub(super) fn row_keeps_its_binding(row: &AttentionLedgerRow, ledger_epoch: u64)
 }
 
 /// The first record of a binding, as the machine writes it. Its members are
-/// private to this module: only `mint_first_record` makes one, and
+/// private to this module: only `mint_first_record` and
+/// `mint_first_record_created_by` make one, and
 /// `first_ledger_row` derives it again before the row is built, so a first
 /// row is never anything but the machine's own initialization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1471,7 +1474,9 @@ pub(crate) struct AttentionFirstRecord {
 }
 
 /// The first record of a binding whose creating act did not say who made
-/// it: an adoption, for one. Nothing is owed by such a creation.
+/// it. Nothing is owed by such a creation. No creating path of this module
+/// calls it: it is the entry for an act that gives a record to a binding
+/// which already exists (the adoption of bindings older than the ledger).
 fn mint_first_record(
     binding: &WorkAttentionBinding,
     item_revision: u64,
@@ -4295,11 +4300,16 @@ pub(super) mod tests {
                         state.pending = None;
                     }
                 }
-                if head.committed_resolutions >= state.announced {
+                if head.committed_resolutions == state.announced {
+                    // The ledger holds exactly what was announced: a
+                    // resolution it committed and the witness had not
+                    // counted yet is counted now.
                     state.resolutions = head.committed_resolutions;
-                    state.announced = head.committed_resolutions;
                 } else {
-                    // An announced resolution the ledger does not hold.
+                    // An announced resolution the ledger does not hold, or
+                    // a ledger that counts more resolutions than this
+                    // witness ever announced: every resolution announces
+                    // before the ledger writes, so either is a mismatch.
                     state.unseated = true;
                 }
             }

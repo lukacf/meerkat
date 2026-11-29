@@ -1785,3 +1785,6 @@ async fn an_abandon_adopted_from_the_store_reports_the_end_like_any_other() {
         "(the adoption, the answer owed, the sender on record)"
     );
 }
+
+/// Where a session ends for a marked record: the places, each named in a row.
+mod session_ends;

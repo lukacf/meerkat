@@ -1,0 +1,220 @@
+//! Where a session ends, for a peer input whose record the machine holds
+//! marked: an input a committed round of a run had applied, abandoned while
+//! the session lived on (`peer_inputs_ended_in_history`).
+//!
+//! The machine holds one reader of marks and one sender of what a mark
+//! becomes, and every end of a session goes through them: the driver reports
+//! the end of each sweep and of a retire for every mark
+//! (`PeerMarkedInputSessionEnded`), and the machine's shell sends what is
+//! owed through the runtime the session's drain serves. The rows here name
+//! each place, with what a sender reads there.
+//!
+//! Ends of a session (the marked record becomes the owed unfinished answer,
+//! and it is sent at that end, once):
+//!
+//! - a retire and a destroy: `an_applied_input_whose_run_is_cancelled_is_answered_when_the_session_ends`
+//!   in the parent module;
+//! - the registration's unregister, whose teardown stops the runtime:
+//!   [`an_interrupted_input_is_answered_once_when_its_registration_is_unregistered`].
+//!
+//! Not ends (the session lives on, the record and its mark stand, nothing is
+//! owed and nothing is sent):
+//!
+//! - a reset: `the_machine_decides_the_end_from_its_own_state_for_the_input`
+//!   and `an_applied_input_whose_run_is_cancelled_is_answered_when_the_session_ends`
+//!   in the parent module;
+//! - a cancelled run, which is what marks the record:
+//!   `an_applied_request_whose_run_is_cancelled_can_still_be_replied_to` in
+//!   the parent module;
+//! - a recycle, which keeps the machine's state, and the sweep by which a
+//!   replaced executor's inputs end (its reason is `Cancelled`):
+//!   [`a_marked_record_stands_across_a_recycle_and_a_replaced_executors_sweep`].
+
+use super::*;
+
+/// The registration's unregister, awaited to its terminal.
+pub(super) async fn unregister(machine: &Arc<MeerkatMachine>, session_id: &SessionId) -> String {
+    let witness = machine
+        .current_session_registration_witness(session_id)
+        .await
+        .expect("the session is registered");
+    match tokio::time::timeout(
+        BOUND,
+        machine.unregister_session_registration_until_terminal_if_current(&witness),
+    )
+    .await
+    {
+        Err(_) => "the unregister did not return".to_string(),
+        Ok(Ok(done)) => format!("unregistered {done}"),
+        Ok(Err(error)) => format!("unregister failed: {error}"),
+    }
+}
+
+/// A committed round of a run applies the session's one queued peer input of
+/// `kind`, and the run is then cancelled: the record stands, marked. Returns
+/// the session, its handle, the runtime its drain serves, its machine
+/// authority, the interaction and the peer the input came from.
+pub(super) async fn interrupted_after_a_committed_round(
+    kind: Kind,
+) -> (
+    Arc<MeerkatMachine>,
+    SessionId,
+    Arc<dyn PeerInteractionHandle>,
+    Arc<RecordingAnswers>,
+    Arc<std::sync::Mutex<crate::meerkat_machine::dsl::MeerkatMachineAuthority>>,
+    PeerCorrelationId,
+    PeerId,
+) {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let runtime = RecordingAnswers::installed(&machine, &session_id, &handle).await;
+    let authority = authority_of(&machine, &session_id).await;
+    let interaction = PeerCorrelationId::new();
+    let sender = PeerId::new();
+    let (input_id, _waiter) =
+        admit(&machine, &session_id, &handle, kind, interaction, sender).await;
+    let run_id = take_into_a_run_and_apply(&machine, &session_id, &input_id).await;
+    crate::meerkat_machine::cancel_runtime_loop_run(
+        &driver_of(&machine, &session_id).await,
+        run_id,
+    )
+    .await
+    .expect("the cancelled run terminalizes");
+    (
+        machine,
+        session_id,
+        handle,
+        runtime,
+        authority,
+        interaction,
+        sender,
+    )
+}
+
+/// Whether the machine still holds the record of `kind` under `interaction`.
+pub(super) fn record_left(
+    handle: &Arc<dyn PeerInteractionHandle>,
+    kind: Kind,
+    interaction: PeerCorrelationId,
+) -> bool {
+    match kind {
+        Kind::Request => handle.inbound_state(interaction).is_some(),
+        Kind::Message => handle.inbound_message_sender(interaction).is_some(),
+    }
+}
+
+/// AN INTERRUPT, THEN THE TEARDOWN. A committed round applied the input; its
+/// run is cancelled and the session lives on: nothing is owed and nothing is
+/// sent, and the record stands, marked. The registration is then
+/// unregistered with no reply in between. The teardown's stop sweeps the
+/// runtime's inputs, the driver reports that end for the mark, the marked
+/// record becomes the owed unfinished answer, and the teardown sends it
+/// through the runtime the session's drain serves before it closes the
+/// session's handles: once, to the peer the input came from, and never as an
+/// input that ended without a run.
+#[tokio::test]
+async fn an_interrupted_input_is_answered_once_when_its_registration_is_unregistered() {
+    for kind in [Kind::Request, Kind::Message] {
+        let (machine, session_id, handle, runtime, authority, interaction, sender) =
+            interrupted_after_a_committed_round(kind).await;
+        assert_eq!(
+            (
+                handle.end_answer_owed(interaction),
+                is_marked(&authority, interaction),
+                record_left(&handle, kind, interaction),
+                runtime.sent(),
+            ),
+            (None, true, true, Vec::new()),
+            "{kind:?} at the interrupt: (an answer owed, marked, the record left, answers sent)"
+        );
+
+        let ended = unregister(&machine, &session_id).await;
+        assert_eq!(
+            (
+                runtime.sent(),
+                handle.end_answer_owed(interaction),
+                is_marked(&authority, interaction),
+                record_left(&handle, kind, interaction),
+            ),
+            (
+                vec![(interaction, sender, PeerInputEndOutcome::EndedUnfinished)],
+                None,
+                false,
+                false,
+            ),
+            "{kind:?} at the teardown ({ended}): (answers sent, still owed, marked, the record \
+             left)"
+        );
+    }
+}
+
+/// NOT ENDS. A marked record stands while the session lives on: across the
+/// sweep by which a replaced executor's inputs end (the driver abandons them
+/// as `Cancelled`; the row runs that sweep through the driver, with no input
+/// left to abandon) and across a recycle, which rebuilds the driver around
+/// the machine's kept state. Nothing is owed and nothing is sent at either,
+/// and a marked request can still be addressed a response. The retire that
+/// follows is an end: the record is answered there, once.
+#[tokio::test]
+async fn a_marked_record_stands_across_a_recycle_and_a_replaced_executors_sweep() {
+    for kind in [Kind::Request, Kind::Message] {
+        let (machine, session_id, handle, runtime, authority, interaction, sender) =
+            interrupted_after_a_committed_round(kind).await;
+        let standing = |at: &str| {
+            assert_eq!(
+                (
+                    handle.end_answer_owed(interaction),
+                    is_marked(&authority, interaction),
+                    record_left(&handle, kind, interaction),
+                    runtime.sent(),
+                ),
+                (None, true, true, Vec::new()),
+                "{kind:?} {at}: (an answer owed, marked, the record left, answers sent)"
+            );
+            if kind == Kind::Request {
+                assert_eq!(
+                    handle.resolve_response_addressee(interaction, sender).ok(),
+                    Some(meerkat_core::PeerResponseAddresseeVerdict::Requester),
+                    "{kind:?} {at}: a response may still be addressed to the requester"
+                );
+            }
+        };
+        standing("at the interrupt");
+
+        abandon_through_the_driver(
+            &machine,
+            &session_id,
+            &[],
+            crate::input_state::InputAbandonReason::Cancelled,
+        )
+        .await;
+        standing("after a replaced executor's sweep");
+
+        let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+        let recycled = crate::traits::RuntimeControlPlane::recycle(machine.as_ref(), &runtime_id)
+            .await
+            .map(|report| format!("recycled, {} transferred", report.inputs_transferred))
+            .expect("recycle");
+        standing(&format!("after a recycle ({recycled})"));
+
+        crate::traits::RuntimeControlPlane::retire(machine.as_ref(), &runtime_id)
+            .await
+            .map(|_| ())
+            .expect("retire");
+        assert_eq!(
+            (
+                runtime.sent(),
+                handle.end_answer_owed(interaction),
+                is_marked(&authority, interaction),
+                record_left(&handle, kind, interaction),
+            ),
+            (
+                vec![(interaction, sender, PeerInputEndOutcome::EndedUnfinished)],
+                None,
+                false,
+                false,
+            ),
+            "{kind:?} at the retire: (answers sent, still owed, marked, the record left)"
+        );
+    }
+}

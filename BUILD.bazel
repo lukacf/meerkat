@@ -910,6 +910,7 @@ test_suite(
         "//crates/meerkat-rpc:binary_sigterm_mcp_attempt_sweep_test",
         "//crates/meerkat-rpc:configured_turn_limit_test",
         "//crates/meerkat-rpc:confinement_startup_test",
+        "//crates/meerkat-rpc:job_end_wakes_starter_process_test",
         "//crates/meerkat-rpc:lazy_resume_uncommitted_terminal_test",
         "//crates/meerkat-rpc:live_dependency_guards_test",
         "//crates/meerkat-rpc:meerkat_rpc_unit_test",

@@ -41,6 +41,67 @@ them.
   `PublicGoalCreateRequest` and `UpdateWorkItemRequest` gain a `finish_by` field;
   direct struct constructors must supply it. `WorkFinishByUpdate` provides tagged
   Set/Clear updates; omission and null retain the current value.
+- Rust API: the work attention lifecycle machine now holds, for each attention
+  binding, the record of what its target has weighed and of the turn started for
+  it, and its generated types grow. Code that builds one of the state structs
+  with a struct literal adds the fields; an exhaustive `match` over one of the
+  enums adds arms.
+  - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::State`
+    gains five fields: `weighing_record`, `weighed_item_revision`,
+    `bound_claimed_at_utc_ms`, `weighing_starts` and
+    `started_claimed_at_utc_ms`.
+  - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::Input` and
+    `generated::work_attention_lifecycle::InputKind` each gain eleven variants:
+    `ClassifyAttentionWeighing`, `MarkAttentionUnweighed`,
+    `WeighAttentionPursuerWrite`, `BindAttentionClaim`,
+    `RecordAttentionTurnStart`, `RecordAttentionTurnCompleted`,
+    `InitializeAttentionWeighing`, `WithdrawAttentionTurnStart`,
+    `ReconcileAttentionWeighing`, `ClassifyAttentionAttempt` and
+    `ObserveAttentionContinuity`.
+  - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::Effect` and
+    `generated::work_attention_lifecycle::EffectKind` each gain six variants:
+    `AttentionWeighingClassified`, `AttentionWeighingRecorded`,
+    `AttentionClaimBound`, `AttentionWeighingReconciled`,
+    `AttentionAttemptClassified` and `AttentionContinuityObserved`.
+  - `meerkat-machine-kernels` adds 61 variants to
+    `generated::work_attention_lifecycle::TransitionId`:
+    `ClassifyWeighingOptedOut`, `ClassifyWeighingContinuityNotCarried`,
+    `ClassifyWeighingNoRecord`, `ClassifyWeighingUntrusted`,
+    `ClassifyWeighingUnresolved`, `ClassifyWeighingClaimLost`,
+    `ClassifyWeighingClaimChanged`, `ClassifyWeighingNeverWeighed`,
+    `ClassifyWeighingStartedBehind`, `ClassifyWeighingStartedCurrent`,
+    `ClassifyWeighingBehind`, `ClassifyWeighingCurrent`,
+    `ClassifyWeighingNotActivePaused`, `ClassifyWeighingNotActiveSuperseded`,
+    `ClassifyWeighingNotActiveStopped`, `ObserveContinuityCarriedActive`,
+    `ObserveContinuityCarriedPaused`, `ObserveContinuityCarriedSuperseded`,
+    `ObserveContinuityCarriedStopped`, `ObserveContinuityNotCarriedActive`,
+    `ObserveContinuityNotCarriedPaused`,
+    `ObserveContinuityNotCarriedSuperseded`,
+    `ObserveContinuityNotCarriedStopped`, `ClassifyAttemptOptedOut`,
+    `ClassifyAttemptContinuityNotCarried`, `ClassifyAttemptUntrusted`,
+    `ClassifyAttemptNotTheStandingStart`, `ClassifyAttemptClaimLost`,
+    `ClassifyAttemptAnotherTarget`, `ClassifyAttemptDoNotResubmit`,
+    `ClassifyAttemptHandOverAgain`, `ClassifyAttemptNotActivePaused`,
+    `ClassifyAttemptNotActiveSuperseded`, `ClassifyAttemptNotActiveStopped`,
+    `InitializeWeighingAtCreation`, `InitializeWeighingOwed`,
+    `InitializeWeighingOwedByTheReplaced`, `InitializeWeighingUnresolved`,
+    `InitializeWeighingUnresolvedNotActivePaused`,
+    `InitializeWeighingUnresolvedNotActiveSuperseded`,
+    `InitializeWeighingUnresolvedNotActiveStopped`, `MarkUnweighedClaimed`,
+    `MarkUnweighedUnclaimed`, `WeighPursuerWriteBaselinedActive`,
+    `WeighPursuerWriteBaselinedPaused`, `WeighPursuerWriteWeighedActive`,
+    `WeighPursuerWriteWeighedPaused`, `BindClaimActive`, `TurnStartFirst`,
+    `TurnCompletedActive`, `TurnCompletedPaused`, `TurnCompletedSuperseded`,
+    `TurnCompletedStopped`, `WithdrawTurnStartActive`,
+    `WithdrawTurnStartPaused`, `WithdrawTurnStartSuperseded`,
+    `WithdrawTurnStartStopped`, `ReconcileWeighingActive`,
+    `ReconcileWeighingPaused`, `ReconcileWeighingSuperseded` and
+    `ReconcileWeighingStopped`.
+  - `meerkat-machine-schema`: in `catalog::dsl::work_attention_lifecycle`,
+    `WorkAttentionLifecycleMachineState` gains the same five fields,
+    `WorkAttentionLifecycleInput` and `WorkAttentionLifecycleInputVariant` the
+    same eleven variants, and `WorkAttentionLifecycleEffect` and
+    `WorkAttentionLifecycleEffectVariant` the same six.
 
 ### Added
 

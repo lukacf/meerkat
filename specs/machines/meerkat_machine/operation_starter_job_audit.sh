@@ -5,25 +5,27 @@
 # usage: operation_starter_job_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
-# generated constant and invariant, unchanged), then adds the audit's three
+# generated constant and invariant, unchanged), then adds the audit's four
 # invariants, its six action properties and its step bound, and checks them
 # over the whole bounded space (AuditSpec, two operation ids). It then runs
 # the audit's narrow space (AuditPathSpec, one operation id, whose steps are
 # steps of the whole space) once per reachability witness, with that
 # witness's negation as an extra action property (a step goal) or invariant
 # (a state goal), and requires TLC to report exactly that violation, so the
-# properties are not vacuous. With --mutants it then seeds sixteen defects
+# properties are not vacuous. With --mutants it then seeds eighteen defects
 # into a copy of the generated model:
-# a declaration without its kind guard, without its not-ended guard or
+# a declaration without its kind guard, without its status guard or
 # without its job guard; a withdrawal that removes after the end and one
 # that never removes; a recovery that writes the fact; an eviction that
 # keeps it; a collect that drops it; a rollback, a registration and a
 # recovered record that keep a fact; a continuation classifier that answers
 # yes without the fact and one that answers yes for any stored end; an
 # outstanding classifier that answers yes without the fact, and one each
-# that still answers yes after the wake or the boundary took the end. It
-# checks each in the narrow space with the one audit property it breaks
-# (and every generated invariant) and requires TLC to refuse it with that
+# that still answers yes after the wake or the boundary took the end; a
+# recovered feed entry that keeps the fact and a declaration over a feed
+# entry. It checks each with the one audit property it breaks (and every
+# generated invariant), in the narrow space but for the last two, which
+# need a second operation id, and requires TLC to refuse it with that
 # property. An anchor this script expects but cannot find fails the run.
 # Each TLC run is held to the canonical lane's per-run cap (tlc_run_cap.sh)
 # and fails closed as TLC INCOMPLETE.
@@ -50,6 +52,7 @@ trap 'if declare -F tlc_run_cap_reap >/dev/null; then tlc_run_cap_reap; fi; rm -
 
 audit_invariants="AuditFactNamesAHeldOperation
 AuditContinuationAnswersExactly
+AuditContinuesOnlyForAnEndedOperation
 AuditOutstandingAnswersExactly"
 audit_properties="AuditDeclareOnlyForLiveBackgroundToolOperation
 AuditOnlyADeclarationWritesAFact
@@ -260,9 +263,10 @@ def save():
 PY
 
   # usage: mutate <name> <"Invariant"|"Action property"> <audit property> <python edit> [extra tlc args...]
-  # Checks the mutated model in the narrow space with that one audit
-  # property (and every generated invariant) and requires TLC to refuse it
-  # with that property.
+  # Checks the mutated model in ${mutant_spec} (the narrow space unless a
+  # defect says otherwise) with that one audit property (and every generated
+  # invariant) and requires TLC to refuse it with that property.
+  mutant_spec=AuditPathSpec
   mutate() {
     local name="$1" kind="$2" property="$3" edit="$4"
     shift 4
@@ -272,9 +276,9 @@ PY
     printf '%s\n%s\nsave()\n' "${mutant_prelude}" "${edit}" | MODEL="${dir}/model.tla" python3 -
     local cfg="${work_dir}/mutant-${name}.cfg"
     if [[ "${kind}" == "Invariant" ]]; then
-      write_cfg "${cfg}" AuditPathSpec "" "${property}"
+      write_cfg "${cfg}" "${mutant_spec}" "" "${property}"
     else
-      write_cfg "${cfg}" AuditPathSpec "${property}" ""
+      write_cfg "${cfg}" "${mutant_spec}" "${property}" ""
     fi
     local status=0
     (cd "${dir}" && run_tlc "mutant-${name}" "${cfg}" "$@") || status=$?
@@ -290,9 +294,10 @@ PY
   # A declaration without its kind guard: a job wait would name a starter.
   mutate declare_ignores_kind "Action property" AuditDeclareOnlyForLiveBackgroundToolOperation \
     'drop_guard(DECLARE, "Some(\"BackgroundToolOp\")")' "$@"
-  # A declaration without its not-ended guard: an operation that has ended
-  # would be given a starter after its end.
-  mutate declare_after_the_end "Action property" AuditDeclareOnlyForLiveBackgroundToolOperation \
+  # A declaration without its status guard: an operation that is being
+  # retired would be given a starter (one that has ended is still refused by
+  # its feed entry).
+  mutate declare_ignores_status "Action property" AuditDeclareOnlyForLiveBackgroundToolOperation \
     'drop_guard(DECLARE, "Some(\"Provisioning\")")' "$@"
   # A declaration without its job guard: the fact would name no job.
   mutate declare_unnamed_job "Action property" AuditDeclareOnlyForLiveBackgroundToolOperation \
@@ -348,5 +353,17 @@ PY
   # The same for the agent's own boundary.
   mutate owed_after_the_boundary_took_the_end "Invariant" AuditOutstandingAnswersExactly \
     'replace_in_guard(OWED, "completion_agent_applied_cursor", "> completion_agent_applied_cursor", "> 0")' "$@"
+  # The next two defects need a completion sequence that another operation
+  # raised, so they are checked in the whole space.
+  mutant_spec=AuditSpec
+  # A recovered feed entry that keeps the fact: an operation that has not
+  # ended would hold the fact beside a completed stored end, and Continues
+  # would answer for it.
+  mutate feed_entry_recovery_keeps_the_fact "Invariant" AuditContinuesOnlyForAnEndedOperation \
+    'keep_var("RecoverCompletionFeedEntryIdle", "op_starter_jobs")' "$@"
+  # A declaration for an id that already has a feed entry: the same pair,
+  # built the other way round.
+  mutate declare_over_a_feed_entry "Invariant" AuditContinuesOnlyForAnEndedOperation \
+    'drop_guard(DECLARE, "DOMAIN completion_feed_sequences")' "$@"
 fi
 echo "operation starter job audit passed at model_step_count <= ${max_steps}"

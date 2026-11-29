@@ -45,20 +45,24 @@
 \*   AuditContinuationAnswersExactly (invariant): Continues is enabled
 \*     exactly for the fact with a completed, failed or cancelled stored
 \*     end, and Declines exactly otherwise;
+\*   AuditContinuesOnlyForAnEndedOperation (invariant): the fact and a
+\*     completed, failed or cancelled stored end are held together only for
+\*     an operation that has ended, so Continues never answers for one that
+\*     has not;
 \*   AuditOutstandingAnswersExactly (invariant): Owed is enabled exactly for
 \*     the fact of an operation that has not ended, or has ended so with a
 \*     feed sequence above both cursors, and Settled exactly otherwise;
 \*   AuditDeclareOnlyForLiveBackgroundToolOperation (action property): a
 \*     declaration is taken only for a registered background tool operation
-\*     that has not ended (Provisioning or Running) and for a named job, and
-\*     records that job for that operation alone;
+\*     that has not ended (Provisioning or Running) and holds no feed entry,
+\*     and for a named job, and records that job for that operation alone;
 \*   AuditOnlyADeclarationWritesAFact (action property): no other step adds
 \*     a fact or changes the job one names: not a recovery, a registration
 \*     or an end;
 \*   AuditFactGoesOnlyWithItsOperation (action property): a fact is removed
 \*     only by a step on its own operation, and only by a withdrawal, an
-\*     eviction, a rollback, a registration or a recovered record: a collect,
-\*     an end and a recovered feed entry keep it;
+\*     eviction, a rollback, a registration, a recovered record or a
+\*     recovered feed entry: a collect and an end keep it;
 \*   AuditWithdrawRemovesOnlyBeforeTheEnd (action property): a withdrawal
 \*     removes the fact of an operation that has not ended (Provisioning,
 \*     Running or Retiring) and changes nothing for one that has ended or is
@@ -66,8 +70,8 @@
 \*   AuditEvictRemovesTheFact (action property): an eviction removes the
 \*     fact of the evicted operation and no other;
 \*   AuditOperationBeginsWithoutAFact (action property): a rollback, a
-\*     registration and a recovered record leave their operation without a
-\*     fact and every other fact as it was.
+\*     registration, a recovered record and a recovered feed entry leave
+\*     their operation without a fact and every other fact as it was.
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. With --mutants
@@ -84,13 +88,7 @@
 \*     outstanding classifier for each and hands the empty-resume verdict
 \*     one boolean: it is shell code (the empty-resume residency audit
 \*     covers the verdict that takes the boolean), as is the shell's choice
-\*     of when to declare and withdraw;
-\*   - a recovered completion-feed entry for an operation that holds the
-\*     fact and has not ended: the machine takes it, and Continues then
-\*     answers for an operation that has not ended. The shell recovers feed
-\*     entries only into a new instance, which holds no fact. This audit
-\*     therefore does not state that Continues answers only for an ended
-\*     operation.
+\*     of when to declare and withdraw.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* operation_starter_job_audit.sh.
@@ -227,6 +225,11 @@ AuditContinuationAnswersExactly ==
             /\ (ENABLED ClassifyOperationStarterContinuationContinuesIdle(op)) = AuditContinues(op)
             /\ (ENABLED ClassifyOperationStarterContinuationDeclinesIdle(op)) = ~AuditContinues(op)
 
+\* The fact and an end its producer's attempt applied are held together only
+\* for an operation that has ended.
+AuditContinuesOnlyForAnEndedOperation ==
+    \A op \in AuditOps : AuditContinues(op) => ~AuditNotEnded(op)
+
 \* The outstanding classifier: exactly one arm answers, and Owed exactly for
 \* the fact of an operation that has not ended, or whose end is not taken.
 AuditOutstandingAnswersExactly ==
@@ -236,8 +239,8 @@ AuditOutstandingAnswersExactly ==
             /\ (ENABLED ClassifyOperationStarterOutstandingSettledIdle(op)) = ~AuditOwed(op)
 
 \* A declaration is taken only for a registered background tool operation
-\* that has not ended and for a named job; it records that job for that
-\* operation and leaves every other fact as it was.
+\* that has not ended and holds no feed entry, and for a named job; it
+\* records that job for that operation and leaves every other fact as it was.
 AuditDeclareOnlyForLiveBackgroundToolOperation ==
     [][audit_step' = "declare" =>
          LET op == audit_step_op' IN
@@ -245,6 +248,7 @@ AuditDeclareOnlyForLiveBackgroundToolOperation ==
          /\ op_kinds[op] = "BackgroundToolOp"
          /\ op \in DOMAIN op_statuses
          /\ op_statuses[op] \in {"Provisioning", "Running"}
+         /\ op \notin DOMAIN completion_feed_sequences
          /\ op \in DOMAIN op_starter_jobs'
          /\ op_starter_jobs'[op] = AuditJob
          /\ \A other \in AuditOps \ {op} :
@@ -261,12 +265,14 @@ AuditOnlyADeclarationWritesAFact ==
       ]_<<vars, auditVars>>
 
 \* A fact is removed only by a step on its own operation, and only by a
-\* withdrawal, an eviction, a rollback, a registration or a recovered record.
+\* withdrawal, an eviction, a rollback, a registration, a recovered record or
+\* a recovered feed entry.
 AuditFactGoesOnlyWithItsOperation ==
     [][\A op \in AuditOps :
          (op \in DOMAIN op_starter_jobs /\ op \notin DOMAIN op_starter_jobs')
              => /\ audit_step_op' = op
-                /\ audit_step' \in {"withdraw", "evict", "rollback", "register", "recover_record"}
+                /\ audit_step' \in {"withdraw", "evict", "rollback", "register",
+                                    "recover_record", "recover_feed_entry"}
       ]_<<vars, auditVars>>
 
 \* A withdrawal removes the fact of an operation that has not ended and
@@ -283,10 +289,10 @@ AuditEvictRemovesTheFact ==
     [][audit_step' = "evict" => op_starter_jobs' = MapRemove(op_starter_jobs, audit_step_op')
       ]_<<vars, auditVars>>
 
-\* A rollback, a registration and a recovered record leave their operation
-\* without a fact and every other fact as it was.
+\* A rollback, a registration, a recovered record and a recovered feed entry
+\* leave their operation without a fact and every other fact as it was.
 AuditOperationBeginsWithoutAFact ==
-    [][audit_step' \in {"rollback", "register", "recover_record"} =>
+    [][audit_step' \in {"rollback", "register", "recover_record", "recover_feed_entry"} =>
          op_starter_jobs' = MapRemove(op_starter_jobs, audit_step_op')
       ]_<<vars, auditVars>>
 

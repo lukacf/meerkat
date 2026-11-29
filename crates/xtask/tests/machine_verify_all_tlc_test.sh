@@ -734,22 +734,25 @@ fi
 # with a named and with an empty job, the withdrawal, the eviction, the
 # collect, the recovery of an operation record and of a completion-feed
 # entry, and the advance of either completion cursor, under every generated
-# invariant plus three invariants and six action properties: every fact
+# invariant plus four invariants and six action properties: every fact
 # names an operation the instance holds or whose feed entry it keeps; the
+# fact and a completed, failed or cancelled stored end are held together
+# only for an operation that has ended; the
 # continuation classifier's Continues arm is enabled exactly for the fact
 # with a completed, failed or cancelled stored end and its Declines arm
 # exactly otherwise; the outstanding classifier's Owed arm is enabled
 # exactly for the fact of an operation that has not ended, or has ended so
 # with a feed sequence above both cursors, and its Settled arm exactly
 # otherwise; a declaration is taken only for a registered background tool
-# operation that has not ended and for a named job; only a declaration
-# writes a fact; a fact goes only with a step on its own operation (a
-# withdrawal, an eviction, a rollback, a registration, a recovered record:
-# a collect and an end keep it); a withdrawal removes the fact only before
-# the end; an eviction removes the evicted operation's fact and no other; a
-# rollback, a registration and a recovered record begin without a fact. It
-# requires nine witnesses reached and refuses sixteen seeded defects
-# (--mutants). 6 steps reach every witness and every seeded defect.
+# operation that has not ended and holds no feed entry, and for a named
+# job; only a declaration writes a fact; a fact goes only with a step on
+# its own operation (a withdrawal, an eviction, a rollback, a registration,
+# a recovered record, a recovered feed entry: a collect and an end keep
+# it); a withdrawal removes the fact only before the end; an eviction
+# removes the evicted operation's fact and no other; a rollback, a
+# registration, a recovered record and a recovered feed entry begin without
+# a fact. It requires nine witnesses reached and refuses eighteen seeded
+# defects (--mutants). 6 steps reach every witness and every seeded defect.
 # It runs in shard audits-ah.
 operation_starter_job_audit="${workspace_root}/specs/machines/meerkat_machine/operation_starter_job_audit.sh"
 if [[ ! -x "${operation_starter_job_audit}" ]]; then
@@ -1894,9 +1897,11 @@ run_machine_verify() {
 # of the same model take 52-64 s hosted, so nineteen runs take about
 # 140-175 s before the whole-space run's own search: about 220-430 s;
 # audits-ah = the operation starter job audit with --mutants (0.9.20;
-# twenty-six runs of the same model; its whole-space run finds 23438
-# distinct states in 60 s), alone: 220 s locally with 4 TLC workers, not yet
-# measured on a hosted runner; about 265-465 s by the same reckoning. The
+# twenty-eight runs of the same model; its whole-space run finds 23280
+# distinct states in 59 s, and two seeded defects search that space), alone:
+# 247 s locally with 4 TLC workers, not yet measured on a hosted runner;
+# about 300-520 s by the same reckoning. Both local times are of a loaded
+# host: the same shards took 422 s and 359 s in a busier hour. The
 # two audits shared audits-ad (242 s locally, thirty-one runs) until the
 # classifiers they read became guarded arms and they grew to forty-five
 # runs, about 500-880 s hosted in one shard;

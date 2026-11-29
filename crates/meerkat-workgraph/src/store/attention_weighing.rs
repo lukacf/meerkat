@@ -4774,12 +4774,14 @@ pub(super) mod tests {
                         &attempt.binding_id,
                     );
                     let recorded = row == Some(attempt.starts);
+                    let never_recorded = row.is_none_or(|starts| starts < attempt.starts);
                     if recorded && head.committed_starts == starts_after {
                         // The ledger committed and the witness did not: forward.
                         state.starts = starts_after;
                         state.pending = None;
-                    } else if !recorded && head.committed_starts == state.starts {
-                        // The ledger never committed: back.
+                    } else if never_recorded && head.committed_starts == state.starts {
+                        // The ledger never committed: the binding has no
+                        // row, or its row is below this start's count. Back.
                         state.pending = None;
                     }
                 }
@@ -12198,6 +12200,9 @@ pub(super) mod tests {
     /// A witness names the ledger only when both counts are level and no
     /// start is pending, so it unseats itself and keeps the start as the
     /// evidence; nothing is decided on that ledger and nothing is written.
+    /// The same holds when the binding's row holds more than the pending
+    /// start's count: a start is rolled back only when the binding has no
+    /// row or a row below that count.
     #[tokio::test]
     async fn attention_witness_with_a_start_it_cannot_settle_unseats_at_level_counts() {
         let scene = Durable::new(true);
@@ -12222,6 +12227,53 @@ pub(super) mod tests {
                 [],
             )
             .expect("the count lowered");
+        let scene = scene.reopen();
+        let rows = scene.ledger_rows();
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::ContinuityNotCarried
+        );
+        assert!(scene.witness.unseated());
+        assert!(scene.witness.pending().is_some(), "the start is kept");
+        assert_eq!(scene.ledger_rows(), rows, "nothing is written");
+
+        // The binding's row holds more than the pending start's count, on
+        // level counts: not a start that was never recorded, so it is not
+        // rolled back either.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("a row above the pending start").await;
+        let item = scene.move_item(&item).await;
+        scene.witness.refuse_next("start_committed");
+        let refused = try_decide(&scene, &binding, &item, 0);
+        assert!(
+            matches!(refused, Err(AttentionLedgerError::ContinuityWitness { .. })),
+            "{refused:?}"
+        );
+        let conn = scene.raw();
+        conn.execute(
+            "UPDATE workgraph_attention_weighing_head SET committed_starts = 0 WHERE id = 1",
+            [],
+        )
+        .expect("the count lowered");
+        let stored: String = conn
+            .query_row(
+                "SELECT weighing_json FROM workgraph_attention_weighing WHERE binding_id = ?1",
+                rusqlite::params![binding.binding_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("the stored record");
+        let mut record: serde_json::Value =
+            serde_json::from_str(&stored).expect("the stored record is JSON");
+        assert_eq!(record["starts"], serde_json::json!(1));
+        record["starts"] = serde_json::json!(2);
+        let written = conn
+            .execute(
+                "UPDATE workgraph_attention_weighing SET weighing_json = ?1 WHERE binding_id = ?2",
+                rusqlite::params![record.to_string(), binding.binding_id.as_str()],
+            )
+            .expect("the row raised above the start's count");
+        assert_eq!(written, 1);
+        drop(conn);
         let scene = scene.reopen();
         let rows = scene.ledger_rows();
         assert_eq!(

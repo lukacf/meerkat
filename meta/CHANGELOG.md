@@ -144,10 +144,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   mob the host loaded a moment ago no longer answers `private_requester`
   to an agent that is private to no one. The host reads who a mob's members
   are private to just after it loads the mob, and a call that arrived
-  before that read finished treated every member as private. Such a call
-  now waits for the read, at most 2 seconds, as a control request for the
-  mob already does, and is answered from what the read found. A read that
-  has not finished by then is answered as before.
+  before that read finished treated every member as private. An agent's
+  identity call, and anyone's change or plan that names peers, now waits
+  for the read, at most 2 seconds, as a control request for the mob already
+  does, and is answered from what the read found. A read that has not
+  finished by then is answered as before. The wait is the control request's
+  own, so it also lasts while the host's first reading of any of its mobs
+  (at its start, or of another mob it has just loaded) is on its first
+  attempt: such a call for another mob can wait for that too, within the
+  same 2 seconds. While a mob's read keeps failing, each such call waits
+  its own 2 seconds and is then answered as before, as each control request
+  does. Calls that do not depend on who is private (a host's or a
+  person's reads, and their changes that name no peer) do not wait.
 
 ### Upgrade notes
 

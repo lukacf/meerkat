@@ -22,13 +22,15 @@
 //! owed seats driven again, so an agent whose first message did not start
 //! is seated with no restart; that drive runs beside the change, one at a
 //! time, and the change's answer never waits for it (a seat can take as
-//! long as an agent's start). A change, a plan, a withdrawal and an agent's
-//! reads judge by the mob's record of the members private to a person, and
-//! first wait for the reads that record owes, within the bound a control
-//! request waits for them (`MEMBERS_APART_READ_WAIT`): a mob its host loads
-//! at its first use is read just after it is built, and a call can be the
-//! request that loaded it. Reads still owed at the bound leave a member the
-//! record cannot tell on the closed side:
+//! long as an agent's start). An agent's change, plan, withdrawal, list, get
+//! and directory, and anyone's change or plan that names peers, judge by
+//! the mob's record of the members private to a person, and first wait for
+//! the reads that record owes, within the bound a control request waits for
+//! them (`MEMBERS_APART_READ_WAIT`): a mob its host loads at its first use
+//! is read just after it is built, and a call can be the request that
+//! loaded it. Reads still owed at the bound leave a member the record
+//! cannot tell on the closed side. No other call asks the record, and none
+//! waits:
 //! 1. the requester: a member private to a person asks for no change
 //!    (`private_requester`), whatever its transport said of it;
 //! 2. the operation: one that committed answers its outcome again and
@@ -348,6 +350,31 @@ impl PrivateMembers for crate::private_owners::PrivateOwners {
                 crate::mob_announcements::MemberPerson::NotKnown
             )
     }
+}
+
+/// Whether a call of the family by `requester` judges by the mob's record
+/// of the members private to a person, where `change` is the change the
+/// call carries or plans (`None` for a withdrawal and a read). An agent's
+/// call does: the record is asked of the asker
+/// ([`IdentityGate::is_private`]) and of each agent the asker would be
+/// shown ([`IdentityGate::sees`]). So does a change that names peers,
+/// whoever asks: an agent private to a person is nobody's peer
+/// ([`IdentityGate::peer_facts`]). No other call asks the record.
+fn judges_by_private_members(
+    requester: &ChangeRequester,
+    change: Option<&IdentityChangeSpec>,
+) -> bool {
+    matches!(requester, ChangeRequester::Agent { .. })
+        || change.is_some_and(|change| match change {
+            IdentityChangeSpec::Create(create) => {
+                create.agents.iter().any(|agent| !agent.peers.is_empty())
+            }
+            IdentityChangeSpec::Update(update) => !update.peers_add.is_empty(),
+            IdentityChangeSpec::Archive(_)
+            | IdentityChangeSpec::Unarchive(_)
+            | IdentityChangeSpec::Remove(_)
+            | IdentityChangeSpec::Adopt(_) => false,
+        })
 }
 
 /// The family over the host's rules: see the module docs.
@@ -1248,14 +1275,24 @@ impl IdentityGate {
 
     /// Wait for the reads the mob's record of private members owes
     /// ([`PrivateMembers::owed_reads_awaited`]), before a call of the family
-    /// that judges by that record asks it. A mob the host loads at its first
-    /// use is read just after it is built, and the call can be the request
-    /// that made the host load it: until that read has landed the record
-    /// cannot tell whose any member of the mob is, and an answer given then
-    /// would take a member nobody keeps apart for one private to a person.
-    /// After the wait the record is asked as it stands: reads still owed at
-    /// the bound keep such a member on the closed side, as before.
-    async fn owed_reads_awaited(&self, mob: &MobHandle) {
+    /// that judges by that record ([`judges_by_private_members`]) asks it;
+    /// a call that does not ask the record does not wait. A mob the host
+    /// loads at its first use is read just after it is built, and the call
+    /// can be the request that made the host load it: until that read has
+    /// landed the record cannot tell whose any member of the mob is, and
+    /// an answer given then would take a member nobody keeps apart for one
+    /// private to a person. After the wait the record is asked as it
+    /// stands: reads still owed at the bound keep such a member on the
+    /// closed side, as before.
+    async fn owed_reads_awaited(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        change: Option<&IdentityChangeSpec>,
+    ) {
+        if !judges_by_private_members(requester, change) {
+            return;
+        }
         if let Some(members) = &self.private_members {
             members.owed_reads_awaited(mob.mob_id().as_str()).await;
         }
@@ -1871,10 +1908,11 @@ impl IdentityGate {
         let Some(policy) = self.policy.as_deref() else {
             return Err(no_policy(class_of(&call.change)));
         };
-        // The change is judged by the mob's record of private members (its
-        // requester, its targets, its peers): the reads that record owes
-        // come first.
-        self.owed_reads_awaited(mob).await;
+        // Where the change is judged by the mob's record of private members
+        // (an agent's by its asker and its targets, anyone's by its peers),
+        // the reads that record owes come first.
+        self.owed_reads_awaited(mob, requester, Some(&call.change))
+            .await;
         if self.is_private(mob, requester).await? {
             return Err(IdentityRefusal::new(IdentityRefusalKind::PrivateRequester));
         }
@@ -2219,9 +2257,10 @@ impl IdentityGate {
         let Some(policy) = self.policy.as_deref() else {
             return Err(no_policy(class_of(&call.change)));
         };
-        // A plan is judged as its change is: the reads the mob's record of
-        // private members owes come first.
-        self.owed_reads_awaited(mob).await;
+        // A plan is judged as its change is: where it asks the mob's record
+        // of private members, the reads that record owes come first.
+        self.owed_reads_awaited(mob, requester, Some(&call.change))
+            .await;
         if self.is_private(mob, requester).await? {
             return Err(IdentityRefusal::new(IdentityRefusalKind::PrivateRequester));
         }
@@ -2324,8 +2363,9 @@ impl IdentityFamily for IdentityGate {
         // A withdrawal is admitted as a change is: a member private to a
         // person asks for none, and a call attributed to another agent
         // than its session's member withdraws nothing of that agent's.
-        // The reads the mob's record of private members owes come first.
-        self.owed_reads_awaited(mob).await;
+        // An agent's is judged by the mob's record of private members: the
+        // reads that record owes come first.
+        self.owed_reads_awaited(mob, requester, None).await;
         if self.is_private(mob, requester).await? {
             return Err(IdentityRefusal::new(IdentityRefusalKind::PrivateRequester));
         }
@@ -2415,15 +2455,12 @@ impl IdentityFamily for IdentityGate {
         // An agent is shown no agent that is private to a person
         // ([`Self::sees`]): its list, get and directory ask the mob's record
         // of private members, so the reads that record owes come first. A
-        // plan waits for them itself, whoever asks, and no other read asks
-        // the record.
-        if matches!(requester, ChangeRequester::Agent { .. }) {
-            match &read {
-                IdentityRead::List(_) | IdentityRead::Get(_) | IdentityRead::Directory(_) => {
-                    self.owed_reads_awaited(mob).await;
-                }
-                IdentityRead::Operation(_) | IdentityRead::Plan(_) => {}
+        // plan waits for them itself, and no other read asks the record.
+        match &read {
+            IdentityRead::List(_) | IdentityRead::Get(_) | IdentityRead::Directory(_) => {
+                self.owed_reads_awaited(mob, requester, None).await;
             }
+            IdentityRead::Operation(_) | IdentityRead::Plan(_) => {}
         }
         match read {
             IdentityRead::List(list) => Ok(IdentityReadAnswer::List(

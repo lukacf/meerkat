@@ -2678,8 +2678,8 @@ async fn restarted_host_whose_second_mob_owes_its_read() -> HostWhoseSecondMobOw
     }
 }
 
-/// What three calls of a mob's family answer that judge by the mob's
-/// record of the members private to a person ([`asked_of_the_record`]).
+/// What six calls of a mob's family answer that judge by the mob's record
+/// of the members private to a person ([`asked_of_the_record`]).
 #[derive(Debug, PartialEq, Eq)]
 struct AskedOfTheRecord {
     /// The plan of a create by the agent `desk`: the record is asked of
@@ -2691,13 +2691,44 @@ struct AskedOfTheRecord {
     /// The plan of a create by the stdio host that names `desk` as a peer:
     /// the record is asked of the peer.
     planned_with_the_peer: Result<String, String>,
+    /// A withdrawal by the agent `desk` of an operation nothing holds: the
+    /// record is asked of the asker.
+    withdrawn_by_the_agent: Result<(), String>,
+    /// Whether a get of the agent `back` shows it to the agent `desk`: the
+    /// record is asked of the agent that is read.
+    got_by_the_agent: Result<(), String>,
+    /// The peers a directory names to the agent `desk`: the record is
+    /// asked of each agent it would be shown.
+    directory_to_the_agent: Result<Vec<String>, String>,
 }
 
-/// The answers of three calls of the family of the mob `mob_id`, asked at
+/// The names of the peers a directory of the family names, sorted.
+fn directory_peers(directory: &serde_json::Value) -> Vec<String> {
+    let mut names: Vec<String> = directory["peers"]
+        .as_array()
+        .map(|peers| {
+            peers
+                .iter()
+                .filter_map(|peer| peer["name"].as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The answers of six calls of the family of the mob `mob_id`, asked at
 /// the same time.
 async fn asked_of_the_record(host: &UnifiedRuntime, mob_id: &MobId) -> AskedOfTheRecord {
     let desk = || crate::identity_creation::ChangeRequester::agent_recorded("desk");
-    let (planned_by_the_agent, listed_to_the_agent, planned_with_the_peer) = tokio::join!(
+    let (
+        planned_by_the_agent,
+        listed_to_the_agent,
+        planned_with_the_peer,
+        withdrawn_by_the_agent,
+        got_by_the_agent,
+        directory_to_the_agent,
+    ) = tokio::join!(
         Box::pin(planned_as(
             host,
             Some(mob_id),
@@ -2717,11 +2748,35 @@ async fn asked_of_the_record(host: &UnifiedRuntime, mob_id: &MobId) -> AskedOfTh
             crate::rpc::identity_methods::stdio_requester(),
             a_create_of_a_runner(&["desk"]),
         )),
+        Box::pin(asked_as(
+            host,
+            Some(mob_id),
+            desk(),
+            "meta/identity/withdraw",
+            serde_json::json!({"request_id": "an-operation-nothing-holds"}),
+        )),
+        Box::pin(asked_as(
+            host,
+            Some(mob_id),
+            desk(),
+            "meta/identity/get",
+            serde_json::json!({"name": "back"}),
+        )),
+        Box::pin(asked_as(
+            host,
+            Some(mob_id),
+            desk(),
+            "meta/identity/directory",
+            serde_json::json!({}),
+        )),
     );
     AskedOfTheRecord {
         planned_by_the_agent,
         listed_to_the_agent: listed_to_the_agent.map(|list| listed_names(&list)),
         planned_with_the_peer,
+        withdrawn_by_the_agent: withdrawn_by_the_agent.map(|_| ()),
+        got_by_the_agent: got_by_the_agent.map(|_| ()),
+        directory_to_the_agent: directory_to_the_agent.map(|directory| directory_peers(&directory)),
     }
 }
 
@@ -2733,9 +2788,10 @@ async fn asked_of_the_record(host: &UnifiedRuntime, mob_id: &MobId) -> AskedOfTh
 /// agent `desk` of the second mob, which is private to no one, is then not
 /// answered as a member private to a person (`private_requester`): its
 /// create is denied by the rules, as after the read. The same holds for
-/// what else the family judges by the record: the agents a list shows the
-/// agent, and a peer the host names. Each call made in the window is
-/// answered after the read landed, and as the same call is answered then.
+/// what else the family judges by the record: the agent's withdrawal, the
+/// agents a list, a get and a directory show the agent, and a peer the
+/// host names. Each call made in the window is answered after the read
+/// landed, and as the same call is answered then.
 #[tokio::test]
 async fn a_family_call_made_while_the_read_of_its_mob_is_owed_waits_for_the_read() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2751,7 +2807,7 @@ async fn a_family_call_made_while_the_read_of_its_mob_is_owed_waits_for_the_read
     let read_lands = {
         let landed = Arc::clone(&landed);
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             landed.store(true, Ordering::SeqCst);
             drop(owed);
         })
@@ -2772,13 +2828,37 @@ async fn a_family_call_made_while_the_read_of_its_mob_is_owed_waits_for_the_read
         answered_after_the_read,
         "the calls made while the read was owed were answered after it landed"
     );
+    // What the calls answer once the mob is read: the rules' answers, and
+    // none of them the closed side's.
+    let shows_both = |names: &Result<Vec<String>, String>| {
+        names.as_ref().is_ok_and(|names| {
+            ["back", "desk"]
+                .iter()
+                .all(|agent| names.iter().any(|name| name == agent))
+        })
+    };
+    let mut wrong: Vec<&str> = Vec::new();
+    if after_the_read.planned_by_the_agent != Err("change_denied".to_string()) {
+        wrong.push("the agent's create is denied by the rules");
+    }
+    if !shows_both(&after_the_read.listed_to_the_agent) {
+        wrong.push("a list shows the agent the agents of its mob");
+    }
+    if after_the_read.planned_with_the_peer != Ok("allow".to_string()) {
+        wrong.push("the host's create with the agent as a peer is allowed");
+    }
+    if after_the_read.withdrawn_by_the_agent != Err("decision_not_found".to_string()) {
+        wrong.push("the agent's withdrawal finds no held change");
+    }
+    if after_the_read.got_by_the_agent != Ok(()) {
+        wrong.push("a get shows the agent another agent of its mob");
+    }
+    if !shows_both(&after_the_read.directory_to_the_agent) {
+        wrong.push("a directory names the agent the agents of its mob");
+    }
     assert!(
-        after_the_read
-            .listed_to_the_agent
-            .as_ref()
-            .is_ok_and(|names| names.iter().any(|name| name == "desk")),
-        "after the read a list shows the agent the agents of its mob: {:?}",
-        after_the_read.listed_to_the_agent
+        wrong.is_empty(),
+        "after the read the calls are answered by the rules; not so: {wrong:?}\n{after_the_read:#?}"
     );
     assert_eq!(
         in_the_window, after_the_read,
@@ -2790,6 +2870,10 @@ async fn a_family_call_made_while_the_read_of_its_mob_is_owed_waits_for_the_read
 /// as long as a control request waits for it and no longer, and the call
 /// is then answered as before the wait existed: the member the record
 /// still cannot tell stays on the closed side (`private_requester`).
+///
+/// A call that does not judge by the record does not wait at all: while
+/// the read is owed the stdio host's list, and its plan of a create that
+/// names no peer, are answered well inside the bound.
 #[tokio::test]
 async fn a_family_call_whose_mobs_read_stays_owed_is_answered_at_the_bound_on_the_closed_side() {
     use crate::runtime::cross_mob_control::MEMBERS_APART_READ_WAIT;
@@ -2801,6 +2885,16 @@ async fn a_family_call_whose_mobs_read_stays_owed_is_answered_at_the_bound_on_th
         record,
         owed: _owed,
     } = restarted_host_whose_second_mob_owes_its_read().await;
+    let host_asked = std::time::Instant::now();
+    let listed_to_the_host = listed_in(&host, Some(&second_id)).await;
+    let planned_by_the_host = planned_as(
+        &host,
+        Some(&second_id),
+        crate::rpc::identity_methods::stdio_requester(),
+        a_create_of_a_runner(&[]),
+    )
+    .await;
+    let host_answered_after = host_asked.elapsed();
     let desk = crate::identity_creation::ChangeRequester::agent_recorded("desk");
     let asked = std::time::Instant::now();
     let planned = planned_as(&host, Some(&second_id), desk, a_create_of_a_runner(&[])).await;
@@ -2808,6 +2902,16 @@ async fn a_family_call_whose_mobs_read_stays_owed_is_answered_at_the_bound_on_th
     let still_owed = !record.has_read_the_mob(second_id.as_str());
     shut_down(&host, &[]).await;
 
+    assert!(
+        listed_to_the_host.is_ok() && planned_by_the_host == Ok("allow".to_string()),
+        "the host's list and its plan of a create that names no peer are answered while the \
+         read is owed: {listed_to_the_host:?}, {planned_by_the_host:?}"
+    );
+    assert!(
+        host_answered_after < MEMBERS_APART_READ_WAIT / 2,
+        "the host's two calls do not ask the record and did not wait for its read: they were \
+         answered after {host_answered_after:?}"
+    );
     assert!(
         still_owed,
         "the read of the mob stayed owed for the whole call"

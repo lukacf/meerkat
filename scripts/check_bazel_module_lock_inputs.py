@@ -28,8 +28,13 @@ Any other spelling (a call on one line, a call through another name bound to
 the extension, an indented call) is refused, two ways: every `from_cargo(` /
 `from_specs(` outside comment lines must be a call that was read, and every
 crate repository the module lock records (its `_generate_repo` entries) must
-be one that was read. Known limit: a line inside a multi-line string within a
-call that looks like the attribute would be taken for it; that takes intent.
+be one that was read. Known limit: the check reads text, not Starlark. A
+multi-line string can make a line look like the attribute within a call, or
+like a comment line (a line of the string that begins with `#` is skipped, and
+a call on it is not counted), and a call with no `from_cargo(` /
+`from_specs(` token at all (through `getattr`, say) is caught only by the
+module lock's record, so only once the module lock was refreshed with it.
+Each of these takes intent.
 
 It does not see how a recorded file was changed, only that the module lock
 records the file's current digest.

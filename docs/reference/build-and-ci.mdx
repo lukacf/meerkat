@@ -169,6 +169,13 @@ The offline gate (`make verify-bazel-module-lock-inputs`,
   such a call, and every crate repository the module lock records has to be
   one it read.
 
+The gate reads text, not Starlark, and that is its known limit. A multi-line
+string can make a line look like the attribute within a call, or like a
+comment line (a line of the string that begins with `#` is skipped), and a
+call with no `from_cargo(` or `from_specs(` token at all is caught only by the
+module lock's record, so only once the module lock was refreshed with it.
+Each of these takes intent.
+
 It does not see how a lockfile was changed, only that the module lock records
 it as it is. `scripts/test-bazel-module-lock-gate.sh` holds the gate and the
 refresh command to these cases.

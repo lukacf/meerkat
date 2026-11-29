@@ -2078,3 +2078,223 @@ async fn a_turn_refused_at_its_start_stores_nothing_an_earlier_release_cannot_re
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A turn that fails to its attempt cap
+// ---------------------------------------------------------------------------
+
+/// Executor that fails every apply carrying the input `failing` names, with
+/// a failure that is no refusal, so the machine starts that input again up
+/// to its attempt cap. The third start of that input, the one that ends it
+/// at the cap, tells the test it began and waits for one permit. Every other
+/// apply answers a result.
+struct FailingToTheCapExecutor {
+    session_id: SessionId,
+    batches: Arc<std::sync::Mutex<Vec<Vec<InputId>>>>,
+    failing: InputId,
+    third_start: Arc<crate::tokio::sync::Notify>,
+    release_third_start: Arc<crate::tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl CoreExecutor for FailingToTheCapExecutor {
+    async fn apply(
+        &mut self,
+        run_id: RunId,
+        primitive: RunPrimitive,
+    ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        let contributors = primitive.contributing_input_ids().to_vec();
+        let (call, failing_starts) = {
+            let mut batches = self
+                .batches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            batches.push(contributors.clone());
+            (
+                batches.len(),
+                batches
+                    .iter()
+                    .filter(|batch| batch.contains(&self.failing))
+                    .count(),
+            )
+        };
+        if contributors.contains(&self.failing) {
+            if failing_starts == 3 {
+                self.third_start.notify_one();
+                self.release_third_start
+                    .acquire()
+                    .await
+                    .map_err(|_| CoreExecutorError::Stopped)?
+                    .forget();
+            }
+            return Err(CoreExecutorError::apply_failed(
+                meerkat_core::lifecycle::core_executor::CoreApplyFailureCause::runtime_turn(
+                    "the turn fails at its start",
+                ),
+            ));
+        }
+        Ok(CoreApplyOutput::with_run_result(
+            RunBoundaryReceiptDraft {
+                run_id,
+                boundary: RunApplyBoundary::RunStart,
+                contributing_input_ids: contributors,
+                conversation_digest: None,
+                message_count: 0,
+            },
+            None,
+            run_result(&self.session_id, &format!("answer-{call}")),
+        ))
+    }
+
+    async fn cancel_after_boundary(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+
+    async fn stop_runtime_executor(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+}
+
+/// A turn whose every start fails ends at the attempt cap, and on a
+/// persistent runtime its input is archived with its receipt before the
+/// runtime puts the failed batch behind the queued work. A turn accepted
+/// while the last start was under way is queued behind it: it runs once, a
+/// turn accepted after it runs too, and the session keeps its registration.
+/// The failed turn is started three times and never again.
+#[tokio::test]
+async fn a_turn_ended_at_its_attempt_cap_leaves_the_turn_queued_behind_it_to_run() {
+    for persistent in [false, true] {
+        let machine = if persistent {
+            persistent_machine()
+        } else {
+            Arc::new(MeerkatMachine::ephemeral())
+        };
+        let session_id = SessionId::new();
+        let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let third_start = Arc::new(crate::tokio::sync::Notify::new());
+        let release_third_start = Arc::new(crate::tokio::sync::Semaphore::new(0));
+        let failing_input = keyed_prompt("failing");
+        let failing = failing_input.id().clone();
+        machine
+            .register_session_with_executor(
+                session_id.clone(),
+                Box::new(FailingToTheCapExecutor {
+                    session_id: session_id.clone(),
+                    batches: Arc::clone(&batches),
+                    failing: failing.clone(),
+                    third_start: Arc::clone(&third_start),
+                    release_third_start: Arc::clone(&release_third_start),
+                }),
+            )
+            .await
+            .expect("register the failing executor");
+        let registration = machine
+            .current_session_registration_witness(&session_id)
+            .await
+            .expect("the session is registered");
+
+        // The failing turn is alone: its first two starts fail and it is
+        // started again at once. Its third start waits on the gate.
+        let (outcome, failing_handle) = machine
+            .accept_input_with_completion(&session_id, failing_input)
+            .await
+            .expect("accept the failing turn");
+        assert!(outcome.is_accepted());
+        let failing_handle = failing_handle.expect("an accepted input has a completion handle");
+        tokio::time::timeout(BOUND, third_start.notified())
+            .await
+            .expect("the failing turn is started a third time");
+
+        // One turn is accepted while that third start is under way, so it is
+        // queued behind the failing turn when that turn ends at the cap.
+        let behind_input = keyed_prompt("behind");
+        let behind = behind_input.id().clone();
+        let (outcome, behind_handle) = machine
+            .accept_input_with_completion(&session_id, behind_input)
+            .await
+            .expect("accept the turn queued behind");
+        assert!(outcome.is_accepted());
+        let behind_handle = behind_handle.expect("an accepted input has a completion handle");
+        release_third_start.add_permits(1);
+
+        let failing_answer = answer_name(&answered(failing_handle).await);
+        let behind_answer = answer_name(&answered(behind_handle).await);
+        // One more turn, accepted once the turn queued behind was answered:
+        // the session's executor still serves.
+        let later_input = keyed_prompt("later");
+        let later = later_input.id().clone();
+        let later_answer = match machine
+            .accept_input_with_completion(&session_id, later_input)
+            .await
+        {
+            Err(error) => format!("not accepted: {error}"),
+            Ok((outcome, None)) => format!("no completion handle: {outcome:?}"),
+            Ok((_, Some(handle))) => answer_name(&answered(handle).await),
+        };
+
+        let stored = <MeerkatMachine as SessionServiceRuntimeExt>::input_state(
+            &machine,
+            &session_id,
+            &failing,
+        )
+        .await
+        .expect("the failing input's record is read")
+        .expect("the failing input has a record");
+        let still_registered = !registration.has_ended()
+            && machine
+                .current_session_registration_witness(&session_id)
+                .await
+                .is_some_and(|now| now.epoch_id() == registration.epoch_id());
+        let batches = batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        release_third_start.close();
+
+        assert_eq!(
+            (
+                batches,
+                failing_answer.as_str(),
+                behind_answer.as_str(),
+                later_answer.as_str(),
+                still_registered,
+            ),
+            (
+                vec![
+                    vec![failing.clone()],
+                    vec![failing.clone()],
+                    vec![failing.clone()],
+                    vec![behind],
+                    vec![later],
+                ],
+                "abandoned_with_error",
+                "completed",
+                "completed",
+                true,
+            ),
+            "persistent {persistent}: (the inputs of each start, the failing turn's answer, the \
+             turn queued behind, a turn accepted later, the session keeps its registration)"
+        );
+        // Read after the turn accepted later was answered, so after the sweep:
+        // the failing input's record is what the cap left, with the three
+        // attempts it was started for.
+        assert_eq!(
+            (
+                stored.seed.phase,
+                stored.seed.terminal_outcome,
+                stored.seed.attempt_count,
+            ),
+            (
+                crate::input_state::InputLifecycleState::Abandoned,
+                Some(crate::input_state::InputTerminalOutcome::Abandoned {
+                    reason: crate::input_state::InputAbandonReason::MaxAttemptsExhausted {
+                        attempts: 3
+                    },
+                }),
+                3,
+            ),
+            "persistent {persistent}: the failing input's stored record (phase, terminal \
+             record, attempts counted)"
+        );
+    }
+}

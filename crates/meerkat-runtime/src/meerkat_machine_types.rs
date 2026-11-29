@@ -1604,10 +1604,11 @@ meerkat_machine_runtime_internal_inputs!(
     InputQueueLifecycle => [
         ReserveStarterJobEndedTurn,
     ],
-    // The place a reserved job-end turn took in the chain, given back by
-    // the session's driver when the wake committed no new delivery.
+    // The settle of a job-end turn's open reservation, applied by the
+    // session's driver: the place is kept when the wake committed a new
+    // delivery and given back when it did not.
     InputQueueLifecycle => [
-        ReleaseStarterJobEndedTurn,
+        SettleStarterJobEndedTurnReservation,
     ],
 );
 

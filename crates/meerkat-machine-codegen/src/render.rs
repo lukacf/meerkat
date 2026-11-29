@@ -724,6 +724,15 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle",
     "RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached",
     "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning",
+    // The defer sweep's no-op for an input the machine's staged rollback
+    // resolution ended and a persistent driver archived before the sweep:
+    // declared beside the other arms of `DeferInputBehindBacklog` in the
+    // catalog, emitted here after every variant 0.9.19 published.
+    "DeferInputBehindBacklogEndedByStagedRollbackIdle",
+    "DeferInputBehindBacklogEndedByStagedRollbackAttached",
+    "DeferInputBehindBacklogEndedByStagedRollbackRunning",
+    "DeferInputBehindBacklogEndedByStagedRollbackRetired",
+    "DeferInputBehindBacklogEndedByStagedRollbackStopped",
     "ResolveAdmissionPlanStarterJobEndedContinuationIdle",
     "ResolveAdmissionPlanStarterJobEndedContinuationAttached",
     "ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle",
@@ -790,12 +799,15 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ReserveStarterJobEndedTurnWithheldIdle",
     "ReserveStarterJobEndedTurnWithheldAttached",
     "ReserveStarterJobEndedTurnWithheldRunning",
-    "ReleaseStarterJobEndedTurnReleasedIdle",
-    "ReleaseStarterJobEndedTurnReleasedAttached",
-    "ReleaseStarterJobEndedTurnReleasedRunning",
-    "ReleaseStarterJobEndedTurnKeptIdle",
-    "ReleaseStarterJobEndedTurnKeptAttached",
-    "ReleaseStarterJobEndedTurnKeptRunning",
+    "ResetStarterContinuationChainHoldingReservationIdle",
+    "ResetStarterContinuationChainHoldingReservationAttached",
+    "ResetStarterContinuationChainHoldingReservationRunning",
+    "SettleStarterJobEndedTurnReservationKeptIdle",
+    "SettleStarterJobEndedTurnReservationKeptAttached",
+    "SettleStarterJobEndedTurnReservationKeptRunning",
+    "SettleStarterJobEndedTurnReservationReleasedIdle",
+    "SettleStarterJobEndedTurnReservationReleasedAttached",
+    "SettleStarterJobEndedTurnReservationReleasedRunning",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

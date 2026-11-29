@@ -228,7 +228,8 @@ pub(crate) enum AttentionLedgerError {
     /// Not settled yet, and not closed: the next act that settles counts
     /// the resolution or unseats the witness. A read never settles: the
     /// acts that do are a decision, the ask whether an attempt may be
-    /// handed over again, a completion, a withdrawal and a reconciliation.
+    /// handed over again, a completion, a withdrawal, a reconciliation and
+    /// the settling reading a host makes at its start.
     /// It is answered only when the witness's epoch is the ledger's. No
     /// record is listed; the same read may be asked again after one of
     /// those acts.
@@ -1907,6 +1908,26 @@ impl MemoryWorkGraphState {
         Ok(awaiting)
     }
 
+    /// One settling reading of the witness, for a host's start, with
+    /// nothing written to the ledger. A witness that was told of a resolution
+    /// and has not counted it (a process killed between the ledger's commit
+    /// and the witness's count) is settled by the next decision, attempt ask
+    /// or resolution; where no such act comes, the reads of the ledger's
+    /// records would answer "not settled yet" for good. A host calls this once
+    /// at its start, after it gave the store its witness. The witness is read
+    /// inside the store's write serialization, as in every act, and the answer
+    /// is the machine's: whether the witness carries the ledger now.
+    fn settle_attention_continuity(&self) -> Result<bool, AttentionLedgerError> {
+        let ledger_epoch = self
+            .attention_ledger_epoch
+            .ok_or(AttentionLedgerError::NoLedger)?;
+        self.resolution_needs_the_witness()?;
+        Ok(ledger_continuity_carried(
+            self.observe_continuity(),
+            ledger_epoch,
+        )?)
+    }
+
     /// The head of a read of the ledger's records: the ledger's epoch and
     /// the continuity observation, taken with the witness's reading that
     /// settles nothing. Refused typed before any row: no ledger, a handle
@@ -2437,6 +2458,12 @@ impl MemoryWorkGraphStore {
     ) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
         let guard = self.inner.read().await;
         guard.attention_records_awaiting_reconciliation(realm_id, namespace, scope, Utc::now())
+    }
+
+    /// The settling reading a host makes once at its start: see the
+    /// state's method of the same name.
+    pub(crate) async fn settle_attention_continuity(&self) -> Result<bool, AttentionLedgerError> {
+        self.inner.write().await.settle_attention_continuity()
     }
 
     /// The namespaces that hold ledger rows: see the state's method of the
@@ -3293,6 +3320,36 @@ fn ledger_head_facts(conn: &Connection) -> Result<AttentionLedgerHeadFacts, Atte
         committed_resolutions: u64::try_from(committed_resolutions).map_err(ledger_store_error)?,
         enrolled,
     })
+}
+
+/// The durable store's settling reading for a host's start, inside the
+/// caller's write transaction: the head, the witness's settling reading,
+/// and the machine's answer for them. Nothing is written to the ledger.
+#[cfg(not(target_arch = "wasm32"))]
+fn settle_continuity_in(
+    conn: &Connection,
+    witness: Option<&dyn AttentionContinuityWitness>,
+) -> Result<bool, AttentionLedgerError> {
+    let ledger_epoch = require_ledger_epoch(conn)?;
+    let head = ledger_head_facts(conn)?;
+    if head.enrolled && witness.is_none() {
+        return Err(AttentionLedgerError::WitnessNotHeld);
+    }
+    let reading = match witness {
+        Some(witness) => witness.reading(&ConnectionLedgerView {
+            conn,
+            head: head.clone(),
+        }),
+        None => AttentionContinuityReading::names_nothing(),
+    };
+    Ok(ledger_continuity_carried(
+        ContinuityObservation {
+            reading,
+            ledger_starts: head.committed_starts,
+            ledger_resolutions: head.committed_resolutions,
+        },
+        ledger_epoch,
+    )?)
 }
 
 /// The head of a read of the durable ledger's records: the ledger's epoch
@@ -4204,6 +4261,25 @@ impl SqliteWorkGraphStore {
                 });
             }
             Ok(Ok(receipts))
+        })?
+    }
+
+    /// One settling reading of the witness, for a host's start, with
+    /// nothing written to the ledger. A witness that was told of a resolution
+    /// and has not counted it (a process killed between the ledger's commit
+    /// and the witness's count) is settled by the next decision, attempt ask
+    /// or resolution; where no such act comes, the reads of the ledger's
+    /// records would answer "not settled yet" for good. A host calls this once
+    /// at its start, after it gave the store its witness. The witness is read
+    /// inside the store's write serialization, as in every act, and the answer
+    /// is the machine's: whether the witness carries the ledger now.
+    pub(crate) fn settle_attention_continuity(&self) -> Result<bool, AttentionLedgerError> {
+        let witness = self.attention_continuity_witness();
+        self.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(ledger_store_error)?;
+            Ok(settle_continuity_in(&tx, witness))
         })?
     }
 
@@ -11488,5 +11564,120 @@ pub(super) mod tests {
             ),
             "{another_epoch:?}"
         );
+    }
+
+    /// A HOST'S START SETTLES THE WITNESS WHERE NO ACT WOULD. A process is
+    /// killed between a resolution's commit and the witness's count, and
+    /// nobody decides a binding of the store afterwards: no decision,
+    /// attempt ask or resolution comes, so nothing settles the witness and
+    /// the reads answer "not settled yet" each time they are asked. The
+    /// settling reading a host makes once at its start counts the
+    /// resolution and writes nothing to the ledger, and the reads answer.
+    /// On a state that was put back it unseats the witness and answers
+    /// that the ledger is not carried, as every settling act does. The
+    /// memory store has the same entry.
+    #[tokio::test]
+    async fn attention_host_start_settling_reading_ends_not_settled_yet() {
+        use attention_dsl::AttentionReconciliationScope as Scope;
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("ended, then the process died").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        scene.witness.refuse_next("resolutions_committed");
+        scene
+            .complete(&binding, item.revision, 0)
+            .expect("the completion stands");
+        let scene = scene.reopen();
+        let rows = scene.ledger_rows();
+        for asked in 0..2 {
+            let refused = scene.store.attention_records_awaiting_reconciliation_at(
+                &item.realm_id,
+                &item.namespace,
+                Scope::NamedRecord,
+                Utc::now(),
+            );
+            assert!(
+                matches!(refused, Err(AttentionLedgerError::AnnouncementOutstanding)),
+                "asked {asked}: {refused:?}"
+            );
+        }
+        assert_eq!(scene.witness.counts(), (1, 0));
+
+        assert!(
+            scene
+                .store
+                .settle_attention_continuity()
+                .expect("the settling reading"),
+            "the witness carries the ledger"
+        );
+        assert_eq!(scene.witness.counts(), (1, 1));
+        assert!(!scene.witness.unseated());
+        assert_eq!(
+            scene.ledger_rows(),
+            rows,
+            "nothing is written to the ledger"
+        );
+        assert_eq!(head_counts(&scene), (1, 1));
+        assert!(
+            scene
+                .store
+                .attention_records_awaiting_reconciliation_at(
+                    &item.realm_id,
+                    &item.namespace,
+                    Scope::NamedRecord,
+                    Utc::now(),
+                )
+                .expect("the read answers")
+                .is_empty()
+        );
+
+        // A state put back to before the turn's end.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("ended, then put back").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let aside = tempfile::tempdir().expect("a place aside");
+        copy_store_files(&scene, aside.path());
+        scene
+            .complete(&binding, item.revision, 0)
+            .expect("the completion");
+        put_store_files_back(&scene, aside.path());
+        let scene = scene.reopen();
+        assert!(
+            !scene
+                .store
+                .settle_attention_continuity()
+                .expect("the settling reading"),
+            "a ledger that was put back is not carried"
+        );
+        assert!(scene.witness.unseated());
+
+        // The memory store.
+        let scene = Scene::new("ended in memory, settled at a start").await;
+        let revision = scene.item.revision;
+        assert_eq!(
+            scene.decide_at(revision, 0, Utc::now()).await,
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        scene.witness.refuse_next("resolutions_committed");
+        scene
+            .complete(revision, 0)
+            .await
+            .expect("the completion stands");
+        let refused = scene.store.attention_ledger_namespaces().await;
+        assert!(
+            matches!(refused, Err(AttentionLedgerError::AnnouncementOutstanding)),
+            "{refused:?}"
+        );
+        assert!(
+            scene
+                .store
+                .settle_attention_continuity()
+                .await
+                .expect("the settling reading")
+        );
+        scene
+            .store
+            .attention_ledger_namespaces()
+            .await
+            .expect("the listing answers");
     }
 }

@@ -41,6 +41,7 @@ import {
   MOB_CHAIN_CLIPPY_HEADS,
   MOB_CHAIN_INVALIDATED,
   PARTITIONED_UNIT_PACKAGES,
+  PR_UNIT_BUDGET_MINUTES,
   ROW_DURATIONS,
   UNIT_ROWS_APART,
   UNIT_SOLO_PACKAGES,
@@ -96,6 +97,11 @@ function planFor(paths, extra = []) {
   return JSON.parse(result.stdout);
 }
 
+// A unit row's model cap: a partitioned lane's own (`budgetMinutes` in
+// PARTITIONED_UNIT_PACKAGES), every other row's the packing cap.
+const unitRowBudget = (plan, row) =>
+  (row.partition !== undefined ? plan.pr_unit_lane_budget_minutes[row.packages[0]] : undefined) ?? plan.pr_unit_budget_minutes;
+
 // A two-wave lane's rows from its GitHub outputs, both waves together: which
 // wave a row starts in is the duration table's call.
 function bothWaves(lines, first, rest) {
@@ -133,9 +139,14 @@ function assertLanes(plan, label) {
     assert.equal(plan.package_model[name].heavy_chain, true, `${label}: ${name} is deferred only because it compiles meerkat-mob`);
   }
   for (const shard of unitRows.shards) {
+    const budget = unitRowBudget(plan, shard);
     assert.ok(
-      shard.estimated_minutes <= plan.pr_unit_budget_minutes,
-      `${label}: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${plan.pr_unit_budget_minutes} min budget`,
+      shard.estimated_minutes <= budget,
+      `${label}: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${budget} min budget`,
+    );
+    assert.ok(
+      shard.packages.length === 1 || shard.estimated_minutes <= plan.pr_unit_budget_minutes,
+      `${label}: packed unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${plan.pr_unit_budget_minutes} min packing cap`,
     );
     for (const name of shard.packages) {
       assert.ok(!plan.package_model[name].heavy_chain, `${label}: ${name} must not run its unit tests in the pull request`);
@@ -705,10 +716,18 @@ function assertArchivedLanes(plan, label) {
 
 // Runtime's ordinary unit tests remain in the pull request even when its
 // authorization dependency has native facade fixtures in its own dev graph.
-// The lane runs as the rows of its hash partitions (below).
+// The lane runs as the rows of its hash partitions (below), under a model
+// cap of its own; the packing cap of the other rows stays where it was.
 {
   const plan = planFor(["crates/meerkat-runtime/src/lib.rs"]);
-  assert.equal(plan.pr_unit_budget_minutes, 21, "runtime uses the 21-minute surrogate packing cap");
+  assert.equal(plan.pr_unit_budget_minutes, 21, "the packing cap of the pull-request unit rows stays 21");
+  assert.deepEqual(plan.pr_unit_lane_budget_minutes, { "meerkat-runtime": 24 }, "runtime's partitioned lane has the one cap of its own");
+  for (const lane of PARTITIONED_UNIT_PACKAGES) {
+    assert.ok(
+      lane.budgetMinutes === undefined || lane.budgetMinutes > PR_UNIT_BUDGET_MINUTES,
+      `${lane.package}: a lane's own cap is above the packing cap`,
+    );
+  }
   assert.deepEqual(
     unitLanesOf(unitOf(plan).shards, "runtime touch").map((shard) => shard.packages).sort(),
     [["meerkat-runtime"]],
@@ -716,8 +735,12 @@ function assertArchivedLanes(plan, label) {
   );
   assert.deepEqual(plan.unit_deferred, [], "runtime unit tests are not deferred");
   assert.ok(!plan.unit_deferred_chain.includes("meerkat-runtime"), "runtime remains outside the mob build chain");
-  const runtimeLane = unitOf(plan).shards.find((shard) => shard.packages.includes("meerkat-runtime"));
-  assert.ok(runtimeLane.estimated_minutes <= plan.pr_unit_budget_minutes, "runtime's unit lane fits the budget");
+  const runtimeRows = unitOf(plan).shards.filter((shard) => shard.packages.includes("meerkat-runtime"));
+  assert.ok(runtimeRows.length > 0, "runtime's unit lane has rows");
+  for (const row of runtimeRows) {
+    assert.equal(unitRowBudget(plan, row), 24, `${row.name}: a partition row has the lane's own cap`);
+    assert.ok(row.estimated_minutes <= 24, `${row.name}: runtime's unit lane fits its cap`);
+  }
 }
 
 // A partitioned unit lane (PARTITIONED_UNIT_PACKAGES): a pull request runs
@@ -877,13 +900,21 @@ function assertArchivedLanes(plan, label) {
 }
 
 // Budget by construction: every package outside the chain models under the
-// pull-request unit budget on its own, so no changed-package plan can
-// exceed it; every package inside the chain is deferred.
+// pull-request unit budget on its own (a partitioned lane's package under
+// that lane's own cap), so no changed-package plan can exceed it; every
+// package inside the chain is deferred. A whole-workspace pull request packs
+// no row above the packing cap.
 {
   const plan = planFor(["Cargo.lock"]);
   for (const [name, model] of Object.entries(plan.package_model)) {
     if (!model.heavy_chain) {
-      assert.ok(model.estimated_minutes <= plan.pr_unit_budget_minutes, `${name} models ${model.estimated_minutes} min alone, over budget`);
+      const budget = plan.pr_unit_lane_budget_minutes[name] ?? plan.pr_unit_budget_minutes;
+      assert.ok(model.estimated_minutes <= budget, `${name} models ${model.estimated_minutes} min alone, over its ${budget} min budget`);
+    }
+  }
+  for (const row of plan.unit_shards) {
+    if (row.packages.length > 1) {
+      assert.ok(row.estimated_minutes <= plan.pr_unit_budget_minutes, `${row.name} is packed under the packing cap`);
     }
   }
   assert.deepEqual(plan.unit_deferred, plan.unit_deferred_chain, "workspace mode defers exactly the chain");

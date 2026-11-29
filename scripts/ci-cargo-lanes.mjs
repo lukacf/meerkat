@@ -158,9 +158,16 @@
 // path reached 1146 and 1207 s. Runtime's lane therefore runs as two hash
 // partitions (PARTITIONED_UNIT_PACKAGES below). Every partition's row builds
 // the whole crate, so each row models the lane's whole build, and another
-// partition would not lower it. The cap sits above the
-// gate's 18-minute execution budget because it is a model threshold; the
-// gate itself is unchanged.
+// partition would not lower it. A partitioned lane therefore has a model
+// cap of its own (`budgetMinutes` in PARTITIONED_UNIT_PACKAGES, beside the
+// hosted row times it rests on), and PR_UNIT_BUDGET_MINUTES stays the cap
+// of every other row and the packing threshold: with a cap of 21.2 or more
+// a whole-workspace pull request packs Core's rows otherwise, its meerkat+5
+// row then modelling 21.2 (18.9 at 21), and a row of that name took 1144 s
+// on pull request run 45867331773, the execution path (1195 s) the gate
+// failed that run on. The caps sit above
+// the gate's 18-minute execution budget because they are model thresholds;
+// the gate itself is unchanged.
 // The enforced limits are the CI gate's: 1080 s of lane execution and 1200 s
 // push-to-terminal, runner queue excluded (CI_MAX_EXEC_SECONDS and
 // CI_MAX_TERMINAL_SECONDS in ci.yml); ordinary hosted runs supply the
@@ -339,7 +346,31 @@ export const UNIT_SOLO_PACKAGES = ["xtask"];
 // ARCHIVED_UNIT_LANES archive builds it once, but runs on the push only and
 // would add a second job's setup and an artifact transfer to the path. The
 // lane counts once toward the plan's shard cap.
-export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitions: 2 }];
+// `budgetMinutes` is the lane's own model cap, in place of
+// PR_UNIT_BUDGET_MINUTES: its rows are never packed, each models the whole
+// crate's build, and what bounds a row is the gate's 1080 s of execution
+// path (the change classification plus the row). Measured on 24 rows of 12
+// hosted runs of 2026-11-26 and 27 (pull requests 45860474734, 45867331773,
+// 45928707258, 45967270975, 45987314961, 45990870692 and 46058072983;
+// pushes 45999560148, 46006162682, 46041534647, 46069266100 and
+// 46079049849), every one at 544,793 or 544,812 lines, a model of 20.9: on
+// eleven of the runs a row took 404-825 s (build 231-389 s, 176-316 s of it
+// meerkat-runtime's own compile; its share of the tests 126-381 s) after
+// 42-71 s of classification, an execution path of 446-870 s. On
+// 45867331773, whose critical path waited 6122 s for runners, the rows took
+// 694 and 1067 s (build 484 and 647 s), paths of 745 and 1118 s, the second
+// over the gate. One tree's build so varies by a factor of two between runners,
+// while the model's minute (35,000 lines) stands for 11-20 s of the crate's
+// own compile on the eleven: the lines the cap counts are not what moves a
+// row across the gate. 24 holds the crate up to 654,749 lines at its
+// closure of 19 (20% above the measured trees; it grew about 1,500 lines a
+// day from 0.9.11 to 0.9.19). If its own compile scales with its lines, an
+// inference, the slowest of the eleven then takes about 890 s on a path of
+// about 935 s. When the lane models above its cap, measure the rows again
+// before raising it. When the measured path has no room, split the crate's
+// unit-test modules into parts built apart (UNIT_SPLIT_PACKAGES), which
+// lowers each row's build; another hash partition does not.
+export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitions: 2, budgetMinutes: 24 }];
 // Packages whose unit tests never build in one row: a packed row holding
 // both gives `apart` a row of its own; the other rows stay as packed.
 // meerkat-comms' tests need meerkat-runtime, which compiled beside
@@ -2943,9 +2974,19 @@ function plan(args) {
       if (!Number.isInteger(lane.partitions) || lane.partitions < 2) {
         throw new Error(`partitioned unit lane ${lane.package} needs at least two partitions`);
       }
+      if (lane.budgetMinutes !== undefined && !(Number.isFinite(lane.budgetMinutes) && lane.budgetMinutes > PR_UNIT_BUDGET_MINUTES)) {
+        throw new Error(`partitioned unit lane ${lane.package}: budgetMinutes must be a number above the ${PR_UNIT_BUDGET_MINUTES} min packing cap`);
+      }
       return [lane.package, lane.partitions];
     }),
   );
+  // A partitioned lane's own model cap; every other row has the packing cap.
+  const unitLaneBudgets = new Map(
+    PARTITIONED_UNIT_PACKAGES.filter((lane) => lane.budgetMinutes !== undefined).map((lane) => [lane.package, lane.budgetMinutes]),
+  );
+  const unitRowBudget = (row) =>
+    (row.partition !== undefined ? unitLaneBudgets.get(row.packages[0]) : undefined) ?? PR_UNIT_BUDGET_MINUTES;
+  result.pr_unit_lane_budget_minutes = Object.fromEntries(unitLaneBudgets);
 
   if (releaseProjection) {
     result.mode = RELEASE_PROJECTION_MODE;
@@ -3138,9 +3179,10 @@ function plan(args) {
       ),
     ];
     for (const shard of result.unit_shards) {
-      if (shard.estimated_minutes > PR_UNIT_BUDGET_MINUTES) {
+      const budget = unitRowBudget(shard);
+      if (shard.estimated_minutes > budget) {
         throw new Error(
-          `internal error: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${PR_UNIT_BUDGET_MINUTES} min budget`,
+          `internal error: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${budget} min budget`,
         );
       }
     }

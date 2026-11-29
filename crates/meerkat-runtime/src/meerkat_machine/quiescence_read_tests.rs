@@ -2220,6 +2220,7 @@ mod live_close_replay {
             "a recycled driver keeps the machine's fact: {recycled:#?}"
         );
 
+        assert!(machine.session_live_close_replay_outstanding(&session_id));
         machine
             .unregister_session(&session_id)
             .await
@@ -2230,6 +2231,10 @@ mod live_close_replay {
                 SessionQuiescenceUnavailable::LiveCloseReplayOutstanding
             ),
             "no entry, and the earlier entry's replay has not ended: not simply absent"
+        );
+        assert!(
+            machine.session_live_close_replay_outstanding(&session_id),
+            "the custody is counted for a session with no entry: a caller that does not ask through the quiescence read still sees it"
         );
         machine
             .register_session(session_id.clone())
@@ -2246,8 +2251,14 @@ mod live_close_replay {
         );
         assert!(!again.is_quiet(), "{again:#?}");
 
+        assert!(machine.session_live_close_replay_outstanding(&session_id));
+
         // The earlier entry's replay ends now.
         custody.finish().await;
+        assert!(
+            !machine.session_live_close_replay_outstanding(&session_id),
+            "the ended custody left the set"
+        );
         let ended = read(&machine, &session_id, &comms);
         assert_eq!(
             ended.live_close_replay,
@@ -2287,6 +2298,8 @@ mod live_close_replay {
             read(&machine, &session_id, &comms).live_close_replay,
             SessionLiveCloseReplay::Running
         );
+        assert!(machine.session_live_close_replay_outstanding(&session_id));
+        assert!(!machine.session_live_close_replay_outstanding(&other_id));
         let other = read(&machine, &other_id, &other_comms);
         assert_eq!(
             other.live_close_replay,

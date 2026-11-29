@@ -254,4 +254,29 @@ impl MeerkatMachine {
             degraded: sampled.degraded,
         })
     }
+
+    /// Whether a close replay custody of `session_id` is outstanding in this
+    /// process: the replay a live channel's close detached may still write
+    /// rows on the session, whether or not the session has a runtime entry
+    /// now. One sample of the process's custody set, taken without waiting
+    /// and without the runtime's map of sessions; it changes nothing.
+    ///
+    /// For a caller that reads a session it does not ask through
+    /// [`Self::session_quiescence`] (a session with no entry and no comms
+    /// runtime to pass): [`Self::session_work_state`] answers from durable
+    /// work and does not see a custody. While this is true the session's
+    /// live work is not settled. A custody is begun only by the close of a
+    /// channel bound on a registered entry, so for a session that stays
+    /// without an entry the answer only ever goes from true to false.
+    ///
+    /// Custodies exist only with the `live` feature: without it this is
+    /// always false.
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn session_live_close_replay_outstanding(&self, session_id: &SessionId) -> bool {
+        self.live_close_replay_custodies.any(session_id)
+    }
 }

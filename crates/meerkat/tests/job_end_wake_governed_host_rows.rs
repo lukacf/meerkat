@@ -49,7 +49,12 @@
     feature = "mcp",
     unix
 ))]
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::disallowed_methods
+)]
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -860,23 +865,61 @@ fn provision_grants(paths: &RealmPaths) -> (GrantLineageRef, GrantLineageRef) {
 }
 
 /// The realm on disk and its grants, provisioned once. A row opens it once,
-/// or again after it ended a composition (a restart).
+/// or again after it ended a composition (a restart), in this process or in
+/// another: the grants are kept beside the realm for a later process.
 struct Provisioned {
-    temp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    /// The directory's owner, in the process that made it.
+    _temp: Option<tempfile::TempDir>,
     controller_grant: GrantLineageRef,
     operation_grant: GrantLineageRef,
 }
 
 impl Provisioned {
-    /// The realm is materialized, its grant owner provisioned beside it and
-    /// released.
+    /// The name of the file that keeps the two grants beside the realm.
+    const GRANTS: &'static str = "provisioned-grants.json";
+
+    /// A realm in a directory of its own: materialized, its grant owner
+    /// provisioned beside it and released.
     async fn new() -> Arc<Self> {
         let temp = tempfile::tempdir().expect("state root");
-        drop(open_realm(temp.path(), RealmGovernance::Ungoverned).await);
-        let paths = meerkat_store::realm_paths_in(temp.path(), REALM);
+        let root = temp.path().to_path_buf();
+        Self::provision(root, Some(temp)).await
+    }
+
+    /// The same, under `root`, which another process owns.
+    async fn at(root: &Path) -> Arc<Self> {
+        Self::provision(root.to_path_buf(), None).await
+    }
+
+    async fn provision(root: std::path::PathBuf, temp: Option<tempfile::TempDir>) -> Arc<Self> {
+        drop(open_realm(&root, RealmGovernance::Ungoverned).await);
+        let paths = meerkat_store::realm_paths_in(&root, REALM);
         let (controller_grant, operation_grant) = provision_grants(&paths);
+        std::fs::write(
+            root.join(Self::GRANTS),
+            serde_json::to_vec(&(&controller_grant, &operation_grant)).expect("grants as json"),
+        )
+        .expect("keep the grants beside the realm");
         Arc::new(Self {
-            temp,
+            root,
+            _temp: temp,
+            controller_grant,
+            operation_grant,
+        })
+    }
+
+    /// A realm an earlier process provisioned under `root`, with the grants
+    /// it kept there. `temp` is the directory's owner, when this process
+    /// made it.
+    fn existing(root: &Path, temp: Option<tempfile::TempDir>) -> Arc<Self> {
+        let (controller_grant, operation_grant) = serde_json::from_slice(
+            &std::fs::read(root.join(Self::GRANTS)).expect("the grants kept beside the realm"),
+        )
+        .expect("the kept grants");
+        Arc::new(Self {
+            root: root.to_path_buf(),
+            _temp: temp,
             controller_grant,
             operation_grant,
         })
@@ -955,7 +998,7 @@ impl Governed {
             "OBS {row} a life of the realm started at {} (UTC wall clock); every later time of this life is milliseconds from here",
             chrono::Utc::now().to_rfc3339()
         );
-        let root = realm.temp.path();
+        let root = realm.root.as_path();
         let controller_grant = realm.controller_grant.clone();
         let operation_grant = realm.operation_grant.clone();
         let (arm_delivery, stored_session, prompts_before) = match life {
@@ -1173,7 +1216,7 @@ impl Governed {
 
     /// The realm's directory on disk: where a row keeps its marker files.
     fn dir(&self) -> &Path {
-        self.realm.temp.path()
+        self.realm.root.as_path()
     }
 
     /// The last pass of the host's delivery owner, as text.
@@ -1942,12 +1985,33 @@ async fn a_job_end_committed_before_a_restart_is_refused_for_good_and_rides_the_
         "a turn started with no delivery owner armed"
     );
     let (session_id, prompts) = first.end_life().await;
-
-    // The second life: the realm opened again, the stored session built
-    // again, the host's delivery owner armed. The recovered registration
-    // holds no starter fact, so the committed row is refused for good.
-    let second = Governed::open_life(
+    refused_for_good_in_the_next_life(
         "A5",
+        provisioned,
+        session_id,
+        prompts,
+        &job_id,
+        "a5-result-token",
+    )
+    .await;
+}
+
+/// The life after a restart: the realm opened again, the stored session
+/// built again, the host's delivery owner armed. The recovered registration
+/// holds no starter fact, so a job end's continuation committed before the
+/// restart is refused for good at the owner's pass: no turn, the host not
+/// asked; the job's end reaches the agent as the ordinary notice once its
+/// shell is used.
+async fn refused_for_good_in_the_next_life(
+    row: &'static str,
+    provisioned: Arc<Provisioned>,
+    session_id: SessionId,
+    prompts: usize,
+    job_id: &str,
+    token: &str,
+) {
+    let second = Governed::open_life(
+        row,
         provisioned,
         Life::Restarted {
             session_id,
@@ -1956,7 +2020,7 @@ async fn a_job_end_committed_before_a_restart_is_refused_for_good_and_rides_the_
     )
     .await;
     let settled = second
-        .job_end_continuation_within(&job_id, JOB_END_BOUND, |status| {
+        .job_end_continuation_within(job_id, JOB_END_BOUND, |status| {
             status.starts_with("Refused")
         })
         .await;
@@ -1984,7 +2048,195 @@ async fn a_job_end_committed_before_a_restart_is_refused_for_good_and_rides_the_
         "the host was asked to resume work for a registration that did not start the job"
     );
     second
-        .notice_rides_the_next_prompt(&job_id, "a5-result-token", true)
+        .notice_rides_the_next_prompt(job_id, token, true)
         .await;
     second.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// The restart as two OS processes
+// ---------------------------------------------------------------------------
+//
+// A child host process (this test binary, started on one fixture test)
+// provisions the realm, opens it governed with NO delivery owner, lets the
+// agent start a background job that ends, and so leaves the job end's
+// continuation committed and undelivered. It then ends: by an ordinary stop
+// (the life ended in order, the process exits) in one row, killed in the
+// other. This process then opens the same state as the next host.
+
+/// Arms the child fixture and says how the child ends: `stop` or `kill`.
+const CHILD_PHASE_ENV: &str = "MEERKAT_GOVERNED_JOB_END_CHILD_PHASE";
+/// The state root the child provisions and the next process opens.
+const CHILD_ROOT_ENV: &str = "MEERKAT_GOVERNED_JOB_END_CHILD_ROOT";
+/// The child fixture's test name, as libtest's `--exact` matches it.
+const CHILD_TEST: &str = "governed_host_first_life_child";
+/// What the child's job prints.
+const CHILD_TOKEN: &str = "two-process-result-token";
+/// Bound on the child reaching its marker; a child that exits first fails
+/// the row at once.
+const CHILD_BOUND: Duration = Duration::from_mins(3);
+/// The file the child writes last, when the row is committed (and, for an
+/// ordinary stop, when its life has ended).
+const CHILD_MARKER: &str = "child-done";
+
+/// What the child host left for the next process, read from its files.
+struct LeftByTheChild {
+    session_id: SessionId,
+    job_id: String,
+    prompts: usize,
+    /// The job end's continuation as the child last read it.
+    continuation: String,
+}
+
+/// The first host process. Without its environment it does nothing, so a
+/// plain run of this target stays harmless.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn governed_host_first_life_child() {
+    let (Some(root), Some(phase)) = (
+        std::env::var_os(CHILD_ROOT_ENV).map(std::path::PathBuf::from),
+        std::env::var_os(CHILD_PHASE_ENV),
+    ) else {
+        return;
+    };
+    let first = Governed::open_life(
+        "child",
+        Provisioned::at(&root).await,
+        Life::First { delivery: false },
+    )
+    .await;
+    let job_id = first
+        .start_job("child_start", &format!("sleep 0.3; printf {CHILD_TOKEN}"))
+        .await;
+    let continuation = first
+        .job_end_continuation_within(&job_id, JOB_END_BOUND, |status| {
+            status.starts_with("Pending")
+        })
+        .await;
+    std::fs::write(root.join("child-session-id"), first.session_id.to_string())
+        .expect("session id");
+    std::fs::write(root.join("child-job-id"), &job_id).expect("job id");
+    std::fs::write(root.join("child-continuation"), &continuation).expect("continuation");
+    std::fs::write(
+        root.join("child-prompts"),
+        first.prompts.load(Ordering::SeqCst).to_string(),
+    )
+    .expect("prompts");
+    if phase == "stop" {
+        // An ordinary stop: the life ends in order, then the process exits.
+        first.end_life().await;
+        std::fs::write(root.join(CHILD_MARKER), b"stopped").expect("marker");
+    } else {
+        // The parent kills this process while the composition is live.
+        std::fs::write(root.join(CHILD_MARKER), b"ready").expect("marker");
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Starts the child host on `root`, waits for its marker, and ends it:
+/// waits for its own exit after an ordinary stop, or kills it.
+async fn run_the_first_host_process(row: &str, root: &Path, phase: &str) -> LeftByTheChild {
+    let log = std::fs::File::create(root.join("child.log")).expect("child log");
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
+        .env(CHILD_PHASE_ENV, phase)
+        .env(CHILD_ROOT_ENV, root)
+        .stdout(log.try_clone().expect("child log"))
+        .stderr(log)
+        .spawn()
+        .expect("start the first host process");
+    let child_log = || std::fs::read_to_string(root.join("child.log")).unwrap_or_default();
+    let started = Instant::now();
+    while !root.join(CHILD_MARKER).exists() {
+        if let Some(status) = child.try_wait().expect("poll the first host process") {
+            panic!(
+                "the first host process exited before its marker ({status}): {}",
+                child_log()
+            );
+        }
+        if started.elapsed() > CHILD_BOUND {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the first host process never reached its marker: {}",
+                child_log()
+            );
+        }
+        tokio::time::sleep(SAMPLE).await;
+    }
+    let ended = if phase == "stop" {
+        // The child returns from its fixture test and exits by itself.
+        let deadline = Instant::now() + CHILD_BOUND;
+        loop {
+            if let Some(status) = child.try_wait().expect("poll the first host process") {
+                break format!("exited by itself: {status}");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "the stopped first host process did not exit: {}",
+                    child_log()
+                );
+            }
+            tokio::time::sleep(SAMPLE).await;
+        }
+    } else {
+        child.kill().expect("kill the first host process");
+        format!(
+            "killed: {}",
+            child.wait().expect("reap the first host process")
+        )
+    };
+    let read = |name: &str| {
+        std::fs::read_to_string(root.join(name))
+            .unwrap_or_else(|error| panic!("the child left no {name}: {error}: {}", child_log()))
+    };
+    let left = LeftByTheChild {
+        session_id: SessionId::parse(read("child-session-id").trim()).expect("session id"),
+        job_id: read("child-job-id").trim().to_string(),
+        prompts: read("child-prompts").trim().parse().expect("prompts"),
+        continuation: read("child-continuation").trim().to_string(),
+    };
+    println!(
+        "OBS {row} the first host process ({phase}) {ended} after {} ms; it left session {}, job {}, {} prompt(s) bound, the job end's continuation: {}",
+        started.elapsed().as_millis(),
+        left.session_id,
+        left.job_id,
+        left.prompts,
+        left.continuation
+    );
+    left
+}
+
+/// One host process leaves a committed, undelivered job-end row and ends
+/// (`phase`); this process is the next host on the same state.
+async fn restart_as_two_processes(row: &'static str, phase: &str) {
+    let temp = tempfile::tempdir().expect("state root");
+    let root = temp.path().to_path_buf();
+    let left = run_the_first_host_process(row, &root, phase).await;
+    assert!(
+        left.continuation.starts_with("Pending"),
+        "the first host process left no committed, undelivered row: {}",
+        left.continuation
+    );
+    refused_for_good_in_the_next_life(
+        row,
+        Provisioned::existing(&root, Some(temp)),
+        left.session_id,
+        left.prompts,
+        &left.job_id,
+        CHILD_TOKEN,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_end_left_by_a_host_process_that_stopped_is_refused_for_good_by_the_next_process() {
+    restart_as_two_processes("T1", "stop").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_end_left_by_a_host_process_that_was_killed_is_refused_for_good_by_the_next_process()
+{
+    restart_as_two_processes("T2", "kill").await;
 }

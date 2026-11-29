@@ -1600,9 +1600,14 @@ meerkat_machine_runtime_internal_inputs!(
     ],
     // The reservation of a job-end turn that the retained-work carrier
     // delivers, applied by the session's driver under the continuation
-    // arm's own bound and "no active turn" rule.
+    // arm's bound, one per wake that hands an end over.
     InputQueueLifecycle => [
         ReserveStarterJobEndedTurn,
+    ],
+    // The place a reserved job-end turn took in the chain, given back by
+    // the session's driver when the wake committed no new delivery.
+    InputQueueLifecycle => [
+        ReleaseStarterJobEndedTurn,
     ],
 );
 

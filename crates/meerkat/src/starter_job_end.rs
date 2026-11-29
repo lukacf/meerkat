@@ -30,7 +30,9 @@
 use std::sync::{Arc, Weak};
 
 use meerkat_core::SessionId;
-use meerkat_runtime::starter_job_end::{StarterJobEnd, StarterJobEndCarrier};
+use meerkat_runtime::starter_job_end::{
+    StarterJobEnd, StarterJobEndCarrier, StarterJobEndDelivery,
+};
 use meerkat_runtime::{MeerkatMachine, RuntimeDeliveryInbox};
 
 use crate::{
@@ -62,18 +64,34 @@ pub(crate) fn is_starter_job_end(delivery: &ContinuationDelivery) -> bool {
 /// Whether the committed delivery `delivery`, whose row carries the retained
 /// work `identity`, is exactly the end the session's live registration still
 /// owes (`owed`, its answer now): the same retained work and the same
-/// result. A registration that owes nothing, other retained work, or another
-/// result for the same job is not this delivery's owner.
+/// result, and the row's own body (the notice the turn's request will hold)
+/// is that result. A registration that owes nothing, other retained work,
+/// another result for the same job, or a body that is not the named result
+/// is not this delivery's owner.
 pub(crate) fn confirms_committed_end(
     owed: Option<&StarterJobEnd>,
     identity: &meerkat_core::retained_work::RetainedWorkIdentity,
     delivery: &ContinuationDelivery,
 ) -> bool {
-    owed.is_some_and(|end| {
-        end.job_id == delivery.result.producer_id
-            && &end.retained_work == identity
-            && end.result_digest == delivery.result.result_digest
-    })
+    let body_is_the_named_result = match &delivery.body {
+        ContinuationBody::Notice {
+            notice_kind,
+            body,
+            blocks,
+        } => meerkat_runtime::starter_job_end::starter_job_end_facts_digest(
+            notice_kind,
+            body.as_deref(),
+            blocks,
+        )
+        .is_ok_and(|digest| digest == delivery.result.result_digest),
+        _ => false,
+    };
+    body_is_the_named_result
+        && owed.is_some_and(|end| {
+            end.job_id == delivery.result.producer_id
+                && &end.retained_work == identity
+                && end.result_digest == delivery.result.result_digest
+        })
 }
 
 /// The delivery that carries `end`: key `shell:{job_id}`, the job's result
@@ -158,7 +176,11 @@ fn now_ms() -> u64 {
 
 #[async_trait::async_trait]
 impl StarterJobEndCarrier for StarterJobEndContinuationCarrier {
-    async fn deliver(&self, session_id: &SessionId, end: StarterJobEnd) -> Result<(), String> {
+    async fn deliver(
+        &self,
+        session_id: &SessionId,
+        end: StarterJobEnd,
+    ) -> Result<StarterJobEndDelivery, String> {
         let runtime = self
             .runtime
             .upgrade()
@@ -180,18 +202,50 @@ impl StarterJobEndCarrier for StarterJobEndContinuationCarrier {
         .await?
         .ok_or_else(|| "the handed-over job names no committed outcome".to_string())?;
         let delivery = delivery_of(&end)?;
-        continuations
-            .submit_retained_completion(
-                &ContinuationOwner::Session {
-                    session_id: session_id.clone(),
-                },
-                delivery,
-                &record,
-                now_ms(),
-            )
+        let owner = ContinuationOwner::Session {
+            session_id: session_id.clone(),
+        };
+        // An earlier end of this session that is committed and neither
+        // admitted nor refused yet keeps this one back: the turn it starts
+        // takes every end the session's feed holds, this one included, so a
+        // second delivery beside it would only race that turn. Read from
+        // the delivery inbox, the owner of what is pending.
+        let address = meerkat_runtime::LogicalRuntimeId::for_session(session_id);
+        let source = format!("host:{STARTER_JOB_END_NAMESPACE}");
+        let earlier_pending = self
+            .inbox
+            .list_pending(&address, usize::MAX)
             .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|pending| {
+                pending.submission.kind() == meerkat_runtime::RuntimeDeliveryKind::Continuation
+                    && pending.submission.source_id() == source
+                    && pending.submission.interaction_lineage_id() != delivery.key.as_str()
+            });
+        if earlier_pending {
+            return Ok(StarterJobEndDelivery::EarlierPending);
+        }
+        // Whether the key was committed before this call: the runtime gives
+        // a wake's place back when the wake committed nothing new. One wake
+        // per session hands ends over, so nothing commits this key between
+        // the read and the submission.
+        let committed_before = !matches!(
+            continuations
+                .continuation_status(&owner, &delivery.key)
+                .await
+                .map_err(|error| error.to_string())?,
+            crate::ContinuationStatus::NotCommitted
+        );
+        continuations
+            .submit_retained_completion(&owner, delivery, &record, now_ms())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(if committed_before {
+            StarterJobEndDelivery::AlreadyCommitted
+        } else {
+            StarterJobEndDelivery::Committed
+        })
     }
 }
 
@@ -287,5 +341,14 @@ mod tests {
         ));
         // Nothing owed: a restart, a withdrawn fact, an end already told.
         assert!(!confirms_committed_end(None, &identity, &delivery));
+        // A row whose body is not the result it names: the notice the turn
+        // would hold is another job's text under this job's digest.
+        let mut other_body = delivery;
+        other_body.body = delivery_of(&other_result).expect("delivery").body;
+        assert!(!confirms_committed_end(
+            Some(&later),
+            &identity,
+            &other_body
+        ));
     }
 }

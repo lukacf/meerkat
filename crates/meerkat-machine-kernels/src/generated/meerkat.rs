@@ -19655,6 +19655,8 @@ pub mod inputs {
     pub struct ReserveStarterJobEndedTurn {
         pub runtime_running: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReleaseStarterJobEndedTurn {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20106,6 +20108,7 @@ pub enum Input {
     ClassifyOperationStarterOutstanding(inputs::ClassifyOperationStarterOutstanding),
     ClassifyOperationStarterResume(inputs::ClassifyOperationStarterResume),
     ReserveStarterJobEndedTurn(inputs::ReserveStarterJobEndedTurn),
+    ReleaseStarterJobEndedTurn(inputs::ReleaseStarterJobEndedTurn),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20727,6 +20730,7 @@ impl Input {
             }
             Self::ClassifyOperationStarterResume(_) => InputKind::ClassifyOperationStarterResume,
             Self::ReserveStarterJobEndedTurn(_) => InputKind::ReserveStarterJobEndedTurn,
+            Self::ReleaseStarterJobEndedTurn(_) => InputKind::ReleaseStarterJobEndedTurn,
         }
     }
 }
@@ -21167,6 +21171,7 @@ pub enum InputKind {
     ClassifyOperationStarterOutstanding,
     ClassifyOperationStarterResume,
     ReserveStarterJobEndedTurn,
+    ReleaseStarterJobEndedTurn,
 }
 
 pub mod signals {
@@ -26981,6 +26986,12 @@ pub enum TransitionId {
     ReserveStarterJobEndedTurnWithheldIdle,
     ReserveStarterJobEndedTurnWithheldAttached,
     ReserveStarterJobEndedTurnWithheldRunning,
+    ReleaseStarterJobEndedTurnReleasedIdle,
+    ReleaseStarterJobEndedTurnReleasedAttached,
+    ReleaseStarterJobEndedTurnReleasedRunning,
+    ReleaseStarterJobEndedTurnKeptIdle,
+    ReleaseStarterJobEndedTurnKeptAttached,
+    ReleaseStarterJobEndedTurnKeptRunning,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

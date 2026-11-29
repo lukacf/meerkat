@@ -7226,6 +7226,9 @@ const STARTER_JOB_RECORDS_MAX: usize = 8;
 
 /// One ended job of the session's own agent, as its record names it.
 struct EndedStarterJob {
+    /// The job's completion-feed sequence: the order the wake hands ends
+    /// over in, and how far its cursors move.
+    seq: meerkat_core::completion_feed::CompletionSeq,
     display_name: String,
     job_id: String,
     status: meerkat_core::event::BackgroundJobTerminalStatus,
@@ -7253,6 +7256,7 @@ fn ended_starter_job(
         detail.push_str("\n[truncated; shell_job_status returns the whole output]");
     }
     EndedStarterJob {
+        seq: entry.seq,
         display_name: entry.display_name.clone(),
         job_id,
         status: meerkat_core::event::BackgroundJobTerminalStatus::from_terminal_outcome(
@@ -7328,23 +7332,51 @@ fn batch_ended_starter_jobs(
     ended
 }
 
-/// Hand the ends of starter jobs whose starting runs hold retained work to
-/// the carrier the host installed. `true`: every such end was handed over
-/// (or nothing is to be handed over at the bound, and the ordinary wake was
-/// admitted), so the wake's cursors may move. `false`: the completions stay
-/// visible and the wake asks again.
+/// What the wake did with the retained ends it held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetainedHandOver {
+    /// The end with this feed sequence was handed over, or an earlier
+    /// attempt had committed it: the wake's cursors move through it and no
+    /// further, so a later end stays visible.
+    Through(meerkat_core::completion_feed::CompletionSeq),
+    /// Nothing was handed over now (a turn is active, an earlier delivery
+    /// is not settled, or the hand-over failed): the completions stay
+    /// visible and the wake asks again.
+    AskAgain,
+    /// No end is handed over (no carrier, or the chain is at its bound):
+    /// the ordinary notice-only wake was offered, with this answer.
+    Ordinary(bool),
+}
+
+/// Hand the end of a starter job whose starting run holds retained work to
+/// the carrier the host installed.
 ///
-/// The turn is reserved first, on the session's driver, under the job-end
-/// continuation arm's own rules: below the bound with no turn active the
-/// chain grows by one; at the bound nothing is handed over; with a turn
-/// active the reservation is refused. Without a carrier, and at the bound,
-/// the ordinary notice-only continuation is offered, which a governed
-/// runtime refuses as before.
-async fn hand_over_retained_starter_job_ends(
+/// One wake starts one governed turn. Of the retained ends the wake holds,
+/// the first by feed sequence is handed over, and the wake's cursors move
+/// through that end only. The turn it starts takes every end the feed holds
+/// at its boundary and tells the others by the ordinary notice in its first
+/// request, so a second delivery beside it would only race that boundary.
+/// No end is stranded: a later end stays above the wake's cursors, and when
+/// the earlier delivery is refused (no turn comes of it) the next wake
+/// hands the later end over. Until the earlier delivery is admitted or
+/// refused the carrier answers `EarlierPending` and the wake asks again.
+///
+/// The chain counts such turns. The wake's place is reserved first, on the
+/// session's driver, under the job-end continuation arm's bound: below the
+/// bound with no turn active the chain grows by one; at the bound nothing
+/// is handed over; with a turn active the reservation is refused and the
+/// wake asks again. A wake that committed no new delivery gives its place
+/// back, so the attempt after a failed hand-over takes the same place and
+/// not a second one. Without a carrier, and at the bound, the ordinary
+/// notice-only continuation is offered, which a governed runtime refuses
+/// as before.
+async fn hand_over_retained_starter_job_end(
     driver: &crate::meerkat_machine::SharedDriver,
     ended: Vec<EndedStarterJob>,
-    authority_binding: &RuntimeLoopAuthorityBinding,
-) -> bool {
+    carrier: Option<Arc<dyn crate::starter_job_end::StarterJobEndCarrier>>,
+    session_id: &meerkat_core::types::SessionId,
+) -> RetainedHandOver {
+    use crate::starter_job_end::StarterJobEndDelivery;
     async fn offer_ordinary_wake(driver: &crate::meerkat_machine::SharedDriver) -> bool {
         let input = crate::input::Input::Continuation(
             crate::input::ContinuationInput::detached_background_op_completed(),
@@ -7352,12 +7384,20 @@ async fn hand_over_retained_starter_job_ends(
         let mut d = driver.lock().await;
         d.as_driver_mut().accept_input(input).await.is_ok()
     }
-    let carrier = authority_binding
-        .machine
-        .upgrade()
-        .and_then(|machine| machine.starter_job_end_carrier());
     let Some(carrier) = carrier else {
-        return offer_ordinary_wake(driver).await;
+        return RetainedHandOver::Ordinary(offer_ordinary_wake(driver).await);
+    };
+    // The one end this wake hands over: the first retained end by feed
+    // sequence, with the retained work of the run that started its job.
+    let Some((job, retained_work)) = ended
+        .into_iter()
+        .filter_map(|job| {
+            let retained_work = job.retained_work.clone()?;
+            Some((job, retained_work))
+        })
+        .min_by_key(|(job, _)| job.seq)
+    else {
+        return RetainedHandOver::Ordinary(offer_ordinary_wake(driver).await);
     };
     let reserved = {
         let mut d = driver.lock().await;
@@ -7365,52 +7405,59 @@ async fn hand_over_retained_starter_job_ends(
     };
     match reserved {
         Ok(true) => {}
-        Ok(false) => return offer_ordinary_wake(driver).await,
+        Ok(false) => return RetainedHandOver::Ordinary(offer_ordinary_wake(driver).await),
         Err(error) => {
             tracing::debug!(
                 %error,
                 "a job-end turn for a retained starter was not reserved; the wake asks again"
             );
-            return false;
+            return RetainedHandOver::AskAgain;
         }
     }
-    let session_id = &authority_binding.session_id;
-    let mut handed_over = true;
-    for job in ended {
-        let Some(retained_work) = job.retained_work.clone() else {
-            continue;
-        };
-        let job_id = job.job_id.clone();
-        let record = starter_job_record(job);
-        let result_digest = match crate::starter_job_end::starter_job_end_result_digest(&record) {
-            Ok(digest) => digest,
-            Err(error) => {
-                tracing::warn!(%job_id, %error, "a starter job's record could not be digested");
-                handed_over = false;
-                continue;
-            }
-        };
-        if let Err(error) = carrier
-            .deliver(
-                session_id,
-                crate::starter_job_end::StarterJobEnd {
-                    job_id: job_id.clone(),
-                    record,
-                    retained_work,
-                    result_digest,
-                },
-            )
-            .await
-        {
+    let seq = job.seq;
+    let job_id = job.job_id.clone();
+    let record = starter_job_record(job);
+    let delivered = match crate::starter_job_end::starter_job_end_result_digest(&record) {
+        Ok(result_digest) => {
+            carrier
+                .deliver(
+                    session_id,
+                    crate::starter_job_end::StarterJobEnd {
+                        job_id: job_id.clone(),
+                        record,
+                        retained_work,
+                        result_digest,
+                    },
+                )
+                .await
+        }
+        Err(error) => Err(format!("its record could not be digested: {error}")),
+    };
+    let outcome = match delivered {
+        Ok(StarterJobEndDelivery::Committed) => return RetainedHandOver::Through(seq),
+        Ok(StarterJobEndDelivery::AlreadyCommitted) => RetainedHandOver::Through(seq),
+        Ok(StarterJobEndDelivery::EarlierPending) => RetainedHandOver::AskAgain,
+        Err(error) => {
             tracing::warn!(
                 %job_id,
                 %error,
                 "a starter job's end could not be handed to the retained-work carrier; the wake asks again"
             );
-            handed_over = false;
+            RetainedHandOver::AskAgain
         }
+    };
+    // No governed turn comes of this wake: its place is given back.
+    let released = {
+        let mut d = driver.lock().await;
+        d.release_starter_job_ended_turn()
+    };
+    if let Err(error) = released {
+        tracing::warn!(
+            %error,
+            "a job-end turn's reserved place was not given back; the chain counts one wake too many"
+        );
     }
-    handed_over
+    outcome
 }
 
 /// The durable record of one ended job, in the one shape a detached job's
@@ -7543,8 +7590,29 @@ async fn maybe_inject_feed_wake(
     // handed to the retained-work carrier, and the turn is asked as a resume
     // of exactly that work.
     let ended = batch_ended_starter_jobs(&batch, delivered_through, registry);
+    // How far the wake's cursors move: the whole batch, or, when one
+    // retained end was handed over, through that end only.
+    let mut advance_to = batch.watermark;
     let injection_succeeded = if ended.iter().any(|job| job.retained_work.is_some()) {
-        hand_over_retained_starter_job_ends(driver, ended, authority_binding).await
+        let carrier = authority_binding
+            .machine
+            .upgrade()
+            .and_then(|machine| machine.starter_job_end_carrier());
+        match hand_over_retained_starter_job_end(
+            driver,
+            ended,
+            carrier,
+            &authority_binding.session_id,
+        )
+        .await
+        {
+            RetainedHandOver::Through(seq) => {
+                advance_to = seq;
+                true
+            }
+            RetainedHandOver::AskAgain => false,
+            RetainedHandOver::Ordinary(admitted) => admitted,
+        }
     } else {
         let mut records = ended.into_iter().map(starter_job_record);
         let input = crate::input::Input::Continuation(match records.next() {
@@ -7581,7 +7649,7 @@ async fn maybe_inject_feed_wake(
             let injected = match advance_runtime_completion_cursor(
                 Some(registry),
                 meerkat_core::ops_lifecycle::CompletionCursorConsumer::RuntimeInjected,
-                batch.watermark,
+                advance_to,
                 epoch_cursor_state,
             ) {
                 Ok(cursor) => cursor,
@@ -7591,7 +7659,7 @@ async fn maybe_inject_feed_wake(
             let observed = match advance_runtime_completion_cursor(
                 Some(registry),
                 meerkat_core::ops_lifecycle::CompletionCursorConsumer::RuntimeObserved,
-                batch.watermark,
+                advance_to,
                 epoch_cursor_state,
             ) {
                 Ok(cursor) => cursor,
@@ -16493,6 +16561,215 @@ mod tests {
             }
             other => panic!("expected inline continuation injection, got {other:?}"),
         }
+    }
+
+    /// A carrier for the hand-over rows: records what it committed, answers
+    /// an already committed job as such, fails the jobs it is told to, and
+    /// keeps a later end back while the job it is told is still pending.
+    struct RecordingCarrier {
+        committed: std::sync::Mutex<Vec<String>>,
+        failing: std::sync::Mutex<Vec<String>>,
+        pending: std::sync::Mutex<Option<String>>,
+    }
+
+    impl RecordingCarrier {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                committed: std::sync::Mutex::new(Vec::new()),
+                failing: std::sync::Mutex::new(Vec::new()),
+                pending: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn fail(&self, job_ids: &[&str]) {
+            *self.failing.lock().unwrap() = job_ids.iter().map(|id| (*id).to_string()).collect();
+        }
+
+        /// The delivery of `job_id` is committed and not settled, or (with
+        /// `None`) every committed delivery is admitted or refused.
+        fn pending(&self, job_id: Option<&str>) {
+            *self.pending.lock().unwrap() = job_id.map(str::to_string);
+        }
+
+        fn committed(&self) -> Vec<String> {
+            self.committed.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::starter_job_end::StarterJobEndCarrier for RecordingCarrier {
+        async fn deliver(
+            &self,
+            _session_id: &SessionId,
+            end: crate::starter_job_end::StarterJobEnd,
+        ) -> Result<crate::starter_job_end::StarterJobEndDelivery, String> {
+            use crate::starter_job_end::StarterJobEndDelivery;
+            if self.failing.lock().unwrap().contains(&end.job_id) {
+                return Err(format!("the store refused {}", end.job_id));
+            }
+            if self
+                .pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|pending| pending != &end.job_id)
+            {
+                return Ok(StarterJobEndDelivery::EarlierPending);
+            }
+            let mut committed = self.committed.lock().unwrap();
+            if committed.contains(&end.job_id) {
+                return Ok(StarterJobEndDelivery::AlreadyCommitted);
+            }
+            committed.push(end.job_id);
+            Ok(StarterJobEndDelivery::Committed)
+        }
+    }
+
+    /// Retained ends with the given feed sequences.
+    fn retained_ends(ends: &[(&str, u64)]) -> Vec<EndedStarterJob> {
+        ends.iter()
+            .map(|(job_id, seq)| EndedStarterJob {
+                seq: *seq,
+                display_name: "shell background job".to_string(),
+                job_id: (*job_id).to_string(),
+                status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                detail: "exit code 0".to_string(),
+                retained_work: Some(meerkat_core::retained_work::RetainedWorkIdentity::new(
+                    "rt:session:starter",
+                    meerkat_core::lifecycle::RunId::new(),
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    None,
+                )),
+            })
+            .collect()
+    }
+
+    async fn hand_over(
+        driver: &crate::meerkat_machine::SharedDriver,
+        carrier: &Arc<RecordingCarrier>,
+        ends: &[(&str, u64)],
+    ) -> RetainedHandOver {
+        hand_over_retained_starter_job_end(
+            driver,
+            retained_ends(ends),
+            Some(Arc::clone(carrier) as Arc<dyn crate::starter_job_end::StarterJobEndCarrier>),
+            &SessionId::new(),
+        )
+        .await
+    }
+
+    /// The chain of eight counts governed job-end turns. A hand-over that
+    /// fails is asked again and takes the same place, not a second one:
+    /// after five failed attempts, eight wakes still hand their ends over
+    /// and the ninth is withheld.
+    #[tokio::test]
+    async fn a_failed_hand_over_of_a_retained_starter_job_end_takes_no_second_place() {
+        let driver = make_shared_ephemeral_driver("retained-failed-hand-over");
+        let carrier = RecordingCarrier::new();
+        carrier.fail(&["job-0"]);
+        for attempt in 0..5 {
+            assert_eq!(
+                hand_over(&driver, &carrier, &[("job-0", 1)]).await,
+                RetainedHandOver::AskAgain,
+                "failed attempt {attempt} did not leave the end with the wake"
+            );
+        }
+        assert!(carrier.committed().is_empty());
+        carrier.fail(&[]);
+        let names: Vec<String> = (0..8).map(|n| format!("job-{n}")).collect();
+        for (n, name) in names.iter().enumerate() {
+            let seq = n as u64 + 1;
+            assert_eq!(
+                hand_over(&driver, &carrier, &[(name.as_str(), seq)]).await,
+                RetainedHandOver::Through(seq)
+            );
+        }
+        assert_eq!(
+            carrier.committed(),
+            names,
+            "a failed hand-over cost a place of the eight"
+        );
+        // The ninth wake is at the bound: nothing is handed over, and the
+        // ordinary wake is offered, which this driver admits.
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("job-8", 9)]).await,
+            RetainedHandOver::Ordinary(true)
+        );
+        assert_eq!(carrier.committed().len(), 8);
+    }
+
+    /// One wake starts one governed turn and strands no end. Of the
+    /// retained ends a wake holds it hands over the first by feed sequence
+    /// and moves through that end only. While that delivery is not settled
+    /// a later end is kept back; when the delivery is refused (no turn
+    /// comes of it) the next wake hands the later end over. A wake that
+    /// finds its end already committed takes no place.
+    #[tokio::test]
+    async fn one_wake_hands_over_its_first_retained_starter_job_end_and_strands_no_later_end() {
+        let driver = make_shared_ephemeral_driver("retained-one-per-wake");
+        let carrier = RecordingCarrier::new();
+        // Three ends in one wake, listed out of feed order: the first by
+        // sequence is handed over, and the cursors move through it only.
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("c", 3), ("a", 1), ("b", 2)]).await,
+            RetainedHandOver::Through(1)
+        );
+        assert_eq!(carrier.committed(), ["a"]);
+        // The same wake again (its cursors did not move): nothing new.
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("a", 1), ("b", 2), ("c", 3)]).await,
+            RetainedHandOver::Through(1)
+        );
+        assert_eq!(carrier.committed(), ["a"]);
+        // The later ends, while the first delivery is not settled: kept
+        // back, nothing committed, the wake asks again.
+        carrier.pending(Some("a"));
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("b", 2), ("c", 3)]).await,
+            RetainedHandOver::AskAgain
+        );
+        assert_eq!(carrier.committed(), ["a"]);
+        // The first delivery was refused, so no turn took the later ends:
+        // the next wake hands the next one over.
+        carrier.pending(None);
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("b", 2), ("c", 3)]).await,
+            RetainedHandOver::Through(2)
+        );
+        assert_eq!(carrier.committed(), ["a", "b"]);
+        // Two places are taken (the repeat and the kept-back attempt took
+        // none): six more wakes hand over, the next is withheld.
+        for n in 0..6_u64 {
+            let name = format!("more-{n}");
+            assert_eq!(
+                hand_over(&driver, &carrier, &[(name.as_str(), 10 + n)]).await,
+                RetainedHandOver::Through(10 + n)
+            );
+        }
+        assert_eq!(carrier.committed().len(), 8);
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("past-the-bound", 99)]).await,
+            RetainedHandOver::Ordinary(true)
+        );
+        assert_eq!(carrier.committed().len(), 8, "a ninth place was taken");
+    }
+
+    /// Without a carrier nothing is handed over and the ordinary wake is
+    /// offered.
+    #[tokio::test]
+    async fn without_a_carrier_a_retained_starter_job_end_is_offered_as_the_ordinary_wake() {
+        let driver = make_shared_ephemeral_driver("retained-no-carrier");
+        assert_eq!(
+            hand_over_retained_starter_job_end(
+                &driver,
+                retained_ends(&[("x", 1)]),
+                None,
+                &SessionId::new()
+            )
+            .await,
+            RetainedHandOver::Ordinary(true)
+        );
     }
 
     /// The end of a background job the session's own agent started is

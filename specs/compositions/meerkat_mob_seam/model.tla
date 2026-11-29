@@ -45219,6 +45219,123 @@ meerkat_ReserveStarterJobEndedTurnWithheldRunning(arg_runtime_running) ==
        /\ model_step_count' = model_step_count + 1
 
 
+meerkat_ReleaseStarterJobEndedTurnReleasedIdle ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ReleaseStarterJobEndedTurn"
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Idle"
+       /\ (meerkat_starter_continuation_chain > 0)
+       /\ meerkat_phase' = "Idle"
+       /\ meerkat_starter_continuation_chain' = (meerkat_starter_continuation_chain - 1)
+       /\ UnchangedFrame_c4ee1a7b54033d75
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ReleaseStarterJobEndedTurnReleasedIdle", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Idle"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ReleaseStarterJobEndedTurnReleasedAttached ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ReleaseStarterJobEndedTurn"
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Attached"
+       /\ (meerkat_starter_continuation_chain > 0)
+       /\ meerkat_phase' = "Attached"
+       /\ meerkat_starter_continuation_chain' = (meerkat_starter_continuation_chain - 1)
+       /\ UnchangedFrame_c4ee1a7b54033d75
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ReleaseStarterJobEndedTurnReleasedAttached", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Attached"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ReleaseStarterJobEndedTurnReleasedRunning ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ReleaseStarterJobEndedTurn"
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Running"
+       /\ (meerkat_starter_continuation_chain > 0)
+       /\ meerkat_phase' = "Running"
+       /\ meerkat_starter_continuation_chain' = (meerkat_starter_continuation_chain - 1)
+       /\ UnchangedFrame_c4ee1a7b54033d75
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ReleaseStarterJobEndedTurnReleasedRunning", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ReleaseStarterJobEndedTurnKeptIdle ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ReleaseStarterJobEndedTurn"
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Idle"
+       /\ (meerkat_starter_continuation_chain = 0)
+       /\ meerkat_phase' = "Idle"
+       /\ UnchangedFrame_0ba3163b2ab26518
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ReleaseStarterJobEndedTurnKeptIdle", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Idle"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ReleaseStarterJobEndedTurnKeptAttached ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ReleaseStarterJobEndedTurn"
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Attached"
+       /\ (meerkat_starter_continuation_chain = 0)
+       /\ meerkat_phase' = "Attached"
+       /\ UnchangedFrame_0ba3163b2ab26518
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ReleaseStarterJobEndedTurnKeptAttached", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Attached"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ReleaseStarterJobEndedTurnKeptRunning ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ReleaseStarterJobEndedTurn"
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Running"
+       /\ (meerkat_starter_continuation_chain = 0)
+       /\ meerkat_phase' = "Running"
+       /\ UnchangedFrame_0ba3163b2ab26518
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ReleaseStarterJobEndedTurnKeptRunning", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
 meerkat_ClassifyOperationDurabilityDiscardIdle(arg_operation_id, arg_kind) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "meerkat"
@@ -146433,6 +146550,12 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ReserveStarterJobEndedTurn") /\ (meerkat_phase = "Idle") /\ ((meerkat_starter_continuation_chain >= 8))
     \/ /\ (packet.variant = "ReserveStarterJobEndedTurn") /\ (meerkat_phase = "Attached") /\ ((meerkat_starter_continuation_chain >= 8))
     \/ /\ (packet.variant = "ReserveStarterJobEndedTurn") /\ (meerkat_phase = "Running") /\ ((meerkat_starter_continuation_chain >= 8))
+    \/ /\ (packet.variant = "ReleaseStarterJobEndedTurn") /\ (meerkat_phase = "Idle") /\ ((meerkat_starter_continuation_chain > 0))
+    \/ /\ (packet.variant = "ReleaseStarterJobEndedTurn") /\ (meerkat_phase = "Attached") /\ ((meerkat_starter_continuation_chain > 0))
+    \/ /\ (packet.variant = "ReleaseStarterJobEndedTurn") /\ (meerkat_phase = "Running") /\ ((meerkat_starter_continuation_chain > 0))
+    \/ /\ (packet.variant = "ReleaseStarterJobEndedTurn") /\ (meerkat_phase = "Idle") /\ ((meerkat_starter_continuation_chain = 0))
+    \/ /\ (packet.variant = "ReleaseStarterJobEndedTurn") /\ (meerkat_phase = "Attached") /\ ((meerkat_starter_continuation_chain = 0))
+    \/ /\ (packet.variant = "ReleaseStarterJobEndedTurn") /\ (meerkat_phase = "Running") /\ ((meerkat_starter_continuation_chain = 0))
     \/ /\ (packet.variant = "ClassifyOperationDurability") /\ (meerkat_phase = "Idle") /\ ((packet.payload.kind = "BackgroundToolCapacitySlot"))
     \/ /\ (packet.variant = "ClassifyOperationDurability") /\ (meerkat_phase = "Idle") /\ ((IF (packet.payload.kind = "BackgroundToolOp") THEN TRUE ELSE (IF (packet.payload.kind = "MobMemberChild") THEN TRUE ELSE (packet.payload.kind = "DetachedJobWait"))))
     \/ /\ (packet.variant = "ClassifyRecoveredOperationRecord") /\ (meerkat_phase = "Idle") /\ ((packet.payload.kind = "BackgroundToolCapacitySlot"))
@@ -152771,6 +152894,12 @@ CoreNext ==
     \/ \E arg_runtime_running \in BOOLEAN : meerkat_ReserveStarterJobEndedTurnWithheldIdle(arg_runtime_running)
     \/ \E arg_runtime_running \in BOOLEAN : meerkat_ReserveStarterJobEndedTurnWithheldAttached(arg_runtime_running)
     \/ \E arg_runtime_running \in BOOLEAN : meerkat_ReserveStarterJobEndedTurnWithheldRunning(arg_runtime_running)
+    \/ meerkat_ReleaseStarterJobEndedTurnReleasedIdle
+    \/ meerkat_ReleaseStarterJobEndedTurnReleasedAttached
+    \/ meerkat_ReleaseStarterJobEndedTurnReleasedRunning
+    \/ meerkat_ReleaseStarterJobEndedTurnKeptIdle
+    \/ meerkat_ReleaseStarterJobEndedTurnKeptAttached
+    \/ meerkat_ReleaseStarterJobEndedTurnKeptRunning
     \/ \E arg_operation_id \in StringValues : \E arg_kind \in OperationKindValues : meerkat_ClassifyOperationDurabilityDiscardIdle(arg_operation_id, arg_kind)
     \/ \E arg_operation_id \in StringValues : \E arg_kind \in OperationKindValues : meerkat_ClassifyOperationDurabilityRetainIdle(arg_operation_id, arg_kind)
     \/ \E arg_operation_id \in StringValues : \E arg_status \in OperationStatusValues : \E arg_kind \in OperationKindValues : \E arg_terminal_outcome_present \in BOOLEAN : \E arg_terminal_payload_present \in BOOLEAN : \E arg_completion_sequence_present \in BOOLEAN : meerkat_ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle(arg_operation_id, arg_status, arg_kind, arg_terminal_outcome_present, arg_terminal_payload_present, arg_completion_sequence_present)

@@ -67,6 +67,9 @@ struct RecordingSink {
     prepared: Mutex<Vec<SessionId>>,
     /// The rows each session holds, by input id.
     held_by_id: Mutex<HashMap<(SessionId, InputId), StoredInputState>>,
+    /// The starter job ends the session's live registration still owes, by
+    /// job id: the sink's answer to a starter job end's confirmation.
+    owed_starter_ends: Mutex<HashMap<String, meerkat_runtime::starter_job_end::StarterJobEnd>>,
 }
 
 /// A scripted native answer to a governed host original admission, with the
@@ -99,6 +102,14 @@ impl RecordingSink {
             governed: true,
             ..Self::default()
         }
+    }
+
+    /// The session's live registration still owes `end`.
+    fn owes_starter_end(&self, end: meerkat_runtime::starter_job_end::StarterJobEnd) {
+        self.owed_starter_ends
+            .lock()
+            .expect("lock")
+            .insert(end.job_id.clone(), end);
     }
 
     /// `session` already holds `input`, as its native admission records it.
@@ -205,6 +216,19 @@ impl ContinuationDeliverySink for RecordingSink {
             .lock()
             .expect("lock")
             .get(&(session.clone(), admission_key.to_string()))
+            .cloned())
+    }
+
+    async fn starter_job_end(
+        &self,
+        _session: &SessionId,
+        job_id: &str,
+    ) -> Result<Option<meerkat_runtime::starter_job_end::StarterJobEnd>, String> {
+        Ok(self
+            .owed_starter_ends
+            .lock()
+            .expect("lock")
+            .get(job_id)
             .cloned())
     }
 
@@ -7599,4 +7623,437 @@ async fn a_governed_reservation_on_a_retired_address_deduplicated_onto_another_i
     );
     assert!(sink.governed_inputs().is_empty(), "nothing is admitted");
     assert_eq!(binder.calls(), 0, "the binder is never asked");
+}
+
+/// The end of the starter job `job_id` with the result text `detail`, as the
+/// runtime builds it for the retained work `identity`: a fresh record value
+/// each time it is asked.
+fn starter_end(
+    job_id: &str,
+    detail: &str,
+    identity: &RetainedWorkIdentity,
+) -> meerkat_runtime::starter_job_end::StarterJobEnd {
+    use meerkat_core::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+    let record = SystemNoticeMessage::with_blocks(
+        SystemNoticeKind::BackgroundJob,
+        Some(format!("Background job {job_id} finished (completed):")),
+        vec![SystemNoticeBlock::BackgroundJob {
+            job_id: job_id.to_string(),
+            display_name: Some("shell background job".to_string()),
+            status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            detail: Some(detail.to_string()),
+            persisted: true,
+        }],
+    );
+    let result_digest =
+        meerkat_runtime::starter_job_end::starter_job_end_result_digest(&record).expect("digest");
+    meerkat_runtime::starter_job_end::StarterJobEnd {
+        job_id: job_id.to_string(),
+        record,
+        retained_work: identity.clone(),
+        result_digest,
+    }
+}
+
+/// Hands `end` over as the runtime's wake does, through the carrier the
+/// runtime-backed composition installs, and answers the committed row's
+/// owner and receipt.
+async fn committed_starter_end(
+    fixture: &Fixture,
+    session: &SessionId,
+    end: &meerkat_runtime::starter_job_end::StarterJobEnd,
+) -> (ContinuationOwner, meerkat::ContinuationReceipt) {
+    use meerkat_runtime::starter_job_end::StarterJobEndCarrier as _;
+    // The carrier holds its runtime weakly; this one lives for the hand-over.
+    let runtime = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
+    let carrier = meerkat::StarterJobEndContinuationCarrier::new(fixture.inbox.clone(), &runtime);
+    carrier
+        .deliver(session, end.clone())
+        .await
+        .expect("hand the end over");
+    let owner = ContinuationOwner::Session {
+        session_id: session.clone(),
+    };
+    let key = ContinuationKey::new(format!("shell:{}", end.job_id)).expect("key");
+    let ContinuationStatus::Pending { receipt, .. } = fixture
+        .continuations
+        .continuation_status(&owner, &key)
+        .await
+        .expect("status")
+    else {
+        panic!("the handed-over end is not a pending continuation");
+    };
+    (owner, receipt)
+}
+
+/// A starter job's end that the session's live registration still owes is
+/// admitted as a resume of the starting run's retained work, whatever job
+/// source the host configured (this host has none). The registration
+/// answers with a record built later than the one the wake handed over.
+#[tokio::test]
+async fn a_starter_job_end_the_live_registration_still_owes_is_resumed() {
+    let fixture = Fixture::new();
+    let session = SessionId::new();
+    let identity = work_identity("starter");
+    let end = starter_end("job-1", "exit code 0\nresult", &identity);
+    let (owner, receipt) = committed_starter_end(&fixture, &session, &end).await;
+    let sink = Arc::new(RecordingSink::governed());
+    let mut built_later = starter_end("job-1", "exit code 0\nresult", &identity);
+    built_later.record.created_at = meerkat_core::types::MessageTimestamp::UNIX_EPOCH;
+    assert_ne!(built_later.record, end.record);
+    sink.owes_starter_end(built_later);
+    let handle = fixture
+        .owner()
+        .arm(Host::new(Some(sink.clone())))
+        .expect("arm");
+    let mut passes = handle.subscribe_passes();
+    let status = wait_for_status(&fixture, &owner, "shell:job-1", &mut passes, |status| {
+        matches!(status, ContinuationStatus::Applied { .. })
+    })
+    .await;
+    let resumes = sink.resumes();
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(resumes[0].0, session);
+    assert_eq!(
+        resumes[0].2, identity,
+        "the resume names the starting run's retained work"
+    );
+    assert!(sink.admissions().is_empty(), "never admitted unbound");
+    assert!(
+        matches!(status, ContinuationStatus::Applied { receipt: applied, .. } if applied == receipt)
+    );
+}
+
+/// A starter job's end the registration does not owe exactly is refused for
+/// good and never admitted: nothing owed (a restart, a withdrawn fact, an
+/// end a turn already took), or a different result for the same job.
+async fn a_starter_job_end_not_owed_is_refused(
+    owed: impl FnOnce(&RetainedWorkIdentity) -> Option<meerkat_runtime::starter_job_end::StarterJobEnd>,
+) {
+    let fixture = Fixture::new();
+    let session = SessionId::new();
+    let identity = work_identity("starter");
+    let end = starter_end("job-1", "exit code 0\nresult", &identity);
+    let (owner, _receipt) = committed_starter_end(&fixture, &session, &end).await;
+    let sink = Arc::new(RecordingSink::governed());
+    if let Some(owed) = owed(&identity) {
+        sink.owes_starter_end(owed);
+    }
+    let handle = fixture
+        .owner()
+        .arm(Host::new(Some(sink.clone())))
+        .expect("arm");
+    let mut passes = handle.subscribe_passes();
+    let status = wait_for_status(&fixture, &owner, "shell:job-1", &mut passes, |status| {
+        !matches!(status, ContinuationStatus::Pending { .. })
+    })
+    .await;
+    assert!(
+        matches!(status, ContinuationStatus::Refused { .. }),
+        "{status:?}"
+    );
+    assert!(sink.resumes().is_empty(), "a refused end was resumed");
+    assert!(sink.admissions().is_empty());
+}
+
+#[tokio::test]
+async fn a_starter_job_end_the_registration_no_longer_owes_is_refused() {
+    a_starter_job_end_not_owed_is_refused(|_| None).await;
+}
+
+#[tokio::test]
+async fn a_starter_job_end_with_a_different_result_for_the_same_job_is_refused() {
+    a_starter_job_end_not_owed_is_refused(|identity| {
+        Some(starter_end(
+            "job-1",
+            "exit code 0\nanother result",
+            identity,
+        ))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_starter_job_end_owed_to_other_retained_work_is_refused() {
+    a_starter_job_end_not_owed_is_refused(|_| {
+        Some(starter_end(
+            "job-1",
+            "exit code 0\nresult",
+            &work_identity("another-run"),
+        ))
+    })
+    .await;
+}
+
+/// The index reached `Applied` and the process died before the inbox
+/// acknowledgement; by the next pass the admitted turn has taken the end,
+/// so the registration owes nothing. The row was confirmed at its first
+/// attempt: it is acknowledged as applied, never settled as refused, and
+/// nothing is admitted again.
+#[tokio::test]
+async fn a_starter_job_end_admitted_before_the_acknowledgement_reads_applied_though_its_end_was_taken()
+ {
+    let fixture = Fixture::new();
+    let session = SessionId::new();
+    let identity = work_identity("starter");
+    let end = starter_end("job-1", "exit code 0\nresult", &identity);
+    let (owner, receipt) = committed_starter_end(&fixture, &session, &end).await;
+    let address = LogicalRuntimeId::new(receipt.address.clone());
+    let admitted = InputId::new();
+    for transition in [
+        ContinuationAdmissionTransition::Reserve {
+            session_id: session.clone(),
+            input_id: admitted.clone(),
+        },
+        ContinuationAdmissionTransition::Apply {
+            session_id: session.clone(),
+            input_id: admitted.clone(),
+        },
+    ] {
+        fixture
+            .admission(&address, &receipt.delivery_id, transition)
+            .await;
+    }
+    // The registration owes nothing any more.
+    let sink = Arc::new(RecordingSink::governed());
+    let handle = fixture
+        .owner()
+        .arm(Host::new(Some(sink.clone())))
+        .expect("arm");
+    let mut passes = handle.subscribe_passes();
+    let status = wait_for_status(&fixture, &owner, "shell:job-1", &mut passes, |status| {
+        !matches!(status, ContinuationStatus::Pending { .. })
+    })
+    .await;
+    assert_eq!(
+        status,
+        ContinuationStatus::Applied {
+            receipt,
+            session,
+            input: admitted
+        }
+    );
+    assert!(sink.resumes().is_empty(), "nothing is admitted again");
+}
+
+/// The session admitted the input, the index had only reserved it, and the
+/// process died there; by the next pass the admitted turn has taken the
+/// end, so the registration owes nothing. The session's own row is the
+/// exact admission of this delivery: the row is acknowledged as applied
+/// under that input, never settled as refused, and nothing is admitted
+/// again.
+#[tokio::test]
+async fn a_starter_job_end_whose_input_the_session_already_holds_reads_applied_though_its_end_was_taken()
+ {
+    let session = SessionId::new();
+    let identity = work_identity("starter");
+    let end = starter_end("job-1", "exit code 0\nresult", &identity);
+
+    // The admission exactly as the owner makes it, taken from a first
+    // store: the row the session holds for this delivery.
+    let first = Fixture::new();
+    let (owner, _receipt) = committed_starter_end(&first, &session, &end).await;
+    let admitting = Arc::new(RecordingSink::governed());
+    admitting.owes_starter_end(end.clone());
+    let handle = first
+        .owner()
+        .arm(Host::new(Some(admitting.clone())))
+        .expect("arm");
+    let mut passes = handle.subscribe_passes();
+    wait_for_status(&first, &owner, "shell:job-1", &mut passes, |status| {
+        matches!(status, ContinuationStatus::Applied { .. })
+    })
+    .await;
+    drop(handle);
+    let held = admitting.known.lock().expect("lock").clone();
+    assert_eq!(held.len(), 1, "the session holds the one admitted row");
+    let admitted = held
+        .values()
+        .next()
+        .expect("the admitted row")
+        .state
+        .input_id
+        .clone();
+
+    // The same delivery on a store whose index only reserved it, in a
+    // session that holds that row and whose registration owes nothing.
+    let fixture = Fixture::new();
+    let (owner, receipt) = committed_starter_end(&fixture, &session, &end).await;
+    let address = LogicalRuntimeId::new(receipt.address.clone());
+    fixture
+        .admission(
+            &address,
+            &receipt.delivery_id,
+            ContinuationAdmissionTransition::Reserve {
+                session_id: session.clone(),
+                input_id: admitted.clone(),
+            },
+        )
+        .await;
+    let sink = Arc::new(RecordingSink::governed());
+    *sink.known.lock().expect("lock") = held;
+    let handle = fixture
+        .owner()
+        .arm(Host::new(Some(sink.clone())))
+        .expect("arm");
+    let mut passes = handle.subscribe_passes();
+    let status = wait_for_status(&fixture, &owner, "shell:job-1", &mut passes, |status| {
+        !matches!(status, ContinuationStatus::Pending { .. })
+    })
+    .await;
+    assert_eq!(
+        status,
+        ContinuationStatus::Applied {
+            receipt,
+            session,
+            input: admitted
+        }
+    );
+    assert!(sink.resumes().is_empty(), "nothing is admitted again");
+}
+
+/// One ended job is one continuation and one turn, however often its end is
+/// handed over: the key `shell:<job id>` is claimed once in the delivery
+/// inbox, a second hand-over of the same end is a replay of that row (the
+/// carrier says so, with a record built later), and the row is admitted
+/// once.
+#[tokio::test]
+async fn a_starter_job_end_handed_over_twice_is_one_continuation_and_one_resume() {
+    use meerkat_runtime::starter_job_end::{StarterJobEndCarrier as _, StarterJobEndDelivery};
+    let fixture = Fixture::new();
+    let session = SessionId::new();
+    let identity = work_identity("starter");
+    let end = starter_end("job-1", "exit code 0\nresult", &identity);
+    let runtime = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
+    let carrier = meerkat::StarterJobEndContinuationCarrier::new(fixture.inbox.clone(), &runtime);
+    assert_eq!(
+        carrier.deliver(&session, end.clone()).await,
+        Ok(StarterJobEndDelivery::Committed)
+    );
+    let again = starter_end("job-1", "exit code 0\nresult", &identity);
+    assert_eq!(
+        carrier.deliver(&session, again).await,
+        Ok(StarterJobEndDelivery::AlreadyCommitted)
+    );
+    let owner = ContinuationOwner::Session {
+        session_id: session.clone(),
+    };
+
+    let sink = Arc::new(RecordingSink::governed());
+    sink.owes_starter_end(end.clone());
+    let handle = fixture
+        .owner()
+        .arm(Host::new(Some(sink.clone())))
+        .expect("arm");
+    let mut passes = handle.subscribe_passes();
+    wait_for_status(&fixture, &owner, "shell:job-1", &mut passes, |status| {
+        matches!(status, ContinuationStatus::Applied { .. })
+    })
+    .await;
+    assert_eq!(sink.resumes().len(), 1, "one ended job is one resume");
+
+    // Handed over once more after its admission: still that one row.
+    assert_eq!(
+        carrier.deliver(&session, end).await,
+        Ok(StarterJobEndDelivery::AlreadyCommitted)
+    );
+    // A replay commits no row: the continuation still reads applied.
+    let status = fixture
+        .continuations
+        .continuation_status(&owner, &ContinuationKey::new("shell:job-1").expect("key"))
+        .await
+        .expect("status");
+    assert!(
+        matches!(status, ContinuationStatus::Applied { .. }),
+        "{status:?}"
+    );
+    assert_eq!(
+        sink.resumes().len(),
+        1,
+        "a replayed hand-over was resumed again"
+    );
+}
+
+/// One governed turn at a time, and no end stranded. While the first end's
+/// delivery is neither admitted nor refused, the carrier keeps a second end
+/// of the same session back and commits nothing for it. When the first is
+/// refused (its starter is no longer permitted, so no turn comes of it), the
+/// second end is handed over and gets its turn.
+#[tokio::test]
+async fn a_second_starter_job_end_waits_for_the_first_and_gets_its_turn_when_the_first_is_refused()
+{
+    use meerkat_runtime::starter_job_end::{StarterJobEndCarrier as _, StarterJobEndDelivery};
+    let fixture = Fixture::new();
+    let session = SessionId::new();
+    let first = starter_end("job-1", "exit code 0\nfirst", &work_identity("first-run"));
+    let second_work = work_identity("second-run");
+    let second = starter_end("job-2", "exit code 0\nsecond", &second_work);
+    let runtime = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
+    let carrier = meerkat::StarterJobEndContinuationCarrier::new(fixture.inbox.clone(), &runtime);
+    let owner = ContinuationOwner::Session {
+        session_id: session.clone(),
+    };
+    let status = |key: &'static str| {
+        let fixture = &fixture;
+        let owner = &owner;
+        async move {
+            fixture
+                .continuations
+                .continuation_status(owner, &ContinuationKey::new(key).expect("key"))
+                .await
+                .expect("status")
+        }
+    };
+
+    assert_eq!(
+        carrier.deliver(&session, first.clone()).await,
+        Ok(StarterJobEndDelivery::Committed)
+    );
+    // The first delivery is pending: the second end is kept back.
+    assert_eq!(
+        carrier.deliver(&session, second.clone()).await,
+        Ok(StarterJobEndDelivery::EarlierPending)
+    );
+    assert_eq!(
+        status("shell:job-2").await,
+        ContinuationStatus::NotCommitted
+    );
+    // The first end handed over again is its own row, not kept back.
+    assert_eq!(
+        carrier.deliver(&session, first.clone()).await,
+        Ok(StarterJobEndDelivery::AlreadyCommitted)
+    );
+
+    // The registration no longer owes the first end (its starter's work
+    // was withdrawn) and still owes the second.
+    let sink = Arc::new(RecordingSink::governed());
+    sink.owes_starter_end(second.clone());
+    let handle = fixture
+        .owner()
+        .arm(Host::new(Some(sink.clone())))
+        .expect("arm");
+    let mut passes = handle.subscribe_passes();
+    let refused = wait_for_status(&fixture, &owner, "shell:job-1", &mut passes, |status| {
+        !matches!(status, ContinuationStatus::Pending { .. })
+    })
+    .await;
+    assert!(
+        matches!(refused, ContinuationStatus::Refused { .. }),
+        "{refused:?}"
+    );
+    assert!(sink.resumes().is_empty());
+
+    // No turn came of the first: the second end is handed over now and
+    // gets its own.
+    assert_eq!(
+        carrier.deliver(&session, second).await,
+        Ok(StarterJobEndDelivery::Committed)
+    );
+    wait_for_status(&fixture, &owner, "shell:job-2", &mut passes, |status| {
+        matches!(status, ContinuationStatus::Applied { .. })
+    })
+    .await;
+    let resumes = sink.resumes();
+    assert_eq!(resumes.len(), 1, "the second end gets one turn");
+    assert_eq!(resumes[0].2, second_work);
 }

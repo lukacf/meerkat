@@ -7705,9 +7705,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             ClassifyOperationStarterResume { operation_id: String },
             // The runtime is about to hand a job's end to the retained-work
             // carrier instead of admitting the job-end continuation: the
-            // turn is reserved under the same bound and the same "no active
-            // turn" rule as the continuation's own arm.
+            // wake's place is reserved under the continuation arm's bound,
+            // and with the raw fact `runtime_running` its resolution is given.
             ReserveStarterJobEndedTurn { runtime_running: bool },
+            // The wake that reserved a job-end turn committed no new
+            // delivery (its hand-over failed, or every end it held was
+            // committed by an earlier attempt): the place it took in the
+            // chain is given back.
+            ReleaseStarterJobEndedTurn,
         }
 
         surface_only [
@@ -29752,7 +29757,14 @@ macro_rules! meerkat_catalog_machine_dsl {
         // rules: below the bound and with no turn active the chain grows by
         // one and the end is handed over; at the bound nothing is handed over
         // (the end stays a notice); below the bound with a turn active no arm
-        // answers, the runtime keeps the completion and asks again.
+        // answers, the runtime keeps the completion and asks again. One
+        // reservation is asked per wake, and a wake hands over one retained
+        // end. The two arms agree with the continuation's on the bound
+        // and on `runtime_running`, the same raw fact its resolution is
+        // given. They do not read whether an active turn boundary is
+        // available, which the continuation arm also requires: the only
+        // caller is the feed wake, which asks under the driver's lock and
+        // only for a driver it found quiescent (no active turn boundary).
         transition ReserveStarterJobEndedTurnReserved {
             per_phase [Idle, Attached]
             on input ReserveStarterJobEndedTurn { runtime_running }
@@ -29772,6 +29784,30 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {}
             to Idle
             emit StarterJobEndedTurnReservation { reserved: false }
+        }
+
+        // A reserved place counts a wake that handed a job's end over. A
+        // wake that committed no new delivery gives its place back, so the
+        // attempt that follows a failed hand-over takes the same place and
+        // not a second one. A chain a prompt restarted in between has no
+        // place to give back and stays at zero. Two arms, so the answer is
+        // which arm is enabled.
+        transition ReleaseStarterJobEndedTurnReleased {
+            per_phase [Idle, Attached, Running]
+            on input ReleaseStarterJobEndedTurn
+            guard "holds_a_place" { self.starter_continuation_chain > 0 }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain - 1;
+            }
+            to Idle
+        }
+
+        transition ReleaseStarterJobEndedTurnKept {
+            per_phase [Idle, Attached, Running]
+            on input ReleaseStarterJobEndedTurn
+            guard "chain_restarted" { self.starter_continuation_chain == 0 }
+            update {}
+            to Idle
         }
 
         transition ClassifyOperationDurabilityDiscard {

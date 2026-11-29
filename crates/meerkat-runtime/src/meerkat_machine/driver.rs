@@ -5140,6 +5140,15 @@ impl DriverEntry {
         }
     }
 
+    /// Give back the place a reserved job-end turn took in the chain; see
+    /// [`EphemeralRuntimeDriver::release_starter_job_ended_turn`].
+    pub(crate) fn release_starter_job_ended_turn(&mut self) -> Result<(), RuntimeDriverError> {
+        match self {
+            DriverEntry::Ephemeral(d) => d.release_starter_job_ended_turn(),
+            DriverEntry::Persistent(d) => d.inner_mut().release_starter_job_ended_turn(),
+        }
+    }
+
     pub(crate) fn runtime_lifecycle_facts(
         &self,
     ) -> Result<crate::meerkat_machine::RuntimeLifecycleFacts, RuntimeDriverError> {

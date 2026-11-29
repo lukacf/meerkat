@@ -1222,8 +1222,6 @@ meerkat_machine_runtime_internal_inputs!(
         RecordLiveCloseClosed,
         DeferLiveCloseSettlement,
         ResolveLiveCloseSettlement,
-        BeginLiveCloseReplay,
-        EndLiveCloseReplay,
         RecordLiveCommandAccepted,
         RecordLiveCommandRejected,
         RecordLiveRefreshQueued,
@@ -1573,6 +1571,13 @@ meerkat_machine_runtime_internal_inputs!(
     // the internal queued-input cancel points).
     InputQueueLifecycle => [
         AbandonQueuedInput,
+    ],
+    // The replay a live channel's close started: begun by the close's own
+    // task before its first await (`MeerkatMachine::begin_live_close_replay`)
+    // and ended by that replay's custody, on every way out.
+    LiveTopologyReconfiguration => [
+        BeginLiveCloseReplay,
+        EndLiveCloseReplay,
     ],
 );
 

@@ -2475,3 +2475,31 @@ async fn the_live_close_replay_doors_drive_the_read_through_the_machine() {
         assert_eq!(replay(), SessionLiveCloseReplay::EndedOtherwise(expected));
     }
 }
+
+/// `MeerkatMachineRuntimeInternalInput` is a published field-less enum: a
+/// member's position is its discriminant and its place in `ALL`, so a member
+/// added anywhere but last moves every member after it. The replay's two
+/// inputs follow 0.9.19's last member (`AbandonQueuedInput`), which keeps
+/// the position it was published with.
+#[test]
+fn the_live_close_replay_inputs_follow_every_published_runtime_internal_input() {
+    use crate::MeerkatMachineRuntimeInternalInput as Input;
+
+    let pinned = [
+        (Input::RecordLiveCommandAccepted, 133),
+        (Input::AbandonQueuedInput, 383),
+        (Input::BeginLiveCloseReplay, 384),
+        (Input::EndLiveCloseReplay, 385),
+    ];
+    for (input, position) in pinned {
+        assert_eq!(
+            input as usize, position,
+            "{input:?} moved: a new runtime-internal input goes last"
+        );
+        assert_eq!(
+            Input::ALL.get(position),
+            Some(&input),
+            "{input:?} is not at {position} in ALL"
+        );
+    }
+}

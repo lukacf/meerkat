@@ -2611,6 +2611,222 @@ async fn after_a_restart_a_rule_by_name_still_allows_nothing_in_a_second_mob() {
     );
 }
 
+/// A host after a restart whose second mob owes its read
+/// ([`restarted_host_whose_second_mob_owes_its_read`]).
+struct HostWhoseSecondMobOwesItsRead {
+    host: UnifiedRuntime,
+    /// The launch's session service, kept for as long as the host.
+    _sessions: Sessions,
+    second_id: MobId,
+    /// The launch's record of the members private to a person.
+    record: crate::private_owners::PrivateOwners,
+    /// The read of the second mob is owed until this is dropped: dropping
+    /// it is the read landing, having named a person for no member.
+    owed: crate::private_owners::OwedMobReadInTests,
+}
+
+/// A host after a restart, as [`stored_launch_under`] the rule of the rows
+/// about the asker makes one, whose second mob was loaded by a request that
+/// named it and whose record of the members private to a person stands as
+/// it does just after that load: it holds none of the second mob's members
+/// (this process built none of them), and the read of the mob is owed.
+async fn restarted_host_whose_second_mob_owes_its_read() -> HostWhoseSecondMobOwesItsRead {
+    let stored = super::mob_entries::lazy_start_tests::StoredHost::new();
+    let roster = Arc::new(LaunchRoster::default());
+    let (first, _sessions) =
+        stored_launch_under(&stored, &roster, the_agent_named_desk_creates_workers()).await;
+    let of_the_second = definition("second");
+    roster.configure(&of_the_second.id, &["desk", "back"]);
+    let second_id = second_mob(&first, of_the_second).await;
+    shut_down(&first, &[]).await;
+    drop(first);
+
+    let (host, sessions) =
+        stored_launch_under(&stored, &roster, the_agent_named_desk_creates_workers()).await;
+    let record = {
+        let loaded = host
+            .resolve_mob(Some(&second_id))
+            .await
+            .expect("the request that names the second mob loads it");
+        loaded.mob_runtime().private_owners().clone()
+    };
+    // The reading that follows the load comes first, so that none of the
+    // fixture's own lands in the middle of a row.
+    record
+        .read_of_the_mob_awaited(second_id.as_str(), std::time::Duration::from_secs(30))
+        .await;
+    assert!(
+        record.has_read_the_mob(second_id.as_str()),
+        "the record has read the second mob the request loaded"
+    );
+    record.forget_mob_in_tests(second_id.as_str());
+    let owed = record.owe_the_read_of_in_tests(second_id.as_str());
+    assert_eq!(
+        record.person_for_a_reader(
+            second_id.as_str(),
+            crate::member_comms_id::mob_member_id("desk").as_str()
+        ),
+        crate::mob_announcements::MemberPerson::NotKnown,
+        "while the read of its mob is owed the record cannot tell whose the member is"
+    );
+    HostWhoseSecondMobOwesItsRead {
+        host,
+        _sessions: sessions,
+        second_id,
+        record,
+        owed,
+    }
+}
+
+/// What three calls of a mob's family answer that judge by the mob's
+/// record of the members private to a person ([`asked_of_the_record`]).
+#[derive(Debug, PartialEq, Eq)]
+struct AskedOfTheRecord {
+    /// The plan of a create by the agent `desk`: the record is asked of
+    /// the asker.
+    planned_by_the_agent: Result<String, String>,
+    /// The names a list shows the agent `desk`: the record is asked of
+    /// each agent it would be shown.
+    listed_to_the_agent: Result<Vec<String>, String>,
+    /// The plan of a create by the stdio host that names `desk` as a peer:
+    /// the record is asked of the peer.
+    planned_with_the_peer: Result<String, String>,
+}
+
+/// The answers of three calls of the family of the mob `mob_id`, asked at
+/// the same time.
+async fn asked_of_the_record(host: &UnifiedRuntime, mob_id: &MobId) -> AskedOfTheRecord {
+    let desk = || crate::identity_creation::ChangeRequester::agent_recorded("desk");
+    let (planned_by_the_agent, listed_to_the_agent, planned_with_the_peer) = tokio::join!(
+        Box::pin(planned_as(
+            host,
+            Some(mob_id),
+            desk(),
+            a_create_of_a_runner(&[])
+        )),
+        Box::pin(asked_as(
+            host,
+            Some(mob_id),
+            desk(),
+            "meta/identity/list",
+            serde_json::json!({}),
+        )),
+        Box::pin(planned_as(
+            host,
+            Some(mob_id),
+            crate::rpc::identity_methods::stdio_requester(),
+            a_create_of_a_runner(&["desk"]),
+        )),
+    );
+    AskedOfTheRecord {
+        planned_by_the_agent,
+        listed_to_the_agent: listed_to_the_agent.map(|list| listed_names(&list)),
+        planned_with_the_peer,
+    }
+}
+
+/// A call of the family that comes while the read of its mob is owed waits
+/// for that read and is answered from what the read found. After a restart
+/// a second mob is loaded by the request that names it and read just after
+/// it is built, and a call of its family can be that request: until the
+/// read lands the record cannot tell whose any member of the mob is. The
+/// agent `desk` of the second mob, which is private to no one, is then not
+/// answered as a member private to a person (`private_requester`): its
+/// create is denied by the rules, as after the read. The same holds for
+/// what else the family judges by the record: the agents a list shows the
+/// agent, and a peer the host names. Each call made in the window is
+/// answered after the read landed, and as the same call is answered then.
+#[tokio::test]
+async fn a_family_call_made_while_the_read_of_its_mob_is_owed_waits_for_the_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let HostWhoseSecondMobOwesItsRead {
+        host,
+        _sessions,
+        second_id,
+        record: _,
+        owed,
+    } = restarted_host_whose_second_mob_owes_its_read().await;
+    let landed = Arc::new(AtomicBool::new(false));
+    let read_lands = {
+        let landed = Arc::clone(&landed);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            landed.store(true, Ordering::SeqCst);
+            drop(owed);
+        })
+    };
+    let in_the_window = asked_of_the_record(&host, &second_id).await;
+    let answered_after_the_read = landed.load(Ordering::SeqCst);
+    read_lands.await.expect("the read lands");
+    let after_the_read = asked_of_the_record(&host, &second_id).await;
+    shut_down(&host, &[]).await;
+
+    assert_eq!(
+        in_the_window.planned_by_the_agent,
+        Err("change_denied".to_string()),
+        "the agent that is private to no one is denied by the rules, and not answered as a \
+         member private to a person"
+    );
+    assert!(
+        answered_after_the_read,
+        "the calls made while the read was owed were answered after it landed"
+    );
+    assert!(
+        after_the_read
+            .listed_to_the_agent
+            .as_ref()
+            .is_ok_and(|names| names.iter().any(|name| name == "desk")),
+        "after the read a list shows the agent the agents of its mob: {:?}",
+        after_the_read.listed_to_the_agent
+    );
+    assert_eq!(
+        in_the_window, after_the_read,
+        "a call made while the read was owed is answered as the same call after the read"
+    );
+}
+
+/// The wait has a bound. A read of the mob that stays owed is waited for
+/// as long as a control request waits for it and no longer, and the call
+/// is then answered as before the wait existed: the member the record
+/// still cannot tell stays on the closed side (`private_requester`).
+#[tokio::test]
+async fn a_family_call_whose_mobs_read_stays_owed_is_answered_at_the_bound_on_the_closed_side() {
+    use crate::runtime::cross_mob_control::MEMBERS_APART_READ_WAIT;
+
+    let HostWhoseSecondMobOwesItsRead {
+        host,
+        _sessions,
+        second_id,
+        record,
+        owed: _owed,
+    } = restarted_host_whose_second_mob_owes_its_read().await;
+    let desk = crate::identity_creation::ChangeRequester::agent_recorded("desk");
+    let asked = std::time::Instant::now();
+    let planned = planned_as(&host, Some(&second_id), desk, a_create_of_a_runner(&[])).await;
+    let answered_after = asked.elapsed();
+    let still_owed = !record.has_read_the_mob(second_id.as_str());
+    shut_down(&host, &[]).await;
+
+    assert!(
+        still_owed,
+        "the read of the mob stayed owed for the whole call"
+    );
+    assert_eq!(
+        planned,
+        Err("private_requester".to_string()),
+        "a member the record cannot tell at the bound stays on the closed side"
+    );
+    assert!(
+        answered_after + std::time::Duration::from_millis(100) >= MEMBERS_APART_READ_WAIT,
+        "the call waited its bound for the read: it was answered after {answered_after:?}"
+    );
+    assert!(
+        answered_after < MEMBERS_APART_READ_WAIT + std::time::Duration::from_secs(10),
+        "the call waited no longer than its bound: it was answered after {answered_after:?}"
+    );
+}
+
 // ---- A mob the host's set keeps no record of ----
 
 /// A launch over the state `stored` keeps, as [`stored_launch_under`] makes

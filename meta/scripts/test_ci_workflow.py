@@ -1010,6 +1010,9 @@ class CiWorkflowTests(unittest.TestCase):
             "- run: node console/memory-e2e.cjs\n",
             "- run: node console/workgraph-e2e.cjs\n",
             "- run: npm --prefix console run embedded:freshness --silent\n",
+            # The bundle's syntax lowering and the dev server's route
+            # forwarding: no other lane runs them.
+            "- run: npm --prefix console run test:build --silent\n",
             "name: console-${{ github.run_id }}-${{ github.run_attempt }}\n",
         ):
             self.assertIn(kept, console)

@@ -815,6 +815,7 @@ impl JobManager {
             None,
             None,
             Some(BackgroundJobStarter::Host),
+            None,
             RestartClass::NonResumable,
             None,
         )
@@ -834,6 +835,7 @@ impl JobManager {
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
         entry: super::custody_spawn::EntryHook<'_>,
+        starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
     ) -> Result<JobId, ShellError> {
         self.spawn_runner_for_call(
             command,
@@ -844,6 +846,7 @@ impl JobManager {
             None,
             None,
             Some(BackgroundJobStarter::SessionTool),
+            starter_work,
             RestartClass::NonResumable,
             entry,
         )
@@ -944,6 +947,7 @@ impl JobManager {
             }),
             Some(starter),
             None,
+            None,
             options.restart_class,
             entry,
         )
@@ -961,6 +965,7 @@ impl JobManager {
         monitor: Option<MonitorRunnerSpecification>,
         monitor_starter: Option<MonitorStarter>,
         job_starter: Option<BackgroundJobStarter>,
+        starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
         restart_class: RestartClass,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<JobId, ShellError> {
@@ -1167,11 +1172,23 @@ impl JobManager {
         // background shell job (never a monitor) by the session's own tool
         // call, before the job's process exists. A registry that cannot hold
         // the fact refuses: the job runs, and its end is a notice only.
+        // The shell states one more raw fact with it: whether the run that
+        // made the call holds retained work (a governed run), read from the
+        // dispatch. It decides nothing from that fact.
         if monitor.is_none()
             && job_starter == Some(BackgroundJobStarter::SessionTool)
-            && let Err(error) = self
-                .ops_registry
-                .declare_operation_starter_job(&operation_id, public_job_id.as_ref())
+            && let Err(error) = match starter_work {
+                Some(retained_work) => self
+                    .ops_registry
+                    .declare_operation_starter_job_with_retained_work(
+                        &operation_id,
+                        public_job_id.as_ref(),
+                        retained_work.clone(),
+                    ),
+                None => self
+                    .ops_registry
+                    .declare_operation_starter_job(&operation_id, public_job_id.as_ref()),
+            }
         {
             debug!(
                 job_id = %public_job_id,
@@ -5280,6 +5297,7 @@ mod durable_tests {
                 "refused-shell",
                 None,
                 Some(refuse),
+                None,
             )
             .await
             .expect_err("refused shell entry");
@@ -5325,6 +5343,7 @@ mod durable_tests {
                 "allowed-shell",
                 None,
                 Some(allow),
+                None,
             )
             .await
             .expect("allowed entry publishes the job");
@@ -5496,7 +5515,7 @@ mod durable_tests {
 
         // The session tool's own start, ended by its live attempt.
         let own = manager
-            .spawn_job_for_call_in_run_entering("printf own", None, 5, "own-call", None, None)
+            .spawn_job_for_call_in_run_entering("printf own", None, 5, "own-call", None, None, None)
             .await
             .expect("the session tool's own start");
         let own_end = ended(&registry, &own).await;

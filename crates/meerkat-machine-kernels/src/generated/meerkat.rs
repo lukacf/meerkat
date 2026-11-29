@@ -12328,6 +12328,56 @@ impl std::fmt::Display for StarterJobEndKind {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum StarterWorkKind {
+    #[default]
+    #[serde(rename = "Unbound")]
+    Unbound,
+    #[serde(rename = "Retained")]
+    Retained,
+}
+impl StarterWorkKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unbound => "Unbound",
+            Self::Retained => "Retained",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StarterWorkKind {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Unbound" => Ok(Self::Unbound),
+            "Retained" => Ok(Self::Retained),
+            other => Err(format!("invalid StarterWorkKind value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StarterWorkKind {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StarterWorkKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum StopInputDisposition {
     #[default]
     #[serde(rename = "Abandon")]
@@ -14699,6 +14749,7 @@ pub struct State {
     pub op_kinds: std::collections::BTreeMap<String, OperationKind>,
     pub op_sources: std::collections::BTreeMap<String, OperationSource>,
     pub op_starter_jobs: std::collections::BTreeMap<String, String>,
+    pub op_starter_work: std::collections::BTreeMap<String, StarterWorkKind>,
     pub op_peer_ready: std::collections::BTreeMap<String, bool>,
     pub op_progress_counts: std::collections::BTreeMap<String, u64>,
     pub active_op_count: u64,
@@ -15596,6 +15647,7 @@ impl std::fmt::Debug for State {
             .field("op_kinds", &self.op_kinds)
             .field("op_sources", &self.op_sources)
             .field("op_starter_jobs", &self.op_starter_jobs)
+            .field("op_starter_work", &self.op_starter_work)
             .field("op_peer_ready", &self.op_peer_ready)
             .field("op_progress_counts", &self.op_progress_counts)
             .field("active_op_count", &self.active_op_count)
@@ -19577,6 +19629,7 @@ pub mod inputs {
     pub struct DeclareOperationStarterJob {
         pub operation_id: String,
         pub job_id: String,
+        pub work: StarterWorkKind,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct SettleOperationStarterJob {
@@ -19593,6 +19646,14 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyOperationStarterOutstanding {
         pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperationStarterResume {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReserveStarterJobEndedTurn {
+        pub runtime_running: bool,
     }
 }
 
@@ -20043,6 +20104,8 @@ pub enum Input {
     SettleOperationStarterJob(inputs::SettleOperationStarterJob),
     ResetStarterContinuationChain(inputs::ResetStarterContinuationChain),
     ClassifyOperationStarterOutstanding(inputs::ClassifyOperationStarterOutstanding),
+    ClassifyOperationStarterResume(inputs::ClassifyOperationStarterResume),
+    ReserveStarterJobEndedTurn(inputs::ReserveStarterJobEndedTurn),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20662,6 +20725,8 @@ impl Input {
             Self::ClassifyOperationStarterOutstanding(_) => {
                 InputKind::ClassifyOperationStarterOutstanding
             }
+            Self::ClassifyOperationStarterResume(_) => InputKind::ClassifyOperationStarterResume,
+            Self::ReserveStarterJobEndedTurn(_) => InputKind::ReserveStarterJobEndedTurn,
         }
     }
 }
@@ -21100,6 +21165,8 @@ pub enum InputKind {
     SettleOperationStarterJob,
     ResetStarterContinuationChain,
     ClassifyOperationStarterOutstanding,
+    ClassifyOperationStarterResume,
+    ReserveStarterJobEndedTurn,
 }
 
 pub mod signals {
@@ -22915,6 +22982,15 @@ pub mod effects {
         pub operation_id: String,
         pub outstanding: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperationStarterResumeClassified {
+        pub operation_id: String,
+        pub admissible: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct StarterJobEndedTurnReservation {
+        pub reserved: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23200,6 +23276,8 @@ pub enum Effect {
     QueuedInputAbandonResolved(effects::QueuedInputAbandonResolved),
     OperationStarterContinuationClassified(effects::OperationStarterContinuationClassified),
     OperationStarterOutstandingClassified(effects::OperationStarterOutstandingClassified),
+    OperationStarterResumeClassified(effects::OperationStarterResumeClassified),
+    StarterJobEndedTurnReservation(effects::StarterJobEndedTurnReservation),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -23472,6 +23550,8 @@ pub enum EffectKind {
     QueuedInputAbandonResolved,
     OperationStarterContinuationClassified,
     OperationStarterOutstandingClassified,
+    OperationStarterResumeClassified,
+    StarterJobEndedTurnReservation,
 }
 
 pub mod command_capabilities {
@@ -26886,6 +26966,21 @@ pub enum TransitionId {
     SettleOperationStarterJobAfterEndRunning,
     SettleOperationStarterJobAfterEndRetired,
     SettleOperationStarterJobAfterEndStopped,
+    ClassifyOperationStarterResumeAdmissibleIdle,
+    ClassifyOperationStarterResumeAdmissibleAttached,
+    ClassifyOperationStarterResumeAdmissibleRunning,
+    ClassifyOperationStarterResumeAdmissibleRetired,
+    ClassifyOperationStarterResumeAdmissibleStopped,
+    ClassifyOperationStarterResumeRefusedIdle,
+    ClassifyOperationStarterResumeRefusedAttached,
+    ClassifyOperationStarterResumeRefusedRunning,
+    ClassifyOperationStarterResumeRefusedRetired,
+    ClassifyOperationStarterResumeRefusedStopped,
+    ReserveStarterJobEndedTurnReservedIdle,
+    ReserveStarterJobEndedTurnReservedAttached,
+    ReserveStarterJobEndedTurnWithheldIdle,
+    ReserveStarterJobEndedTurnWithheldAttached,
+    ReserveStarterJobEndedTurnWithheldRunning,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27154,6 +27249,7 @@ pub fn initial_state() -> State {
         op_kinds: Default::default(),
         op_sources: Default::default(),
         op_starter_jobs: Default::default(),
+        op_starter_work: Default::default(),
         op_peer_ready: Default::default(),
         op_progress_counts: Default::default(),
         active_op_count: 0,

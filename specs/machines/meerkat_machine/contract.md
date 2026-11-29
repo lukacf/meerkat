@@ -202,6 +202,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `op_kinds`: `Map<String, OperationKind>`
 - `op_sources`: `Map<String, OperationSource>`
 - `op_starter_jobs`: `Map<String, String>`
+- `op_starter_work`: `Map<String, StarterWorkKind>`
 - `op_peer_ready`: `Map<String, Bool>`
 - `op_progress_counts`: `Map<String, u64>`
 - `active_op_count`: `u64`
@@ -937,10 +938,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ConsumeCompactionRequest`(run_id: RunId)
 - `AbandonQueuedInput`(input_id: String, reason: InputAbandonReason)
 - `ClassifyOperationStarterContinuation`(operation_id: String)
-- `DeclareOperationStarterJob`(operation_id: String, job_id: String)
+- `DeclareOperationStarterJob`(operation_id: String, job_id: String, work: StarterWorkKind)
 - `SettleOperationStarterJob`(operation_id: String, end_kind: StarterJobEndKind, applied_by: StarterJobEndApplier)
 - `ResetStarterContinuationChain`(input_id: String, input_kind: AdmissionInputKind, input_origin: AdmissionInputOriginKind)
 - `ClassifyOperationStarterOutstanding`(operation_id: String)
+- `ClassifyOperationStarterResume`(operation_id: String)
+- `ReserveStarterJobEndedTurn`(runtime_running: Bool)
 
 ## Signals
 - `Initialize`
@@ -1223,6 +1226,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `QueuedInputAbandonResolved`(input_id: String, disposition: QueuedInputAbandonDisposition, phase: Option<InputPhase>)
 - `OperationStarterContinuationClassified`(operation_id: String, continues: Bool)
 - `OperationStarterOutstandingClassified`(operation_id: String, outstanding: Bool)
+- `OperationStarterResumeClassified`(operation_id: String, admissible: Bool)
+- `StarterJobEndedTurnReservation`(reserved: Bool)
 
 ## Helpers
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
@@ -15932,7 +15937,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `DeclareOperationStarterJobIdle`
 - From: `Idle`
-- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
 - Guards:
   - `background_tool_operation`
   - `operation_not_ended`
@@ -15942,7 +15947,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `DeclareOperationStarterJobAttached`
 - From: `Attached`
-- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
 - Guards:
   - `background_tool_operation`
   - `operation_not_ended`
@@ -15952,7 +15957,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `DeclareOperationStarterJobRunning`
 - From: `Running`
-- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
 - Guards:
   - `background_tool_operation`
   - `operation_not_ended`
@@ -15962,7 +15967,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `DeclareOperationStarterJobRetired`
 - From: `Retired`
-- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
 - Guards:
   - `background_tool_operation`
   - `operation_not_ended`
@@ -15972,12 +15977,102 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `DeclareOperationStarterJobStopped`
 - From: `Stopped`
-- On: `DeclareOperationStarterJob`(operation_id, job_id)
+- On: `DeclareOperationStarterJob`(operation_id, job_id, work)
 - Guards:
   - `background_tool_operation`
   - `operation_not_ended`
   - `job_named`
   - `no_feed_entry_yet`
+- To: `Stopped`
+
+### `ClassifyOperationStarterResumeAdmissibleIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterResumeAdmissibleAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterResumeAdmissibleRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterResumeAdmissibleRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterResumeAdmissibleStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Stopped`
+
+### `ClassifyOperationStarterResumeRefusedIdle`
+- From: `Idle`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Idle`
+
+### `ClassifyOperationStarterResumeRefusedAttached`
+- From: `Attached`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Attached`
+
+### `ClassifyOperationStarterResumeRefusedRunning`
+- From: `Running`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Running`
+
+### `ClassifyOperationStarterResumeRefusedRetired`
+- From: `Retired`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
+- To: `Retired`
+
+### `ClassifyOperationStarterResumeRefusedStopped`
+- From: `Stopped`
+- On: `ClassifyOperationStarterResume`(operation_id)
+- Guards:
+  - `no_retained_starter_or_end_taken`
+- Emits: `OperationStarterResumeClassified`
 - To: `Stopped`
 
 ### `SettleOperationStarterJobKeepsIdle`
@@ -16144,6 +16239,48 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_admitted`
   - `other_kind_or_the_systems_own`
+- To: `Running`
+
+### `ReserveStarterJobEndedTurnReservedIdle`
+- From: `Idle`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Idle`
+
+### `ReserveStarterJobEndedTurnReservedAttached`
+- From: `Attached`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_below_bound`
+  - `no_active_turn`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Attached`
+
+### `ReserveStarterJobEndedTurnWithheldIdle`
+- From: `Idle`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_at_bound`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Idle`
+
+### `ReserveStarterJobEndedTurnWithheldAttached`
+- From: `Attached`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_at_bound`
+- Emits: `StarterJobEndedTurnReservation`
+- To: `Attached`
+
+### `ReserveStarterJobEndedTurnWithheldRunning`
+- From: `Running`
+- On: `ReserveStarterJobEndedTurn`(runtime_running)
+- Guards:
+  - `chain_at_bound`
+- Emits: `StarterJobEndedTurnReservation`
 - To: `Running`
 
 ### `ClassifyOperationDurabilityDiscardIdle`

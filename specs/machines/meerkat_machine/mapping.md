@@ -4394,6 +4394,36 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `DeclareOperationStarterJobStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `SettleOperationStarterJobKeepsIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4455,6 +4485,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ResetStarterContinuationChainKeptRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnReservedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnReservedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnWithheldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnWithheldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnWithheldRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyOperationDurabilityDiscardIdle`
@@ -9650,6 +9695,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `OperationStarterOutstandingClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OperationStarterResumeClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `StarterJobEndedTurnReservation`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

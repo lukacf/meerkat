@@ -663,6 +663,45 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         ))
     }
 
+    /// [`Self::declare_operation_starter_job`] for a start whose run holds
+    /// retained work (`ToolDispatchContext::retained_work`, a governed run):
+    /// the registry keeps the identity beside the fact, in this registration
+    /// only. The identity is passive data: it names the staged run and
+    /// grants nothing. A job-end turn for such a starter is never admitted
+    /// on its own; it is asked as a resume of exactly that work, which the
+    /// runtime's native owner checks against the current original
+    /// invocation, grant and ceilings ([`Self::classify_operation_starter_resume`]).
+    ///
+    /// The provided answer is `Unsupported`.
+    fn declare_operation_starter_job_with_retained_work(
+        &self,
+        _id: &OperationId,
+        _job_id: &str,
+        _retained_work: crate::retained_work::RetainedWorkIdentity,
+    ) -> Result<(), OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "declare_operation_starter_job_with_retained_work".into(),
+        ))
+    }
+
+    /// The retained work an ended starter job's turn may be asked to resume,
+    /// if any.
+    ///
+    /// `Some` only when the registry's generated classifier says so from
+    /// what this registry instance holds: the starter fact with retained
+    /// work, a stored end the job's own attempt observed, and no turn of the
+    /// agent that has taken that end yet. An unbound starter, a withdrawn
+    /// fact, a record read back after a restart and an end already told
+    /// answer `None`.
+    ///
+    /// The provided answer is `None`.
+    fn classify_operation_starter_resume(
+        &self,
+        _id: &OperationId,
+    ) -> Result<Option<crate::retained_work::RetainedWorkIdentity>, OpsLifecycleError> {
+        Ok(None)
+    }
+
     /// Tell the registry which end is about to be applied to an operation
     /// and who applies it. The producer calls it before every end it applies
     /// and states only what it read: the kind of end and the applier. The

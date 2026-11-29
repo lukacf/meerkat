@@ -3915,6 +3915,15 @@ pub enum AdmissionInputOriginKind {
     External,
 }
 
+/// What the run that started a background job holds for its work
+/// (`DeclareOperationStarterJob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterWorkKind {
+    #[default]
+    Unbound,
+    Retained,
+}
+
 /// The kind of end a background job's producer is about to apply to the
 /// job's operation (`SettleOperationStarterJob`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

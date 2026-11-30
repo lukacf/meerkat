@@ -447,10 +447,17 @@ impl MeerkatMachine {
         let Some(runtime) = runtime else {
             return;
         };
-        let Ok(authority) = self.session_dsl_authority(session_id).await else {
-            return;
+        let (authority, mutation_gate) = {
+            let sessions = self.sessions.read().await;
+            let Some(entry) = sessions.get(session_id) else {
+                return;
+            };
+            (
+                Arc::clone(&entry.dsl_authority),
+                entry.mutation_gate.clone(),
+            )
         };
-        send_owed_peer_end_answers_of(session_id, &authority, runtime).await;
+        send_owed_peer_end_answers_of(session_id, &authority, &mutation_gate, runtime).await;
     }
 
     /// The pass a destroy or the sweep of a retired runtime owes for the
@@ -489,6 +496,7 @@ impl MeerkatMachine {
             bound: Some(OwedPeerEndAnswerPassBinding {
                 session_id: session_id.clone(),
                 authority: Arc::clone(&entry.dsl_authority),
+                mutation_gate: entry.mutation_gate.clone(),
                 runtime,
                 spawner: MachineCleanupTaskSpawner::acquire().ok(),
             }),
@@ -500,26 +508,43 @@ impl MeerkatMachine {
 /// Send, through `runtime`, every answer `authority` holds as owed for an
 /// accepted peer input that ended before a run finished with it, within
 /// [`OWED_PEER_END_ANSWER_SEND_BOUND`].
+///
+/// The pass takes its list under the session's mutation gate and sends it
+/// after it has let the gate go. Every end makes its answers owed in memory
+/// while it holds that gate and before its store commit, so a list read
+/// without the gate could name an entry of an end that is still between
+/// its abandonment and its commit, and an answer would go out for an end
+/// the store may never hold. A list read under the gate names only entries
+/// of ends that have finished: committed, or failed, and then the session's
+/// durability health refuses the claim. The gate is taken as a live
+/// session's work takes it: a free gate is taken also on a degraded
+/// session, and where another holder keeps it while the session degrades
+/// the pass sends nothing. The wait for the gate counts in the bound.
 async fn send_owed_peer_end_answers_of(
     session_id: &SessionId,
     authority: &Arc<std::sync::Mutex<crate::meerkat_machine::dsl::MeerkatMachineAuthority>>,
+    mutation_gate: &SessionMutationGate,
     runtime: &Arc<dyn meerkat_core::agent::CommsRuntime>,
 ) {
-    let owed: Vec<uuid::Uuid> = {
-        let authority = authority
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        authority
-            .state()
-            .peer_end_answers_owed
-            .keys()
-            .filter_map(|corr_id| uuid::Uuid::parse_str(&corr_id.0).ok())
-            .collect()
-    };
-    if owed.is_empty() {
-        return;
-    }
     let send_all = async {
+        let owed: Vec<uuid::Uuid> = {
+            let Ok(_gate) = mutation_gate.lock_live().await else {
+                tracing::debug!(
+                    %session_id,
+                    "the session degraded under another holder of its mutation gate; no answer for an ended peer input is sent by this pass"
+                );
+                return;
+            };
+            let authority = authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            authority
+                .state()
+                .peer_end_answers_owed
+                .keys()
+                .filter_map(|corr_id| uuid::Uuid::parse_str(&corr_id.0).ok())
+                .collect()
+        };
         for interaction in owed {
             if let Err(error) = runtime
                 .send_peer_input_end_answer(meerkat_core::InteractionId(interaction))
@@ -573,6 +598,8 @@ pub(crate) struct OwedPeerEndAnswerPass {
 struct OwedPeerEndAnswerPassBinding {
     session_id: SessionId,
     authority: Arc<std::sync::Mutex<crate::meerkat_machine::dsl::MeerkatMachineAuthority>>,
+    /// The registration's mutation gate: the pass reads its list under it.
+    mutation_gate: SessionMutationGate,
     runtime: Option<Arc<dyn meerkat_core::agent::CommsRuntime>>,
     /// The machine's cleanup runtime. Without it (the runtime could not be
     /// started) a released pass runs in the releasing task and a dropped
@@ -601,8 +628,9 @@ impl OwedPeerEndAnswerPass {
         let runtime = binding.runtime.clone()?;
         let session_id = binding.session_id.clone();
         let authority = Arc::clone(&binding.authority);
+        let mutation_gate = binding.mutation_gate.clone();
         let pass: OwedPeerEndAnswerPassFuture = Box::pin(async move {
-            send_owed_peer_end_answers_of(&session_id, &authority, &runtime).await;
+            send_owed_peer_end_answers_of(&session_id, &authority, &mutation_gate, &runtime).await;
         });
         Some((pass, binding.spawner.clone()))
     }

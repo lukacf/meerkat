@@ -83,9 +83,15 @@
 //!   build created has no registration, and a mob without a runtime
 //!   adapter unregisters none: nothing is ended or sent then. The mob
 //!   crate's rows run the other form, a successor seated on a new session,
-//!   and the refusal of this one on a service that keeps no durable
-//!   sessions (nothing is ended or sent); no row runs a kept-session
-//!   respawn that the mob carries out;
+//!   the refusal of this one on a service that keeps no durable sessions
+//!   (nothing is ended or sent), and this one carried out on a service
+//!   that reports durable sessions, up to the respawn: the unregister ends
+//!   a queued message and its sender is told once. No row runs the
+//!   successor's wake or the branch that keeps a queued input for it;
+//! - where the machine's cleanup runtime could not be started, the pass of
+//!   a destroy, a sweep or an unregister runs in the future that released
+//!   it, and one dropped unreleased is not run: no row takes the cleanup
+//!   runtime away from a machine;
 //! - a run that a store fence gap suspended resumes in the same process
 //!   with the peers' records standing, and its inputs' waiters were
 //!   answered at the suspension. The rows in `suspended_run` take a peer

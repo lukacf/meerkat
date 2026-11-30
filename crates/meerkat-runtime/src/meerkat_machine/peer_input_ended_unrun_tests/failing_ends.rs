@@ -1,5 +1,6 @@
-//! The failing paths of a stop, an unregister and the sweep of a retired
-//! runtime, on a session that commits to a store.
+//! The failing paths of a stop, an unregister, a retire of a runtime with no
+//! loop attached and the sweep of a retired runtime, on a session that
+//! commits to a store.
 //!
 //! Each of these ends sweeps the runtime's inputs and commits that sweep,
 //! and each still runs its pass when it fails. Two failures are told apart
@@ -18,7 +19,7 @@
 //! names, what was sent, what the store holds for the input, whether an
 //! answer is still owed in memory, and that a claim tried afterwards is
 //! refused
-//! ([`a_stop_or_an_unregister_that_fails_on_a_store_backed_session`],
+//! ([`a_stop_an_unregister_or_a_retire_that_fails_on_a_store_backed_session`],
 //! [`a_retired_sweep_that_fails_on_a_store_backed_session`]). The same two
 //! failures of a destroy are in `pass_owned_by_the_end`.
 
@@ -36,14 +37,17 @@ enum Failure {
 enum FailingEnd {
     Stop,
     Unregister,
+    /// A retire of a runtime with no loop attached, which sweeps its
+    /// pending inputs itself.
+    Retire,
 }
 
-struct StoreBacked {
-    store: Arc<crate::store::InMemoryRuntimeStore>,
-    machine: Arc<MeerkatMachine>,
-    session_id: SessionId,
-    handle: Arc<dyn PeerInteractionHandle>,
-    runtime: Arc<RecordingAnswers>,
+pub(super) struct StoreBacked {
+    pub(super) store: Arc<crate::store::InMemoryRuntimeStore>,
+    pub(super) machine: Arc<MeerkatMachine>,
+    pub(super) session_id: SessionId,
+    pub(super) handle: Arc<dyn PeerInteractionHandle>,
+    pub(super) runtime: Arc<RecordingAnswers>,
 }
 
 impl StoreBacked {
@@ -141,24 +145,28 @@ fn failed_step(error: &str) -> String {
 const PASS_WAIT: Duration = Duration::from_secs(5);
 const PASS_SETTLE: Duration = Duration::from_millis(300);
 
-/// A STOP OR AN UNREGISTER THAT FAILS. A store-backed session holds a
-/// queued plain peer message; the runtime is stopped, or the session is
-/// unregistered, and the sweep's commit does not land, or lands with its
-/// archival failing after it. Either way the end has failed and its pass
-/// still runs: the stop's cleanup runs it whatever the cleanup answered,
-/// and the unregister's is the teardown's own and starts as the failed
-/// teardown lets go of it.
+/// A STOP, AN UNREGISTER OR A RETIRE THAT FAILS. A store-backed session
+/// holds a queued plain peer message; the runtime is stopped, the session is
+/// unregistered, or the runtime, which has no loop attached, is retired and
+/// sweeps its pending inputs itself. The sweep's commit does not land, or
+/// lands with its archival failing after it. Either way the end has failed
+/// and its pass still runs: the stop's cleanup runs it whatever the cleanup
+/// answered, the unregister's is the teardown's own and starts as the failed
+/// teardown lets go of it, and the retire runs its own.
 ///
 /// - The commit does not land: the store holds the message queued, as it
 ///   was. The registration needs a durability reload and refuses the claim,
 ///   so nothing is sent.
 /// - The archival fails after the commit: the store holds the message
 ///   ended. The registration degraded only after a committed end, so the
-///   claim is applied and the answer is sent, once.
+///   claim is applied and the answer is sent, once. The retire reaches that
+///   state through the driver's committing abandonment, which every caller
+///   of it shares: before that state existed such a retire left the
+///   registration refusing the claim, and nothing was sent.
 #[tokio::test]
-async fn a_stop_or_an_unregister_that_fails_on_a_store_backed_session() {
+async fn a_stop_an_unregister_or_a_retire_that_fails_on_a_store_backed_session() {
     let mut left: Vec<(FailingEnd, Failure, Left)> = Vec::new();
-    for end in [FailingEnd::Stop, FailingEnd::Unregister] {
+    for end in [FailingEnd::Stop, FailingEnd::Unregister, FailingEnd::Retire] {
         for failure in [Failure::CommitDoesNotLand, Failure::ArchivalAfterTheCommit] {
             let session = StoreBacked::idle().await;
             let sender = PeerId::new();
@@ -200,6 +208,13 @@ async fn a_stop_or_an_unregister_that_fails_on_a_store_backed_session() {
                 )
                 .await
                 .expect("the unregister returns")
+                .err()
+                .map(|error| failed_step(&error.to_string())),
+                FailingEnd::Retire => crate::traits::RuntimeControlPlane::retire(
+                    session.machine.as_ref(),
+                    &MeerkatMachine::logical_runtime_id(&session.session_id),
+                )
+                .await
                 .err()
                 .map(|error| failed_step(&error.to_string())),
             };
@@ -273,7 +288,7 @@ async fn a_stop_or_an_unregister_that_fails_on_a_store_backed_session() {
                 (
                     step("ordinary_lifecycle_commit"),
                     Vec::new(),
-                    queued,
+                    queued.clone(),
                     false,
                     true,
                 ),
@@ -281,7 +296,29 @@ async fn a_stop_or_an_unregister_that_fails_on_a_store_backed_session() {
             (
                 FailingEnd::Unregister,
                 Failure::ArchivalAfterTheCommit,
-                (step("stop_terminal_archive"), unrun, abandoned, false, true),
+                (
+                    step("stop_terminal_archive"),
+                    unrun.clone(),
+                    abandoned.clone(),
+                    false,
+                    true,
+                ),
+            ),
+            (
+                FailingEnd::Retire,
+                Failure::CommitDoesNotLand,
+                (step("lifecycle_commit"), Vec::new(), queued, false, true),
+            ),
+            (
+                FailingEnd::Retire,
+                Failure::ArchivalAfterTheCommit,
+                (
+                    step("abandon_pending_inputs_archive"),
+                    unrun,
+                    abandoned,
+                    false,
+                    true,
+                ),
             ),
         ],
         "for each end and failure: (the step the end's error names, the outcomes of the answers \
@@ -290,23 +327,19 @@ async fn a_stop_or_an_unregister_that_fails_on_a_store_backed_session() {
     );
 }
 
-/// THE SWEEP OF A RETIRED RUNTIME THAT FAILS. A committed round of a run
-/// applied a plain peer message; the runtime is retired and the run is then
-/// cancelled, so the record stands marked. The retired sweep ends the
-/// session for the mark, and its commit does not land, or lands with its
-/// archival failing after it.
-///
-/// - The commit does not land: nothing is sent. What the sweep made of the
-///   mark stays in the memory of a registration that needs a durability
-///   reload and applies no claim.
-/// - The archival fails after the commit: the sweep failed, and its pass,
-///   owed at the commit, sent the unfinished answer, once. The registration
-///   needs a durability reload, and one that degraded only after a
-///   committed end still applies the claim.
-#[tokio::test]
-async fn a_retired_sweep_that_fails_on_a_store_backed_session() {
-    let mut left = Vec::new();
-    for failure in [Failure::CommitDoesNotLand, Failure::ArchivalAfterTheCommit] {
+/// A store-backed session whose runtime is retired and whose machine holds a
+/// plain peer message's record marked: a committed round of a run applied
+/// the message, the runtime was retired and the run was then cancelled.
+/// Nothing is owed or sent for the message yet; the sweep of the retired
+/// runtime ends the session for the mark.
+pub(super) struct RetiredWithAMarkedRecord {
+    pub(super) session: StoreBacked,
+    pub(super) sender: PeerId,
+    pub(super) message: PeerCorrelationId,
+}
+
+impl RetiredWithAMarkedRecord {
+    pub(super) async fn new() -> Self {
         let (store, machine) = StoreBacked::machine();
         let session_id = SessionId::new();
         let (started, mut starts) = crate::tokio::sync::mpsc::unbounded_channel();
@@ -368,8 +401,38 @@ async fn a_retired_sweep_that_fails_on_a_store_backed_session() {
                 session.runtime.sent(),
             ),
             (None, Vec::new()),
-            "{failure:?} before the sweep: (an answer owed, answers sent)"
+            "before the sweep: (an answer owed, answers sent)"
         );
+        Self {
+            session,
+            sender,
+            message,
+        }
+    }
+}
+
+/// THE SWEEP OF A RETIRED RUNTIME THAT FAILS. A committed round of a run
+/// applied a plain peer message; the runtime is retired and the run is then
+/// cancelled, so the record stands marked. The retired sweep ends the
+/// session for the mark, and its commit does not land, or lands with its
+/// archival failing after it.
+///
+/// - The commit does not land: nothing is sent. What the sweep made of the
+///   mark stays in the memory of a registration that needs a durability
+///   reload and applies no claim.
+/// - The archival fails after the commit: the sweep failed, and its pass,
+///   owed at the commit, sent the unfinished answer, once. The registration
+///   needs a durability reload, and one that degraded only after a
+///   committed end still applies the claim.
+#[tokio::test]
+async fn a_retired_sweep_that_fails_on_a_store_backed_session() {
+    let mut left = Vec::new();
+    for failure in [Failure::CommitDoesNotLand, Failure::ArchivalAfterTheCommit] {
+        let RetiredWithAMarkedRecord {
+            session,
+            sender,
+            message,
+        } = RetiredWithAMarkedRecord::new().await;
 
         session.arm(failure).await;
         let failed = session

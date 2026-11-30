@@ -16,7 +16,18 @@
 //! - a destroy and a retired sweep whose caller is dropped while the pass is
 //!   sending still send
 //!   ([`a_destroy_whose_caller_is_dropped_still_sends_what_it_owes`],
-//!   [`a_retired_sweep_whose_caller_is_dropped_still_sends_what_it_owes`]);
+//!   [`a_retired_sweep_whose_caller_is_dropped_still_sends_what_it_owes`]),
+//!   and so does each whose caller is dropped while the end itself is in
+//!   flight, waiting for its store commit
+//!   ([`a_destroy_whose_caller_is_dropped_before_its_commit_still_sends_what_it_owes`],
+//!   [`a_retired_sweep_whose_caller_is_dropped_before_its_commit_still_sends_what_it_owes`]);
+//! - a pass takes its list of what is owed under the session's mutation
+//!   gate, so one that starts while a later end stands between its
+//!   abandonment in memory and its store commit sends nothing for that end
+//!   ([`a_pass_that_starts_before_a_later_ends_commit_sends_nothing_for_that_end`]);
+//!   its wait for the gate counts in its bound, and a pass that waits past
+//!   it sends nothing and leaves what is owed
+//!   ([`a_pass_that_waits_for_the_gate_past_its_bound_sends_nothing_and_leaves_what_is_owed`]);
 //! - a destroy whose durable commit does not land sends nothing: the store
 //!   holds its inputs as they were, and a registration loaded from it may
 //!   still run them
@@ -651,6 +662,307 @@ async fn fail_the_next_archival(machine: &Arc<MeerkatMachine>, session_id: &Sess
         panic!("a store-backed machine drives its sessions persistently");
     };
     persistent.force_lifecycle_archive_failure_for_test = true;
+}
+
+/// A store-backed machine, its store, and one idle session that accepted a
+/// plain peer message from `sender`.
+struct StoreBackedWithAMessage {
+    store: Arc<crate::store::InMemoryRuntimeStore>,
+    machine: Arc<MeerkatMachine>,
+    session_id: SessionId,
+    handle: Arc<dyn PeerInteractionHandle>,
+    runtime: Arc<RecordingAnswers>,
+    sender: PeerId,
+    message: PeerCorrelationId,
+    input_id: InputId,
+}
+
+impl StoreBackedWithAMessage {
+    async fn new() -> Self {
+        let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let machine = Arc::new(
+            MeerkatMachine::persistent_without_blobs(
+                Arc::clone(&store) as Arc<dyn crate::store::RuntimeStore>
+            )
+            .expect("a store-backed machine"),
+        );
+        let (session_id, handle) = idle_session(&machine).await;
+        let runtime = RecordingAnswers::installed(&machine, &session_id, &handle).await;
+        let sender = PeerId::new();
+        let message = PeerCorrelationId::new();
+        let (input_id, _waiter) = admit(
+            &machine,
+            &session_id,
+            &handle,
+            Kind::Message,
+            message,
+            sender,
+        )
+        .await;
+        Self {
+            store,
+            machine,
+            session_id,
+            handle,
+            runtime,
+            sender,
+            message,
+            input_id,
+        }
+    }
+
+    /// The phase the store's own row of the message holds.
+    async fn store_row(&self) -> Option<String> {
+        crate::store::RuntimeStore::load_input_state(
+            self.store.as_ref(),
+            &MeerkatMachine::logical_runtime_id(&self.session_id),
+            &self.input_id,
+        )
+        .await
+        .expect("read the message's row in the store")
+        .map(|row| format!("{:?}", row.seed.phase))
+    }
+
+    /// Start a destroy in a task of its own: its caller.
+    fn destroy_in_a_task(&self) -> tokio::task::JoinHandle<Result<usize, String>> {
+        tokio::spawn({
+            let machine = Arc::clone(&self.machine);
+            let session_id = self.session_id.clone();
+            async move { destroy(&machine, &session_id).await }
+        })
+    }
+}
+
+/// A PASS THAT STARTS WHILE A LATER END IS BETWEEN ITS ABANDONMENT AND ITS
+/// COMMIT. A destroy has abandoned a queued peer message in memory, which
+/// makes its answer owed there, and waits for its store commit. A pass of
+/// another end starts in between. The pass takes its list under the
+/// session's mutation gate, which the destroy holds, so it does not see the
+/// destroy's entry before the destroy has finished. The commit then fails:
+/// the store holds the message queued, the registration needs a durability
+/// reload, and the pass, which now gets the gate, has its claim refused.
+/// Nothing is sent for an end the store does not hold.
+#[tokio::test]
+async fn a_pass_that_starts_before_a_later_ends_commit_sends_nothing_for_that_end() {
+    let session = StoreBackedWithAMessage::new().await;
+    let held = session.store.hold_next_machine_lifecycle_commit();
+    session.store.fail_next_machine_lifecycle_commit();
+    let destroying = session.destroy_in_a_task();
+    tokio::time::timeout(BOUND, held.reached())
+        .await
+        .expect("the destroy reaches its store commit");
+    assert!(
+        session.handle.end_answer_owed(session.message).is_some(),
+        "the destroy's abandonment made the answer owed in memory before its commit"
+    );
+
+    let mut pass = session
+        .machine
+        .owed_peer_end_answer_pass(&session.session_id)
+        .await;
+    pass.owe();
+    let passing = tokio::spawn(async move { pass.release().await });
+    tokio::time::sleep(PASS_SETTLE).await;
+    let sent_before_the_commit_answered = session.runtime.sent();
+
+    held.release();
+    let destroyed = tokio::time::timeout(BOUND, destroying)
+        .await
+        .expect("the destroy returns")
+        .expect("the destroy's caller is not dropped");
+    tokio::time::timeout(BOUND, passing)
+        .await
+        .expect("the pass returns")
+        .expect("the pass's task is not dropped");
+    assert!(
+        matches!(&destroyed, Err(error) if error.contains("destroy persist failed")),
+        "the refused commit is the destroy's answer: {destroyed:?}"
+    );
+    assert_eq!(
+        (
+            sent_before_the_commit_answered,
+            session.runtime.sent(),
+            session.store_row().await,
+        ),
+        (Vec::new(), Vec::new(), Some("Queued".to_string())),
+        "(answers sent while the destroy waited for its commit, answers sent after the commit \
+         failed, the message's row in the store)"
+    );
+}
+
+/// A PASS WHOSE WAIT FOR THE GATE OUTLASTS ITS BOUND. Another holder keeps
+/// the session's mutation gate for longer than the pass's bound. The pass
+/// waits for the gate to take its list, the bound is reached, and the pass
+/// ends: it has asked the transport for nothing, and what was owed is
+/// still owed. Once the gate is free the next pass sends.
+#[tokio::test]
+async fn a_pass_that_waits_for_the_gate_past_its_bound_sends_nothing_and_leaves_what_is_owed() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let runtime = RefusingBeforeTheClaim::installed(&machine, &session_id, &handle).await;
+    let sender = PeerId::new();
+    let message = PeerCorrelationId::new();
+    let (_input, _waiter) = admit(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        message,
+        sender,
+    )
+    .await;
+    destroy(&machine, &session_id)
+        .await
+        .expect("the destroy succeeds");
+    let after_the_destroy = runtime.passes().await;
+
+    let gate = machine
+        .session_mutation_gate(&session_id)
+        .await
+        .expect("the session's mutation gate");
+    let held = gate
+        .lock_settled(crate::meerkat_machine::session_mutation_gate::SettledGateWait::TestFixture)
+        .await;
+    let mut pass = machine.owed_peer_end_answer_pass(&session_id).await;
+    pass.owe();
+    tokio::time::timeout(BOUND, pass.release())
+        .await
+        .expect("the pass ends at its bound");
+    let while_the_gate_was_held = runtime.passes().await;
+    let still_owed = handle.end_answer_owed(message).is_some();
+
+    drop(held);
+    let mut pass = machine.owed_peer_end_answer_pass(&session_id).await;
+    pass.owe();
+    pass.release().await;
+    let after_the_gate_was_free = runtime.passes().await;
+
+    assert_eq!(
+        (
+            after_the_destroy,
+            while_the_gate_was_held,
+            still_owed,
+            after_the_gate_was_free,
+        ),
+        (1, 1, true, 2),
+        "the transport was asked: (by the destroy's pass, by the pass that waited for the gate \
+         past its bound), the answer still owed after it, (by the next pass, the gate free)"
+    );
+}
+
+/// A DESTROY WHOSE CALLER IS DROPPED WHILE THE DESTROY IS IN FLIGHT. The
+/// destroy's task waits for its store commit when the future that called
+/// the destroy is dropped. The commit then lands: the destroy goes on in
+/// its own task, and the pass it owes at that commit sends the answer for
+/// the queued peer message it ended, once.
+#[tokio::test]
+async fn a_destroy_whose_caller_is_dropped_before_its_commit_still_sends_what_it_owes() {
+    let session = StoreBackedWithAMessage::new().await;
+    let held = session.store.hold_next_machine_lifecycle_commit();
+    let caller = session.destroy_in_a_task();
+    tokio::time::timeout(BOUND, held.reached())
+        .await
+        .expect("the destroy reaches its store commit");
+    caller.abort();
+    let dropped = caller.await;
+    assert!(
+        dropped.as_ref().is_err_and(|error| error.is_cancelled()),
+        "the destroy's caller is dropped while the destroy waits for its commit: {dropped:?}"
+    );
+    assert_eq!(
+        session.runtime.sent(),
+        Vec::new(),
+        "answers sent before the commit landed"
+    );
+
+    held.release();
+    let _ = tokio::time::timeout(PASS_WAIT, async {
+        while session.runtime.sent().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(PASS_SETTLE).await;
+    assert_eq!(
+        (
+            session.runtime.sent(),
+            session.handle.end_answer_owed(session.message),
+            session.store_row().await,
+        ),
+        (
+            vec![(
+                session.message,
+                session.sender,
+                PeerInputEndOutcome::EndedWithoutRun
+            )],
+            None,
+            Some("Abandoned".to_string()),
+        ),
+        "after the commit landed, with the destroy's caller gone: (answers sent, still owed for \
+         the message, the message's row in the store)"
+    );
+}
+
+/// A RETIRED SWEEP WHOSE CALLER IS DROPPED WHILE THE SWEEP IS IN FLIGHT. A
+/// retired runtime's machine holds a peer message's record marked. The
+/// sweep's durable step runs in work of its own, which holds the pass, and
+/// waits for its store commit when the future that called the sweep is
+/// dropped. The commit then lands: the pass is owed there, nobody is left to
+/// take it back, and it starts as the work's result is dropped. The
+/// unfinished answer is sent, once.
+#[tokio::test]
+async fn a_retired_sweep_whose_caller_is_dropped_before_its_commit_still_sends_what_it_owes() {
+    let super::failing_ends::RetiredWithAMarkedRecord {
+        session,
+        sender,
+        message,
+    } = super::failing_ends::RetiredWithAMarkedRecord::new().await;
+    let held = session.store.hold_next_machine_lifecycle_commit();
+    let caller = tokio::spawn({
+        let machine = Arc::clone(&session.machine);
+        let session_id = session.session_id.clone();
+        async move {
+            machine
+                .abandon_retired_pending_inputs(&session_id, "retired cleanup")
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    tokio::time::timeout(BOUND, held.reached())
+        .await
+        .expect("the sweep reaches its store commit");
+    caller.abort();
+    let dropped = caller.await;
+    assert!(
+        dropped.as_ref().is_err_and(|error| error.is_cancelled()),
+        "the sweep's caller is dropped while the sweep waits for its commit: {dropped:?}"
+    );
+    assert_eq!(
+        session.runtime.sent(),
+        Vec::new(),
+        "answers sent before the commit landed"
+    );
+
+    held.release();
+    let _ = tokio::time::timeout(PASS_WAIT, async {
+        while session.runtime.sent().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(PASS_SETTLE).await;
+    assert_eq!(
+        (
+            session.runtime.sent(),
+            session.handle.end_answer_owed(message),
+        ),
+        (
+            vec![(message, sender, PeerInputEndOutcome::EndedUnfinished)],
+            None,
+        ),
+        "after the commit landed, with the sweep's caller gone: (answers sent, still owed for \
+         the message)"
+    );
 }
 
 /// A runtime whose transport refuses every answer before it claims it, so

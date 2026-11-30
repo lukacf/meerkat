@@ -250,7 +250,12 @@ pub enum InboundIdClaim {
 /// durable commit lands and runs once. It runs when a step after that
 /// commit fails, when the caller is dropped while the destroy or the sweep
 /// is in flight or while the pass is sending, and when the destroy's own
-/// task ends before it answers.
+/// task ends before it answers. A pass takes its list of what is owed while
+/// no end of the session stands between its sweep and its commit, so it
+/// sends nothing for an end whose commit is still open. Where the runtime's
+/// cleanup runtime could not be started, the pass of a destroy, a sweep or
+/// an unregister runs in the future that released it, and one dropped
+/// unreleased is not run.
 ///
 /// A mob's retirement of a member ends the member's session through these
 /// entry points, and so does a respawn that seats the successor on a new
@@ -304,7 +309,9 @@ pub enum InboundIdClaim {
 ///   not repeated. The send is cut where it stands, and the runtime that
 ///   owed the answer does not learn whether it reached the peer. An answer
 ///   the pass had not reached stays owed and is sent at the next end of the
-///   same registration, if one comes.
+///   same registration, if one comes. The wait for a change to the session
+///   that is under way when the pass starts counts in the bound: a pass
+///   that waits past it sends nothing and leaves everything owed as it was.
 /// - An input whose run failed and that went back to its lane has not
 ///   ended, and the peer's record stands. Its delivery has no waiter left
 ///   to observe a later end: when it ends while its session lives on, its

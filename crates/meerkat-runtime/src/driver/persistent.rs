@@ -783,8 +783,17 @@ impl PersistentRuntimeDriver {
     }
 
     /// [`Self::mark_durability_reload_required`] for a failure that followed
-    /// the durable commit of an end of the session (the archival of the
-    /// inputs a destroy or a sweep ended). The end is in the store, so a
+    /// the durable commit of an end of the session: the archival of the
+    /// inputs that end swept. Its callers are the destroy
+    /// (`destroy_terminal_archive`), the stop of the runtime and the
+    /// unregister of the session, which share one archival
+    /// (`stop_terminal_archive`), and the committing abandonment
+    /// (`abandon_pending_inputs_archive`), which serves a retire of a
+    /// runtime with no loop attached, the sweep of a retired runtime, the
+    /// sweep an executor attachment makes of the attachment it replaces,
+    /// the abandonment of a recovered predecessor's inputs, and a
+    /// predecessor settlement's abandonment with its terminal rows. The
+    /// end is in the store, so a
     /// shell that was a verified image until then degrades to the state that
     /// still lets the answers it owes for peer inputs be claimed and sent
     /// (`DurabilityHealthState::ReloadRequiredAfterCommittedEnd`);

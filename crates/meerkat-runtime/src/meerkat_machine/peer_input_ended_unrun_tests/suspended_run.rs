@@ -132,7 +132,7 @@ struct Reading {
 
 impl Reading {
     #[allow(clippy::type_complexity)]
-    fn as_tuple(
+    fn into_tuple(
         self,
     ) -> (
         String,
@@ -233,7 +233,7 @@ async fn a_peer_input_whose_run_a_store_fence_gap_suspends_is_owed_nothing_and_k
         "the machine suspends the run for the fence gap"
     );
     assert_eq!(
-        row.reading().await.as_tuple(),
+        row.reading().await.into_tuple(),
         (
             "Staged, attempts 1, run on record true".to_string(),
             None,
@@ -251,7 +251,7 @@ async fn a_peer_input_whose_run_a_store_fence_gap_suspends_is_owed_nothing_and_k
         "the resumed run names the message"
     );
     assert_eq!(
-        row.reading().await.as_tuple(),
+        row.reading().await.into_tuple(),
         (
             "Staged, attempts 1, run on record true".to_string(),
             None,
@@ -275,7 +275,7 @@ async fn a_peer_input_whose_run_a_store_fence_gap_suspends_is_owed_nothing_and_k
         "the run that started again from its inputs fails as an ordinary run"
     );
     assert_eq!(
-        row.reading().await.as_tuple(),
+        row.reading().await.into_tuple(),
         (
             "Queued, attempts 1, run on record false".to_string(),
             None,
@@ -288,7 +288,7 @@ async fn a_peer_input_whose_run_a_store_fence_gap_suspends_is_owed_nothing_and_k
     );
 
     assert_eq!(
-        (row.retire().await, row.reading().await.as_tuple()),
+        (row.retire().await, row.reading().await.into_tuple()),
         (
             "retired, 1 abandoned".to_string(),
             (
@@ -350,7 +350,7 @@ async fn a_peer_input_of_a_resumed_run_that_fails_is_answered_as_unfinished_at_t
             "applied {applied}: the failed resumed run is settled in the process"
         );
         assert_eq!(
-            row.reading().await.as_tuple(),
+            row.reading().await.into_tuple(),
             if applied {
                 (
                     "Abandoned, attempts 1, run on record true".to_string(),
@@ -373,7 +373,7 @@ async fn a_peer_input_of_a_resumed_run_that_fails_is_answered_as_unfinished_at_t
         );
 
         let retired = row.retire().await;
-        let (_stored, owed, marked, sender_on_record, sent) = row.reading().await.as_tuple();
+        let (_stored, owed, marked, sender_on_record, sent) = row.reading().await.into_tuple();
         assert_eq!(
             (retired, owed, marked, sender_on_record, sent),
             (

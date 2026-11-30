@@ -44,9 +44,18 @@ pub(crate) enum DurabilityHealthState {
     /// image before execution can resume.
     ReloadRequired(DurabilityReloadRequired),
     /// [`Self::ReloadRequired`], reached from Ready by a failure that
-    /// followed the durable commit of an end of the session (the archival
-    /// of the inputs a destroy or a sweep ended failed after its commit
-    /// landed). The session was a verified image until that end committed,
+    /// followed the durable commit of an end of the session: the archival
+    /// of the inputs that end swept failed after its commit landed. Every
+    /// end that commits a sweep of the session's inputs reaches it this
+    /// way: a destroy; a stop of the runtime and the unregister of the
+    /// session, which share the stop's archival; and each caller of the
+    /// driver's committing abandonment, which are a retire of a runtime
+    /// with no loop attached, the sweep of a retired runtime, the sweep an
+    /// executor attachment makes of the attachment it replaces, the
+    /// abandonment of a recovered predecessor's inputs, and a predecessor
+    /// settlement's abandonment with its terminal rows. Before this state
+    /// existed each of them took [`Self::ReloadRequired`] there. The
+    /// session was a verified image until that end committed,
     /// so every answer its machine holds as owed for a peer input comes
     /// from an end the store holds, and the shell makes no new one. The
     /// handle's gate therefore lets exactly one input through in this

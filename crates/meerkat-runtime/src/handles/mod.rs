@@ -212,8 +212,9 @@ impl HandleDslAuthority {
     /// peer input (`PeerEndAnswerClaimed`). A session that degraded only
     /// after the durable commit of an end still applies it: every owed
     /// entry it holds comes from an end the store holds, and the claim
-    /// removes one such entry and changes nothing else. In every other
-    /// degraded state the claim is refused like any input.
+    /// removes one such entry, with what the machine keeps for it (its
+    /// outcome and, for a request, its lane), and adds nothing. In every
+    /// other degraded state the claim is refused like any input.
     fn ensure_durability_ready_for(
         &self,
         input: &mm_dsl::MeerkatMachineInput,

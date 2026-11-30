@@ -3246,6 +3246,18 @@ impl CommsRuntime {
                     park_bound.as_secs_f64()
                 ),
             }),
+            // Larger than one frame of the stream transport, judged before
+            // any connection: nothing was sent, so this is not an ambiguous
+            // delivery.
+            Err(crate::router::SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }) => Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }),
             Err(
                 error @ (crate::router::SendError::Transport(_) | crate::router::SendError::Io(_)),
             ) => Err(SendError::AmbiguousDelivery {

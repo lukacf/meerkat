@@ -40,6 +40,7 @@ fn blob_store_holding(data: String) -> Arc<dyn BlobStore> {
 /// a receiver the two trust each other with.
 struct Pair {
     context: ToolContext,
+    sender: Arc<CommsRuntime>,
     receiver: Arc<CommsRuntime>,
     receiver_name: String,
     finalizer: Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer>,
@@ -75,8 +76,9 @@ impl Pair {
             context: ToolContext {
                 router: sender.router_arc(),
                 trusted_peers: sender.trusted_peers_shared(),
-                runtime: Some(RuntimeCommsCommandHandle::new(sender)),
+                runtime: Some(RuntimeCommsCommandHandle::new(sender.clone())),
             },
+            sender,
             receiver: Arc::new(receiver),
             receiver_name,
             finalizer,
@@ -241,6 +243,56 @@ async fn an_image_over_the_stream_limit_is_answered_as_too_large_and_nothing_is_
         refusal.contains("image/png"),
         "the refusal names what made the message too large: {refusal}"
     );
+    assert_eq!(pair.receiver_queue_depth().await, 0);
+}
+
+/// The runtime's own answer to the same send is typed: the limit, the
+/// message's size on the wire and the size of its largest attachment.
+#[tokio::test]
+async fn the_runtime_answers_an_image_over_the_stream_limit_with_the_limit_and_the_sizes() {
+    let image = image_over_the_limit();
+    let pair = sender_and_listening_receiver(Some(blob_store_holding(image.clone()))).await;
+
+    let answer = CoreCommsRuntime::send(
+        pair.sender.as_ref(),
+        CommsCommand::PeerMessage {
+            objective_id: None,
+            content_taint: None,
+            blocks: Some(vec![ContentBlock::Image {
+                media_type: "image/png".to_string(),
+                data: ImageData::Blob {
+                    blob_id: BlobId::from(IMAGE_BLOB_ID.to_string()),
+                },
+            }]),
+            to: peer_route(&pair.receiver_name, pair.receiver.public_key()),
+            body: "the image is attached".to_string(),
+            handling_mode: meerkat_core::types::HandlingMode::Queue,
+            in_reply_to: None,
+        },
+    )
+    .await;
+
+    match answer {
+        Err(SendError::MessageTooLarge {
+            limit_bytes,
+            actual_bytes,
+            largest_attachment,
+        }) => {
+            assert_eq!(limit_bytes, u64::from(crate::transport::MAX_PAYLOAD_SIZE));
+            assert!(actual_bytes > limit_bytes, "{actual_bytes}");
+            assert_eq!(
+                largest_attachment,
+                Some(meerkat_core::comms::InlineAttachmentSize {
+                    media_type: "image/png".to_string(),
+                    bytes: u64::try_from(image.len()).expect("the image's length"),
+                })
+            );
+        }
+        other => panic!(
+            "the send is refused as too large: {:?}",
+            other.map(|_| "sent")
+        ),
+    }
     assert_eq!(pair.receiver_queue_depth().await, 0);
 }
 

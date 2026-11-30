@@ -148,6 +148,76 @@ pub enum SendError {
         envelope_id: Uuid,
         refusal: meerkat_core::comms::PeerWakeRefusal,
     },
+    /// The envelope is larger than one frame of the stream transport to the
+    /// peer. It is judged before any connection: nothing was sent, and the
+    /// same envelope is refused again. Not [`Self::Io`] or
+    /// [`Self::Transport`], which a caller reads as a delivery that may have
+    /// happened or as a peer that cannot be reached.
+    #[error("Message too large: {actual_bytes} bytes (max {limit_bytes})")]
+    MessageTooLarge {
+        limit_bytes: u64,
+        actual_bytes: u64,
+        largest_attachment: Option<meerkat_core::comms::InlineAttachmentSize>,
+    },
+}
+
+/// The bytes `envelope` takes as one frame of the stream transport: its CBOR
+/// encoding, which the codec writes whole behind its length prefix. `None`
+/// when the envelope does not encode; the codec then reports that.
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_frame_bytes(envelope: &Envelope) -> Option<u64> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    ciborium::into_writer(envelope, &mut count).ok()?;
+    Some(count.0)
+}
+
+/// The largest attachment `kind` carries inline: the media type its sender
+/// named and the bytes of its encoded form.
+#[cfg(not(target_arch = "wasm32"))]
+fn largest_inline_attachment(
+    kind: &MessageKind,
+) -> Option<meerkat_core::comms::InlineAttachmentSize> {
+    use meerkat_core::types::{ContentBlock, ImageData, VideoData};
+    let blocks = match kind {
+        MessageKind::Message { blocks, .. }
+        | MessageKind::IncarnationFencedMessage { blocks, .. }
+        | MessageKind::Request { blocks, .. }
+        | MessageKind::Response { blocks, .. } => blocks.as_deref()?,
+        MessageKind::Lifecycle { .. } | MessageKind::Ack { .. } => return None,
+    };
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image {
+                media_type,
+                data: ImageData::Inline { data },
+            }
+            | ContentBlock::Video {
+                media_type,
+                data: VideoData::Inline { data },
+                ..
+            } => Some((media_type, data.len())),
+            _ => None,
+        })
+        .max_by_key(|(_, bytes)| *bytes)
+        .map(
+            |(media_type, bytes)| meerkat_core::comms::InlineAttachmentSize {
+                media_type: media_type.clone(),
+                bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
+            },
+        )
 }
 
 /// Outcome of a successful router send.
@@ -684,6 +754,28 @@ impl Router {
         before - endpoints.len()
     }
 
+    /// Refuses `envelope` when it is larger than one frame of the stream
+    /// transport, by the limit the codec applies to this router's sends. A
+    /// socket send asks this before it connects, so the refusal is the
+    /// send's own answer and nothing was sent; the in-process lane has no
+    /// frame and does not ask.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fits_one_frame(&self, envelope: &Envelope) -> Result<(), SendError> {
+        let limit_bytes = u64::from(
+            self.config
+                .max_message_bytes
+                .min(crate::transport::MAX_PAYLOAD_SIZE),
+        );
+        match stream_frame_bytes(envelope) {
+            Some(actual_bytes) if actual_bytes > limit_bytes => Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment: largest_inline_attachment(&envelope.kind),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     async fn send_on_stream<S>(
         &self,
@@ -989,6 +1081,7 @@ impl Router {
                 PeerAddr::Uds(path) => {
                     let display = path.display().to_string();
                     run_socket_route_operation(&display, is_declared_reply, async {
+                        self.fits_one_frame(&envelope)?;
                         let mut stream = UnixStream::connect(&path).await?;
                         self.send_on_stream(&mut stream, envelope, wait_for_ack)
                             .await
@@ -1003,6 +1096,7 @@ impl Router {
                 .into()),
                 PeerAddr::Tcp(addr_str) => {
                     run_socket_route_operation(&addr_str, is_declared_reply, async {
+                        self.fits_one_frame(&envelope)?;
                         let mut stream = TcpStream::connect(&addr_str).await?;
                         self.send_on_stream(&mut stream, envelope, wait_for_ack)
                             .await
@@ -1045,9 +1139,15 @@ impl Router {
             }
         };
 
+        // A response that was too large was not sent: its one-shot reply
+        // endpoint stays staged, as after a transport failure, so a smaller
+        // response can still go out.
         if matches!(
             &result,
-            Err(SendError::PeerOffline | SendError::Transport(_) | SendError::Io(_))
+            Err(SendError::PeerOffline
+                | SendError::Transport(_)
+                | SendError::Io(_)
+                | SendError::MessageTooLarge { .. })
         ) && let Some(endpoint) = used_declared_endpoint
         {
             if used_correlated_endpoint {
@@ -2502,6 +2602,63 @@ mod tests {
                 "the {attempt} send must dial the staged endpoint and fail to connect, got {failed:?}"
             );
         }
+    }
+
+    /// A response larger than one frame is refused as too large before any
+    /// connection, with the limit and its own size, and leaves its staged
+    /// endpoint in place: a smaller response still reaches the peer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_response_over_one_frame_is_refused_as_too_large_and_keeps_its_staged_endpoint() {
+        let router = test_router();
+        let sender_kp = Keypair::generate();
+        let sender_pubkey = sender_kp.public_key();
+        let dest = sender_pubkey.to_peer_id();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind reply listener");
+        let address = format!("tcp://{}", listener.local_addr().expect("listener addr"));
+        let received = accept_one_envelope(listener, sender_kp.clone()).await;
+        router
+            .stage_reply_endpoint(
+                dest,
+                DeclaredReplyEndpoint {
+                    pubkey: sender_pubkey,
+                    address,
+                },
+            )
+            .expect("the sender's own key stages a reply endpoint");
+        let limit = u64::from(crate::transport::MAX_PAYLOAD_SIZE);
+        let over = "a".repeat(crate::transport::MAX_PAYLOAD_SIZE as usize + 1024);
+
+        let refused = router
+            .send_with_id(dest, Uuid::new_v4(), response_kind(&over), None)
+            .await;
+
+        match refused {
+            Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }) => {
+                assert_eq!(limit_bytes, limit);
+                assert!(actual_bytes > limit, "{actual_bytes}");
+                assert_eq!(largest_attachment, None, "the response has no attachment");
+            }
+            other => panic!(
+                "a response over one frame is refused as too large: {:?}",
+                other.map(|outcome| outcome.delivery)
+            ),
+        }
+        router
+            .send_with_id(dest, Uuid::new_v4(), response_kind("smaller"), None)
+            .await
+            .expect("the staged endpoint still serves a smaller response");
+        let envelope = received.await.expect("receiver task");
+        assert!(matches!(
+            envelope.kind,
+            MessageKind::Response { result, .. } if result["marker"] == "smaller"
+        ));
     }
 
     /// Trust-store entries are the send authority: when the destination is

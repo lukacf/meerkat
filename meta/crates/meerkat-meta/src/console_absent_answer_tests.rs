@@ -199,6 +199,62 @@ async fn a_fact_for_a_hidden_member_is_answered_as_one_for_an_absent_member() ->
     Ok(())
 }
 
+/// A mob status read answers a member hidden from the caller as a name no
+/// member holds, under each posture: named, the two answers are the same
+/// answer (`hidden` where the rules refuse the caller the name, `unknown`
+/// where they do not), and the read that names no member lists neither. The
+/// member's owner reads its facts.
+#[tokio::test]
+async fn a_mob_status_read_answers_a_hidden_member_as_an_absent_one() -> TestResult {
+    const METHOD: &str = "meta/mob_status";
+    let console = PrivateSideChat::new("absent-answer-mob-status").await?;
+    let (alice, bob) = (bearer(alice_claims()), bearer(bob_claims()));
+    let naming = |name: &str| json!({ "members": [name] });
+    let mut differences = Vec::new();
+    for (posture, state) in console.postures() {
+        let app = console_json_router_with_state(state);
+        let hidden = console_rpc_as(&app, Some(&bob), METHOD, naming(HIDDEN)).await;
+        let absent = console_rpc_as(&app, Some(&bob), METHOD, naming(ABSENT)).await;
+        let expected = match posture {
+            REFUSED => "hidden",
+            _ => "unknown",
+        };
+        if absent["result"]["members"] != json!([{ "identity": ABSENT, "answer": expected }]) {
+            differences.push(format!(
+                "{posture}: a name no member holds is answered {absent}, expected {expected}"
+            ));
+        }
+        if masked(&hidden.to_string(), HIDDEN) != masked(&absent.to_string(), ABSENT) {
+            differences.push(format!(
+                "{posture}: the hidden member is answered {hidden}, a name no member holds \
+                 {absent}"
+            ));
+        }
+        let listed = console_rpc_as(&app, Some(&bob), METHOD, json!({})).await;
+        if !listed["error"].is_null() || listed.to_string().contains(HIDDEN) {
+            differences.push(format!(
+                "{posture}: the read that names no member answers {listed}"
+            ));
+        }
+        if listed["result"]["view"] != json!("may_be_incomplete") {
+            differences.push(format!(
+                "{posture}: a caller kept apart from other people is told {}",
+                listed["result"]["view"]
+            ));
+        }
+        let owners = console_rpc_as(&app, Some(&alice), METHOD, naming(HIDDEN)).await;
+        if owners["result"]["members"][0]["identity"] != json!(HIDDEN)
+            || owners["result"]["members"][0]["answer"] != json!("facts")
+        {
+            differences.push(format!(
+                "{posture}: the member's owner is answered {owners}"
+            ));
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
+    Ok(())
+}
+
 /// A console schedule defined for a member hidden from the caller is
 /// answered as one for a name no member holds, the error's data included;
 /// the member's owner defines it.

@@ -3545,6 +3545,10 @@ impl ConsoleRequestDoor {
 /// the console's listing ([`resolve_console_send_identity_alias`]). The
 /// member lane serves the launch mob alone, so such a mob without an
 /// identity runtime has no member a send reaches.
+///
+/// `meta/mob_status` is on it: it reads the members of the named mob from
+/// that mob's handle (the facts its machine recorded, its lane gauge and
+/// its limit), and judges each member on the caller's view of that mob.
 const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/console/inspect_identity",
     "meta/console/query_timeline",
@@ -3569,6 +3573,7 @@ const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/list_members",
     "meta/mob_events/query",
     "meta/mob_events/subscribe",
+    "meta/mob_status",
     "meta/schedule/create",
     "meta/schedule/delete",
     "meta/schedule/list",
@@ -10572,6 +10577,11 @@ const FORK_MEMBERS: &[ConsoleMemberField] = &[
 /// A role-targeted run's bound members.
 const ROLE_TARGET_MEMBERS: &[ConsoleMemberField] = &[subject(&["role_targets", "*", "*"])];
 
+/// The members a mob status read names, each read like the one member of a
+/// status read: a member hidden from the caller is answered as a name no
+/// member holds.
+const STATUS_MEMBERS: &[ConsoleMemberField] = &[subject(&["members", "*"])];
+
 /// The local member a cross-mob edge wires.
 const LOCAL_MEMBER: &[ConsoleMemberField] = &[subject(&["local_member_id"])];
 
@@ -10616,6 +10626,9 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         "meta/fork_member" | "meta/fork_helper" => FORK_MEMBERS,
         // A role-targeted run's bound members.
         "meta/run_flow" => ROLE_TARGET_MEMBERS,
+        // The members a mob status read names; with none named it lists
+        // the members its caller may view, row by row.
+        "meta/mob_status" => STATUS_MEMBERS,
         // The local member a cross-mob edge wires.
         "meta/cross_mob/wire_local" | "meta/cross_mob/unwire_local" => LOCAL_MEMBER,
         // A subscription names the member its deliveries go to.
@@ -18787,6 +18800,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                 "meta/find_members",
                 "meta/member_status",
                 "meta/member_health",
+                "meta/mob_status",
                 "meta/identity/resolved_tools",
                 "meta/identity/routing_status",
                 "meta/blob/get",
@@ -20060,6 +20074,114 @@ async fn handle_console_runtime_rpc_with_visibility(
             }
             retain_visible_member_rows(&mut members, runtime, &entries, access_view).await;
             response_value(response_id, Some(Value::Array(members)), None)
+        })
+        .await,
+        "meta/mob_status" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let named = match crate::mob_status_read::requested_members(&request.params) {
+                Ok(named) => named,
+                Err(message) => return invalid_params(response_id, message),
+            };
+            let handle = runtime.handle();
+            let entries = handle.list_members_including_retiring().await;
+            // One reading of the lane gauge for the whole answer.
+            let backlog = handle.member_admission_backlog();
+            let members = match named {
+                // The members the caller may view: the rows `meta/list_members`
+                // answers, by the same rule.
+                None => {
+                    let mut listed = Vec::with_capacity(entries.len());
+                    for entry in &entries {
+                        let alias = crate::member_comms_id::runtime_alias_str(
+                            entry.agent_identity.as_str(),
+                        );
+                        if stale_runtime_alias_json_rpc_error(
+                            "mob_status",
+                            identity_runtime.as_ref(),
+                            alias.as_ref(),
+                        )
+                        .await
+                        .is_some()
+                        {
+                            continue;
+                        }
+                        listed.push(crate::mob_handle_runtime::member_entry_to_json(entry));
+                    }
+                    retain_visible_member_rows(&mut listed, runtime, &entries, access_view).await;
+                    let shown: std::collections::BTreeSet<&str> = listed
+                        .iter()
+                        .filter_map(|row| row.get("agent_identity").and_then(Value::as_str))
+                        .collect();
+                    entries
+                        .iter()
+                        .filter_map(|entry| {
+                            let alias = crate::member_comms_id::runtime_alias_str(
+                                entry.agent_identity.as_str(),
+                            );
+                            shown.contains(alias.as_ref()).then(|| {
+                                crate::mob_status_read::MemberStatusRow {
+                                    identity: alias.into_owned(),
+                                    answer: crate::mob_status_read::member_facts(
+                                        &handle,
+                                        &backlog,
+                                        &entry.agent_identity,
+                                    ),
+                                }
+                            })
+                        })
+                        .collect()
+                }
+                // Each named member, judged under its name as a read of one
+                // member is (`meta/member_status`): a name the rules refuse
+                // the caller reads hidden whether or not a member holds it,
+                // and a member private to another person reached here under
+                // a name no member holds.
+                Some(names) => names
+                    .into_iter()
+                    .map(|name| {
+                        let refused = access_view
+                            .filter(|view| view.enforced())
+                            .is_some_and(|view| !view.allows_agent(ACTION_AGENT_VIEW, &name));
+                        let answer = if refused {
+                            crate::mob_status_read::MemberStatusAnswer::Hidden
+                        } else {
+                            let identity =
+                                crate::member_comms_id::roster_member_id_for_supplied_id(&name);
+                            match entries.iter().find(|entry| entry.agent_identity == identity) {
+                                Some(entry) => crate::mob_status_read::member_facts(
+                                    &handle,
+                                    &backlog,
+                                    &entry.agent_identity,
+                                ),
+                                None => crate::mob_status_read::MemberStatusAnswer::Unknown,
+                            }
+                        };
+                        crate::mob_status_read::MemberStatusRow {
+                            identity: name,
+                            answer,
+                        }
+                    })
+                    .collect(),
+            };
+            // Whether the answer can have left a member out is the caller's
+            // entitlement alone, never what the mob holds: an administrator
+            // reads every member, and so does the one operator of a console
+            // that keeps nobody apart and enforces no rule.
+            let entitled_to_every_member = access_view.is_none_or(|view| {
+                view.is_admin() || (!view.enforced() && !view.kept_apart_from_other_people())
+            });
+            let answer = crate::mob_status_read::MobStatusAnswer {
+                view: if entitled_to_every_member {
+                    crate::mob_status_read::StatusView::Complete
+                } else {
+                    crate::mob_status_read::StatusView::MayBeIncomplete
+                },
+                limits: crate::mob_status_read::limits_of(&handle),
+                members,
+            };
+            match serde_json::to_value(&answer) {
+                Ok(answer) => response_value(response_id, Some(answer), None),
+                Err(error) => internal_error(response_id, format!("mob_status failed: {error}")),
+            }
         })
         .await,
         "meta/get_member" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {

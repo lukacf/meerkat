@@ -590,6 +590,25 @@ pub enum PeerResponseAddresseeVerdict {
     NotRequester,
 }
 
+/// How an accepted peer input ended when its receiver owes its sender an
+/// answer, mirroring [`meerkat_core::PeerInputEndOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerInputEndOutcome {
+    #[default]
+    EndedWithoutRun,
+    EndedUnfinished,
+}
+
+/// Machine-owned verdict on who holds an inbound peer interaction's id,
+/// mirroring [`meerkat_core::InboundIdClaim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum InboundPeerIdClaimVerdict {
+    #[default]
+    Unclaimed,
+    ClaimedBySender,
+    ClaimedByAnother,
+}
+
 /// Machine-owned verdict on the sender of a response to an outbound peer
 /// request, mirroring [`meerkat_core::PeerResponseSenderVerdict`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -4190,6 +4209,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_aggregate_id: Map<String, String>,
             input_abandon_reason: Map<String, Enum<InputAbandonReason>>,
             input_abandon_attempt_count: Map<String, u64>,
+            // The phase an abandoned input was in when it was abandoned,
+            // recorded by the abandoning transition itself from
+            // `input_phases` before it sets `Abandoned`, and released
+            // with the abandon's reason. The machine reads it to decide
+            // what the end of a peer input owes (`PeerInputEnded`): no
+            // caller hands the machine a phase. An abandoned input that
+            // was recovered from a store holds none.
+            input_abandoned_from_phase: Map<String, InputPhase>,
             input_attempt_counts: Map<String, u64>,
             max_stage_attempts: u64,
             input_run_associations: Map<String, RunId>,
@@ -4728,6 +4755,53 @@ macro_rules! meerkat_catalog_machine_dsl {
             // to the request goes only to this peer
             // (`ResolvePeerResponseAddressee`).
             inbound_peer_request_requesters: Map<PeerCorrelationId, PeerId>,
+            // Machine-owned sender of each admitted inbound plain peer
+            // message whose input has not ended: the canonical peer id of
+            // the envelope's signing key that ingress admitted, never a
+            // field of the message. Recorded when the message is handed to
+            // the runtime (`PeerMessageReceived`) and removed when its input
+            // ends: by `PeerInputEnded`, which makes it an owed answer, or
+            // by `PeerMessageInputSettled` for an end that owes none.
+            inbound_peer_message_senders: Map<PeerCorrelationId, PeerId>,
+            // The answers this runtime owes for accepted peer inputs that
+            // ended here before a run finished with them: for each such
+            // request or plain message, the peer that sent it, and which
+            // of the two ends it was (`peer_end_answer_outcomes`, same
+            // keys). An entry exists from the end of the input
+            // (`PeerInputEnded`), which also ends the input's own record,
+            // until the shell claims it to send the one terminal reply
+            // (`PeerEndAnswerClaimed`). Claiming removes the entry before
+            // any transport, so the answer is sent at most once and a send
+            // the wire refuses leaves nothing owed. An id holds at most
+            // one of: an inbound request, a message's sender record, an
+            // owed answer.
+            peer_end_answers_owed: Map<PeerCorrelationId, PeerId>,
+            peer_end_answer_outcomes: Map<PeerCorrelationId, Enum<PeerInputEndOutcome>>,
+            // The inbound requests and plain messages whose input was
+            // abandoned with its effect already in the session's history
+            // (a committed round had applied it) while the session lives
+            // on: the session can still act on such an input, so no
+            // answer is owed and its record stands, marked here
+            // (`PeerInputEnded`). A reply ends the record and the mark
+            // (`PeerResponseReplied`). When the session is retired,
+            // destroyed or stopped while the mark stands, the marked
+            // record becomes the owed unfinished answer
+            // (`PeerMarkedInputSessionEnded`). Every mark names an id
+            // that an inbound request or a message's sender record
+            // holds.
+            peer_inputs_ended_in_history: Set<PeerCorrelationId>,
+            // Machine-owned addressee of the plain peer messages this
+            // session sent last, so that the receiver's answer for a
+            // message it ended without a run is admitted only from the peer
+            // the message was sent to (`PeerMessageEndAnswerArrived`).
+            // Two generations bound the record: sends are recorded in one
+            // map until it holds 256, then the other map is emptied and
+            // takes over. The last 256 sends are always on record and at
+            // most 512 are. An answer for a send no longer on record
+            // enables no transition and is refused unseen.
+            sent_peer_message_addressees_a: Map<PeerCorrelationId, PeerId>,
+            sent_peer_message_addressees_b: Map<PeerCorrelationId, PeerId>,
+            sent_peer_messages_recording_b: bool,
 
             // --- Session-context advancement (W2-E / issue #264) ---
             //
@@ -5058,6 +5132,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_aggregate_id = EmptyMap,
             input_abandon_reason = EmptyMap,
             input_abandon_attempt_count = EmptyMap,
+            input_abandoned_from_phase = EmptyMap,
             input_attempt_counts = EmptyMap,
             max_stage_attempts = 3,
             input_run_associations = EmptyMap,
@@ -5340,6 +5415,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             inbound_peer_requests = EmptyMap,
             inbound_peer_request_lanes = EmptyMap,
             inbound_peer_request_requesters = EmptyMap,
+            inbound_peer_message_senders = EmptyMap,
+            peer_end_answers_owed = EmptyMap,
+            peer_end_answer_outcomes = EmptyMap,
+            peer_inputs_ended_in_history = EmptySet,
+            sent_peer_message_addressees_a = EmptyMap,
+            sent_peer_message_addressees_b = EmptyMap,
+            sent_peer_messages_recording_b = false,
             last_session_context_updated_at_ms = 0,
             reserved_interaction_streams = EmptySet,
             attached_interaction_streams = EmptySet,
@@ -7631,6 +7713,43 @@ macro_rules! meerkat_catalog_machine_dsl {
                 input_id: String,
                 reason: Enum<InputAbandonReason>,
             },
+            // The outcome of an accepted peer input that ended before a run
+            // finished with it. Appended last: every input before them
+            // keeps its place.
+            //
+            // Sender side: a plain peer message leaves for `addressee`
+            // (PeerMessageSent), and the addressee's answer that the
+            // message ended there arrives from `responder`, the answer
+            // frame's verified signer (PeerMessageEndAnswerArrived).
+            PeerMessageSent { corr_id: PeerCorrelationId, addressee: PeerId },
+            PeerMessageEndAnswerArrived { corr_id: PeerCorrelationId, responder: PeerId },
+            // Receiver side: a plain peer message from `sender`, its
+            // envelope's verified signer, is handed to the runtime
+            // (PeerMessageReceived); the runtime abandoned the input
+            // `input_id` of a peer request or message, naming the peer
+            // the input came from and whether it was a request; what
+            // the end was (the phase it was abandoned from, its attempt
+            // count, the abandon's reason) the machine reads from its
+            // own state for that input (PeerInputEnded); the shell
+            // claims the owed answer for `addressee` before it sends it
+            // (PeerEndAnswerClaimed); a message's input from `sender`
+            // ended in a way that owes no answer
+            // (PeerMessageInputSettled); the runtime swept its inputs
+            // or retired for `reason`, reported for one marked record
+            // (PeerMarkedInputSessionEnded).
+            PeerMessageReceived { corr_id: PeerCorrelationId, sender: PeerId },
+            PeerInputEnded {
+                corr_id: PeerCorrelationId,
+                sender: PeerId,
+                is_request: bool,
+                input_id: String,
+            },
+            PeerEndAnswerClaimed { corr_id: PeerCorrelationId, addressee: PeerId },
+            PeerMessageInputSettled { corr_id: PeerCorrelationId, sender: PeerId },
+            PeerMarkedInputSessionEnded {
+                corr_id: PeerCorrelationId,
+                reason: Enum<InputAbandonReason>,
+            },
         }
 
         surface_only [
@@ -7676,6 +7795,20 @@ macro_rules! meerkat_catalog_machine_dsl {
             ResolvePeerResponseSender { corr_id: PeerCorrelationId, responder: PeerId },
             ClassifyPlainEvent { source_name: String },
             EnsureDrainRunning,
+            // Appended last: every signal before it keeps its place.
+            //
+            // Read-only classification, before admission, of who holds
+            // the interaction id a peer candidate arrives under: an
+            // inbound request, a queued plain message's sender record
+            // or an owed answer, and whether the holder is `sender`,
+            // the candidate's admitted sender (`None` for a candidate
+            // without one). `is_message` says the candidate is a plain
+            // peer message.
+            ResolveInboundPeerIdClaim {
+                corr_id: PeerCorrelationId,
+                sender: Option<PeerId>,
+                is_message: bool,
+            },
         }
 
         effect MeerkatMachineEffect {
@@ -9033,6 +9166,13 @@ macro_rules! meerkat_catalog_machine_dsl {
                 disposition: Enum<QueuedInputAbandonDisposition>,
                 phase: Option<Enum<InputPhase>>,
             },
+            // Appended last: every effect before it keeps its place.
+            //
+            // The answer to `ResolveInboundPeerIdClaim`: who holds the
+            // interaction id the candidate arrived under.
+            InboundPeerIdClaimResolved {
+                verdict: Enum<InboundPeerIdClaimVerdict>,
+            },
         }
 
         // =====================================================================
@@ -9262,6 +9402,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition PeerResponseReplyClassified => local seam NoOwnerRealization,
         disposition PeerResponseAddresseeResolved => local seam NoOwnerRealization,
         disposition PeerResponseSenderResolved => local seam NoOwnerRealization,
+        disposition InboundPeerIdClaimResolved => local seam NoOwnerRealization,
         disposition PeerIngressReceiveResolved => local seam NoOwnerRealization,
         disposition PeerIngressDequeueResolved => local seam NoOwnerRealization,
         disposition SpawnDrainTask => local seam NoOwnerRealization,
@@ -26874,6 +27015,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.input_abandon_attempt_count.insert(input_id, abandon_attempt_count);
                 } else {
                     self.input_abandon_reason.remove(input_id);
+                    self.input_abandoned_from_phase.remove(input_id);
                     self.input_abandon_attempt_count.remove(input_id);
                 }
 
@@ -27419,6 +27561,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     }
                     self.staged_rollback_ended_inputs.insert(input_id);
                 }
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27476,6 +27622,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     }
                     self.staged_rollback_ended_inputs.insert(input_id);
                 }
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27558,6 +27708,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 // exactly as `ResolveStagedRollbackMaxAttemptsExhausted` keeps
                 // it: the run this input last contributed to stays readable as
                 // a terminal witness (`terminal_status::evaluate_run`).
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -27995,6 +28149,10 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "not_retained" { observation != LiveBoundaryJoinObservation::AppliedRetained }
             guard "attempt_count_tracked" { self.input_attempt_counts.contains_key(input_id) }
             update {
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -28036,6 +28194,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.remove(input_id);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
             }
@@ -28091,6 +28250,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.remove(input_id);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
                 self.input_live_boundary_join_run.remove(input_id);
@@ -28128,6 +28288,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.insert(input_id, superseded_by);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_existing_actions.remove(superseded_by);
@@ -28164,6 +28325,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_aggregate_id.insert(input_id, aggregate_id);
                 self.input_superseded_by.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_existing_actions.remove(aggregate_id);
@@ -28187,6 +28349,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     != Some(LiveBoundaryJoinPhase::Retained)
             }
             update {
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -28341,6 +28507,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_superseded_by.remove(input_id);
                 self.input_aggregate_id.remove(input_id);
                 self.input_abandon_reason.remove(input_id);
+                self.input_abandoned_from_phase.remove(input_id);
                 self.input_abandon_attempt_count.remove(input_id);
                 self.input_attempt_counts.remove(input_id);
                 self.input_run_associations.remove(input_id);
@@ -38587,6 +38754,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input PeerRequestReceived { corr_id, handling_mode, requester }
             guard "session_registered" { self.session_id != None }
             guard "not_already_inbound" { !self.inbound_peer_requests.contains_key(corr_id) }
+            // An id under which a queued plain message's sender is on
+            // record, or an answer is owed for an input that ended, is
+            // that peer's: a request recorded beside it would take the
+            // answer the other peer is owed.
+            guard "id_holds_no_message_or_owed_answer" {
+                !self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.peer_end_answers_owed.contains_key(corr_id)
+            }
             update {
                 self.inbound_peer_requests.insert(corr_id, InboundPeerRequestState::Received);
                 self.inbound_peer_request_lanes.insert(corr_id, handling_mode);
@@ -38605,6 +38780,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.inbound_peer_requests.remove(corr_id);
                 self.inbound_peer_request_lanes.remove(corr_id);
                 self.inbound_peer_request_requesters.remove(corr_id);
+                // A request whose input was abandoned with its effect
+                // in history is answered by this reply: its mark ends
+                // with its record.
+                self.peer_inputs_ended_in_history.remove(corr_id);
             }
             to Idle
             emit InboundPeerInteractionStateChanged { corr_id: corr_id, new_state: InboundPeerRequestState::Replied }
@@ -42444,6 +42623,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
             }
             update {
+                self.input_abandoned_from_phase.insert(
+                    input_id,
+                    self.input_phases.get(input_id).get("value")
+                );
                 self.input_phases.insert(input_id, InputPhase::Abandoned);
                 self.input_controller_holds.remove(input_id);
                 self.input_lane.remove(input_id);
@@ -42520,6 +42703,629 @@ macro_rules! meerkat_catalog_machine_dsl {
                 disposition: QueuedInputAbandonDisposition::Untracked,
                 phase: None
             }
+        }
+
+        // =====================================================================
+        // The outcome of an accepted peer input that ended unfinished
+        // =====================================================================
+        //
+        // A receiver that abandons the input of a peer request or of a
+        // plain peer message owes the peer that sent it one answer: the
+        // terminal reply "failed", in reply to the input's interaction id,
+        // whose result says which of two ends it was. `EndedWithoutRun`:
+        // the input was queued and no attempt was counted, so nothing ever
+        // took it up. `EndedUnfinished`: it had been taken up (a run held
+        // it, or an attempt had been counted and it was queued again) and
+        // ended before a run finished with it. The machine decides which
+        // from the phase and attempt count the driver observed; the driver
+        // decides nothing. The receiver's machine holds who is owed
+        // (`peer_end_answers_owed`) and which end (`peer_end_answer_outcomes`)
+        // from the end until the shell claims the entry to send the answer;
+        // the sender's machine holds who each of its plain messages was
+        // sent to, so the answer is admitted only from that peer. A
+        // request's answer needs nothing new on the sender's side: it is a
+        // terminal reply to a pending request
+        // (`PeerResponseTerminalArrivedFailed`).
+        //
+        // Sender side. The record is bounded by two generations: one map
+        // takes sends until it holds 256, then the other is emptied and
+        // takes over. An id already on record is not recorded again.
+        transition PeerMessageSentRecordingA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageSent { corr_id, addressee }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_a" { !self.sent_peer_messages_recording_b }
+            guard "not_recorded" {
+                !self.sent_peer_message_addressees_a.contains_key(corr_id)
+                && !self.sent_peer_message_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.sent_peer_message_addressees_a.len() {
+                    self.sent_peer_message_addressees_a.insert(corr_id, addressee);
+                } else {
+                    self.sent_peer_message_addressees_b = EmptyMap;
+                    self.sent_peer_message_addressees_b.insert(corr_id, addressee);
+                    self.sent_peer_messages_recording_b = true;
+                }
+            }
+            to Idle
+        }
+
+        transition PeerMessageSentRecordingB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageSent { corr_id, addressee }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_b" { self.sent_peer_messages_recording_b }
+            guard "not_recorded" {
+                !self.sent_peer_message_addressees_a.contains_key(corr_id)
+                && !self.sent_peer_message_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.sent_peer_message_addressees_b.len() {
+                    self.sent_peer_message_addressees_b.insert(corr_id, addressee);
+                } else {
+                    self.sent_peer_message_addressees_a = EmptyMap;
+                    self.sent_peer_message_addressees_a.insert(corr_id, addressee);
+                    self.sent_peer_messages_recording_b = false;
+                }
+            }
+            to Idle
+        }
+
+        // The addressee's answer for a message that ended there. It moves
+        // the record only when the answer frame's verified signer is the
+        // peer the message was sent to; a frame from any other peer, and
+        // one for a send not on record, enables no transition here and is
+        // refused. The entry is removed, so a second answer for the same
+        // send is refused too.
+        transition PeerMessageEndAnswerArrivedRecordedA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageEndAnswerArrived { corr_id, responder }
+            guard "session_registered" { self.session_id != None }
+            guard "responder_is_addressee" {
+                self.sent_peer_message_addressees_a.contains_key(corr_id)
+                && self.sent_peer_message_addressees_a.get(corr_id).get("value") == responder
+            }
+            update {
+                self.sent_peer_message_addressees_a.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerMessageEndAnswerArrivedRecordedB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageEndAnswerArrived { corr_id, responder }
+            guard "session_registered" { self.session_id != None }
+            guard "not_recorded_in_a" {
+                !self.sent_peer_message_addressees_a.contains_key(corr_id)
+            }
+            guard "responder_is_addressee" {
+                self.sent_peer_message_addressees_b.contains_key(corr_id)
+                && self.sent_peer_message_addressees_b.get(corr_id).get("value") == responder
+            }
+            update {
+                self.sent_peer_message_addressees_b.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // Receiver side. A plain message's verified sender is recorded when
+        // the message is handed to the runtime. An id an inbound request,
+        // an owed answer or an earlier message already holds is not
+        // recorded again. There is no arm in `Destroyed`: no input is
+        // admitted there, so no message can be queued and end.
+        transition PeerMessageReceived {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMessageReceived { corr_id, sender }
+            guard "session_registered" { self.session_id != None }
+            guard "not_already_recorded" {
+                !self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.inbound_peer_requests.contains_key(corr_id)
+                && !self.peer_end_answers_owed.contains_key(corr_id)
+            }
+            update {
+                self.inbound_peer_message_senders.insert(corr_id, sender);
+            }
+            to Idle
+        }
+
+        // The runtime abandoned the input `input_id` of this request or
+        // message. What the end was the machine reads from its own state
+        // for that input, never from the caller: that it holds the input
+        // abandoned, the phase it was abandoned from
+        // (`input_abandoned_from_phase`, which the abandoning transition
+        // recorded), its attempt count and the abandon's reason. Two ends
+        // owe an answer, and each has its arms:
+        //
+        // - never taken up: abandoned from queued, with no attempt counted;
+        // - taken up and unfinished: a run had staged it and no committed
+        //   round had applied it, or it was queued again after an attempt
+        //   was counted (an attempt is counted when a run stages the input
+        //   and also when its staging is tried and refused), or a
+        //   committed round had applied it and the abandon's reason is one
+        //   under which the session cannot act any more (`Retired`,
+        //   `Destroyed`, `Stopped`).
+        //
+        // An answer is owed only for an input the session can no longer
+        // act on. An input a committed round had applied (applied, or
+        // applied and waiting to be consumed) is in the session's
+        // history: abandoned for any other reason (its run was
+        // cancelled, for one), the session lives on and can still answer
+        // it. Such an end owes nothing, its record stands, and the
+        // `InHistory` arms mark it. A reply then ends the record and the
+        // mark; if the session is retired, destroyed or stopped while the
+        // mark stands, `PeerMarkedInputSessionEnded` makes the marked
+        // record the owed unfinished answer.
+        //
+        // An input the machine does not hold abandoned, or one consumed,
+        // superseded or coalesced, enables no arm. The answer is owed to
+        // the requester the request's admission recorded, or to the sender
+        // the message's admission recorded, and the record ends in the same
+        // step. A request whose record ended this way can no longer be
+        // replied to (`PeerResponseReplied` and `ResolvePeerResponseAddressee`
+        // read the record), and a request that was replied to has no record
+        // left, so its end enables no arm: one request gets a reply or this
+        // answer, never both. An input the machine holds no peer record for
+        // enables no arm either: nothing is owed.
+        //
+        // The input names the peer the abandoned input came from and its
+        // kind, and each arm requires the record under the id to be that
+        // peer's and of that kind. An interaction id identifies nothing
+        // alone: an input another peer sent under the same id, or the same
+        // peer's input of the other kind, can never make the recorded peer
+        // owed an answer for an input of its own that did not end.
+        //
+        // The phases are `AbandonInput`'s, which has no arm in `Destroyed`:
+        // a destroy abandons its inputs before the machine enters that
+        // phase, so every end is recorded before it and the answer it owes
+        // is claimed and sent afterwards (the claim is open in `Destroyed`).
+        // No arm reads the session, because the facts it joins are the
+        // machine's own records.
+        transition PeerInputEndedUnrunRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "request_input" { is_request == true }
+            guard "abandoned_never_taken_up" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                && self.input_attempt_counts.get(input_id).get("value") == 0
+            }
+            guard "request_on_record_for_sender" {
+                self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_request_requesters.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedWithoutRun);
+                self.inbound_peer_requests.remove(corr_id);
+                self.inbound_peer_request_requesters.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedUnfinishedRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "request_input" { is_request == true }
+            guard "abandoned_taken_up_and_out_of_reach" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                    && self.input_attempt_counts.get(input_id).get("value") != 0)
+                    || self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Staged
+                    || ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                        || self.input_abandoned_from_phase.get(input_id).get("value")
+                            == InputPhase::AppliedPendingConsumption)
+                        && (self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Retired
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Destroyed
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Stopped)))
+            }
+            guard "request_on_record_for_sender" {
+                self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_request_requesters.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_requests.remove(corr_id);
+                self.inbound_peer_request_requesters.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedUnrunMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "abandoned_never_taken_up" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                && self.input_attempt_counts.get(input_id).get("value") == 0
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_message_senders.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedWithoutRun);
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedUnfinishedMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "abandoned_taken_up_and_out_of_reach" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Queued
+                    && self.input_attempt_counts.get(input_id).get("value") != 0)
+                    || self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Staged
+                    || ((self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                        || self.input_abandoned_from_phase.get(input_id).get("value")
+                            == InputPhase::AppliedPendingConsumption)
+                        && (self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Retired
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Destroyed
+                            || self.input_abandon_reason.get(input_id).get("value") == InputAbandonReason::Stopped)))
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_message_senders.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // The shell claims the owed answer for `addressee` before any
+        // transport. The entry is removed here, so the answer is sent at
+        // most once, and a send the wire refuses leaves nothing owed and is
+        // not repeated. A request's lane, kept until now so the answer is
+        // handled as the request asked, ends with the claim. Open in every
+        // phase a record can outlive, registered or not, `Destroyed`
+        // included: the abandon that made the entry may be the last act of
+        // a registration, and a destroyed session still answers what it
+        // owes.
+        transition PeerEndAnswerClaimed {
+            per_phase [Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input PeerEndAnswerClaimed { corr_id, addressee }
+            guard "answer_owed_to_addressee" {
+                self.peer_end_answers_owed.contains_key(corr_id)
+                && self.peer_end_answers_owed.get(corr_id).get("value") == addressee
+            }
+            update {
+                self.peer_end_answers_owed.remove(corr_id);
+                self.peer_end_answer_outcomes.remove(corr_id);
+                self.inbound_peer_request_lanes.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // A plain message's delivery from `sender` recorded its sender and
+        // nothing was admitted with an input to end: its sender record
+        // ends, on the shell's word, since the machine holds no input to
+        // judge. The record of an admitted input does not end here: it ends
+        // with the input, by `PeerInputEndedSettledMessage` (a run finished
+        // with it, a later input superseded it, an aggregate absorbed it)
+        // or by the arms of an abandon. The record must be that sender's:
+        // an id identifies nothing alone here either. Same phases as the
+        // claim.
+        transition PeerMessageInputSettled {
+            per_phase [Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input PeerMessageInputSettled { corr_id, sender }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_marked" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // The input of this request or message was abandoned with its effect
+        // in the session's history, for a reason under which the session
+        // lives on: nothing is owed, the record stands and is marked.
+        transition PeerInputEndedInHistoryRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "request_input" { is_request == true }
+            guard "abandoned_in_history_and_session_lives_on" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && (self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                    || self.input_abandoned_from_phase.get(input_id).get("value")
+                        == InputPhase::AppliedPendingConsumption)
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Retired
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Destroyed
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Stopped
+            }
+            guard "request_on_record_for_sender" {
+                self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.get(corr_id).get("value") == sender
+            }
+            guard "not_marked_yet" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.peer_inputs_ended_in_history.insert(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerInputEndedInHistoryMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "abandoned_in_history_and_session_lives_on" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+                && self.input_abandoned_from_phase.contains_key(input_id)
+                && self.input_attempt_counts.contains_key(input_id)
+                && self.input_abandon_reason.contains_key(input_id)
+                && (self.input_abandoned_from_phase.get(input_id).get("value") == InputPhase::Applied
+                    || self.input_abandoned_from_phase.get(input_id).get("value")
+                        == InputPhase::AppliedPendingConsumption)
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Retired
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Destroyed
+                && self.input_abandon_reason.get(input_id).get("value") != InputAbandonReason::Stopped
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "not_marked_yet" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.peer_inputs_ended_in_history.insert(corr_id);
+            }
+            to Idle
+        }
+
+        // The runtime swept its inputs, or retired, for `reason`, and the
+        // driver reports that for one marked record. Under a reason by which
+        // the session cannot act any more, the marked record becomes the
+        // owed unfinished answer, to the peer its admission recorded, and
+        // its record and mark end in the same step. Any other reason enables
+        // no arm: the session lives on and the mark stands. Same phases as
+        // the sweeps (`AbandonInput`'s).
+        transition PeerMarkedInputSessionEndedRequest {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMarkedInputSessionEnded { corr_id, reason }
+            guard "session_cannot_act_any_more" {
+                reason == InputAbandonReason::Retired
+                || reason == InputAbandonReason::Destroyed
+                || reason == InputAbandonReason::Stopped
+            }
+            guard "marked_request_on_record" {
+                self.peer_inputs_ended_in_history.contains(corr_id)
+                && self.inbound_peer_requests.contains_key(corr_id)
+                && self.inbound_peer_request_requesters.contains_key(corr_id)
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_request_requesters.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_requests.remove(corr_id);
+                self.inbound_peer_request_requesters.remove(corr_id);
+                self.peer_inputs_ended_in_history.remove(corr_id);
+            }
+            to Idle
+        }
+
+        transition PeerMarkedInputSessionEndedMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerMarkedInputSessionEnded { corr_id, reason }
+            guard "session_cannot_act_any_more" {
+                reason == InputAbandonReason::Retired
+                || reason == InputAbandonReason::Destroyed
+                || reason == InputAbandonReason::Stopped
+            }
+            guard "marked_message_on_record" {
+                self.peer_inputs_ended_in_history.contains(corr_id)
+                && self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.inbound_peer_requests.contains_key(corr_id)
+            }
+            guard "answer_not_owed_yet" { !self.peer_end_answers_owed.contains_key(corr_id) }
+            update {
+                self.peer_end_answers_owed.insert(
+                    corr_id,
+                    self.inbound_peer_message_senders.get(corr_id).get("value")
+                );
+                self.peer_end_answer_outcomes.insert(corr_id, PeerInputEndOutcome::EndedUnfinished);
+                self.inbound_peer_message_senders.remove(corr_id);
+                self.peer_inputs_ended_in_history.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // Who holds the interaction id a peer candidate arrives under.
+        // Read-only, asked once before admission; the shell obeys the
+        // verdict. An id holds at most one of an inbound request, a queued
+        // plain message's sender record and an owed answer, and the arms
+        // read them in that order, so exactly one arm is enabled for every
+        // state and every candidate:
+        //
+        // - a request holds it: its requester may send under it again (a
+        //   redelivery, which admission deduplicates), any other candidate
+        //   is another's;
+        // - a message's sender record or an owed answer holds it: only that
+        //   peer's own plain message (its redelivery) is the sender's, any
+        //   other candidate, that peer's request included, is another's;
+        // - nothing holds it: unclaimed.
+        //
+        // A candidate with no admitted sender is never the holder. Open in
+        // every phase and without reading the session: the verdict joins
+        // only the machine's own records.
+        transition ResolveInboundPeerIdClaimRequestBySender {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "request_holds_id_for_sender" {
+                self.inbound_peer_request_requesters.contains_key(corr_id)
+                && sender == Some(self.inbound_peer_request_requesters.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedBySender }
+        }
+
+        transition ResolveInboundPeerIdClaimRequestByAnother {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "request_holds_id_for_another" {
+                self.inbound_peer_request_requesters.contains_key(corr_id)
+                && sender != Some(self.inbound_peer_request_requesters.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedByAnother }
+        }
+
+        transition ResolveInboundPeerIdClaimMessageBySender {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_holds_id" { !self.inbound_peer_request_requesters.contains_key(corr_id) }
+            guard "message_holds_id_for_senders_message" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && is_message == true
+                && sender == Some(self.inbound_peer_message_senders.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedBySender }
+        }
+
+        transition ResolveInboundPeerIdClaimMessageByAnother {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_holds_id" { !self.inbound_peer_request_requesters.contains_key(corr_id) }
+            guard "message_holds_id_for_another" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && (is_message == false
+                    || sender != Some(self.inbound_peer_message_senders.get_cloned(corr_id).get("value")))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedByAnother }
+        }
+
+        transition ResolveInboundPeerIdClaimOwedBySender {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_or_message_holds_id" {
+                !self.inbound_peer_request_requesters.contains_key(corr_id)
+                && !self.inbound_peer_message_senders.contains_key(corr_id)
+            }
+            guard "owed_answer_holds_id_for_senders_message" {
+                self.peer_end_answers_owed.contains_key(corr_id)
+                && is_message == true
+                && sender == Some(self.peer_end_answers_owed.get_cloned(corr_id).get("value"))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedBySender }
+        }
+
+        transition ResolveInboundPeerIdClaimOwedByAnother {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "no_request_or_message_holds_id" {
+                !self.inbound_peer_request_requesters.contains_key(corr_id)
+                && !self.inbound_peer_message_senders.contains_key(corr_id)
+            }
+            guard "owed_answer_holds_id_for_another" {
+                self.peer_end_answers_owed.contains_key(corr_id)
+                && (is_message == false
+                    || sender != Some(self.peer_end_answers_owed.get_cloned(corr_id).get("value")))
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::ClaimedByAnother }
+        }
+
+        transition ResolveInboundPeerIdClaimUnclaimed {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on signal ResolveInboundPeerIdClaim { corr_id, sender, is_message }
+            guard "nothing_holds_id" {
+                !self.inbound_peer_request_requesters.contains_key(corr_id)
+                && !self.inbound_peer_message_senders.contains_key(corr_id)
+                && !self.peer_end_answers_owed.contains_key(corr_id)
+            }
+            update {}
+            to Idle
+            emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::Unclaimed }
+        }
+
+        // Appended last. The input of this plain message reached a terminal
+        // phase that is no abandon: a run took it and finished with it, a
+        // later input superseded it, or an aggregate absorbed it. Nothing
+        // is owed for it and its sender's record ends. The driver reports
+        // this end as it reports an abandon, and the machine reads the
+        // phase from its own record of the input. An input whose run
+        // failed and that went back to its lane has not ended: no report
+        // is made for it, its record stands, and its later end is judged
+        // by the arms above. A request has no such arm: its record ends
+        // with its reply or with its input's abandon. Same phases as
+        // `AbandonInput`'s.
+        transition PeerInputEndedSettledMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "ended_with_no_abandon" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Consumed)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Superseded)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Coalesced)
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "not_marked" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
         }
     }
         }

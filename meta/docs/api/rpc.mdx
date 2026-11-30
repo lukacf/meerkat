@@ -986,10 +986,34 @@ before the caller's view is applied: every member of the roster, the retiring
 ones too. A roster entry that list shows to nobody counts as not shown,
 whoever asks: an entry under a generated runtime id
 (`rt:<agent>:<generation>`) that is not its agent's registered one, or whose
-agent's registered id cannot be read. While the roster holds such an
-entry, every caller of the Console reads the `members_not_visible` answer,
-an administrator of the access configuration too; the host on the stdio
-gateway reads Meerkat's verdict as before.
+agent's registered id cannot be read. A failed read of the registered id
+is answered so too: the caller reads the `members_not_visible` answer, not
+the read's error.
+
+This count is made for a loaded mob that has a member list on the Console.
+While the roster of such a mob holds an entry that list shows to nobody,
+every caller of the Console reads the `members_not_visible` answer for that
+mob, an administrator of the access configuration too; the host on the stdio
+gateway reads Meerkat's verdict as before. A mob one of the host's agents
+created has no member list on the Console: nothing is counted for it, and
+the second limit below holds whatever its roster holds.
+
+An entry that list shows to nobody is of one of three kinds:
+
+- Its agent's registered id is another one, or its agent has none. The
+  entry stops counting when it leaves the roster.
+- The gateway's identity runtime does not know its agent. The entry stops
+  counting when it leaves the roster, or when the identity runtime comes to
+  know the agent.
+- The read of its agent's registered id fails. The entry stops counting
+  when that read succeeds.
+
+Nothing in the member list or in the read of the registered id bounds how
+long such an entry stands, and so how long no caller of the Console reads
+that mob's verdict. `meta/list_members`
+does not list the entry, and a member method called with its id is refused:
+with `stale_identity_runtime_binding` for the first two kinds, with the
+read's own error for the third.
 
 - A caller who is shown every member of the mob reads Meerkat's verdict as
   the host reads it, with its `reason`, `causes` and `counts`. A mob with no
@@ -1041,8 +1065,8 @@ What the tests of this release do not show:
 
 - The Console withholding a verdict that names `owned_mob_members_unread`,
   and an administrator reading one, from end to end. The decision is tested
-  on a verdict the test builds: the cause comes about only through an
-  agent's own tool call.
+  on a verdict the test builds: no test brings the cause about on a
+  Console.
 - A roster that holds an entry the member list skips. The count is tested
   by itself.
 - The decisions for a mob one of the host's agents created are tested with

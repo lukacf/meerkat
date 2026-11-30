@@ -39,8 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   keeps an agent private to another person). A roster entry that list shows
   to nobody (one under a generated runtime id that is not its agent's
   registered one, or whose agent's registered id cannot be read) counts as not
-  shown: while the roster holds one, every caller of the Console reads the
-  `members_not_visible` answer, an administrator too. A caller who is shown
+  shown, and a failed read of the registered id is answered so and not as
+  the read's error: while the roster of a loaded mob that has a member list
+  on the Console holds one, every caller of the Console reads the
+  `members_not_visible` answer for that mob, an administrator too (a mob
+  one of the host's agents created has no member list there: see the limits
+  below). A caller who is shown
   every member reads Meerkat's verdict as the host reads it. A caller who is not
   reads `unknown` with the one cause `members_not_visible`, no reason and no
   counts: the mob is not asked, the answer is the same whatever the members

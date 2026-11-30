@@ -1236,8 +1236,9 @@ export class MobsHandle {
    *
    * A loaded mob's actor is asked once per call and the gateway bounds the
    * wait: the call costs that mob one command. The call speaks to the stdio
-   * gateway as its host, which reads Meerkat's verdict; the answer a Console
-   * withholds from one of its callers asks the mob nothing.
+   * gateway as its host, which reads Meerkat's verdict. A Console answers a
+   * caller it does not show every member of the mob `members_not_visible`
+   * without asking the mob.
    *
    * The gateway must advertise the `mob_standing` feature capability beside
    * `hosted_mobs`; without it the call rejects with

@@ -2331,8 +2331,9 @@ async fn standing_bytes_on_the_console(
 /// `meta/mobs/standing` for the launch mob, which every caller addresses.
 /// The caller is shown the mob's one member, so it reads what the host
 /// reads. Its `meta/capabilities` lists the method and the feature
-/// `mob_standing`, and neither `meta/mobs/get` nor `hosted_mobs`. A mob the
-/// caller may not address is refused as an id no mob has. Once the mob has
+/// `mob_standing`, and neither `hosted_mobs` nor any of the family's other
+/// six methods. A mob the caller may not address is refused as an id no
+/// mob has. Once the mob has
 /// a second member, whose view a rule denies the caller, the same caller
 /// reads the withheld answer while the host reads `idle`: the caller is not
 /// handed the host's answer whatever it is shown.
@@ -2381,9 +2382,19 @@ async fn a_caller_without_the_admin_grant_reads_the_standing_of_a_mob_it_may_add
             && features.iter().any(|name| name == "mob_standing"),
         "the caller is listed the method and its feature: {methods:?} {features:?}"
     );
+    let needs_the_grant = [
+        "meta/mobs/create",
+        "meta/mobs/destroy",
+        "meta/mobs/get",
+        "meta/mobs/lifecycle",
+        "meta/mobs/list",
+        "meta/mobs/redefine",
+    ];
+    let listed_one_that_needs_the_grant = methods
+        .iter()
+        .any(|method| needs_the_grant.contains(&method.as_str()));
     assert!(
-        !methods.iter().any(|method| method == "meta/mobs/get")
-            && !features.iter().any(|name| name == "hosted_mobs"),
+        !listed_one_that_needs_the_grant && !features.iter().any(|name| name == "hosted_mobs"),
         "the caller is listed no method that needs the grant: {methods:?} {features:?}"
     );
 
@@ -2420,8 +2431,9 @@ async fn a_caller_without_the_admin_grant_reads_the_standing_of_a_mob_it_may_add
 }
 
 /// A caller who is shown every member reads what the host reads, word for
-/// word, at the same moment: `idle` at rest, `busy` with the run counted
-/// while a member's turn is held at its model, `idle` again after it.
+/// word: `idle` at rest, `busy` with the run counted while a member's turn
+/// is held at its model, `idle` again after it. In each of the three states
+/// the host is asked first and the caller right after it.
 #[tokio::test]
 async fn a_caller_shown_every_member_reads_what_the_host_reads() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -2464,7 +2476,7 @@ async fn a_caller_shown_every_member_reads_what_the_host_reads() {
 /// one cause `members_not_visible`: no count, no reason, no other cause and
 /// no member's name. The mob has a member the caller's member list shows
 /// and a member private to another person, which that list leaves out. The
-/// host reads `idle` with its counts at the same moment.
+/// host, asked right before the caller, reads `idle` with its counts.
 #[tokio::test]
 async fn a_caller_shown_some_members_reads_unknown_with_the_one_cause_and_no_counts() {
     const OWNER: &str = "person:owner@example.test";
@@ -2825,10 +2837,11 @@ async fn ask_console_as(app: &axum::Router, email: &str, method: &str, params: V
 /// A Console that requires a sign-in, with access rules that name an
 /// administrator: the administrator reads the standing of a mob a member
 /// created as the host reads it, and a signed-in person a rule lets address
-/// that mob, who is no administrator, reads the withheld answer for it at
-/// the same moment. The mob has no member, so no member is kept from the
-/// second person: what is withheld from them is the answer for a mob whose
-/// roster the Console does not read.
+/// that mob, who is no administrator, reads the withheld answer for it.
+/// The three are asked one after another on a mob at rest: the host, then
+/// the administrator, then the second person. The mob has no member, so no
+/// member is kept from the second person: what is withheld from them is the
+/// answer for a mob whose roster the Console does not read.
 #[tokio::test]
 async fn an_administrator_reads_the_standing_of_a_mob_a_member_created_on_a_console_with_sign_in() {
     let temp = tempfile::tempdir().expect("tempdir");

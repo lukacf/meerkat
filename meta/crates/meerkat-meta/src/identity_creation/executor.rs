@@ -714,7 +714,7 @@ const NOT_KNOWN_MOBS_NAMED: usize = 5;
 /// whose store is quarantined for a class the agent's own call does not get
 /// past. When the session owns a mob the agent can destroy, the answer is
 /// still `owns_mobs`, of those mobs: one is enough to refuse, and the
-/// caller can act on it. Its sentence then adds what the list leaves out
+/// caller can act on it. Its sentence then adds what the list does not cover
 /// ([`InTheWaySaid`]). When the session owns no such mob, the answer is the
 /// refusal of what stands in the way ([`owned_mobs_not_settled`]): the
 /// change is never made on a read that left a mob out, and the agent is
@@ -798,6 +798,12 @@ async fn judged_by_owned_mobs(
 /// quarantined, and the ones whose store only could not serve
 /// (`store_unavailable`), whose restore the agent's own destroy tries again
 /// before it answers. They are the `count` and the `mobs` of `owns_mobs`.
+/// The destroy asks for that restore only while the agent still holds
+/// authority over the mob. An agent that lost it (a profile without the mob
+/// tools, a right to create mobs taken away, a mob a host created for its
+/// session) cannot destroy a mob of its session that is served either: the
+/// mob counts all the same, as every mob of the session does whether or not
+/// the agent can still manage it, and the ways out are the host's.
 /// A mob of the session's whose store is quarantined for any other class is
 /// answered that quarantine whatever the agent calls: it is never among the
 /// mobs the agent is told to destroy, and stands in the way as a cause an
@@ -836,20 +842,24 @@ pub(crate) fn judgement_of(read: OwnedMobsRead) -> OwnedMobsJudgement {
             let said = refusal.detail();
             let others = in_the_way.others();
             let operator = if in_the_way.needs_an_operator {
-                " An operator must resolve the stores that are quarantined or that this \
-                     build does not read before the request can pass."
+                format!(
+                    " An operator must resolve {} before the request can pass.",
+                    what_an_operator_resolves()
+                )
             } else {
-                ""
+                String::new()
             };
+            // "Does not cover", not "leaves out": a mob whose owner could
+            // not be read may be nobody's of this session.
             refusal
                 .with_detail(format!(
-                    "{said} The list leaves out {others} that could not be read or reached: \
-                         {}.{operator}",
+                    "{said} The list does not cover {others} that could not be read or \
+                     reached: {}.{operator}",
                     in_the_way.named
                 ))
                 .with_unlisted_detail(format!(
-                    "{said} The count leaves out {others} that could not be read or \
-                         reached: {}.{operator}",
+                    "{said} The count does not cover {others} that could not be read or \
+                     reached: {}.{operator}",
                     in_the_way.counted
                 ))
         }
@@ -961,11 +971,15 @@ pub(crate) fn owned_mobs_not_settled(
 ) -> Option<IdentityRefusal> {
     let in_the_way = InTheWaySaid::of(not_known, quarantined)?;
     let next = if in_the_way.needs_an_operator {
-        "An operator must resolve the stores that are quarantined or that this build does not \
-         read before the request can pass: asking it again does not help until then."
+        format!(
+            "An operator must resolve {} before the request can pass: asking it again does not \
+             help until then.",
+            what_an_operator_resolves()
+        )
     } else {
         "Ask the same request again later; if it is refused so again, an operator must look at \
          the stores."
+            .to_owned()
     };
     let sentence = |mobs: &str| {
         format!(
@@ -983,6 +997,19 @@ pub(crate) fn owned_mobs_not_settled(
     } else {
         refusal
     })
+}
+
+/// What an operator must resolve among the mobs in the way of a change, as
+/// the refusals say it: the stores whose cause stays, and no store that can
+/// pass by itself. A store quarantined because it only could not serve is
+/// the one quarantine a restore tries again
+/// ([`meerkat_mob::MobQuarantineClass::is_retryable`]); the sentence names
+/// it as the one an operator need not resolve.
+fn what_an_operator_resolves() -> String {
+    format!(
+        "the stores whose quarantine is other than {} and the stores this build does not read",
+        meerkat_mob::MobQuarantineClass::StoreUnavailable
+    )
 }
 
 /// The correlation of the `admission_unsettled` that answers an archive or

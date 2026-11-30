@@ -3738,8 +3738,10 @@ fn every_refusal_token_is_the_closed_vocabulary() {
 /// refused under the correlation of the unread mobs, and the answer names
 /// each mob with its cause and says who can make the request pass. The
 /// typed `retryable` agrees with that sentence: false when a cause among
-/// them stays until an operator resolves it. A caller that is not given
-/// lists is told how many mobs there are of each cause and no name.
+/// them stays until an operator resolves it. The sentence names what the
+/// operator resolves so that a store that passes by itself, beside the ones
+/// that stay, is not among it. A caller that is not given lists is told how
+/// many mobs there are of each cause and no name.
 #[test]
 fn the_answer_for_mobs_in_the_way_names_them_and_an_operators_cause_is_not_retryable() {
     use super::executor::{OwnedMobNotKnown, OwnedMobNotKnownCause, owned_mobs_not_settled};
@@ -3756,6 +3758,12 @@ fn the_answer_for_mobs_in_the_way_names_them_and_an_operators_cause_is_not_retry
             ),
             unread("team-c", OwnedMobNotKnownCause::ForeignSchema),
             unread("team-d", OwnedMobNotKnownCause::ReadFailed),
+            unread(
+                "team-e",
+                OwnedMobNotKnownCause::Quarantined {
+                    class: meerkat_mob::MobQuarantineClass::StoreUnavailable,
+                },
+            ),
         ],
         &[],
     )
@@ -3774,10 +3782,11 @@ fn the_answer_for_mobs_in_the_way_names_them_and_an_operators_cause_is_not_retry
                        was not archived or removed: nothing was changed. In the way: the mob \
                        `team-a` (its store is quarantined: store_unreadable); the mob `team-b` \
                        (its store could not be read); the mob `team-c` (its store is not one \
-                       this build reads); the mob `team-d` (its store could not be read). An \
-                       operator must resolve the stores that are quarantined or that this \
-                       build does not read before the request can pass: asking it again does \
-                       not help until then.",
+                       this build reads); the mob `team-d` (its store could not be read); \
+                       the mob `team-e` (its store is quarantined: store_unavailable). An \
+                       operator must resolve the stores whose quarantine is other than \
+                       store_unavailable and the stores this build does not read before the \
+                       request can pass: asking it again does not help until then.",
         })
     );
     assert_eq!(
@@ -3789,10 +3798,11 @@ fn the_answer_for_mobs_in_the_way_names_them_and_an_operators_cause_is_not_retry
             "detail": "The mobs the agent owns could not all be read or reached, so the agent \
                        was not archived or removed: nothing was changed. In the way: 1 mob \
                        whose store is quarantined (store_unreadable); 2 mobs whose store could \
-                       not be read; 1 mob whose store is not one this build reads. An operator \
-                       must resolve the stores that are quarantined or that this build does \
-                       not read before the request can pass: asking it again does not help \
-                       until then.",
+                       not be read; 1 mob whose store is not one this build reads; 1 mob whose \
+                       store is quarantined (store_unavailable). An operator must resolve the \
+                       stores whose quarantine is other than store_unavailable and the stores \
+                       this build does not read before the request can pass: asking it again \
+                       does not help until then.",
         })
     );
     assert_eq!(owned_mobs_not_settled(&[], &[]), None, "nothing in the way");
@@ -3880,9 +3890,9 @@ fn an_agent_is_not_told_to_destroy_its_own_mob_whose_quarantine_an_operator_must
             "detail": "The mobs the agent owns could not all be read or reached, so the agent \
                        was not archived or removed: nothing was changed. In the way: the mob \
                        `team-q` (the agent's own, its store quarantined: resume_refused). An \
-                       operator must resolve the stores that are quarantined or that this \
-                       build does not read before the request can pass: asking it again does \
-                       not help until then.",
+                       operator must resolve the stores whose quarantine is other than \
+                       store_unavailable and the stores this build does not read before the \
+                       request can pass: asking it again does not help until then.",
         })
     );
     let unlisted = refusal.without_mob_list().to_refused();
@@ -3892,8 +3902,8 @@ fn an_agent_is_not_told_to_destroy_its_own_mob_whose_quarantine_an_operator_must
             "The mobs the agent owns could not all be read or reached, so the agent was not \
              archived or removed: nothing was changed. In the way: 1 mob of the agent's own \
              whose store is quarantined (resume_refused). An operator must resolve the stores \
-             that are quarantined or that this build does not read before the request can \
-             pass: asking it again does not help until then."
+             whose quarantine is other than store_unavailable and the stores this build does \
+             not read before the request can pass: asking it again does not help until then."
         )
     );
     let written = unlisted.to_string();
@@ -3957,10 +3967,11 @@ fn owns_mobs_counts_the_mobs_the_agents_destroy_reaches_and_says_what_it_leaves_
             "mobs": ["team-a", "team-u"],
             "retryable": false,
             "detail": format!(
-                "{OWNS} The list leaves out 1 other mob that could not be read or reached: the \
-                 mob `team-q` (the agent's own, its store quarantined: store_unreadable). An \
-                 operator must resolve the stores that are quarantined or that this build does \
-                 not read before the request can pass."
+                "{OWNS} The list does not cover 1 other mob that could not be read or reached: \
+                 the mob `team-q` (the agent's own, its store quarantined: store_unreadable). \
+                 An operator must resolve the stores whose quarantine is other than \
+                 store_unavailable and the stores this build does not read before the request \
+                 can pass."
             ),
         })
     );
@@ -3973,10 +3984,11 @@ fn owns_mobs_counts_the_mobs_the_agents_destroy_reaches_and_says_what_it_leaves_
             "count": 2,
             "retryable": false,
             "detail": format!(
-                "{OWNS} The count leaves out 1 other mob that could not be read or reached: 1 \
-                 mob of the agent's own whose store is quarantined (store_unreadable). An \
-                 operator must resolve the stores that are quarantined or that this build does \
-                 not read before the request can pass."
+                "{OWNS} The count does not cover 1 other mob that could not be read or \
+                 reached: 1 mob of the agent's own whose store is quarantined \
+                 (store_unreadable). An operator must resolve the stores whose quarantine is \
+                 other than store_unavailable and the stores this build does not read before \
+                 the request can pass."
             ),
         })
     );

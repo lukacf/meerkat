@@ -2151,15 +2151,16 @@ the agent's `mob_destroy` does not settle:
   or `resume_refused`: every call that addresses it is answered the
   quarantine, the agent's `mob_destroy` included. A mob of the agent's own
   whose store is quarantined as `store_unavailable` is counted as its
-  other mobs are: the agent's `mob_destroy` has the restore of its store
-  tried again.
+  other mobs are: the `mob_destroy` of an agent that can still manage the
+  mob has the restore of its store tried again (for an agent that cannot,
+  see the first limit below).
 
 No archive or removal is made past such a mob, and the answer says so:
 
 - When the agent also owns mobs that count, the answer is `owns_mobs`,
   and `count` and `mobs` are of those mobs alone. `detail` adds how many
-  mobs they leave out and why, and that an operator must resolve them when
-  one of the causes stays until then.
+  other mobs they do not cover and why, and which stores an operator must
+  resolve when one of the causes stays until then.
 - When the agent owns no mob that counts, the answer is
   `admission_unsettled` with `correlation` `owned_mobs`, and nothing is
   changed. `retryable` is `false` when one of the causes stays until an
@@ -2187,7 +2188,10 @@ and the same request asked again is judged again.
 
 What counts is every mob whose owner is the agent's session and that ends
 with that session's archive, whether or not the agent can still manage it;
-a mob the gateway holds before activation is one of them. The mob the
+a mob the gateway holds before activation is one of them. The one
+exception is the kind answered apart above: a mob of the agent's own whose
+store is quarantined as `store_unreadable` or `resume_refused` stands in
+the way and is not in `count`. The mob the
 agent's `delegate` helpers run in does not count, unless the gateway
 holds it before activation; see the ways out for a held mob in the
 first limit. Four limits:

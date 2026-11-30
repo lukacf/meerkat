@@ -2138,9 +2138,20 @@ async fn the_scouts_session(host: &UnifiedRuntime) -> Result<meerkat_core::Sessi
 /// an agent's own `mob_create` records it: owned by the session, and ended
 /// with the session's archive.
 async fn a_mob_owned_by(host: &UnifiedRuntime, owner: &meerkat_core::SessionId) -> MobId {
+    a_mob_tagged_owned_by(host, owner, "owned").await
+}
+
+/// [`a_mob_owned_by`], with `tag` in the mob's id: the id is
+/// `mob-family-<tag>-<random>`, so the tag decides where the mob sorts among
+/// the mobs of the set.
+async fn a_mob_tagged_owned_by(
+    host: &UnifiedRuntime,
+    owner: &meerkat_core::SessionId,
+    tag: &str,
+) -> MobId {
     Box::pin(
         set_of(host).mob_create_definition_with_owner_bridge_session(
-            definition("owned"),
+            definition(tag),
             owner.clone(),
             true,
             false,
@@ -2234,13 +2245,16 @@ async fn the_scouts_archive(host: &UnifiedRuntime) -> serde_json::Value {
     }
 }
 
-/// Wait until the start's sweep over the stored mobs has read the store of
-/// the mob `mob_id`, or the mob is loaded: the set's inventory then lists
-/// who created the mob, or lists the mob as managed. That sweep is the one
-/// pass of a start that loads a stored mob nothing addressed, and it reads
-/// each store once. `false` when the inventory says neither within the
-/// bound.
-async fn read_by_the_starts_sweep(host: &UnifiedRuntime, mob_id: &MobId) -> bool {
+/// Wait until the start's sweep over the stored mobs has reached the mob
+/// `mob_id`: the set's inventory then lists who created the mob (the sweep
+/// read its store), or lists the mob as managed. That sweep is the one pass
+/// of a start that loads a stored mob nothing addressed. It takes the
+/// stored mobs one at a time, in the order of their ids, and ends its turn
+/// for one, the load it decides included, before it reads the next. So once
+/// it has reached `mob_id`, its turn for every stored mob whose id sorts
+/// before `mob_id` has ended: whatever the start does to such a mob is
+/// done. `false` when the inventory says neither within the bound.
+async fn reached_by_the_starts_sweep(host: &UnifiedRuntime, mob_id: &MobId) -> bool {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let settled = set_of(host).mob_inventory().await.is_ok_and(|inventory| {
@@ -2257,7 +2271,15 @@ async fn read_by_the_starts_sweep(host: &UnifiedRuntime, mob_id: &MobId) -> bool
 /// What the archive of [`SCOUT`] answers while its session owns the mob
 /// `owned`: refused `owns_mobs`, one mob, named to the host.
 fn refused_for(owned: &MobId) -> serde_json::Value {
-    serde_json::json!({"refused": {"kind": "owns_mobs", "count": 1, "mobs": [owned.as_str()]}})
+    refused_for_each(&[owned])
+}
+
+/// What the archive of [`SCOUT`] answers while its session owns the mobs
+/// `owned`, given in the order of their ids: refused `owns_mobs`, with how
+/// many they are, each named to the host.
+fn refused_for_each(owned: &[&MobId]) -> serde_json::Value {
+    let mobs: Vec<&str> = owned.iter().map(|mob_id| mob_id.as_str()).collect();
+    serde_json::json!({"refused": {"kind": "owns_mobs", "count": mobs.len(), "mobs": mobs}})
 }
 
 /// An agent of the launch mob owns a mob. The mob goes idle and the mob set
@@ -2313,6 +2335,11 @@ async fn an_archive_of_an_agent_whose_own_mob_was_unloaded_idle_is_refused_owns_
 /// something addresses it. The host's archive of the agent, asked before
 /// anything did, is refused `owns_mobs` with the mob named, and the answer
 /// loads nothing.
+///
+/// The agent owns a second mob whose id sorts after the first one's. The
+/// row waits until the start's sweep has reached that second mob: the
+/// sweep's turn for the first, a load of it included, has then ended, so
+/// what the row reads of the first mob is what the start left of it.
 #[tokio::test]
 async fn an_archive_of_an_agent_whose_own_mob_is_not_loaded_since_the_start_is_refused_owns_mobs() {
     let stored = super::mob_entries::lazy_start_tests::StoredHost::new();
@@ -2321,18 +2348,19 @@ async fn an_archive_of_an_agent_whose_own_mob_is_not_loaded_since_the_start_is_r
     let created = scout_created_in(&first, None).await;
     let owner = the_scouts_session(&first).await;
     let owned = match &owner {
-        Ok(owner) => Some(a_mob_owned_by(&first, owner).await),
+        Ok(owner) => Some((
+            a_mob_owned_by(&first, owner).await,
+            a_mob_tagged_owned_by(&first, owner, "swept-after-the-owned").await,
+        )),
         Err(_) => None,
     };
     shut_down(&first, &[]).await;
     drop(first);
 
     let (host, _sessions) = stored_launch_with_identities(&stored, &roster).await;
-    let (swept, not_loaded_after_the_launch, asked, still_not_loaded) = match &owned {
-        Some(owned) => (
-            // The start's sweep has read the mob's store: nothing of the
-            // start is still to decide whether it loads the mob.
-            read_by_the_starts_sweep(&host, owned).await,
+    let (swept_past, not_loaded_after_the_launch, asked, still_not_loaded) = match &owned {
+        Some((owned, swept_after)) => (
+            reached_by_the_starts_sweep(&host, swept_after).await,
             not_loaded(&host, owned).await,
             the_scouts_archive(&host).await,
             not_loaded(&host, owned).await,
@@ -2343,10 +2371,14 @@ async fn an_archive_of_an_agent_whose_own_mob_is_not_loaded_since_the_start_is_r
     shut_down(&host, &[]).await;
 
     assert!(created.is_ok(), "the agent is created: {created:?}");
-    let owned = owned.expect("the agent's session owns a mob");
+    let (owned, swept_after) = owned.expect("the agent's session owns two mobs");
     assert!(
-        swept,
-        "the start's sweep reads the store of the mob the agent owns"
+        owned < swept_after,
+        "the sweep takes the first mob before the second: {owned} and {swept_after}"
+    );
+    assert!(
+        swept_past,
+        "the start's sweep reaches the second mob, so its turn for the first has ended"
     );
     assert!(
         not_loaded_after_the_launch,
@@ -2354,7 +2386,11 @@ async fn an_archive_of_an_agent_whose_own_mob_is_not_loaded_since_the_start_is_r
     );
     assert_eq!(
         (asked, still_not_loaded, archived),
-        (refused_for(&owned), true, Ok(Some(false))),
+        (
+            refused_for_each(&[&owned, &swept_after]),
+            true,
+            Ok(Some(false))
+        ),
         "the archive asked while the mob is not loaded since the start: its answer, whether \
          the mob is still not loaded, and whether the agent is archived"
     );

@@ -46783,6 +46783,82 @@ mod tests {
             );
         }
 
+        /// A store whose resume is refused is quarantined for a class that
+        /// stays (`resume_refused`), and its journal still reads: the mob is
+        /// counted among its owner's mobs with that class. The lookup that
+        /// met the refusal re-attempted nothing, and neither does the read.
+        #[tokio::test]
+        async fn a_mob_whose_resume_is_refused_is_counted_among_its_owners_mobs_with_its_class() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let (svc, mob_id, owner, _worker_session) =
+                seat_child_worker_then_exit(&svc, root.path(), "owned-refused").await;
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(
+                inventory(&lazy).await.dormant,
+                vec![mob_id.clone()],
+                "the census leaves the mob not loaded"
+            );
+            *lazy
+                .refused_resume_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(MobMcpState::persistent_storage_path(
+                    &MobMcpState::persistent_mob_root(root.path()),
+                    &mob_id,
+                ));
+            let lookup = lazy.mob_status(&mob_id).await;
+            assert!(
+                matches!(
+                    &lookup,
+                    Err(MobError::MobQuarantined {
+                        class: meerkat_mob::MobQuarantineClass::ResumeRefused,
+                        ..
+                    })
+                ),
+                "the load the lookup asked for is refused its resume: {lookup:?}"
+            );
+            let quarantined = |inventory: MobInventory| {
+                inventory
+                    .quarantined
+                    .iter()
+                    .map(|row| (row.mob_id.clone(), row.class, row.retrying, row.attempts))
+                    .collect::<Vec<_>>()
+            };
+            let before = quarantined(inventory(&lazy).await);
+            assert_eq!(
+                before
+                    .iter()
+                    .map(|(mob_id, class, _, _)| (mob_id.clone(), *class))
+                    .collect::<Vec<_>>(),
+                vec![(
+                    mob_id.clone(),
+                    meerkat_mob::MobQuarantineClass::ResumeRefused
+                )],
+                "the mob's store is quarantined for a class that stays"
+            );
+            let activated = count_activations(&lazy);
+
+            assert_eq!(
+                owned_by(&lazy, &owner).await,
+                (
+                    vec![(
+                        mob_id,
+                        true,
+                        false,
+                        Some(meerkat_mob::MobQuarantineClass::ResumeRefused)
+                    )],
+                    Vec::new()
+                ),
+                "the quarantined mob is its owner's, and the read says the class"
+            );
+            assert_eq!(
+                (quarantined(inventory(&lazy).await), activations(&activated)),
+                (before, Vec::new()),
+                "the read re-attempted no restore and loaded no mob"
+            );
+        }
+
         /// A store that cannot be read leaves its mob's owner not known,
         /// and that is what every session asked about is answered, never
         /// that it owns nothing: a quarantined store with the class of its

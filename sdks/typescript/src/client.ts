@@ -3183,13 +3183,17 @@ export class MeerkatClient {
    * `"observation_timed_out"`. While a member of the mob owns a mob with
    * members of its own, the mob by itself answers `"unknown"` with the cause
    * `"owned_mob_members_unread"`; a host that serves those mobs too reads
-   * them together and answers `"idle"` when they are all quiet or `"busy"`
-   * when one of them is working. Such an answer carries `composed`, with
-   * what the mob said by itself (`own_standing`, `own_causes`), and its
-   * `counts` are still the mob's own; an answer without `composed` is the
-   * mob's own. The three vocabularies may grow: a word this SDK does not
-   * know is returned as sent; treat it as unknown, never as idle, with or
-   * without `composed`. Needs the console owner, as `mob/list` does.
+   * them together and, when it could read them all, answers `"idle"` when
+   * they are all quiet or `"busy"` when one of them is working. Such an
+   * answer carries `composed`, with what the mob said by itself
+   * (`own_standing`, `own_causes`), and its `counts` are still the mob's
+   * own; an answer without `composed` is the mob's own. Read the causes of
+   * an answer from its own `causes`: a composed answer has none, and
+   * `composed.own_causes` are what the mob said by itself, not a reason why
+   * the answer is unknown. The three vocabularies may grow: a word this SDK
+   * does not know is returned as sent; treat it as unknown, never as idle,
+   * with or without `composed`. Needs the console owner, as `mob/list`
+   * does.
    */
   async mobStanding(mobId: string): Promise<MobStandingResult> {
     const result = await this.request("mob/standing", { mob_id: mobId });

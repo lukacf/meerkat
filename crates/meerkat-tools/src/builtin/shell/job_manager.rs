@@ -7839,7 +7839,7 @@ mod durable_tests {
             );
         }
 
-        let holds = Instant::now() + Duration::from_secs(60);
+        let holds = Instant::now() + Duration::from_mins(1);
         let end = end_session_shell_jobs(store.clone(), "test-realm", &session, Some(holds))
             .await
             .expect("end the session's jobs");

@@ -38,19 +38,18 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Whether a signal-0 probe (`kill -0 <pid>`) says the process is alive: the
-/// question the store asks of an aged lock's owner, asked here by the row
-/// itself, so that a red row says whether its own premise or the store's
-/// answer failed.
-fn kill_says_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("start `kill -0`")
-        .success()
+/// What the kernel answers a signal-0 probe of process `pid`: the question
+/// the store asks of an aged lock's owner on these systems, asked here by the
+/// rows themselves, so that a red row says whether its own premise or the
+/// store's answer failed. `Ok` is a process this one may signal,
+/// `Err(Errno::PERM)` a process it may not, `Err(Errno::SRCH)` no process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn signal_0(pid: u32) -> Result<(), rustix::io::Errno> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .expect("a process id");
+    rustix::process::test_kill_process(pid)
 }
 
 /// The id of a process that is not alive: a child of this test that has
@@ -61,13 +60,17 @@ fn kill_says_alive(pid: u32) -> bool {
 /// answers `LockHeld`, correctly. The id of a waited-for child names no
 /// process until the kernel hands it out again, which takes a whole turn of
 /// its id counter.
+///
+/// The child is this test binary printing its help, so the row starts no
+/// program of the host.
 fn exited_child_pid() -> u32 {
-    let mut child = Command::new("kill")
-        .arg("-l")
+    let mut child = Command::new(std::env::current_exe().expect("this test binary's path"))
+        .arg("--help")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("start a child process (`kill -l`)");
+        .expect("start a child process (this test binary, --help)");
     let pid = child.id();
     child.wait().expect("wait for the child's exit");
     pid
@@ -82,9 +85,11 @@ fn phase5_json_store_recovers_stale_lock_and_persists_rows() {
 
     // The store calls an aged lock stale only when its owner is not alive.
     let dead_owner = exited_child_pid();
-    assert!(
-        !kill_says_alive(dead_owner),
-        "premise of the row: the lock's owner {dead_owner}, an exited child of this test, is not alive"
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(
+        signal_0(dead_owner),
+        Err(rustix::io::Errno::SRCH),
+        "premise of the row: the kernel knows no process {dead_owner}, an exited child of this test"
     );
     let stale_record = JsonStoreLockRecord {
         owner_pid: dead_owner,
@@ -193,10 +198,11 @@ async fn phase5_json_store_does_not_evict_aged_lock_with_live_owner() {
 /// signal that owner.
 ///
 /// Process 1 is alive wherever these rows run, and a row that does not run as
-/// its user may not signal it: a signal-0 probe of it fails with "operation
-/// not permitted", which is not "no such process". Where the row does run as
-/// that user (a container that runs its tests as root) the probe succeeds and
-/// the row still holds, without exercising that answer; it prints which of
+/// its user may not signal it: the kernel answers a signal-0 probe of it
+/// "operation not permitted", which is not "no such process". Where the row
+/// does run as that user (a container that runs its tests as root) the probe
+/// succeeds and the row still holds, without exercising that answer: there it
+/// is green with and without the store reading the answer. It prints which of
 /// the two it ran. The store reads the answer on Linux and macOS only.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
@@ -207,10 +213,16 @@ fn phase5_json_store_does_not_evict_aged_lock_whose_live_owner_it_may_not_signal
         .with_stale_lock_threshold(Duration::from_millis(10));
 
     let owner = 1;
-    if kill_says_alive(owner) {
-        eprintln!("this row may signal process 1: the probe succeeds outright here");
-    } else {
-        eprintln!("this row may not signal process 1: the probe is refused, not unanswered");
+    match signal_0(owner) {
+        Ok(()) => eprintln!(
+            "the kernel lets this row signal process 1: the refusal is not exercised here"
+        ),
+        Err(errno) if errno == rustix::io::Errno::PERM => {
+            eprintln!("the kernel refuses this row's probe of process 1: operation not permitted");
+        }
+        Err(errno) => {
+            panic!("premise of the row: process 1 is alive, but its probe answered {errno:?}")
+        }
     }
     let aged_record = JsonStoreLockRecord {
         owner_pid: owner,

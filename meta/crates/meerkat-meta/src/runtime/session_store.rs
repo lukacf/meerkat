@@ -434,10 +434,12 @@ impl JsonFileSessionStore {
 
 /// Whether the owner of an aged lock is alive.
 ///
-/// The lock is evicted only on the answer "not alive", so only a positive
-/// "there is no such process" gives it. A process this one may not signal
-/// (another user's) is alive, and a probe that fails for any other reason
-/// leaves the question open: both count as alive.
+/// The lock is evicted only on the answer "not alive". Of a process id, only
+/// the kernel's positive "there is no such process" gives it: a process this
+/// one may not signal (another user's) is alive, and a probe that fails for
+/// any other reason leaves the question open, so both count as alive. A
+/// recorded owner that is no process id (0, or a number beyond the kernel's
+/// id type) is not asked about and counts as not alive.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_process_alive(pid: u32) -> bool {
     // 0 and a number beyond the kernel's process id type name no process.

@@ -245,6 +245,17 @@ the witness holds a start it was told of and has not settled, or when the
 witness cannot say whether it holds one. Behind a writer that keeps the
 lock longer than the store waits, that start fails.
 
+A commit call of the ledger can fail. The ledger then answers that
+whether the act was committed is not known, never that nothing was
+written, and the record read again tells which it was. A start that was
+not committed costs nothing: the witness rolls its intent back and the
+turn starts at the next offer. A completion, a withdrawal, an end or a
+reconciliation that was not committed costs more: the witness was told to
+expect a resolution the ledger does not hold, which it cannot tell from a
+state put back to an earlier copy, so from the next act on the ledger
+starts nothing until an operator declares a restore, and the records of
+the earlier epoch are then the operator's to reconcile.
+
 The record keeps a marker of the incomplete end until an operator
 acknowledges it: through a reconciliation of the named record, which
 settles it at the item's revision, and through a later turn. While the

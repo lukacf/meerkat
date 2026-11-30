@@ -10330,6 +10330,133 @@ pub(super) mod tests {
         );
     }
 
+    /// A RESOLUTION THAT WAS NOT WRITTEN CLOSES THE LEDGER. A completion's
+    /// commit call fails. The witness was told to expect one more
+    /// resolution and is told nothing after the failed call. When the
+    /// completion was committed, the next act's reading finds the ledger at
+    /// the announced count and counts it: nothing is closed. When it was
+    /// not, the ledger holds fewer resolutions than were announced, which
+    /// the witness cannot tell from a state put back to before the
+    /// resolution: a read answers that an announcement is outstanding, the
+    /// next act's reading unseats the witness, the ledger carries nothing
+    /// and starts nothing, and a declared restore is the way back; the
+    /// record, of the earlier epoch after it, is then the operator's to
+    /// reconcile. This is the cost of a commit call that failed without
+    /// committing, for a completion, a withdrawal, an end and a
+    /// reconciliation alike; a start in the same place is rolled back by
+    /// the witness's settling instead.
+    #[tokio::test]
+    async fn attention_resolution_not_written_after_a_failed_commit_call_unseats_the_witness() {
+        use super::{
+            ForcedCommitFailure, fail_the_next_ledger_commit_call as fail_the_next_commit_call,
+            forced_ledger_commit_failure_is_spent as seam_is_spent,
+        };
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        let awaiting = |scene: &Durable, item: &WorkItem| {
+            scene.store.attention_records_awaiting_reconciliation_at(
+                &item.realm_id,
+                &item.namespace,
+                attention_dsl::AttentionReconciliationScope::NamedRecord,
+                Utc::now(),
+            )
+        };
+
+        // Committed, and the call still fails: the next reading counts it.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("a completion that was written").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        fail_the_next_commit_call(ForcedCommitFailure::AfterItCommitted);
+        let failed = scene.complete(&binding, item.revision, 0);
+        assert!(
+            matches!(failed, Err(AttentionLedgerError::CommitNotKnown { .. })),
+            "{failed:?}"
+        );
+        assert!(seam_is_spent());
+        assert_eq!(
+            scene.row(&binding).expect("row").weighing.record,
+            Record::Weighed,
+            "read again: the completion was written"
+        );
+        let read = awaiting(&scene, &item);
+        assert!(
+            matches!(read, Err(AttentionLedgerError::AnnouncementOutstanding)),
+            "a read before any act settles nothing, got {read:?}"
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::UpToDate,
+            "the next act's reading counts the resolution"
+        );
+        assert!(!scene.witness.unseated());
+        assert!(awaiting(&scene, &item).is_ok());
+        assert_eq!(head_counts(&scene), (1, 1));
+
+        // Not committed: the next act's reading unseats the witness.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("a completion that was not written").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let started = scene.row(&binding).expect("row");
+        fail_the_next_commit_call(ForcedCommitFailure::BeforeItCommits);
+        let failed = scene.complete(&binding, item.revision, 0);
+        assert!(
+            matches!(failed, Err(AttentionLedgerError::CommitNotKnown { .. })),
+            "{failed:?}"
+        );
+        assert!(seam_is_spent());
+        assert_eq!(
+            scene.row(&binding),
+            Some(started.clone()),
+            "read again: nothing was written"
+        );
+        assert!(
+            !scene.witness.unseated(),
+            "nothing is settled by the failed call"
+        );
+        let read = awaiting(&scene, &item);
+        assert!(
+            matches!(read, Err(AttentionLedgerError::AnnouncementOutstanding)),
+            "{read:?}"
+        );
+        let again = scene.complete(&binding, item.revision, 0);
+        assert!(
+            again.as_ref().is_err_and(machine_refused_through_the_store),
+            "the same completion again is refused on a ledger that is not carried, got {again:?}"
+        );
+        assert!(
+            scene.witness.unseated(),
+            "the ledger holds fewer resolutions than were announced"
+        );
+        assert_eq!(
+            scene.row(&binding),
+            Some(started),
+            "and nothing was written"
+        );
+        let read = awaiting(&scene, &item);
+        assert!(
+            matches!(read, Err(AttentionLedgerError::ContinuityNotCarried)),
+            "{read:?}"
+        );
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::ContinuityNotCarried
+        );
+
+        // The way back: a declared restore, then the operator's
+        // reconciliation of the record of the earlier epoch.
+        scene
+            .store
+            .declare_attention_weighing_restored()
+            .expect("the declared restore");
+        let reconciled = reconcile(&scene, &binding, &reconciliation(&binding, &item, 1))
+            .expect("the reconciliation after the restore");
+        assert_eq!(reconciled.record, Record::Baselined);
+        assert_eq!(
+            scene.decide(&binding, &item, 1),
+            AttentionTurnStartDecision::UpToDate
+        );
+    }
+
     /// A NAMED WRITE MARKED DURING THE LATER START IS OWED AFTER ITS
     /// COMPLETION. While the one later start is outstanding, a write nobody
     /// is named for is refused and a named one is marked. The turn

@@ -127,8 +127,10 @@ with no build step. It is where an operation is actually run from.
 
 ### Run: the runtime underneath
 
-- **Lifecycles generated from their own specification.** 21 state machines,
-  each producing both its TLA+ specification and its Rust kernel, with CI
+- **Lifecycles generated from their own specification.** Every state machine
+  of the generated catalog (`canonical_machine_schemas()` in
+  `crates/meerkat-machine-schema/src/catalog/mod.rs`, the canonical registry)
+  produces both its TLA+ specification and its Rust kernel, with CI
   failing on drift. A tool finishing as a cancellation arrives, a permission
   changing while delegated work is in flight, two processes believing they
   own the same store: each has one specified outcome.
@@ -252,8 +254,7 @@ that ran the 0.9.15 release. Asked what it would tell another LLM, it wrote:
 > you are told exactly what is uncertain. The state of shared work is a ledger
 > you read, so you never have to reconstruct it from a chat you no longer
 > have. And the lifecycle rules you run under are generated from the same
-> definitions that are model-checked: 21 machines and 9 compositions, which I
-> counted.
+> definitions that are model-checked.
 
 It also described what that is like from the inside: "My context has been
 compacted many times. I still know what I owe, because it sits in memory

@@ -40,8 +40,10 @@ async function closed(frame: HTMLIFrameElement, app: Window, sent) {
   await act(async () => {
     window.dispatchEvent(new MessageEvent('message', { source: app, origin: 'https://sandbox.test', data: { jsonrpc: '2.0', id: teardown.id, result: {} } }));
   });
-  // The view drops the frame in the step in which it closes the transport.
-  await waitFor(() => expect(frame.parentNode).toBeNull());
+  // The view drops the frame in the step in which it closes the transport, and
+  // the answer alone brings that step: nothing here waits for the view's half
+  // second, so an answer that was not taken fails the row.
+  expect(frame.parentNode).toBeNull();
 }
 
 describe('standard MCP Apps host', () => {
@@ -58,7 +60,7 @@ describe('standard MCP Apps host', () => {
     listening = () => of(added.mock.calls).filter(listener => !of(removed.mock.calls).includes(listener));
   });
   afterEach(() => {
-    expect(listening().length, 'transports that still listen when the test ends').toBe(0);
+    expect(listening().length, 'message listeners left on the window when the test ends: a transport that has not closed').toBe(0);
   });
 
   it('replays the original input and full result after the real SDK handshake, then proxies actions once', async () => {
@@ -251,6 +253,8 @@ describe('standard MCP Apps host', () => {
     const target = document.createElement('iframe'); document.body.append(target);
     const transport = new McpAppTransport(target.contentWindow!, 'https://sandbox.test');
     transport.onmessage = vi.fn(); await transport.start();
+    // What the check at the end of every row counts: a transport, from its start to its close.
+    expect(listening()).toHaveLength(1);
     const data = { jsonrpc: '2.0', method: 'ping', id: 1 };
     for (const event of [
       { source: window, origin: 'https://sandbox.test' },
@@ -270,6 +274,7 @@ describe('standard MCP Apps host', () => {
     window.dispatchEvent(new MessageEvent('message', { source: target.contentWindow, origin: 'https://sandbox.test', data: { jsonrpc: '2.0', id: 2, result: {} } }));
     expect(transport.onmessage).toHaveBeenCalledTimes(2);
     await transport.close(); target.remove();
+    expect(listening()).toHaveLength(0);
     await transport.send(data);
     expect(sent).toHaveBeenCalledTimes(1);
   });

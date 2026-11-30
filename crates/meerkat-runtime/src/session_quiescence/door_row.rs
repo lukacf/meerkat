@@ -646,6 +646,11 @@ const HANDLE_WRAPPER_CALLS: &[(&str, &str, usize)] = &[
         "let effects = self.dsl.apply_signal_with_effects(",
         1,
     ),
+    (
+        "handles/peer_interaction.rs",
+        "let effects = self.dsl.apply_signal_with_effects(",
+        2,
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

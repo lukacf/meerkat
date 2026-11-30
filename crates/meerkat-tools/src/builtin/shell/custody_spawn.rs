@@ -151,6 +151,37 @@ fn stdin_pipe(
     })
 }
 
+/// The shell program's name as a launch kind: its file name without an
+/// extension.
+fn program_name(program: &Path) -> Option<&str> {
+    program.file_stem().and_then(OsStr::to_str)
+}
+
+/// Whether text on standard input is shown to arrive with this shell
+/// program. sh, bash and zsh hand their standard input to the command they
+/// run; Nushell does with the flag [`shell_arguments`] adds. Any other
+/// program has no row that shows it, so a call that gives text is refused
+/// for it instead of running without the text.
+pub(super) fn takes_stdin(program: &Path) -> bool {
+    matches!(program_name(program), Some("sh" | "bash" | "zsh" | "nu"))
+}
+
+/// The arguments one command is launched with: `-c <command>`.
+///
+/// Nushell launched with `-c` hands its standard input to an external
+/// command but gives its own commands no input; with `--stdin` the text is
+/// also the command's `$in`. The flag is added only when the call gave text,
+/// so a launch without text is what it was.
+pub(super) fn shell_arguments(program: &Path, command: &str, stdin_given: bool) -> Vec<OsString> {
+    let mut arguments = Vec::with_capacity(3);
+    if stdin_given && program_name(program) == Some("nu") {
+        arguments.push(OsString::from("--stdin"));
+    }
+    arguments.push(OsString::from("-c"));
+    arguments.push(OsString::from(command));
+    arguments
+}
+
 /// Resolve the existing shell environment precedence without reading ambient values.
 /// Trusted-host spawning still inherits ambient values; required spawning does not.
 pub(super) fn environment(config: &ShellConfig, directory: &Path) -> BTreeMap<OsString, OsString> {

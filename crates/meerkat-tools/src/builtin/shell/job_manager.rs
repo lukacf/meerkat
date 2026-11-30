@@ -1177,10 +1177,7 @@ impl JobManager {
             &self.confinement,
             super::custody_spawn::ShellLaunch {
                 program: shell_path.as_os_str(),
-                args: &[
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from(command),
-                ],
+                args: &super::custody_spawn::shell_arguments(&shell_path, command, stdin.is_some()),
                 directory: &resolved_dir,
                 environment: &environment,
                 stdin: stdin.map(str::as_bytes),
@@ -1359,10 +1356,11 @@ impl JobManager {
             &self.confinement,
             super::custody_spawn::ShellLaunch {
                 program: shell_path.as_os_str(),
-                args: &[
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from(&runner_spec.command),
-                ],
+                args: &super::custody_spawn::shell_arguments(
+                    &shell_path,
+                    &runner_spec.command,
+                    runner_spec.stdin.is_some(),
+                ),
                 directory: &resolved_dir,
                 environment: &environment,
                 stdin: runner_spec.stdin.as_deref().map(str::as_bytes),

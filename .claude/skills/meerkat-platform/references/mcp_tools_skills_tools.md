@@ -58,9 +58,9 @@ and provider-native web search stays unless `--no-web-search`.
 Shell:
 
 - Arguments: `command`; `stdin` (text written to the command's standard input,
-  then closed: a script for `sh -s` or `python3 -`; at most 1 MiB; refused
-  while the shell program is Nushell, the default; `monitor_start` refuses
-  it);
+  then closed: a script for `sh -s` or `python3 -`; at most 1 MiB; passed on
+  by sh, bash, zsh and Nushell, under Nushell also as `$in`; refused with any
+  other shell program; `monitor_start` refuses it);
   `working_dir` (relative to the project root, must stay inside it);
   `timeout_secs` (at least 1); `background` (offered only where durable
   background jobs exist).

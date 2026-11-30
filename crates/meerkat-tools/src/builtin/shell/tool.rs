@@ -52,11 +52,6 @@ const DETACHED_SUBMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 /// refused before anything runs; a longer text belongs in a file.
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
-/// Whether the resolved shell program is Nushell, by its file name.
-fn is_nushell(shell_path: &Path) -> bool {
-    shell_path.file_stem().and_then(|stem| stem.to_str()) == Some("nu")
-}
-
 /// Shell tool for executing shell commands
 ///
 /// This tool executes commands using a configured shell (default: Nushell).
@@ -323,10 +318,7 @@ impl ShellTool {
             confinement,
             super::custody_spawn::ShellLaunch {
                 program: shell_path.as_os_str(),
-                args: &[
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from(command),
-                ],
+                args: &super::custody_spawn::shell_arguments(&shell_path, command, stdin.is_some()),
                 directory: &effective_dir,
                 environment: &environment,
                 stdin: stdin.map(str::as_bytes),
@@ -460,17 +452,22 @@ impl ShellTool {
             .map_err(BuiltinToolError::invalid_args)?;
         let stdin = Self::validated_stdin(&input).map_err(BuiltinToolError::invalid_args)?;
         if stdin.is_some() {
-            // Nothing shows the Nushell launch passing the text on to the
-            // command, so that launch kind refuses it and runs nothing.
+            // The text is passed on only by the shell programs shown to do
+            // so; any other program refuses it and runs nothing.
             let shell_path = self
                 .resolved_shell_path()
                 .await
                 .map_err(BuiltinToolError::from)?;
-            if is_nushell(&shell_path) {
-                return Err(BuiltinToolError::invalid_args(
-                    "stdin is not taken while the shell is Nushell. Write the text to a file \
-                     and have the command read that file.",
-                ));
+            if !super::custody_spawn::takes_stdin(&shell_path) {
+                return Err(BuiltinToolError::invalid_args(format!(
+                    "stdin is not taken with the shell program `{}`: the text is shown to \
+                     arrive only with sh, bash, zsh and Nushell. Write the text to a file and \
+                     have the command read that file.",
+                    shell_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_default()
+                )));
             }
         }
 
@@ -636,7 +633,7 @@ struct ShellInput {
     command: String,
     /// Text for the command's standard input (optional)
     #[schemars(
-        description = "Text written to the command's standard input, which is then closed: a script for `sh -s` or `python3 -`, or data for a filter. Without it the command reads end of input at once. At most 1 MiB. Refused while the shell is Nushell."
+        description = "Text written to the command's standard input, which is then closed: a script for `sh -s` or `python3 -`, or data for a filter. Without it the command reads end of input at once. At most 1 MiB. Under Nushell the text is also the command's `$in`."
     )]
     stdin: Option<String>,
     /// Working directory (optional)

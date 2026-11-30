@@ -488,29 +488,29 @@ async fn monitor_start_given_stdin_is_refused_and_starts_nothing() {
     );
 }
 
-/// No row shows that the Nushell launch passes the text on to the command,
-/// so a call that gives `stdin` while the shell is Nushell is refused as
-/// invalid arguments and runs nothing. The same command without `stdin`
-/// runs as before.
+/// The text is shown to arrive with sh, bash, zsh and Nushell. With any
+/// other shell program a call that gives `stdin` is refused as invalid
+/// arguments and runs nothing; the same command without `stdin` runs as
+/// before.
 #[tokio::test]
-async fn stdin_is_refused_while_the_shell_is_nushell() {
+async fn stdin_is_refused_with_a_shell_program_not_shown_to_take_it() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("work");
     std::fs::create_dir_all(&root).unwrap();
     let root = root.canonicalize().unwrap();
-    // A program named `nu`: the refusal is decided before anything is
+    // A program named `fish`: the refusal is decided before anything is
     // launched, and the call without `stdin` needs something to run.
     let bin = temp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let nu = bin.join("nu");
-    std::os::unix::fs::symlink("/bin/sh", &nu).unwrap();
+    let fish = bin.join("fish");
+    std::os::unix::fs::symlink("/bin/sh", &fish).unwrap();
     let dispatcher = CompositeDispatcher::new(
         Arc::new(MemoryTaskStore::new()),
         &enabling(&["shell"]),
         None,
         Some(ShellConfig {
-            shell: "nu".to_string(),
-            shell_path: Some(nu),
+            shell: "fish".to_string(),
+            shell_path: Some(fish),
             ..sh_config(&root)
         }),
         None,
@@ -520,7 +520,7 @@ async fn stdin_is_refused_while_the_shell_is_nushell() {
 
     let refusal = try_call_as(
         &dispatcher,
-        "nushell-with-stdin",
+        "other-program-with-stdin",
         "shell",
         json!({ "command": "printf ran > with-stdin", "stdin": "text\n" }),
     )
@@ -529,7 +529,7 @@ async fn stdin_is_refused_while_the_shell_is_nushell() {
         matches!(
             &refusal,
             Err(ToolError::InvalidArguments { name, reason })
-                if name == "shell" && reason.contains("Nushell")
+                if name == "shell" && reason.contains("`fish`")
         ),
         "expected the typed refusal, got {refusal:?}"
     );
@@ -549,4 +549,135 @@ async fn stdin_is_refused_while_the_shell_is_nushell() {
         b"ran",
         "the same shell runs a call without stdin"
     );
+}
+
+/// A project whose shell program is `program` at `path`, with background
+/// jobs served.
+fn project_with_shell(program: &str, path: PathBuf) -> Project {
+    let program = program.to_string();
+    project_with_background_jobs(move |config| {
+        config.shell = program;
+        config.shell_path = Some(path);
+    })
+}
+
+/// Text for a command that reads its standard input, and what the model
+/// reads back when the command prints it.
+const TEXT: &str = "first line of the text\nsecond line of the text\n";
+const TEXT_PRINTED: &str = "first line of the text\nsecond line of the text";
+
+/// What the three POSIX shell programs are shown to do with the text: a
+/// command that reads its input gets it whole, and an interpreter runs it.
+async fn posix_shell_passes_the_text_on(project: &Project) {
+    let read = call(
+        &project.dispatcher,
+        "shell",
+        json!({ "command": "cat", "stdin": TEXT }),
+    )
+    .await;
+    assert_eq!(printed(&read), TEXT_PRINTED, "{read}");
+
+    let ran = call(
+        &project.dispatcher,
+        "shell",
+        json!({ "command": "sh -s", "stdin": SCRIPT }),
+    )
+    .await;
+    assert_eq!(printed(&ran), SCRIPT_OUTPUT, "{ran}");
+}
+
+/// bash, the first fallback where Nushell is not installed, is launched as
+/// sh is and passes the text on.
+#[tokio::test]
+async fn a_bash_launch_passes_the_text_on_to_the_command() {
+    let bash = PathBuf::from("/bin/bash");
+    assert!(bash.exists(), "this row launches /bin/bash");
+    posix_shell_passes_the_text_on(&project_with_shell("bash", bash)).await;
+}
+
+/// A program these rows launch, found on PATH. A run that selected such a
+/// row without the program fails; it does not pass.
+#[cfg(feature = "integration-real-tests")]
+fn program_on_path(name: &str) -> PathBuf {
+    which::which(name)
+        .unwrap_or_else(|_| panic!("this row launches `{name}`: put it on PATH for the run"))
+}
+
+/// zsh, the fallback where a host's own shell is zsh, passes the text on.
+#[tokio::test]
+#[cfg(feature = "integration-real-tests")]
+#[ignore = "integration-real: launches zsh, which must be on PATH"]
+async fn a_zsh_launch_passes_the_text_on_to_the_command() {
+    posix_shell_passes_the_text_on(&project_with_shell("zsh", program_on_path("zsh"))).await;
+}
+
+/// Nushell, the default shell program, passes the text on: an external
+/// command reads it, an interpreter runs it, and Nushell's own commands get
+/// it as their input, in a foreground call and in a background job.
+#[tokio::test]
+#[cfg(feature = "integration-real-tests")]
+#[ignore = "integration-real: launches Nushell, which must be on PATH"]
+async fn a_nushell_launch_passes_the_text_on_to_the_command() {
+    let project = project_with_shell("nu", program_on_path("nu"));
+    posix_shell_passes_the_text_on(&project).await;
+
+    let counted = call(
+        &project.dispatcher,
+        "shell",
+        json!({ "command": "$in | lines | length", "stdin": "one\ntwo\nthree\n" }),
+    )
+    .await;
+    assert_eq!(
+        printed(&counted),
+        "3",
+        "Nushell's own commands read the text as their input: {counted}"
+    );
+
+    // A call that gives empty text still gives the command an input: an
+    // empty string, where a call without `stdin` gives none.
+    let empty = call(
+        &project.dispatcher,
+        "shell",
+        json!({ "command": "$in | describe", "stdin": "" }),
+    )
+    .await;
+    assert_eq!(printed(&empty), "string", "{empty}");
+
+    let job_id = job_of(
+        &call_as(
+            &project.dispatcher,
+            "nushell-background",
+            "shell",
+            json!({
+                "command": "$in | lines | length",
+                "stdin": "one\ntwo\nthree\n",
+                "background": true,
+            }),
+        )
+        .await,
+    );
+    let status = ended(&project.dispatcher, &job_id).await;
+    assert_eq!(
+        printed(&status),
+        "3",
+        "a background job under Nushell reads the text as its input: {status}"
+    );
+}
+
+/// Without `stdin` a Nushell launch is what it was: the command has no
+/// input.
+#[tokio::test]
+#[cfg(feature = "integration-real-tests")]
+#[ignore = "integration-real: launches Nushell, which must be on PATH"]
+async fn a_nushell_launch_without_stdin_has_no_input() {
+    let project = project_with_shell("nu", program_on_path("nu"));
+
+    let described = call(
+        &project.dispatcher,
+        "shell",
+        json!({ "command": "$in | describe" }),
+    )
+    .await;
+
+    assert_eq!(printed(&described), "nothing", "{described}");
 }

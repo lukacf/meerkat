@@ -29,7 +29,7 @@
         "type": "string"
       },
       "stdin": {
-        "description": "Text written to the command's standard input, which is then closed: a script for `sh -s` or `python3 -`, or data for a filter. Without it the command reads end of input at once. At most 1 MiB. Refused while the shell is Nushell.",
+        "description": "Text written to the command's standard input, which is then closed: a script for `sh -s` or `python3 -`, or data for a filter. Without it the command reads end of input at once. At most 1 MiB. Under Nushell the text is also the command's `$in`.",
         "type": [
           "string",
           "null"

@@ -103,6 +103,43 @@ ignore = [
     # unused-ignored-advisory rule above then fails the check on the stale
     # ignore. meta/deny.toml carries the same ignore for Meta's graph.
     "RUSTSEC-2026-0620",
+    # The three entries below are "unmaintained" notices (informational): each
+    # reports that a crate has no maintainer, not a defect in it, and none has
+    # a patched version to move to. Ignored on 2026-11-28. A vulnerability
+    # reported against any of these crates has its own advisory id and still
+    # fails this check.
+    #
+    # RUSTSEC-2026-0543: chrono (0.4.45 in the lock).
+    # WHO USES IT: 27 workspace packages name it directly, for the timestamps
+    # in Core's, Meta's and the toolkit's types; so do rmcp, object_store,
+    # schemars, oauth2 and chrono-tz.
+    # WHY ACCEPTABLE NOW: no vulnerability is reported against the locked
+    # version, and no maintained drop-in exists: the advisory's alternatives
+    # (jiff, time) have other types and other serde forms.
+    # WHAT WOULD REPLACE IT: jiff or time, as a port of the timestamp types and
+    # their wire forms. chrono stays in the graph until rmcp, object_store,
+    # schemars and oauth2 leave it too.
+    # REMOVE this ignore when chrono leaves the graph: the
+    # unused-ignored-advisory rule above then fails the check on it.
+    "RUSTSEC-2026-0543",
+    # RUSTSEC-2026-0555: chrono-tz (0.10.4 in the lock).
+    # WHO USES IT: meerkat-schedule alone, for the named time zones in which a
+    # schedule's local times are resolved.
+    # WHY ACCEPTABLE NOW: no vulnerability is reported against the locked
+    # version; its types are chrono's, so it cannot be replaced before chrono.
+    # WHAT WOULD REPLACE IT: the time zone support of jiff, in the same port as
+    # chrono's. REMOVE this ignore with that port.
+    "RUSTSEC-2026-0555",
+    # RUSTSEC-2026-0542: humantime (2.4.0 in the lock).
+    # WHO USES IT: meerkat-tools and rkat directly, meerkat-core through
+    # humantime-serde (durations in configuration), and object_store.
+    # WHY ACCEPTABLE NOW: no vulnerability is reported against the locked
+    # version; the advisory names no alternative.
+    # WHAT WOULD REPLACE IT: an in-tree duration parser and formatter for the
+    # three workspace users, or jiff's duration form with the chrono port.
+    # object_store keeps it in the graph until it drops it. REMOVE this ignore
+    # when humantime leaves the graph.
+    "RUSTSEC-2026-0542",
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.

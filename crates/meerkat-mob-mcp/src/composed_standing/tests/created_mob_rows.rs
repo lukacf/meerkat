@@ -9,9 +9,12 @@
 //! What still says whose that mob is, is its creation record, written once
 //! when the member created it.
 //!
-//! These rows state what `mob/standing` and the agent tool answer for the
-//! parent after such a reload: never a bare `idle` while a mob one of its
-//! members created was not read, or is busy.
+//! These rows state what `mob/standing` answers for the parent after such
+//! a reload: never a bare `idle` while a mob one of its members created
+//! was not read, or is busy. They also state what the agent tool answers
+//! for a caller that may not view the mobs below: the mob's own admission
+//! with the members its members seat left out, the same bytes whether a
+//! mob below exists or not, before a reload and after it.
 
 use super::*;
 
@@ -48,9 +51,7 @@ fn bare_idle(words: &serde_json::Value) -> bool {
     words["standing"] == json!("idle") && words.get("composed").is_none()
 }
 
-/// Ask `ask` until `wanted` holds of the answer. Every answer on the way
-/// is judged: a bare `idle` fails the row at once, since no answer of
-/// these rows may be one.
+/// Ask `ask` until `wanted` holds of the answer.
 async fn asked_until<Asked>(
     when: &str,
     mut ask: impl FnMut() -> Asked,
@@ -63,10 +64,6 @@ where
     let settled = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let words = ask().await;
-            assert!(
-                !bare_idle(&words),
-                "{when}: a bare idle, the mob's own word alone: {words}"
-            );
             if wanted(&words) {
                 break words;
             }
@@ -82,14 +79,28 @@ where
     words
 }
 
-/// [`asked_until`] of `mob/standing` for `mob`.
+/// [`asked_until`] of `mob/standing` for `mob`. Every answer on the way is
+/// judged: a bare `idle` fails the row at once, since no answer of
+/// `mob/standing` in these rows may be one.
 async fn standing_until(
     state: &Arc<MobMcpState>,
     mob: &MobId,
     when: &str,
     wanted: impl Fn(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
-    asked_until(when, || composed_words(state, mob), wanted).await
+    asked_until(
+        when,
+        || async move {
+            let words = composed_words(state, mob).await;
+            assert!(
+                !bare_idle(&words),
+                "{when}: a bare idle, the mob's own word alone: {words}"
+            );
+            words
+        },
+        wanted,
+    )
+    .await
 }
 
 /// `unknown` with exactly the one cause, and no mark.
@@ -468,7 +479,7 @@ async fn the_mobs_own_word_after_a_reload_is_the_same_with_and_without_a_created
 /// What the tool of a caller that manages the launch's mob alone carries
 /// for it, before and after a reload, when the planner created `helpers`
 /// mobs: the standing as the tool gives it, as text. `scene` keeps the
-/// mob ids of two scenes of one row apart; no answer holds a mob id.
+/// mob ids of the scenes of one row apart; no answer holds a mob id.
 async fn the_tools_answers_beside_unviewed_mobs(scene: &str, helpers: usize) -> (String, String) {
     let root = tempfile::tempdir().expect("tempdir");
     let state = on_demand_state(root.path());
@@ -482,14 +493,16 @@ async fn the_tools_answers_beside_unviewed_mobs(scene: &str, helpers: usize) -> 
         let helper = format!("created-unviewed-{scene}-helper-{helper}");
         created.push(a_quiet_mob_created_with(&planner, &helper).await);
     }
-    composed_idle(&state, &launch, "the planner's mobs are quiet").await;
+    if helpers != 0 {
+        composed_idle(&state, &launch, "the planner's mobs are quiet").await;
+    }
 
     let asks = json!({ "mob_id": launch.as_str(), "include_standing": true });
     let tools = tools_managing(&state, &[&launch]).await;
     let before = asked_until(
         "the tool, before the reload",
         || async { call_json(&tools, "mob_list_members", asks.clone()).await["standing"].clone() },
-        unknown_with_the_one_cause,
+        bare_idle,
     )
     .await;
 
@@ -503,41 +516,191 @@ async fn the_tools_answers_beside_unviewed_mobs(scene: &str, helpers: usize) -> 
     let after = asked_until(
         "the tool, after the reload",
         || async { call_json(&tools, "mob_list_members", asks.clone()).await["standing"].clone() },
-        unknown_with_the_one_cause,
+        bare_idle,
     )
     .await;
+    // Asked again, the answer stays: it was not an answer on the way to
+    // another one.
+    for _ in 0..5 {
+        assert_eq!(
+            call_json(&tools, "mob_list_members", asks.clone()).await["standing"],
+            after,
+            "the tool, asked again after the reload"
+        );
+    }
     destroy_all(&state).await;
     (before.to_string(), after.to_string())
 }
 
-/// A CALLER THAT MAY NOT VIEW A MOB BELOW IS TOLD THE CAUSE AND NOTHING
-/// MORE. The tool's caller manages the launch's mob and none of the mobs
-/// its planner created. Two scenes differ only in a second such mob. In
-/// both, before the reload and after it, the tool carries the same bytes:
-/// `unknown` with exactly `owned_mob_members_unread`, no mark, no name of
-/// a mob below and no count of them.
+/// A CALLER THAT MAY NOT VIEW A MOB BELOW READS AS WITH NO MOB BELOW. The
+/// tool's caller manages the launch's mob and none of the mobs its planner
+/// created. Three scenes differ only in those mobs: none, one, two. In all
+/// three, before the reload and after it, the tool carries the same bytes:
+/// the mob's own admission with the members its members seat left out,
+/// `idle` with no cause and no mark, no name of a mob below and no count
+/// of them. Nothing in the answer says whether a mob below exists.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_caller_that_may_not_view_a_created_mob_is_told_the_cause_alone() {
+async fn a_caller_that_may_not_view_a_created_mob_reads_as_with_no_mob_below() {
+    let (none_before, none_after) = the_tools_answers_beside_unviewed_mobs("none", 0).await;
     let (one_before, one_after) = the_tools_answers_beside_unviewed_mobs("one", 1).await;
     let (two_before, two_after) = the_tools_answers_beside_unviewed_mobs("two", 2).await;
-    println!("ROW one mob below, before the reload: {one_before}");
-    println!("ROW one mob below, after the reload:  {one_after}");
+    println!("ROW no mob below, before the reload:   {none_before}");
+    println!("ROW no mob below, after the reload:    {none_after}");
+    println!("ROW one mob below, before the reload:  {one_before}");
+    println!("ROW one mob below, after the reload:   {one_after}");
     println!("ROW two mobs below, before the reload: {two_before}");
     println!("ROW two mobs below, after the reload:  {two_after}");
-    assert_eq!(
-        one_before, one_after,
-        "one mob below: the reload changed the answer"
-    );
-    assert_eq!(
-        two_before, two_after,
-        "two mobs below: the reload changed the answer"
-    );
-    assert_eq!(
-        one_after, two_after,
-        "a second mob below the caller may not view changed the answer"
+    for (when, answer) in [
+        ("no mob below, after the reload", &none_after),
+        ("one mob below, before the reload", &one_before),
+        ("one mob below, after the reload", &one_after),
+        ("two mobs below, before the reload", &two_before),
+        ("two mobs below, after the reload", &two_after),
+    ] {
+        assert_eq!(
+            answer, &none_before,
+            "{when}: not the answer of a mob with no mob below"
+        );
+    }
+    assert!(
+        !none_before.contains("created-unviewed-"),
+        "the answer names a mob: {none_before}"
     );
     assert!(
-        !one_after.contains("created-unviewed-"),
-        "the answer names a mob below: {one_after}"
+        !none_before.contains("owned_mob_members_unread"),
+        "the answer names the cause: {none_before}"
     );
+}
+
+/// FOR THE TOOL, A MOB BELOW THAT IS NOT LOADED IS AS ONE THAT IS NOT
+/// THERE. The tool's caller manages the launch's mob and the helper mob
+/// its planner created, and reads the composed `idle` while both are
+/// loaded. Both are unloaded and only the launch's mob is loaded again. A
+/// caller's view of a mob is asked of the mob's handle, and a read loads
+/// nothing: the helper mob is left out of the tool's read, and the tool
+/// carries the bytes of a mob whose planner created nothing. The helper
+/// mob is not loaded after the read. `mob/standing`, the console owner's,
+/// answers `unknown` with the cause meanwhile. Once the helper mob is
+/// loaded again, the tool composes `idle` again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_reads_a_mob_below_that_is_not_loaded_as_if_it_were_absent() {
+    let (_, absent) = the_tools_answers_beside_unviewed_mobs("absent", 0).await;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, helper) = planner_owning_a_quiet_helper(
+        &state,
+        "created-tool-dormant",
+        "created-tool-dormant-helper",
+    )
+    .await;
+    // The caller manages both mobs: granted while both are loaded.
+    let tools = tools_managing(&state, &[&launch, &helper]).await;
+    let asks = json!({ "mob_id": launch.as_str(), "include_standing": true });
+    let composed_idle_for_the_tool = |words: &serde_json::Value| {
+        words["standing"] == json!("idle") && words["composed"].is_object()
+    };
+    asked_until(
+        "the tool, both mobs loaded",
+        || async { call_json(&tools, "mob_list_members", asks.clone()).await["standing"].clone() },
+        composed_idle_for_the_tool,
+    )
+    .await;
+
+    unload(&state, &[&launch, &helper]).await;
+    load(&state, &launch).await;
+    assert!(
+        not_loaded(&state, &helper).await,
+        "loading the launch's mob left the helper mob not loaded"
+    );
+    let dormant = asked_until(
+        "the tool, the helper mob not loaded",
+        || async { call_json(&tools, "mob_list_members", asks.clone()).await["standing"].clone() },
+        bare_idle,
+    )
+    .await;
+    for _ in 0..5 {
+        assert_eq!(
+            call_json(&tools, "mob_list_members", asks.clone()).await["standing"],
+            dormant,
+            "the tool, asked again beside the mob that is not loaded"
+        );
+    }
+    assert_eq!(
+        dormant.to_string(),
+        absent,
+        "a mob below that is not loaded: not the answer of a mob with no mob below"
+    );
+    assert!(
+        not_loaded(&state, &helper).await,
+        "the tool's read loaded the helper mob"
+    );
+    standing_until(
+        &state,
+        &launch,
+        "mob/standing, the helper mob not loaded",
+        unknown_with_the_one_cause,
+    )
+    .await;
+
+    load(&state, &helper).await;
+    let tools = tools_managing(&state, &[&launch, &helper]).await;
+    asked_until(
+        "the tool, the helper mob loaded again",
+        || async { call_json(&tools, "mob_list_members", asks.clone()).await["standing"].clone() },
+        composed_idle_for_the_tool,
+    )
+    .await;
+    destroy_all(&state).await;
+}
+
+/// ONE READ KEEPS WHAT EVERY STORE SAYS OF ITS CREATION. A host starts
+/// over the stores of the launch's mob, the helper mob its planner created
+/// and three mobs the host created, none of them loaded. The launch's mob
+/// is loaded and asked for once. After that answer the record of every
+/// other store keeps who created its mob: the read opened each of them at
+/// most once, and no later read opens one of them again for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_standing_read_keeps_the_creation_of_every_store_that_is_not_loaded() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (launch, others) = {
+        let earlier = on_demand_state(root.path());
+        let (launch, helper) =
+            planner_owning_a_quiet_helper(&earlier, "created-kept", "created-kept-helper").await;
+        let mut others = vec![helper];
+        for other in 0..3 {
+            others.push(
+                earlier
+                    .mob_create_definition(definition(&format!("created-kept-other-{other}")))
+                    .await
+                    .expect("create a mob of the host"),
+            );
+        }
+        let mut all: Vec<&MobId> = vec![&launch];
+        all.extend(others.iter());
+        unload(&earlier, &all).await;
+        (launch, others)
+    };
+
+    let state = on_demand_state(root.path());
+    load(&state, &launch).await;
+    standing_until(
+        &state,
+        &launch,
+        "a new host over five stores, the launch's mob loaded alone",
+        |words| unknown_with_the_one_cause(words) || composed_over_an_idle_mob(words, "idle"),
+    )
+    .await;
+    {
+        let hosted = state.hosted.read().await;
+        for other in &others {
+            let kept = hosted.kept_creation(other);
+            println!("ROW after one read, the record of {other} keeps: {kept:?}");
+            assert!(
+                kept.is_some(),
+                "the record of {other} keeps nothing of its creation after the read"
+            );
+        }
+    }
+    destroy_all(&state).await;
 }

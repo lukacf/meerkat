@@ -303,6 +303,10 @@ struct MemberSample {
     generation: MemberGeneration,
     /// The inbox is not empty, or the runtime shows unfinished work.
     work: bool,
+    /// `work` for another reason than a member the session is seating or
+    /// retiring: the inbox is not empty, or the runtime shows unfinished
+    /// work with those member operations left out.
+    own_work: bool,
     /// The inbox did not answer, or no drain task serves this runtime.
     inbox_unread: bool,
     /// The runtime's read was unavailable or incomplete.
@@ -869,6 +873,12 @@ impl MobActor {
             }
             if one.work || two.work {
                 accounted.member_work = accounted.member_work.saturating_add(1);
+                if !(one.own_work || two.own_work) {
+                    // In neither pass did the session show work of its own:
+                    // only a member it is seating or retiring.
+                    accounted.member_work_seating_only =
+                        accounted.member_work_seating_only.saturating_add(1);
+                }
                 work_sessions.insert(session_id.clone());
             }
             if one.inbox_unread || two.inbox_unread {
@@ -1420,6 +1430,7 @@ async fn idle_scan_member(
             ]);
             if inbox.total_count != 0 || inbox.outstanding_claim.is_some() {
                 sample.work = true;
+                sample.own_work = true;
             }
         }
         Err(_) => sample.inbox_unread = true,
@@ -1430,6 +1441,12 @@ async fn idle_scan_member(
             // reads: a fact added to it there is read here with no change.
             if !quiescence.is_quiet() {
                 sample.work = true;
+            }
+            // The same conjunction with the member operations the session
+            // is seating or retiring left out: what the second word of the
+            // observation counts.
+            if !quiescence.is_quiet_but_for_members_in_transit() {
+                sample.own_work = true;
             }
             // What a live channel's close leaves behind is the session
             // machine's fact, read here beside `is_quiet`.

@@ -853,6 +853,14 @@ impl MobStandingWords {
 
     /// The same answer as one sentence.
     fn sentence(&self) -> String {
+        self.sentence_over("")
+    }
+
+    /// [`Self::sentence`], with `scope` after the mobs a composed `idle`
+    /// says it covers: empty for the host's own read, and for an agent's
+    /// tool the words that keep its answer to the mobs its caller may
+    /// read.
+    fn sentence_over(&self, scope: &str) -> String {
         use meerkat_contracts::{WireMobStanding as Word, WireMobUnknownCause as Cause};
         let reason = self.reason.as_ref().map_or(
             "reason not named",
@@ -871,26 +879,24 @@ impl MobStandingWords {
                  idle."
                     .to_string()
             }
-            Word::Idle if own_idle => {
+            Word::Idle if own_idle => format!(
                 "Nothing is in flight in this mob or in the mobs its members created or own on \
-                 this host: the host read them together, everything it looked at was read and \
-                 held still, and they are idle now. It may be busy again when you next act."
-                    .to_string()
-            }
+                 this host{scope}: the host read them together, everything it looked at was read \
+                 and held still, and they are idle now. It may be busy again when you next act."
+            ),
             Word::Busy if self.composed.is_some() => {
                 "Work is in flight in a mob that a member of this mob owns on this host. \
                  Nothing was counted in flight in this mob itself: by its own observation it \
                  reads unknown, because it does not read the mobs its members own."
                     .to_string()
             }
-            Word::Idle if self.composed.is_some() => {
-                "Nothing is in flight in this mob or in the mobs its members own on this host: \
-                 the host read them together, everything it looked at was read and held still, \
-                 and they are idle now. By its own observation alone this mob reads unknown, \
-                 because it does not read the mobs its members own. It may be busy again when \
-                 you next act."
-                    .to_string()
-            }
+            Word::Idle if self.composed.is_some() => format!(
+                "Nothing is in flight in this mob or in the mobs its members own on this \
+                 host{scope}: the host read them together, everything it looked at was read and \
+                 held still, and they are idle now. By its own observation alone this mob reads \
+                 unknown, because it does not read the mobs its members own. It may be busy \
+                 again when you next act."
+            ),
             Word::Busy => "Work is in flight or owed in this mob.".to_string(),
             Word::Idle => "Nothing is in flight in this mob, and everything this read looks at \
                            was read and held still: the mob is idle now. It may be busy again \
@@ -951,8 +957,22 @@ impl MobStandingWords {
     }
 
     fn into_view(self) -> MobStandingView {
+        let sentence = self.sentence();
+        self.into_view_saying(sentence)
+    }
+
+    /// [`Self::into_view`] for an agent's mob tool. Its composed `idle`
+    /// covers the mobs below that the tool's caller may view and that are
+    /// loaded, and the sentence says so in the same words whether a mob
+    /// was left out of the read or not.
+    fn into_view_for_agent(self) -> MobStandingView {
+        let sentence = self.sentence_over(" that you may view and that are loaded");
+        self.into_view_saying(sentence)
+    }
+
+    fn into_view_saying(self, sentence: String) -> MobStandingView {
         MobStandingView {
-            sentence: self.sentence(),
+            sentence,
             standing: self.standing,
             reason: self.reason,
             causes: self.causes,
@@ -14223,9 +14243,10 @@ impl MobMcpState {
     /// uncomposed. All the reads of one answer share the one bound. The
     /// agent tool that carries a mob's standing (`mob_list_members` with
     /// `include_standing`) gives this answer too, by the same rule through
-    /// the same path, as far as its caller may view the mobs below itself:
-    /// beside one it may not view it is told `unknown` with the cause and
-    /// nothing of that mob.
+    /// the same path, over the mobs below that its caller may view itself:
+    /// a mob below that the caller may not view is left out of its read
+    /// as if it were absent, so the tool's answer does not move with such
+    /// a mob, not even with whether one exists.
     pub async fn mob_standing(
         &self,
         mob_id: &MobId,

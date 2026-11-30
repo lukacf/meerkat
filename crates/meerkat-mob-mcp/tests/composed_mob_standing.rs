@@ -1083,20 +1083,14 @@ fn shared_words(answered: &Value) -> Value {
     Value::Object(words)
 }
 
-/// The standing a tool carries for a mob that reads `unknown` with exactly
-/// `owned_mob_members_unread` and that nothing composed for its caller:
-/// the mob's own words and counts, no mark.
-fn assert_the_tools_own_unknown(listed: &Value, when: &str) {
-    assert_eq!(
-        shared_words(listed),
-        json!({
-            "standing": "unknown",
-            "causes": ["owned_mob_members_unread"],
-            "counts": zero_counts(),
-        }),
-        "{when}: {listed}"
-    );
-    assert!(listed["sentence"].is_string(), "{when}: {listed}");
+/// What every standing the tool carries says it covers: one constant, the
+/// same in every answer and in the tool's description.
+const COVERS: &str = "this mob and the mobs below it that you may view and that are loaded; it \
+                      says nothing of any other mob below, not even whether one exists";
+
+/// The tool's standing says what it covers, in the constant words.
+fn assert_says_what_it_covers(listed: &Value, when: &str) {
+    assert_eq!(listed["covers"], json!(COVERS), "{when}: {listed}");
 }
 
 /// THE TOOL CARRIES THE COMPOSED ANSWER. A caller that manages the
@@ -1124,6 +1118,7 @@ async fn the_tool_carries_the_composed_standing_for_a_caller_that_manages_every_
         )
         .await;
     assert_composed_idle(&listed, "the tool, both mobs quiet");
+    assert_says_what_it_covers(&listed, "the tool, both mobs quiet");
     assert!(
         listed["sentence"]
             .as_str()
@@ -1152,6 +1147,7 @@ async fn the_tool_carries_the_composed_standing_for_a_caller_that_manages_every_
         )
         .await;
     assert_composed_busy(&listed, "the tool, a turn held in the helper mob");
+    assert_says_what_it_covers(&listed, "the tool, a turn held in the helper mob");
     assert!(
         listed["sentence"]
             .as_str()
@@ -1179,73 +1175,301 @@ async fn the_tool_carries_the_composed_standing_for_a_caller_that_manages_every_
     scene.fixture.teardown().await;
 }
 
-/// A CALLER THAT MAY NOT VIEW A MOB BELOW GETS THE MOB'S OWN ANSWER, THE
-/// SAME WHATEVER THAT MOB IS DOING. The caller manages the launch's mob
-/// and not the helper mob its planner owns. While the console owner's
-/// `mob/standing` reads `idle`, then `busy`, then `idle` for the launch's
-/// mob, the tool answers the same value every time: `unknown` with exactly
-/// `owned_mob_members_unread`, the mob's own counts and no mark. Nothing
-/// of the helper mob's work reaches it.
+/// A CALLER THAT MAY NOT VIEW A MOB BELOW READS AS IF THERE WERE NONE. The
+/// caller manages the launch's mob and none of the mobs its planner
+/// creates. Its tool carries the same bytes through all of it: no mob
+/// below; one quiet mob; a second one; a member being seated in a mob
+/// below, seated, and being retired; a turn held in a mob below. They are
+/// the mob's own admission with the members its members seat left out:
+/// `idle`, the mob's own counts, no cause and no mark. Meanwhile the
+/// console owner's `mob/standing` reads the composed `idle`, the mob's own
+/// `busy` (a seating or a retirement in flight), `unknown` with the cause
+/// (a member no mob accounts for) and the composed `busy`. An answer of
+/// the tool never moves with whether a mob its caller may not view
+/// exists.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_tool_gives_the_mobs_own_answer_when_its_caller_may_not_view_a_mob_below() {
+async fn the_tool_reads_the_same_with_and_without_a_mob_its_caller_may_not_view() {
     let scene = Scene::new().await;
     let launch = scene.launch();
+    let tools = scene.tools_managing(&[&launch]).await;
+    let none_below = scene
+        .lists_standing(&tools, &launch, "the tool, no mob below", is_idle)
+        .await;
+    assert_own_idle(&none_below, "the tool, no mob below");
+    assert_says_what_it_covers(&none_below, "the tool, no mob below");
+    let same = |when: &'static str| {
+        let (scene, tools, launch, none_below) = (&scene, &tools, &launch, &none_below);
+        async move {
+            for _ in 0..5 {
+                assert_eq!(
+                    &scene.listed_standing(tools, launch).await,
+                    none_below,
+                    "{when}"
+                );
+            }
+            eprintln!("ROW the tool, {when}: the bytes of no mob below");
+        }
+    };
+
+    // One quiet mob below, then a second.
     let helper = scene.owned_id("helper");
     scene
         .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
         .await;
-    let tools = scene.tools_managing(&[&launch]).await;
-
     let wire = scene
-        .stands(&launch, "mob/standing, the helper mob quiet", is_idle)
+        .stands(&launch, "mob/standing, one quiet mob below", is_idle)
         .await;
-    assert_composed_idle(&wire, "the console owner, the helper mob quiet");
-    let quiet = scene
-        .lists_standing(
-            &tools,
-            &launch,
-            "the tool, the helper mob not managed and quiet",
-            |listed| {
-                assert_ne!(listed["standing"], json!("idle"), "{listed}");
-                assert_ne!(listed["standing"], json!("busy"), "{listed}");
-                is_unknown_with_the_cause(listed)
-            },
-        )
+    assert_composed_idle(&wire, "the console owner, one quiet mob below");
+    same("one quiet mob below").await;
+    let second = scene.owned_id("second-helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &second, &["helper-one"])
         .await;
-    assert_the_tools_own_unknown(&quiet, "the helper mob not managed and quiet");
-    for _ in 0..5 {
-        assert_eq!(scene.listed_standing(&tools, &launch).await, quiet);
-    }
+    let wire = scene
+        .stands(&launch, "mob/standing, two quiet mobs below", is_idle)
+        .await;
+    assert_composed_idle(&wire, "the console owner, two quiet mobs below");
+    same("two quiet mobs below").await;
 
+    // A member being seated under the planner's session, seated, and being
+    // retired, beside the mobs below.
+    let planner = scene.session_of(&launch, PLANNER).await;
+    let registry = scene.registry_of(&planner).await;
+    let child = SessionId::new();
+    let member = OperationId::new();
+    registry
+        .register_operation(OperationSpec {
+            id: member.clone(),
+            kind: OperationKind::MobMemberChild,
+            owner_session_id: planner.clone(),
+            display_name: "a member being seated".to_string(),
+            source_label: "composed-standing-row".to_string(),
+            operation_source: Some(OperationSource::session_child(child.clone())),
+            child_session_id: Some(child),
+            expect_peer_channel: false,
+        })
+        .expect("register the member's operation");
+    let seating = scene
+        .stands(&launch, "mob/standing, a member being seated", is_busy)
+        .await;
+    assert!(seating.get("composed").is_none(), "{seating}");
+    same("a member being seated").await;
+    registry
+        .provisioning_succeeded(&member)
+        .expect("the member is seated");
+    scene
+        .stays_unknown_with_the_cause(&launch, "mob/standing, a member no mob accounts for")
+        .await;
+    same("the member seated").await;
+    registry
+        .request_retire(&member)
+        .expect("the member's retirement starts");
+    let retiring = scene
+        .stands(&launch, "mob/standing, the member being retired", is_busy)
+        .await;
+    assert!(retiring.get("composed").is_none(), "{retiring}");
+    same("the member being retired").await;
+    registry
+        .mark_retired(&member)
+        .expect("the member's retirement ends");
+
+    // A turn held in a mob below.
     let (work, spec) = scene.holds_a_turn_of(&helper, "helper-one").await;
     let wire = scene
-        .stands(
-            &launch,
-            "mob/standing, a turn held in the helper mob",
-            is_busy,
-        )
+        .stands(&launch, "mob/standing, a turn held in a mob below", is_busy)
         .await;
-    assert_composed_busy(&wire, "the console owner, a turn held in the helper mob");
-    let busy = scene.listed_standing(&tools, &launch).await;
-    eprintln!("ROW the tool, the helper mob not managed and busy: {busy}");
-    for _ in 0..5 {
-        assert_eq!(
-            scene.listed_standing(&tools, &launch).await,
-            quiet,
-            "the same answer while the helper mob is busy"
-        );
-    }
-    assert_eq!(busy, quiet, "the same answer while the helper mob is busy");
-
+    assert_composed_busy(&wire, "the console owner, a turn held in a mob below");
+    same("a turn held in a mob below").await;
     scene.ends_the_held_turn(work, spec).await;
     scene
         .stands(&launch, "mob/standing, after the turn ended", is_idle)
         .await;
-    assert_eq!(
-        scene.listed_standing(&tools, &launch).await,
-        quiet,
-        "the same answer after the turn ended"
-    );
+    same("after the turn ended").await;
+    scene.fixture.teardown().await;
+}
+
+/// A CALLER THAT MAY VIEW SOME OF THE MOBS BELOW READS THE COMPOSITION
+/// OVER THOSE, AS IF THE OTHERS WERE ABSENT. The caller manages the
+/// launch's mob and one of the mobs its planner creates. Its two answers
+/// are taken first, with that mob alone below: the composed `idle` while
+/// it is quiet, the composed `busy` while a foreground owner holds it.
+/// Then the planner creates a second mob, which the caller may not view.
+/// The tool carries the same bytes as before, sentence included: the same
+/// `idle` while that second mob is quiet and while a turn is held in it,
+/// and the same `busy` while the first mob is held. Meanwhile the console
+/// owner's `mob/standing` reads the second mob's turn as the composed
+/// `busy`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_reads_the_mobs_its_caller_may_view_as_if_the_others_were_absent() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let seen = scene.owned_id("seen-helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &seen, &["seen-one"])
+        .await;
+    let tools = scene.tools_managing(&[&launch, &seen]).await;
+    let seen_handle = scene
+        .state()
+        .handle_for(&seen)
+        .await
+        .expect("the handle of the mob the caller may view");
+
+    // The caller's two answers with no other mob below.
+    let quiet = scene
+        .lists_standing(&tools, &launch, "the tool, one viewed mob below", is_idle)
+        .await;
+    assert_composed_idle(&quiet, "the tool, one viewed mob below");
+    assert_says_what_it_covers(&quiet, "the tool, one viewed mob below");
+    let held = seen_handle
+        .acquire_owner()
+        .expect("a foreground owner of the viewed mob");
+    let busy = scene
+        .lists_standing(
+            &tools,
+            &launch,
+            "the tool, the viewed mob held by an owner",
+            is_busy,
+        )
+        .await;
+    assert_composed_busy(&busy, "the tool, the viewed mob held by an owner");
+    assert_says_what_it_covers(&busy, "the tool, the viewed mob held by an owner");
+    drop(held);
+    scene
+        .lists_standing(
+            &tools,
+            &launch,
+            "the tool, the viewed mob released",
+            |listed| listed == &quiet,
+        )
+        .await;
+
+    // A second mob below, which the caller may not view: quiet.
+    let unseen = scene.owned_id("unseen-helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &unseen, &["unseen-one"])
+        .await;
+    let wire = scene
+        .stands(&launch, "mob/standing, two quiet mobs below", is_idle)
+        .await;
+    assert_composed_idle(&wire, "the console owner, two quiet mobs below");
+    for _ in 0..5 {
+        assert_eq!(
+            scene.listed_standing(&tools, &launch).await,
+            quiet,
+            "a quiet mob the caller may not view changed its answer"
+        );
+    }
+    eprintln!("ROW the tool, a quiet unviewed mob beside the viewed one: {quiet}");
+
+    // The viewed mob held again, beside the mob the caller may not view.
+    let held = seen_handle
+        .acquire_owner()
+        .expect("a foreground owner of the viewed mob");
+    let again = scene
+        .lists_standing(
+            &tools,
+            &launch,
+            "the tool, the viewed mob held beside an unviewed mob",
+            is_busy,
+        )
+        .await;
+    assert_eq!(again, busy, "an unviewed mob changed the busy answer");
+    drop(held);
+    scene
+        .lists_standing(
+            &tools,
+            &launch,
+            "the tool, the viewed mob released beside an unviewed mob",
+            |listed| listed == &quiet,
+        )
+        .await;
+
+    // A turn held in the mob the caller may not view.
+    let (work, spec) = scene.holds_a_turn_of(&unseen, "unseen-one").await;
+    let wire = scene
+        .stands(
+            &launch,
+            "mob/standing, a turn held in the unviewed mob",
+            is_busy,
+        )
+        .await;
+    assert_composed_busy(&wire, "the console owner, a turn held in the unviewed mob");
+    for _ in 0..5 {
+        assert_eq!(
+            scene.listed_standing(&tools, &launch).await,
+            quiet,
+            "a turn in a mob the caller may not view changed its answer"
+        );
+    }
+    eprintln!("ROW the tool, a turn held in the unviewed mob: {quiet}");
+    scene.ends_the_held_turn(work, spec).await;
+    scene
+        .stands(&launch, "mob/standing, after the turn ended", is_idle)
+        .await;
+    scene.fixture.teardown().await;
+}
+
+/// ONE LEVEL DOWN. The caller manages the launch's mob and the helper mob
+/// its planner created. Its answer is taken first with nothing below the
+/// helper mob: the composed `idle`. Then the helper mob's member creates a
+/// mob of its own, which the caller may not view. The tool carries the
+/// same bytes as before while that mob is quiet and while a turn is held
+/// in it. Meanwhile the console owner's `mob/standing` reads all three
+/// mobs: the composed `idle`, and the composed `busy` for the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_reads_the_same_with_and_without_an_unviewed_mob_one_level_down() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let seen = scene.owned_id("seen-helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &seen, &["seen-one"])
+        .await;
+    let tools = scene.tools_managing(&[&launch, &seen]).await;
+    let without = scene
+        .lists_standing(
+            &tools,
+            &launch,
+            "the tool, nothing below the viewed mob",
+            is_idle,
+        )
+        .await;
+    assert_composed_idle(&without, "the tool, nothing below the viewed mob");
+    assert_says_what_it_covers(&without, "the tool, nothing below the viewed mob");
+
+    let inner = scene.owned_id("inner-helper");
+    scene
+        .creates_a_mob(&seen, "seen-one", &inner, &["inner-one"])
+        .await;
+    let wire = scene
+        .stands(&launch, "mob/standing, a quiet mob one level down", is_idle)
+        .await;
+    assert_composed_idle(&wire, "the console owner, a quiet mob one level down");
+    for _ in 0..5 {
+        assert_eq!(
+            scene.listed_standing(&tools, &launch).await,
+            without,
+            "a quiet mob one level down that the caller may not view changed its answer"
+        );
+    }
+    eprintln!("ROW the tool, a quiet unviewed mob one level down: {without}");
+
+    let (work, spec) = scene.holds_a_turn_of(&inner, "inner-one").await;
+    let wire = scene
+        .stands(&launch, "mob/standing, a turn held one level down", is_busy)
+        .await;
+    assert_composed_busy(&wire, "the console owner, a turn held one level down");
+    for _ in 0..5 {
+        assert_eq!(
+            scene.listed_standing(&tools, &launch).await,
+            without,
+            "a turn one level down in a mob the caller may not view changed its answer"
+        );
+    }
+    eprintln!("ROW the tool, a turn held in the unviewed mob one level down: {without}");
+    scene.ends_the_held_turn(work, spec).await;
+    scene
+        .stands(&launch, "mob/standing, after the turn ended", is_idle)
+        .await;
     scene.fixture.teardown().await;
 }
 
@@ -1273,14 +1497,15 @@ impl meerkat_mob::MemberToolAudience for HideKeptMembers {
     }
 }
 
-/// A MEMBER THE HOST HIDES FROM THE CALLER KEEPS THE ANSWER THE MOB'S OWN.
+/// A MEMBER THE HOST HIDES FROM THE CALLER: THE MOBS BELOW ARE LEFT OUT.
 /// A host builds a mob with a member tool audience. Its planner owns a
 /// quiet helper mob, and the caller manages both mobs. While the audience
 /// hides no member from the caller, the tool gives the composed `idle`.
 /// Once the mob seats a member the audience hides from the caller, the
-/// caller's view of the mob is filtered: the tool answers the mob's own
-/// `unknown` with exactly `owned_mob_members_unread`, the same value while
-/// the helper mob is quiet and while it is busy.
+/// caller's view of the mob is filtered: nothing is looked for below it,
+/// and the tool answers the mob's own admission with the members its
+/// members seat left out, `idle` with no mark, the same value while the
+/// helper mob is quiet and while it is busy.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_from_its_caller() {
     let scene = Scene::new().await;
@@ -1351,11 +1576,11 @@ async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_from_it
             "the tool, a member hidden from the caller, the helper mob quiet",
             |listed| {
                 assert_ne!(listed["standing"], json!("busy"), "{listed}");
-                is_unknown_with_the_cause(listed)
+                is_idle(listed) && listed.get("composed").is_none()
             },
         )
         .await;
-    assert_the_tools_own_unknown(&filtered, "a member hidden, the helper mob quiet");
+    assert_own_idle(&filtered, "a member hidden, the helper mob quiet");
     // The console owner still reads the composed answer: nothing is hidden
     // from it.
     let wire = scene
@@ -1364,7 +1589,6 @@ async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_from_it
     assert_composed_idle(&wire, "the console owner, the guarded mob");
     for _ in 0..5 {
         let again = scene.listed_standing(&tools, &guarded).await;
-        assert_ne!(again["standing"], json!("idle"), "{again}");
         assert_eq!(again, filtered, "asked again, the helper mob quiet");
     }
 
@@ -1388,17 +1612,17 @@ async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_from_it
     scene.fixture.teardown().await;
 }
 
-/// A MEMBER THE HOST HIDES IN A MOB BELOW KEEPS THE ANSWER THE MOB'S OWN.
+/// A MEMBER THE HOST HIDES IN A MOB BELOW: THE MOBS BELOW ARE LEFT OUT.
 /// The host builds the helper mob for the planner's session, with a member
 /// tool audience; the planner seats a member in it with its own tool, and
 /// the caller manages the launch's mob and the helper mob. While the
 /// audience hides no member of the helper mob from the caller, the tool
 /// gives the composed `idle`. Once the helper mob seats a member the
 /// audience hides from the caller, the caller's view of a mob below is
-/// filtered: the tool answers the launch's mob's own `unknown` with exactly
-/// `owned_mob_members_unread`, the same value while the helper mob is quiet
-/// and while it is busy. The console owner, from whom nothing is hidden,
-/// still reads the composed answer.
+/// filtered: the tool answers the launch's mob's own admission with the
+/// members its members seat left out, `idle` with no mark, the same value
+/// while the helper mob is quiet and while it is busy. The console owner,
+/// from whom nothing is hidden, still reads the composed answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_of_a_mob_below() {
     let scene = Scene::new().await;
@@ -1511,11 +1735,11 @@ async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_of_a_mo
             "the tool, a member of the helper mob hidden from the caller, the helper mob quiet",
             |listed| {
                 assert_ne!(listed["standing"], json!("busy"), "{listed}");
-                is_unknown_with_the_cause(listed)
+                is_idle(listed) && listed.get("composed").is_none()
             },
         )
         .await;
-    assert_the_tools_own_unknown(&filtered, "a member of the helper mob hidden, quiet");
+    assert_own_idle(&filtered, "a member of the helper mob hidden, quiet");
     let wire = scene
         .stands(
             &launch,
@@ -1526,7 +1750,6 @@ async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_of_a_mo
     assert_composed_idle(&wire, "the console owner, the guarded helper mob");
     for _ in 0..5 {
         let again = scene.listed_standing(&tools, &launch).await;
-        assert_ne!(again["standing"], json!("idle"), "{again}");
         assert_eq!(again, filtered, "asked again, the helper mob quiet");
     }
 

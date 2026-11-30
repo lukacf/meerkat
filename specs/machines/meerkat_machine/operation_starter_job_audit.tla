@@ -25,6 +25,17 @@
 \* or Retained when the starter's authority is kept for the job's end); that
 \* entry is written and removed with the fact.
 \*
+\* An ended operation whose end may still resume its starter's retained
+\* work is not evicted. While that resume is owed (the resume classifier's
+\* Admissible answer) and the delivery owner has not refused the delivery,
+\* the eviction's Held arm answers instead (EvictCompletedOpHeld) and changes
+\* nothing. The delivery owner ends the hold by marking the delivery refused
+\* (ReleaseOperationStarterDelivery; op_starter_delivery_refused, by
+\* operation id): one arm without a guard, which marks only an operation
+\* that holds the fact and a completion-feed entry, so a refusal said before
+\* the end marks nothing. The mark goes with the eviction and with every arm
+\* that removes the fact.
+\*
 \* Three classifiers answer from the fact, each as two arms with
 \* complementary guards, so the answer is which arm is enabled:
 \*   ClassifyOperationStarterContinuation (Continues, Declines): the end
@@ -49,7 +60,8 @@
 \* declaration with a named and with an empty job, the settlement that
 \* withdraws (a lost worker found by a recovery pass, a cancel entry, a
 \* process that could not be started), the
-\* eviction, the collect, the recovery of an operation record (an ended
+\* eviction and its Held arm, the release of a delivery, the collect, the
+\* recovery of an operation record (an ended
 \* background tool operation, a running job wait) and of a completion-feed
 \* entry, and the advance of either completion cursor. Properties:
 \*
@@ -103,7 +115,34 @@
 \*     fact of the evicted operation and no other;
 \*   AuditOperationBeginsWithoutAFact (action property): a rollback, a
 \*     registration, a recovered record and a recovered feed entry leave
-\*     their operation without a fact and every other fact as it was.
+\*     their operation without a fact and every other fact as it was;
+\*   AuditEvictionAnswersExactly (invariant): for an ended operation the
+\*     Held arm is enabled exactly while its resume is owed and its delivery
+\*     was not refused, and the eviction exactly otherwise; neither arm for
+\*     an operation that has not ended or is not held;
+\*   AuditARefusedMarkNamesAnEndedStarter (invariant): a mark exists only
+\*     for an operation that holds the fact and a completion-feed entry and
+\*     has ended;
+\*   AuditReleaseAnswersForEveryOperation (invariant): the release is
+\*     enabled for every operation (the arm has no guard, so it is read in
+\*     the states of the first two steps);
+\*   AuditNoEvictionOfAnOwedEnd (action property): an eviction is never
+\*     taken while the resume is owed and not refused, and it takes the
+\*     operation's mark with it; the Held arm is taken only then and changes
+\*     nothing an eviction removes;
+\*   AuditOnlyTheReleaseMarks (action property): only the release adds a
+\*     mark, and only for its own operation, which holds the fact and a
+\*     completion-feed entry;
+\*   AuditTheReleaseOnlyMarks (action property): the release changes no
+\*     starter fact, work, status or stored end, and no other operation's
+\*     mark;
+\*   AuditAMarkGoesOnlyWithItsOperation (action property): a mark is removed
+\*     only by a step on its own operation: its eviction, or an arm that
+\*     removes its fact (a collect and an end keep it);
+\*   AuditAnOwedEndStaysResumable (action property): while the resume is
+\*     owed and not refused it stays admissible, unless the agent's own
+\*     boundary takes the end or the operation begins again under the same
+\*     id.
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. With --mutants
@@ -121,7 +160,10 @@
 \* holds a fact, and a held fact beside an end the registry made itself.
 \*
 \* What the session machine does not say, so this audit cannot:
-\*   - that a job's end was handed over, or that its turn was started: the
+\*   - that a job's end was handed over, or that its turn was started (it
+\*     says only that an owed end is kept until its delivery is refused or
+\*     the agent's boundary takes it; whether a refusal is right is the
+\*     delivery owner's fact): the
 \*     resume classifier's arms change nothing, and the reservation of the
 \*     turn names no operation (the chain audit holds that there is never a
 \*     ninth job-end turn in a row). The classifier says whether a starter
@@ -220,6 +262,18 @@ AuditOwed(op) ==
     /\ op \in DOMAIN op_starter_jobs
     /\ (AuditNotEnded(op) \/ (AuditObservedEnd(op) /\ AuditEndNotTaken(op)))
 
+\* An operation the instance holds that has ended (what an eviction takes).
+AuditEnded(op) ==
+    /\ op \in DOMAIN op_statuses
+    /\ op_statuses[op] \in {"Completed", "Failed", "Aborted", "Cancelled", "Retired", "Terminated"}
+
+\* The delivery owner refused the operation's delivery for good.
+AuditRefused(op) == op \in op_starter_delivery_refused
+
+\* The hold on an eviction, in one line (if the hold moves, it moves here):
+\* the operation's resume is owed and its delivery was not refused.
+AuditEvictionHeld(op) == AuditResumeAdmissible(op) /\ ~AuditRefused(op)
+
 AuditEnd(op) ==
     \/ CompleteOpIdle(op, "Completed", AuditCompleted)
     \/ FailOpIdle(op, "Failed", AuditFailed)
@@ -270,6 +324,8 @@ AuditStepsOver(ops) ==
                 SettleOperationStarterJobWithdrawsIdle(op, pair[1], pair[2])
            /\ AuditStepIs("withdraw", op)
         \/ EvictCompletedOpIdle(op) /\ AuditStepIs("evict", op)
+        \/ EvictCompletedOpHeldIdle(op) /\ AuditStepIs("evict_held", op)
+        \/ ReleaseOperationStarterDeliveryIdle(op) /\ AuditStepIs("release", op)
         \/ CollectCompletedOpIdle(op) /\ AuditStepIs("collect", op)
         \/ AuditRecoverRecord(op) /\ AuditStepIs("recover_record", op)
         \/ AuditRecoverFeedEntry(op) /\ AuditStepIs("recover_feed_entry", op)
@@ -429,6 +485,96 @@ AuditOperationBeginsWithoutAFact ==
          op_starter_jobs' = MapRemove(op_starter_jobs, audit_step_op')
       ]_<<vars, auditVars>>
 
+\* The eviction of an ended operation: exactly one arm answers; the Held arm
+\* exactly while the operation's resume is owed and its delivery was not
+\* refused.
+AuditEvictionAnswersExactly ==
+    phase = "Idle" =>
+        \A op \in AuditOps :
+            /\ (ENABLED EvictCompletedOpIdle(op)) = (AuditEnded(op) /\ ~AuditEvictionHeld(op))
+            /\ (ENABLED EvictCompletedOpHeldIdle(op)) = (AuditEnded(op) /\ AuditEvictionHeld(op))
+
+\* A refused mark exists only for an operation that holds a starter fact and
+\* a completion-feed entry (a delivery exists only for an end), and never for
+\* one that has not ended. So three of the arms that remove a mark never
+\* meet one: a withdrawal and a rollback are taken only before the end, and
+\* a recovered feed entry only for an operation without a feed entry.
+AuditARefusedMarkNamesAnEndedStarter ==
+    \A op \in op_starter_delivery_refused :
+        /\ op \in DOMAIN op_starter_jobs
+        /\ op \in DOMAIN completion_feed_sequences
+        /\ ~AuditNotEnded(op)
+
+\* The release answers for every operation. The arm has no guard, so there is
+\* no state to read it in: it is read in the states of the first two steps.
+AuditReleaseAnswersForEveryOperation ==
+    (phase = "Idle" /\ model_step_count <= 2) =>
+        \A op \in AuditOps : ENABLED ReleaseOperationStarterDeliveryIdle(op)
+
+\* An eviction is never taken for an ended operation whose resume is owed
+\* and not refused, and it takes the operation's mark with it; the Held arm
+\* is taken only for such an operation and changes nothing an eviction
+\* removes.
+AuditNoEvictionOfAnOwedEnd ==
+    [][/\ audit_step' = "evict" =>
+            /\ ~AuditEvictionHeld(audit_step_op')
+            /\ audit_step_op' \notin op_starter_delivery_refused'
+       /\ audit_step' = "evict_held" =>
+            /\ AuditEvictionHeld(audit_step_op')
+            /\ op_statuses' = op_statuses
+            /\ op_starter_jobs' = op_starter_jobs
+            /\ op_starter_work' = op_starter_work
+            /\ completion_feed_sequences' = completion_feed_sequences
+            /\ completion_feed_terminal_outcomes' = completion_feed_terminal_outcomes
+            /\ op_starter_delivery_refused' = op_starter_delivery_refused
+      ]_<<vars, auditVars>>
+
+\* Only the release adds a mark, and only for its own operation, which holds
+\* a starter fact and a completion-feed entry.
+AuditOnlyTheReleaseMarks ==
+    [][\A op \in AuditOps :
+         (op \in op_starter_delivery_refused' /\ op \notin op_starter_delivery_refused) =>
+             /\ audit_step' = "release"
+             /\ audit_step_op' = op
+             /\ op \in DOMAIN op_starter_jobs
+             /\ op \in DOMAIN completion_feed_sequences
+      ]_<<vars, auditVars>>
+
+\* The release changes nothing but its own operation's mark: the starter
+\* facts and the stored ends, which the classifiers read, are as they were.
+AuditTheReleaseOnlyMarks ==
+    [][audit_step' = "release" =>
+         /\ op_starter_jobs' = op_starter_jobs
+         /\ op_starter_work' = op_starter_work
+         /\ op_statuses' = op_statuses
+         /\ completion_feed_sequences' = completion_feed_sequences
+         /\ completion_feed_terminal_outcomes' = completion_feed_terminal_outcomes
+         /\ \A other \in AuditOps \ {audit_step_op'} :
+              (other \in op_starter_delivery_refused') = (other \in op_starter_delivery_refused)
+      ]_<<vars, auditVars>>
+
+\* A mark goes only with its own operation: by its eviction, or by an arm
+\* that removes its starter fact.
+AuditAMarkGoesOnlyWithItsOperation ==
+    [][\A op \in AuditOps :
+         (op \in op_starter_delivery_refused /\ op \notin op_starter_delivery_refused') =>
+             /\ audit_step_op' = op
+             /\ audit_step' \in {"evict", "register", "rollback", "recover_record",
+                                 "recover_feed_entry", "withdraw"}
+      ]_<<vars, auditVars>>
+
+\* While an operation's resume is owed and not refused it stays admissible,
+\* unless the agent's own boundary takes the end or the operation begins
+\* again (a registration under the same id, a recovered record or feed
+\* entry).
+AuditAnOwedEndStaysResumable ==
+    [][\A op \in AuditOps :
+         (AuditEvictionHeld(op) /\ ~(AuditResumeAdmissible(op))') =>
+              \/ audit_step' = "take"
+              \/ /\ audit_step' \in {"register", "recover_record", "recover_feed_entry"}
+                 /\ audit_step_op' = op
+      ]_<<vars, auditVars>>
+
 \* Reachability goals. Step goals first, each checked as an expected
 \* violation of its negation (an action property).
 \* A declaration records the fact.
@@ -452,6 +598,31 @@ AuditWitnessFactKeptThroughCollectStep ==
     /\ audit_step_op' \in DOMAIN op_starter_jobs
     /\ audit_step_op' \notin DOMAIN op_statuses'
     /\ audit_step_op' \in DOMAIN op_starter_jobs'
+
+\* An eviction is held for an ended operation whose resume is owed.
+AuditWitnessEvictionHeldForAnOwedEndStep == audit_step' = "evict_held"
+\* The delivery owner's refusal is marked.
+AuditWitnessRefusalMarkedStep ==
+    /\ audit_step' = "release"
+    /\ audit_step_op' \notin op_starter_delivery_refused
+    /\ audit_step_op' \in op_starter_delivery_refused'
+\* A refusal said before the end marks nothing.
+AuditWitnessRefusalBeforeTheEndMarksNothingStep ==
+    /\ audit_step' = "release"
+    /\ audit_step_op' \in DOMAIN op_starter_jobs
+    /\ audit_step_op' \notin DOMAIN completion_feed_sequences
+    /\ audit_step_op' \notin op_starter_delivery_refused'
+\* A refused end is evicted though its resume would still be admissible.
+AuditWitnessRefusedEndEvictedStep ==
+    /\ audit_step' = "evict"
+    /\ audit_step_op' \in op_starter_delivery_refused
+    /\ AuditResumeAdmissible(audit_step_op')
+\* An end the agent's own boundary took is evicted with its fact.
+AuditWitnessTakenEndEvictedStep ==
+    /\ audit_step' = "evict"
+    /\ audit_step_op' \in DOMAIN op_starter_jobs
+    /\ audit_step_op' \notin op_starter_delivery_refused
+    /\ AuditContinues(audit_step_op')
 
 \* State goals, each checked as an expected violation of its negation (an
 \* invariant).
@@ -497,4 +668,14 @@ NotAuditWitnessOwedUntilTheEndIsTaken == ~AuditWitnessOwedUntilTheEndIsTaken
 NotAuditWitnessSettledOnceTheWakeTookTheEnd == ~AuditWitnessSettledOnceTheWakeTookTheEnd
 NotAuditWitnessSettledOnceTheBoundaryTookTheEnd == ~AuditWitnessSettledOnceTheBoundaryTookTheEnd
 NotAuditWitnessResumeAdmissibleForRetainedWork == ~AuditWitnessResumeAdmissibleForRetainedWork
+NotAuditWitnessEvictionHeldForAnOwedEnd ==
+    [][~AuditWitnessEvictionHeldForAnOwedEndStep]_<<vars, auditVars>>
+NotAuditWitnessRefusalMarked ==
+    [][~AuditWitnessRefusalMarkedStep]_<<vars, auditVars>>
+NotAuditWitnessRefusalBeforeTheEndMarksNothing ==
+    [][~AuditWitnessRefusalBeforeTheEndMarksNothingStep]_<<vars, auditVars>>
+NotAuditWitnessRefusedEndEvicted ==
+    [][~AuditWitnessRefusedEndEvictedStep]_<<vars, auditVars>>
+NotAuditWitnessTakenEndEvicted ==
+    [][~AuditWitnessTakenEndEvictedStep]_<<vars, auditVars>>
 ====

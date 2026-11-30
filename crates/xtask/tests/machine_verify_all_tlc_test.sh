@@ -751,9 +751,10 @@ fi
 # background tool operation or a job wait, the start, the retire request,
 # every end, the rollback of an unreturned registration, the declaration
 # with a named and with an empty job, the settlement that withdraws, the
-# eviction, the collect, the recovery of an operation record and of a
+# eviction and its Held arm, the release of a delivery, the collect, the
+# recovery of an operation record and of a
 # completion-feed entry, and the advance of either completion cursor, under
-# every generated invariant plus eight invariants and six action properties:
+# every generated invariant plus eleven invariants and eleven action properties:
 # every fact names an operation the instance holds or whose feed entry it
 # keeps; for an end kind and an applier the settlement's Keeps arm is
 # enabled exactly for an end its attempt observed, its Withdraws arm
@@ -780,8 +781,20 @@ fi
 # that fact; an eviction
 # removes the evicted operation's fact and no other; a rollback, a
 # registration, a recovered record and a recovered feed entry begin without
-# a fact. It requires ten witnesses reached and refuses twenty-six seeded
-# defects (--mutants). 6 steps reach every witness and every seeded defect.
+# a fact; for an ended operation the eviction's Held arm is enabled exactly
+# while its resume is owed and its delivery was not refused, and the
+# eviction exactly otherwise; a refused mark exists only for an ended
+# operation that holds the fact and a feed entry; the release is enabled
+# for every operation; an eviction is never taken while the resume is owed
+# and not refused and takes the mark with it, and the Held arm changes
+# nothing; only the release adds a mark, for its own operation, and changes
+# nothing else; a mark goes only with a step on its own operation (its
+# eviction or an arm that removes its fact); an owed end that was not
+# refused stays resumable until the agent's own boundary takes it or the
+# operation begins again. It requires fifteen witnesses reached and refuses
+# forty seeded defects (--mutants). 6 steps reach every witness and every
+# seeded defect but two (a registration and a recovered record that keep a
+# mark), which the runner checks at 7.
 # Its whole-space run compares states by the machine's variables alone.
 # It runs in shard audits-ah.
 operation_starter_job_audit="${workspace_root}/specs/machines/meerkat_machine/operation_starter_job_audit.sh"
@@ -1932,10 +1945,10 @@ run_machine_verify() {
 # take here; this shard's witness runs search twelve steps deep and take
 # longer, so from the local time about 450-560 s is expected;
 # audits-ah = the operation starter job audit with --mutants (0.9.20;
-# thirty-seven runs of the same model; its whole-space run, under the same
-# kind of view, finds 9931 states in 51 s, 21912 in 117 s without it, and
-# two seeded defects search that space without it), alone: 289 s locally
-# with 4 TLC workers, not yet measured on a hosted runner; about 350-550 s
+# fifty-six runs of the same model; its whole-space run, under the same
+# kind of view, finds 10123 states in 67 s, 27436 in 194 s without it, and
+# two seeded defects search that space without it), alone: 453 s locally
+# with 4 TLC workers, not yet measured on a hosted runner; about 450-700 s
 # by the same reckoning. Both local times are of a loaded host. The
 # two audits shared audits-ad (242 s locally, thirty-one runs) until the
 # classifiers they read became guarded arms and they grew to forty-five

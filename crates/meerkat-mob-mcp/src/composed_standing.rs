@@ -84,7 +84,10 @@
 //! no state in between. Each mob then held still from its first set of
 //! facts to its second, and all those intervals contain the instant
 //! between the two rounds. `busy` needs one witness over a covered tree: a
-//! mob below that reads busy in either round. A busy mob is a leaf of the
+//! mob below that reads busy in either round. The tree is covered by the
+//! first round's reads; a second round that ran has to observe every mob
+//! again, and one it could not observe again composes nothing, `busy`
+//! included. A busy mob is a leaf of the
 //! read: its roster is read, for the accounting of the mob above it, and
 //! nothing below it is. The mob that was asked about answers for itself by
 //! its FIRST observation only: its second observation is compared with the
@@ -250,6 +253,14 @@ fn compose(tree: &[TreeMob]) -> Option<ComposedStanding> {
     // below that reads anything but idle, busy or the one cause, in either
     // round, leaves the tree uncovered.
     if !first_round_covers(tree) || observed_below(tree).any(|read| read == OwnReading::Other) {
+        return None;
+    }
+    // The second round, once it ran, has to observe every mob of the tree
+    // again: a mob it could not observe (it is no longer served, or its
+    // actor refused the read) leaves the tree uncovered in that round, also
+    // beside a busy mob.
+    let second_round_ran = tree.iter().any(|mob| mob.second.is_some());
+    if second_round_ran && tree.iter().any(|mob| mob.second.is_none()) {
         return None;
     }
     // Over a covered tree busy needs one witness: a mob below that reads
@@ -1579,10 +1590,10 @@ mod tests {
 
         // A busy mob as the first round reads it: its roster and nothing
         // else, and no second round.
-        let as_read = vec![
-            planner_and_quiet_helper(quiet, &s).remove(0),
-            busy_leaf(&s.planner, quiet, &[&s.helper]),
-        ];
+        let mut asked = planner_and_quiet_helper(quiet, &s).remove(0);
+        asked.second = None;
+        asked.held_still = false;
+        let as_read = vec![asked, busy_leaf(&s.planner, quiet, &[&s.helper])];
         println!("ROW busy, read as a leaf: {:?}", compose(&as_read));
         assert_eq!(compose(&as_read), Some(ComposedStanding::Busy));
     }
@@ -1853,6 +1864,64 @@ mod tests {
             );
             assert_eq!(compose(&asked_moved), None);
         }
+    }
+
+    /// THE SECOND ROUND OBSERVES EVERY MOB AGAIN, OR NOTHING IS COMPOSED.
+    /// The first round covers the tree. When the second round ran, a mob it
+    /// could not observe again (it is no longer served, or its actor refused
+    /// the read) leaves the tree uncovered: nothing is composed, also when
+    /// another mob below reads busy in that round. With every mob observed
+    /// again, one busy mob composes busy; and a first round that already
+    /// read a busy mob decides before any second observation exists.
+    #[tokio::test]
+    async fn a_mob_not_observed_again_in_the_second_round_composes_nothing() {
+        let quiet = &quiet().await;
+        let s = Sessions::new();
+
+        // Two mobs the planner owns, both quiet in the first round. In the
+        // second round one reads busy and the other was not observed.
+        let mut one_missing = planner_and_two_helpers(quiet, &s);
+        one_missing[1].second = Some(busy(quiet));
+        one_missing[2].second = None;
+        one_missing[2].held_still = false;
+        println!(
+            "ROW second round: one owned mob busy, the other not observed again: {:?}",
+            compose(&one_missing)
+        );
+        assert_eq!(compose(&one_missing), None);
+
+        // The mob that was asked about was not observed again.
+        let mut asked_missing = planner_and_two_helpers(quiet, &s);
+        asked_missing[1].second = Some(busy(quiet));
+        asked_missing[0].second = None;
+        asked_missing[0].held_still = false;
+        println!(
+            "ROW second round: one owned mob busy, the asked mob not observed again: {:?}",
+            compose(&asked_missing)
+        );
+        assert_eq!(compose(&asked_missing), None);
+
+        // Every mob observed again, one of them busy.
+        let mut all_observed = planner_and_two_helpers(quiet, &s);
+        all_observed[1].second = Some(busy(quiet));
+        println!(
+            "ROW second round: every mob observed again, one busy: {:?}",
+            compose(&all_observed)
+        );
+        assert_eq!(compose(&all_observed), Some(ComposedStanding::Busy));
+
+        // The first round alone: a busy mob decides before a second round.
+        let mut first_round = planner_and_two_helpers(quiet, &s);
+        for mob in &mut first_round {
+            mob.second = None;
+            mob.held_still = false;
+        }
+        first_round[1].first = Some(busy(quiet));
+        println!(
+            "ROW first round only, one owned mob busy: {:?}",
+            compose(&first_round)
+        );
+        assert_eq!(compose(&first_round), Some(ComposedStanding::Busy));
     }
 
     /// THE COUNTS OF A COMPOSED ANSWER ARE ZERO. A composed answer carries

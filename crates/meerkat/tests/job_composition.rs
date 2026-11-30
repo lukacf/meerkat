@@ -4644,8 +4644,12 @@ mod job_end_wakes_starter_rows {
         /// The prompt of the turn that shows the registration still serves.
         const LAST_PROMPT: &str = "Reply with the single word: done";
 
+        /// The first of `vars` that is set to a value. A variable set to the
+        /// empty string counts as absent: an empty key is no key, and a
+        /// selected row fails on it like on a missing one.
         fn first_env(vars: &[&str]) -> Option<String> {
-            vars.iter().find_map(|name| std::env::var(name).ok())
+            vars.iter()
+                .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
         }
 
         /// A provider's client in the stand-in's seat. It sends every

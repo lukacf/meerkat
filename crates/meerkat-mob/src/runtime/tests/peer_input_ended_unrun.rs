@@ -728,3 +728,7 @@ async fn a_message_queued_behind_a_held_one_when_the_mob_retires_the_member_is_r
 
 /// What a sender reads at a respawn of the member that accepted its input.
 mod respawn;
+
+/// Held work with a message behind it, an ordinary interrupt, and a
+/// replacement of the sender.
+mod held_work_and_replaced_sender;

@@ -1211,6 +1211,24 @@ impl HostedStores {
             .any(|store| store.phase() != Phase::Gone)
     }
 
+    /// Every id a live record names ([`Self::knows`]), in id order.
+    pub(crate) fn known_ids(&self) -> impl Iterator<Item = &MobId> {
+        self.by_id
+            .iter()
+            .filter(|(_, stores)| stores.iter().any(|store| store.phase() != Phase::Gone))
+            .map(|(mob_id, _)| mob_id)
+    }
+
+    /// Who created the mob known under `mob_id`, as a live record under the
+    /// id keeps it, whatever the record's phase (served, not loaded, being
+    /// loaded or unloaded, held, quarantined). `None` when no live record
+    /// keeps it: nothing is read for the answer.
+    pub(crate) fn kept_creation(&self, mob_id: &MobId) -> Option<&meerkat_mob::MobProvenance> {
+        self.stores_of(mob_id)
+            .filter(|store| store.phase() != Phase::Gone)
+            .find_map(HostedStore::creation)
+    }
+
     /// The destroy this state ran under `mob_id`.
     pub(crate) fn retired(&self, mob_id: &MobId) -> Option<&Arc<RetiredMob>> {
         self.stores_of(mob_id).find_map(HostedStore::retired)

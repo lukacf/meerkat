@@ -75,13 +75,11 @@ where
         }
     })
     .await;
-    match settled {
-        Ok(words) => {
-            println!("ROW {when}: {words}");
-            words
-        }
-        Err(_) => panic!("{when}: never answered so; last answer: {last}"),
-    }
+    let Ok(words) = settled else {
+        panic!("{when}: never answered so; last answer: {last}");
+    };
+    println!("ROW {when}: {words}");
+    words
 }
 
 /// [`asked_until`] of `mob/standing` for `mob`.
@@ -143,7 +141,12 @@ async fn the_decision_over_an_idle_mob_reads_the_mobs_found_below_it() {
     println!("ROW idle over a quiet mob: {:?}", compose(&quiet_below));
     assert_eq!(compose(&quiet_below), Some(ComposedStanding::Idle));
 
-    let busy_below = vec![asked(), busy_leaf(&s.planner, quiet, &[&s.helper])];
+    // A busy mob as the first round reads it, which ends the read: no
+    // second round ran.
+    let mut asked_once = asked();
+    asked_once.second = None;
+    asked_once.held_still = false;
+    let busy_below = vec![asked_once, busy_leaf(&s.planner, quiet, &[&s.helper])];
     println!("ROW idle over a busy mob: {:?}", compose(&busy_below));
     assert_eq!(compose(&busy_below), Some(ComposedStanding::Busy));
 
@@ -292,6 +295,97 @@ async fn a_quiet_mob_a_member_created_is_read_with_its_parent_after_a_reload() {
     destroy_all(&state).await;
 }
 
+/// AFTER A RESTART, FROM THE STORES ALONE. An earlier host had the planner
+/// create a helper mob, unloaded both and went away. A new host over the
+/// same stores has read nothing of them; a store that cannot be read lies
+/// beside them. Only the launch's mob is asked for. `mob/standing` of the
+/// launch's mob never answers a bare `idle`: the helper mob is found from
+/// its creation record, which nothing but the read itself asks for here,
+/// and while it is not loaded the answer is `unknown` with exactly the one
+/// cause and no mark. The store that cannot be read is below no mob: it
+/// changes nothing of the answer, and its own standing says what the host
+/// holds it as. A lookup of the helper mob then loads it (the answer is
+/// `idle` with the mark) or leaves it held before activation (the answer
+/// stays `unknown` with the cause): never a bare `idle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_created_mob_is_found_from_its_store_after_a_restart() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (launch, helper) = {
+        let earlier = on_demand_state(root.path());
+        let mobs =
+            planner_owning_a_quiet_helper(&earlier, "created-restart", "created-restart-helper")
+                .await;
+        unload(&earlier, &[&mobs.0, &mobs.1]).await;
+        mobs
+    };
+    let broken = MobId::from("created-restart-broken");
+    let mob_root = MobMcpState::persistent_mob_root(&root.path().join("mob-stores"));
+    std::fs::write(
+        MobMcpState::persistent_storage_path(&mob_root, &broken),
+        b"not a sqlite database",
+    )
+    .expect("write a mob store that cannot be read");
+
+    let state = on_demand_state(root.path());
+    load(&state, &launch).await;
+    let inventory = state.mob_inventory().await.expect("inventory");
+    println!(
+        "ROW the new host after loading the launch's mob: managed {:?}, not loaded {:?}, \
+         quarantined {:?}",
+        inventory
+            .managed
+            .iter()
+            .map(|(mob_id, _)| mob_id.to_string())
+            .collect::<Vec<_>>(),
+        inventory.dormant,
+        inventory.quarantined.len(),
+    );
+    // What the new host's own upkeep does with the helper mob's store
+    // while this row reads is the host's: every answer on the way is
+    // judged all the same, and none is a bare idle. An answer given while
+    // the helper mob was not loaded before and after it is `unknown` with
+    // the one cause.
+    let dormant_before = not_loaded(&state, &helper).await;
+    let answered = standing_until(
+        &state,
+        &launch,
+        "after the restart, the launch's mob loaded alone",
+        |words| unknown_with_the_one_cause(words) || composed_over_an_idle_mob(words, "idle"),
+    )
+    .await;
+    if dormant_before && not_loaded(&state, &helper).await {
+        assert!(
+            unknown_with_the_one_cause(&answered),
+            "the helper mob was not loaded: {answered}"
+        );
+    }
+    let unreadable = composed_words(&state, &broken).await;
+    println!("ROW the store that cannot be read, its own standing: {unreadable}");
+    assert_ne!(unreadable["standing"], json!("idle"), "{unreadable}");
+    assert_ne!(unreadable["standing"], json!("absent"), "{unreadable}");
+
+    // A lookup of the helper mob on the new host loads it, or leaves it
+    // held before activation (a mob a session created waits for that
+    // session, and the new host has not woken the planner). Loaded, the
+    // answer is `idle` with the mark; held, the mob is still found from
+    // its record and not read, and the answer stays `unknown`.
+    let looked_up = state.handle_for(&helper).await.map(|_| ());
+    println!("ROW a lookup of the helper mob on the new host: {looked_up:?}");
+    let answered = standing_until(
+        &state,
+        &launch,
+        "after the restart, the helper mob looked up",
+        |words| unknown_with_the_one_cause(words) || composed_over_an_idle_mob(words, "idle"),
+    )
+    .await;
+    assert_eq!(
+        looked_up.is_ok(),
+        composed_over_an_idle_mob(&answered, "idle"),
+        "{answered}"
+    );
+    destroy_all(&state).await;
+}
+
 /// The mob's own word for the launch's mob after a reload, as the host
 /// gives it to a caller that is not entitled to the mobs below
 /// ([`MobMcpState::mob_own_standing`]): asked until it is `idle`. With
@@ -332,10 +426,10 @@ async fn the_own_word_after_a_reload(created: bool) -> Vec<String> {
             }
         })
         .await;
-        match settled {
-            Ok(own) => own.to_string(),
-            Err(_) => panic!("the mob's own word was never idle; last answer: {last}"),
-        }
+        let Ok(own) = settled else {
+            panic!("the mob's own word was never idle; last answer: {last}");
+        };
+        own.to_string()
     };
     let mut words = vec![own_word().await];
     if let Some(helper) = all.get(1) {

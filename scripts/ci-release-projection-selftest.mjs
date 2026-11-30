@@ -857,7 +857,7 @@ process.stdout.write(JSON.stringify(fixture[path]));
     budget.outputs,
     {
       exec_path_seconds: "930", terminal_seconds: "1215", terminal_excluding_queue_seconds: "931",
-      queue_seconds: "709", budget_verdict: "queue_delayed", guard_lanes_outside_budget: "[]",
+      queue_seconds: "709", held_seconds: "0", budget_verdict: "queue_delayed", guard_lanes_outside_budget: "[]",
     },
     `the rest-wave row's path holds the stagger job's queue: ${budget.stdout}`,
   );
@@ -929,18 +929,76 @@ process.stdout.write(JSON.stringify(fixture[path]));
       budget.outputs,
       {
         exec_path_seconds: "930", terminal_seconds: "2155", terminal_excluding_queue_seconds: "931",
-        queue_seconds: "15", budget_verdict: "queue_delayed", guard_lanes_outside_budget: "[]",
+        queue_seconds: "15", held_seconds: "1209", budget_verdict: "queue_delayed", guard_lanes_outside_budget: "[]",
       },
       `the held seconds are in the terminal and out of the ceiling: ${budget.stdout}`,
     );
     assert.match(budget.stdout, /^\| Clippy \(mob\) \| 1 \| 10 \| 900 \| 930 \| 2155 \| 931 \| success \|$/m, "a held run's row keeps its own queue and run time");
     assert.match(
       budget.stdout,
-      /push-to-terminal: 2155 s \(critical path: Clippy \(mob\), attempt 1, 15 s of it runner queue and 1209 s before the attempt's first job existed\); push-to-terminal excluding runner queue and the wait for the attempt's first job: 931\/1200 s /,
+      /push-to-terminal: 2155 s \(critical path: Clippy \(mob\), attempt 1, 15 s of it runner queue and 1209 s before the attempt's first job was created\); push-to-terminal excluding runner queue and the wait for the attempt's first job: 931\/1200 s /,
       "the verdict says what it left out",
     );
-    assert.match(budget.stdout, /::warning title=CI run held before its first job::attempt 1 had no job for 1209 s after it started/);
-    assert.match(budget.stdout, /^Attempt 1: its first job was created 1209 s after the attempt started\./m, "the lane table says what its last time column leaves out");
+    assert.match(budget.stdout, /::warning title=CI run held before its first job::attempt 1's first job was created 1209 s after the attempt started/);
+    assert.match(budget.stdout, /^Attempt 1: of its jobs that started, the first was created 1209 s after the attempt started\./m, "the lane table says what its last time column leaves out");
+    // An ordinary run's first job is created a second or two after the
+    // attempt starts. Under the step's floor (30 s) the attempt reads as not
+    // held: the run prints and decides exactly as it did before the wait
+    // was read, with those seconds in the ceiling's figure.
+    const startedLate = (seconds) => [
+      job(budgetEnv.CLASSIFICATION_JOB_NAME, seconds, seconds + 5, seconds + 35),
+      job("Format + governance", seconds, seconds + 5, seconds + 400),
+      job(budgetEnv.STAGGER_JOB_NAME, seconds + 36, seconds + 40, seconds + 44),
+      job("Clippy (mob)", seconds + 36, seconds + 46, seconds + 946),
+    ];
+    for (const seconds of [0, 2, 29]) {
+      budget = runBudget([0], startedLate(seconds));
+      assert.equal(budget.status, 0, `a first job ${seconds} s after the attempt started: ${budget.stdout}${budget.stderr}`);
+      assert.deepEqual(
+        budget.outputs,
+        {
+          exec_path_seconds: "930", terminal_seconds: String(946 + seconds), terminal_excluding_queue_seconds: String(931 + seconds),
+          queue_seconds: "15", held_seconds: "0", budget_verdict: "within_budget", guard_lanes_outside_budget: "[]",
+        },
+        `under the floor the ${seconds} s stay in the ceiling's figure: ${budget.stdout}`,
+      );
+      assert.doesNotMatch(budget.stdout, /first job/, `a first job ${seconds} s after the attempt started prints no line about a wait`);
+    }
+    // At the floor the wait is read; under the warning's threshold it is
+    // named in the verdict line and warns of nothing.
+    budget = runBudget([0], startedLate(30));
+    assert.equal(budget.status, 0, `a first job 30 s after the attempt started: ${budget.stdout}${budget.stderr}`);
+    assert.equal(budget.outputs.held_seconds, "30");
+    assert.equal(budget.outputs.terminal_excluding_queue_seconds, "931");
+    assert.equal(budget.outputs.budget_verdict, "within_budget");
+    assert.match(budget.stdout, /15 s of it runner queue and 30 s before the attempt's first job was created\)/);
+    assert.doesNotMatch(budget.stdout, /::warning/);
+    // The verdict follows each wait alone: 210 s of runner queue and 200 s
+    // before the first job are each under the threshold, so the run is
+    // within its budget and nothing warns.
+    budget = runBudget([0], [
+      job(budgetEnv.CLASSIFICATION_JOB_NAME, 200, 400, 430),
+      job("Format + governance", 200, 205, 600),
+      job("Clippy (mob)", 431, 441, 1341),
+    ]);
+    assert.equal(budget.status, 0, `two waits, each under the threshold: ${budget.stdout}${budget.stderr}`);
+    assert.deepEqual(
+      [budget.outputs.queue_seconds, budget.outputs.held_seconds, budget.outputs.budget_verdict],
+      ["210", "200", "within_budget"],
+    );
+    assert.doesNotMatch(budget.stdout, /::warning/);
+    // A listing that names a job of the attempt as created after it started
+    // does not hold the attempt's creation times: the attempt reads as not
+    // held, and the run is measured as it was before the wait was read.
+    budget = runBudget(
+      [0],
+      heldRun(900).map((entry) => (entry.name === "Format + governance" ? { ...entry, created_at: at(heldFor + 6) } : entry)),
+    );
+    assert.equal(budget.status, 1, `a listing that cannot be the attempt's own: ${budget.stdout}`);
+    assert.equal(budget.outputs.held_seconds, "0");
+    assert.equal(budget.outputs.terminal_excluding_queue_seconds, "2140");
+    assert.equal(budget.outputs.budget_verdict, "runaway");
+    assert.doesNotMatch(budget.stdout, /first job/);
     // What ran is still measured: the same run with a row over the
     // execution budget fails on that row.
     budget = runBudget([0], heldRun(1051));
@@ -1015,7 +1073,7 @@ process.stdout.write(JSON.stringify(fixture[path]));
     budget.outputs,
     {
       exec_path_seconds: "930", terminal_seconds: "1040", terminal_excluding_queue_seconds: "932",
-      queue_seconds: "108", budget_verdict: "within_budget", guard_lanes_outside_budget: "[]",
+      queue_seconds: "108", held_seconds: "0", budget_verdict: "within_budget", guard_lanes_outside_budget: "[]",
     },
     `the console job's path holds the backends' and the classification's: ${budget.stdout}`,
   );
@@ -1048,7 +1106,7 @@ process.stdout.write(JSON.stringify(fixture[path]));
     budget.outputs,
     {
       exec_path_seconds: "26", terminal_seconds: "1251", terminal_excluding_queue_seconds: "26",
-      queue_seconds: "16", budget_verdict: "queue_delayed", guard_lanes_outside_budget: "[]",
+      queue_seconds: "16", held_seconds: "1209", budget_verdict: "queue_delayed", guard_lanes_outside_budget: "[]",
     },
     `the classification's 26 s are the run's execution: ${budget.stdout}`,
   );
@@ -1074,7 +1132,7 @@ process.stdout.write(JSON.stringify(fixture[path]));
     budget.outputs,
     {
       exec_path_seconds: "880", terminal_seconds: "901", terminal_excluding_queue_seconds: "882",
-      queue_seconds: "19", budget_verdict: "within_budget", guard_lanes_outside_budget: "[]",
+      queue_seconds: "19", held_seconds: "0", budget_verdict: "within_budget", guard_lanes_outside_budget: "[]",
     },
     `a unit leg's path holds the build's and the classification's: ${budget.stdout}`,
   );
@@ -1138,7 +1196,7 @@ process.stdout.write(JSON.stringify(fixture[path]));
     { ...budget.outputs, guard_lanes_outside_budget: JSON.parse(budget.outputs.guard_lanes_outside_budget) },
     {
       exec_path_seconds: "1031", terminal_seconds: "1116", terminal_excluding_queue_seconds: "1116",
-      queue_seconds: "0", budget_verdict: "within_budget",
+      queue_seconds: "0", held_seconds: "0", budget_verdict: "within_budget",
       guard_lanes_outside_budget: [{
         job: confinement, reasons: both, ran_seconds: 1760, exec_path_seconds: 1801, terminal_excluding_queue_seconds: 1804,
       }],

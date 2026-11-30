@@ -725,7 +725,8 @@ An input that a committed round of a run had already applied is answered, as
 ends at:
 
 - a retire of its runtime, also one whose later step fails;
-- the sweep of a retired runtime's pending inputs;
+- the sweep of a retired runtime's pending inputs, once its durable step has
+  succeeded and its publication has been prepared;
 - a destroy of its runtime;
 - a stop of its runtime that leaves the registration standing;
 - an unregister of its registration, whose teardown stops the runtime.
@@ -758,6 +759,9 @@ learned nothing about its input.
   a retry of the stop or at the registration's next end, if one comes. An
   unregister that fails after it has stopped the session's comms drain has no
   runtime left to send through, also at its retry.
+- A sweep of a retired runtime whose durable step fails, or whose publication
+  cannot be prepared, runs no pass: what is owed then is sent at the
+  registration's next end, if one comes.
 - Degraded reload. A registration that needs a durability reload is discarded
   with no stop, retire or unregister, and the senders of the inputs it had
   accepted read nothing: nothing is sent at the discard, and the registration

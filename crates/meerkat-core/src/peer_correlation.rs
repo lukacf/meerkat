@@ -236,7 +236,8 @@ pub enum InboundIdClaim {
 /// drain serves:
 ///
 /// - a retire of the runtime, also one whose later step fails;
-/// - the sweep of a retired runtime's pending inputs;
+/// - the sweep of a retired runtime's pending inputs, once its durable step
+///   has succeeded and its publication has been prepared;
 /// - a destroy of the runtime;
 /// - a stop of the runtime that leaves its registration standing;
 /// - an unregister of the registration, whose teardown stops the runtime.
@@ -285,6 +286,9 @@ pub enum InboundIdClaim {
 ///   sent at a retry of the stop or at the registration's next end, if one
 ///   comes. An unregister that fails after it has stopped the session's
 ///   comms drain has no runtime left to send through, also at its retry.
+/// - A sweep of a retired runtime whose durable step fails, or whose
+///   publication cannot be prepared, runs no pass: what is owed then is
+///   sent at the registration's next end, if one comes.
 ///
 /// A sender that reads nothing has learned nothing about its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

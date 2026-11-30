@@ -9,6 +9,12 @@
 //! every mark, the marked record becomes the owed unfinished answer, and the
 //! sweep sends what it made owed, through the runtime the session's drain
 //! serves.
+//!
+//! The sweep's pass runs only once its durable step has succeeded and its
+//! publication has been prepared; from there it runs whatever that
+//! publication answers. A sweep that fails earlier returns before the pass
+//! and sends nothing: that is stated from the source alone, and the
+//! `unanswered_ends` module lists it.
 
 use super::session_ends::record_left;
 use super::*;

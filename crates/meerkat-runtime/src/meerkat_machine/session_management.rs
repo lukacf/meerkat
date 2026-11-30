@@ -14528,6 +14528,10 @@ Ok::<(), RuntimeDriverError>(())
         // committed round of it had applied): what the sweep made owed is
         // sent now, whatever the publication of the inputs it ended
         // answered, since no completion bridge is left for such an input.
+        // This point is reached only when the sweep's durable step
+        // succeeded and its publication could be prepared: a sweep that
+        // failed before it has returned above and runs no pass, and what is
+        // owed then is sent at the registration's next end, if one comes.
         self.send_owed_peer_end_answers_through_drain_runtime(session_id)
             .await;
         directed_result.and(nondirected_result)?;

@@ -39,13 +39,92 @@ Each of these takes intent.
 It does not see how a recorded file was changed, only that the module lock
 records the file's current digest.
 
+It also holds the generated rows to the Cargo lockfiles. The recorded digests
+say which files an evaluation read; they do not say that the generated rows
+beside them belong to those files, and Bazel does not ask: with every
+recorded input matching, `bb mod deps --lockfile_mode=error` accepts the
+module lock as it stands and `make buildbuddy-lock-update` changes nothing
+in it, whatever its generated rows name. A module lock changed as text, by
+hand or by a merge of two versions of it, can be in that state. So every
+crate repository the module lock generates
+(`<repository>__<crate>-<version>`) must be a package of that repository's
+Cargo lockfile, with the lockfile's checksum where both state one. The check
+runs in one direction only: the module lock generates no repository for some
+of the packages Cargo.lock holds, so a lockfile row without a repository is
+not an error. And it compares name, version and checksum, not the generated
+build files: two module locks that differ only there are not told apart here.
+
+No row passes because this check did not look at it. In a scope of the crate
+extension every generated repository has to be a crate repository (a hub) or
+a row under one of that scope's hubs; a row under none is refused. Each scope
+is read on its own, and each record of a file is held to the file, so a
+second scope or a second record cannot stand in for the first. A JSON key
+written twice in one object is refused (a reader would keep one of the two
+and never see the other), and so is valid JSON of another shape than a module
+lock, with a message that names the place. The shape is checked only as far
+as this check reads: the levels down to each generated repository and its
+rule in every extension (that is how a crate repository is found), a row's
+attributes and checksum only in a scope that holds crate repositories.
+
+Every file is read as UTF-8, whatever the locale.
+
 Usage: check_bazel_module_lock_inputs.py REPO_ROOT [MODULE_LOCK_PATH [MODULE_BAZEL_PATH]]
+
+Exit status. Each has one meaning; a caller that only wants to know whether
+the module lock is accepted treats every nonzero status as a refusal.
+  0  Accepted. Prints "<module lock>: N recorded workspace inputs match
+     on-disk content; M generated crate repositories are rows of their
+     Cargo lockfiles".
+  2  Usage.
+  4  Out of date: the module lock was judged not to record the workspace as
+     it is, whatever else is refused with it. Either an input it records
+     differs from its file, or names a file that does not exist; or it does
+     not record something it has to: the root Cargo.toml or Cargo.lock, a
+     member's manifest, the Cargo lockfile of a crate repository, a crate
+     repository that MODULE.bazel declares. Prints "<module lock> is out of
+     date:", each finding, and the refresh command.
+  3  Foreign rows only: the module lock records the workspace as it is,
+     everything could be read, and generated rows are not accounted for by
+     the Cargo lockfiles: a row that is no package of its repository's
+     lockfile, a row whose checksum is not the lockfile's, a row under no
+     crate repository of its scope. Prints "<module lock> generates rows
+     that the Cargo lockfiles do not account for:", each row, and how to put
+     back a module lock that an evaluation wrote.
+  1  Any other refusal, with nothing judged out of date. Something could not
+     be read, so a part of the check was not made: the module lock is
+     missing, is not JSON, writes a key twice, has another shape, or records
+     a path that cannot be one; MODULE.bazel, the root Cargo.toml, a recorded
+     input or a Cargo lockfile cannot be read, the members of the workspace
+     cannot be found (a directory that may not be listed or searched), or a
+     lockfile's `package` is no array of tables. Or a crate repository in
+     MODULE.bazel names no lockfile, or its call cannot be read. Or the
+     module lock records no workspace file. Each prints its own line and
+     what it needs.
+An uncaught error of this script would also end in 1, with a traceback. Every
+file and directory it reads is read under a handler, so one that is missing,
+is a directory where a file is read, may not be read or searched, is not
+UTF-8 text or is not of its format is a refusal with its line. That does not
+show that no such error is left: an error in the logic below would still end
+that way. One limit of the handlers: the members a `workspace.members`
+pattern matches are found by pathlib's glob. The directory before the
+pattern's first wildcard is listed under a handler, and so is each member
+directory found. A directory between the two that may not be listed (only a
+pattern with a wildcard in more than one place has one) is passed over by the
+glob as a directory that holds no member.
+
+Four callers run this script: `make verify-bazel-module-lock-inputs`,
+scripts/pre-push-bazel-locks.sh, scripts/buildbuddy-module-lock-update and
+.github/workflows/renovate-bazel-lock.yml (which runs the base commit's copy).
+Each treats every nonzero status as a refusal. Only the refresh command tells
+them apart, to end with a sentence that is true of the outcome it follows.
 """
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
+import os
 import pathlib
 import re
 import sys
@@ -57,6 +136,14 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only on Python < 3.1
 
 MAIN_REPO_FILE_PREFIX = "FILE:@@//"
 CRATE_HUB_RULE_SUFFIX = "//crate_universe:extensions.bzl%_generate_repo"
+CRATE_EXTENSION_SUFFIX = "//crate_universe:extensions.bzl%crate"
+ENCODING = "utf-8"
+
+ACCEPTED = 0
+REFUSED = 1
+USAGE = 2
+FOREIGN_ROWS_ONLY = 3
+OUT_OF_DATE = 4
 
 CRATE_REPOSITORY_CALL = re.compile(
     r"^crate\.(from_cargo|from_specs)\(\n(.*?)^\)", re.MULTILINE | re.DOTALL
@@ -123,54 +210,324 @@ def crate_repository_lockfiles(module_text: str) -> tuple[dict[str, str], list[s
     return lockfiles, errors, names_read
 
 
-def recorded_crate_repositories(lock: dict) -> set[str]:
+def recorded_crate_repositories(scopes: list[tuple[str, str, dict]]) -> set[str]:
     """Names of the crate repositories the module lock records (their hub repositories)."""
 
     names: set[str] = set()
-    for extension in lock.get("moduleExtensions", {}).values():
-        for scope in extension.values():
-            if not isinstance(scope, dict):
-                continue
-            specs = scope.get("generatedRepoSpecs")
-            if not isinstance(specs, dict):
-                continue
-            for repo, spec in specs.items():
-                if isinstance(spec, dict) and str(spec.get("repoRuleId", "")).endswith(
-                    CRATE_HUB_RULE_SUFFIX
-                ):
-                    names.add(repo)
+    for _extension_id, _scope_id, scope in scopes:
+        for repo, spec in scope.get("generatedRepoSpecs", {}).items():
+            if spec.get("repoRuleId", "").endswith(CRATE_HUB_RULE_SUFFIX):
+                names.add(repo)
     return names
 
 
-def recorded_main_repo_files(lock: dict) -> dict[str, str]:
-    """Map repo-relative path -> recorded sha256 for main-repo file inputs."""
+class LockRefused(Exception):
+    """The file cannot be read as a module lock; the message says why."""
 
-    recorded: dict[str, str] = {}
-    for extension in lock.get("moduleExtensions", {}).values():
-        for scope in extension.values():
+
+def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+    """json's object hook: a key written twice in one object is refused, not resolved.
+
+    Python keeps the later value, so a row written twice would be judged by
+    its second form alone and its first never seen.
+    """
+
+    seen: dict = {}
+    for key, value in pairs:
+        if key in seen:
+            raise LockRefused(f"JSON key {key!r} is written twice in one object")
+        seen[key] = value
+    return seen
+
+
+def crate_hubs(specs: dict) -> list[str]:
+    """The crate repositories (hubs) one scope records, longest name first."""
+
+    return sorted(
+        (
+            repo
+            for repo, spec in specs.items()
+            if spec.get("repoRuleId", "").endswith(CRATE_HUB_RULE_SUFFIX)
+        ),
+        key=len,
+        reverse=True,
+    )
+
+
+def is_crate_scope(extension_id: str, specs: dict) -> bool:
+    """A scope whose rows this check reads: the crate extension's, or one that records a hub."""
+
+    return extension_id.endswith(CRATE_EXTENSION_SUFFIX) or bool(crate_hubs(specs))
+
+
+def extension_scopes(lock: object) -> list[tuple[str, str, dict]]:
+    """Every (extension, scope, content) of the module lock, with the shape this check reads.
+
+    Valid JSON of another shape is refused here with a message, so that no
+    reader below meets a value it would skip or fail on.
+    """
+
+    if not isinstance(lock, dict):
+        raise LockRefused("the top level is not a JSON object")
+    extensions = lock.get("moduleExtensions", {})
+    if not isinstance(extensions, dict):
+        raise LockRefused("`moduleExtensions` is not a JSON object")
+    scopes: list[tuple[str, str, dict]] = []
+    for extension_id, extension in extensions.items():
+        if not isinstance(extension, dict):
+            raise LockRefused(f"module extension {extension_id!r} is not a JSON object")
+        for scope_id, scope in extension.items():
+            where = f"module extension {extension_id!r}, scope {scope_id!r}"
             if not isinstance(scope, dict):
+                raise LockRefused(f"{where} is not a JSON object")
+            specs = scope.get("generatedRepoSpecs", {})
+            if not isinstance(specs, dict):
+                raise LockRefused(f"{where}: `generatedRepoSpecs` is not a JSON object")
+            for repo, spec in specs.items():
+                row = f"{where}: generated repository {repo!r}"
+                if not isinstance(spec, dict):
+                    raise LockRefused(f"{row} is not a JSON object")
+                if not isinstance(spec.get("repoRuleId", ""), str):
+                    raise LockRefused(f"{row}: `repoRuleId` is not a string")
+            # Attributes are read only of rows under a crate repository. In
+            # any other extension their form is that extension's business: a
+            # rule there may take a `sha256` that is no string.
+            if is_crate_scope(extension_id, specs):
+                for repo, spec in specs.items():
+                    row = f"{where}: generated repository {repo!r}"
+                    attributes = spec.get("attributes", {})
+                    if not isinstance(attributes, dict):
+                        raise LockRefused(f"{row}: `attributes` is not a JSON object")
+                    if "sha256" in attributes and not isinstance(attributes["sha256"], str):
+                        raise LockRefused(f"{row}: `sha256` is not a string")
+            if not isinstance(scope.get("recordedInputs", []), (list, dict)):
+                raise LockRefused(f"{where}: `recordedInputs` is neither a list nor an object")
+            scopes.append((extension_id, scope_id, scope))
+    return scopes
+
+
+def scope_label(scope_id: str) -> str:
+    """Say which scope a row is in when it is not the usual one."""
+
+    return "" if scope_id == "general" else f" (scope `{scope_id}`)"
+
+
+def generated_crate_repositories(
+    scopes: list[tuple[str, str, dict]],
+) -> tuple[list[tuple[str, str, str, str | None]], list[str]]:
+    """Read the generated crate repositories, scope by scope.
+
+    Returns ((hub, scope, generated crate repository, its sha256 if it states
+    one) for every row under a hub of its own scope, and an error for every
+    row of a crate scope that is under none).
+
+    crate_universe names the repository of one crate `<hub>__<crate>-<version>`.
+    Each scope is read on its own: an extension that depends on the platform
+    records one scope per platform with the same names in each, and no row of
+    one scope may stand in for a row of another.
+    """
+
+    rows: list[tuple[str, str, str, str | None]] = []
+    errors: list[str] = []
+    for extension_id, scope_id, scope in scopes:
+        specs = scope.get("generatedRepoSpecs", {})
+        if not is_crate_scope(extension_id, specs):
+            continue
+        hubs = crate_hubs(specs)
+        for repo, spec in specs.items():
+            if repo in hubs:
                 continue
-            inputs = scope.get("recordedInputs") or []
-            entries = inputs.values() if isinstance(inputs, dict) else inputs
-            for entry in entries:
-                if not isinstance(entry, str) or not entry.startswith(MAIN_REPO_FILE_PREFIX):
-                    continue
-                body = entry[len(MAIN_REPO_FILE_PREFIX) :]
-                path, _, digest = body.partition(" ")
-                recorded[path] = digest
+            hub = next((name for name in hubs if repo.startswith(f"{name}__")), None)
+            if hub is None:
+                errors.append(
+                    f"generated repository `{repo}` is under no crate repository its scope "
+                    f"records{scope_label(scope_id)}"
+                )
+                continue
+            rows.append((hub, scope_id, repo, spec.get("attributes", {}).get("sha256")))
+    return rows, errors
+
+
+class LockfileUnreadable(Exception):
+    """A file is TOML and cannot be read as a Cargo lockfile; the message says why."""
+
+
+def cargo_lockfile_packages(path: pathlib.Path) -> dict[str, set[str]]:
+    """Map `<crate>-<version>`, as crate_universe writes it, -> the checksums the lockfile holds for it."""
+
+    packages: dict[str, set[str]] = {}
+    table = tomllib.loads(path.read_text(encoding=ENCODING)).get("package", [])
+    if not isinstance(table, list) or not all(isinstance(package, dict) for package in table):
+        raise LockfileUnreadable("`package` is not an array of tables")
+    for package in table:
+        name, version = package.get("name"), package.get("version")
+        if not isinstance(name, str) or not isinstance(version, str):
+            continue
+        # A repository name cannot hold `+`; crate_universe writes `-` for it.
+        checksums = packages.setdefault(f"{name}-{version.replace('+', '-')}", set())
+        if isinstance(package.get("checksum"), str):
+            checksums.add(package["checksum"])
+    return packages
+
+
+def foreign_generated_rows(
+    root: pathlib.Path, scopes: list[tuple[str, str, dict]], crate_lockfiles: dict[str, str]
+) -> tuple[list[str], list[str], int]:
+    """Generated crate repositories that their repository's Cargo lockfile does not hold.
+
+    Returns (the foreign rows, the Cargo lockfiles that could not be read, the
+    number of rows read). The two are kept apart: rows of a lockfile that
+    cannot be read were not judged (status 1), which is another refusal than
+    a row the lockfile does not hold (status 3). A lockfile whose `package`
+    is no array of tables is one that cannot be read, also when that value is
+    empty: its rows are not called foreign.
+    """
+
+    rows, errors = generated_crate_repositories(scopes)
+    unreadable: list[str] = []
+    packages_of: dict[str, dict[str, set[str]] | None] = {}
+    # Two rows can differ only in that one states no checksum; None does not
+    # order against a string.
+    for hub, scope_id, repo, digest in sorted(rows, key=lambda row: (*row[:3], row[3] or "")):
+        lockfile = crate_lockfiles.get(hub)
+        # A repository without a readable lockfile is refused elsewhere.
+        if lockfile is None:
+            continue
+        if lockfile not in packages_of:
+            try:
+                packages_of[lockfile] = cargo_lockfile_packages(root / lockfile)
+            except FileNotFoundError:
+                packages_of[lockfile] = None
+                unreadable.append(
+                    f"{lockfile}: Cargo lockfile of crate repository `{hub}` does not exist"
+                )
+            # ValueError: not TOML, not UTF-8, or a name MODULE.bazel gives
+            # that cannot be a path.
+            except (OSError, ValueError, LockfileUnreadable) as error:
+                packages_of[lockfile] = None
+                unreadable.append(
+                    f"{lockfile}: Cargo lockfile of crate repository `{hub}` cannot be read: {error}"
+                )
+        packages = packages_of[lockfile]
+        if packages is None:
+            continue
+        checksums = packages.get(repo[len(hub) + 2 :])
+        if checksums is None:
+            errors.append(
+                f"crate repository `{repo}` has no row in {lockfile}{scope_label(scope_id)}"
+            )
+        elif digest is not None and checksums and digest not in checksums:
+            errors.append(
+                f"crate repository `{repo}`: sha256 {digest[:12]} is not the checksum "
+                f"{lockfile} holds ({', '.join(sorted(c[:12] for c in checksums))})"
+                f"{scope_label(scope_id)}"
+            )
+    return errors, unreadable, len(rows)
+
+
+def recorded_main_repo_files(scopes: list[tuple[str, str, dict]]) -> dict[str, set[str]]:
+    """Map repo-relative path -> every sha256 recorded for it as a main-repo file input.
+
+    A file can be recorded more than once (by two scopes, or by two
+    extensions); each record is held to the file, none stands in for another.
+    """
+
+    recorded: dict[str, set[str]] = {}
+    for extension_id, scope_id, scope in scopes:
+        inputs = scope.get("recordedInputs", [])
+        entries = inputs.values() if isinstance(inputs, dict) else inputs
+        for entry in entries:
+            if not isinstance(entry, str) or not entry.startswith(MAIN_REPO_FILE_PREFIX):
+                continue
+            body = entry[len(MAIN_REPO_FILE_PREFIX) :]
+            path, _, digest = body.partition(" ")
+            # A string that no file name can be would raise where the file
+            # is read; it is refused here, as a module lock that cannot be read.
+            reason = "it holds a NUL character" if "\x00" in path else None
+            try:
+                os.fsencode(path)
+            except UnicodeEncodeError:
+                reason = "it holds a character that a file name cannot hold"
+            if reason is not None:
+                raise LockRefused(
+                    f"module extension {extension_id!r}, scope {scope_id!r}: the recorded input "
+                    f"{path!r} cannot be a path ({reason})"
+                )
+            recorded.setdefault(path, set()).add(digest)
     return recorded
+
+
+class WorkspaceUnreadable(Exception):
+    """The root Cargo.toml cannot be read as a workspace manifest; the message says why."""
+
+
+class MembersUnreadable(Exception):
+    """The members a `workspace.members` pattern names cannot be found; the message says why."""
+
+
+def member_manifests(root: pathlib.Path, pattern: str) -> list[str]:
+    """The manifests of the members that a `workspace.members` pattern matches."""
+
+    if pathlib.PurePosixPath(pattern).is_absolute():
+        raise MembersUnreadable(f"the member pattern {pattern!r} is not relative")
+    literal = itertools.takewhile(lambda part: "*" not in part, pathlib.PurePosixPath(pattern).parts)
+    try:
+        # pathlib's glob passes over a directory it may not list without a
+        # word, and the members under it with it. Ask for the listing here,
+        # so that such a directory is a refusal.
+        os.listdir(root.joinpath(*literal))
+        matches = sorted(root.glob(pattern))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except (NotImplementedError, ValueError) as error:
+        raise MembersUnreadable(
+            f"the member pattern {pattern!r} cannot be matched: {error}"
+        ) from None
+    except OSError as error:
+        raise MembersUnreadable(
+            f"the directory that the member pattern {pattern!r} names cannot be listed: "
+            f"{error.strerror or error}"
+        ) from None
+    manifests: list[str] = []
+    for path in matches:
+        member = path.relative_to(root).as_posix()
+        try:
+            # Whether the member has a manifest. A test that answers "no"
+            # for a directory that may not be searched would pass over it.
+            (path / "Cargo.toml").stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            raise MembersUnreadable(
+                f"the member directory {member!r} cannot be searched: {error.strerror or error}"
+            ) from None
+        manifests.append(f"{member}/Cargo.toml")
+    return manifests
 
 
 def workspace_input_files(root: pathlib.Path) -> list[str]:
     """Workspace files crate_universe must have recorded: root manifest, lock, members."""
 
-    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    try:
+        manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding=ENCODING))
+    except FileNotFoundError:
+        raise WorkspaceUnreadable("it does not exist") from None
+    except OSError as error:
+        raise WorkspaceUnreadable(f"it cannot be read: {error.strerror or error}") from None
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        raise WorkspaceUnreadable(
+            f"it is not TOML; a merge can leave conflict markers in it: {error}"
+        ) from None
+    workspace = manifest.get("workspace")
+    if not isinstance(workspace, dict):
+        raise WorkspaceUnreadable("it has no [workspace] table")
+    members = workspace.get("members", [])
+    if not isinstance(members, list) or not all(isinstance(member, str) for member in members):
+        raise WorkspaceUnreadable("`workspace.members` is not a list of strings")
     required = ["Cargo.toml", "Cargo.lock"]
-    for member in workspace.get("members", []):
+    for member in members:
         if "*" in member:
-            for path in sorted(root.glob(member)):
-                if (path / "Cargo.toml").exists():
-                    required.append(f"{path.relative_to(root).as_posix()}/Cargo.toml")
+            required.extend(member_manifests(root, member))
         else:
             required.append(f"{member}/Cargo.toml")
     return required
@@ -183,35 +540,41 @@ def main() -> int:
             "[MODULE_LOCK_PATH [MODULE_BAZEL_PATH]]",
             file=sys.stderr,
         )
-        return 2
+        return USAGE
 
     root = pathlib.Path(sys.argv[1])
     lock_path = pathlib.Path(sys.argv[2]) if len(sys.argv) >= 3 else root / "MODULE.bazel.lock"
     module_path = pathlib.Path(sys.argv[3]) if len(sys.argv) == 4 else root / "MODULE.bazel"
 
+    # The module lock itself. A file that cannot be read as one ends the
+    # check here (status 1): nothing below could be judged.
+    restore = (
+        "  Nothing else was checked. Put back a module lock that an evaluation wrote "
+        "(git restore --source=<commit> MODULE.bazel.lock), then: make buildbuddy-lock-update"
+    )
     try:
-        lock = json.loads(lock_path.read_text())
+        lock = json.loads(
+            lock_path.read_text(encoding=ENCODING), object_pairs_hook=reject_duplicate_keys
+        )
+        scopes = extension_scopes(lock)
+        recorded = recorded_main_repo_files(scopes)
     except FileNotFoundError:
         print(f"{lock_path}: module lockfile is missing", file=sys.stderr)
-        return 1
-    except json.JSONDecodeError as error:
+        print("  Restore it (git restore MODULE.bazel.lock), or write it: make buildbuddy-lock-update", file=sys.stderr)
+        return REFUSED
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
         print(f"{lock_path}: module lockfile is not valid JSON: {error}", file=sys.stderr)
-        return 1
+        print(restore, file=sys.stderr)
+        return REFUSED
+    except LockRefused as error:
+        print(f"{lock_path}: cannot be read as a module lock: {error}", file=sys.stderr)
+        print(restore, file=sys.stderr)
+        return REFUSED
+    except OSError as error:
+        print(f"{lock_path}: module lockfile cannot be read: {error.strerror or error}", file=sys.stderr)
+        print("  Nothing else was checked. It has to be a file this check can read.", file=sys.stderr)
+        return REFUSED
 
-    try:
-        module_text = module_path.read_text()
-    except FileNotFoundError:
-        print(f"{module_path}: module file is missing", file=sys.stderr)
-        return 1
-    crate_lockfiles, unlocked, names_read = crate_repository_lockfiles(module_text)
-    recorded_hubs = recorded_crate_repositories(lock)
-    for name in sorted(recorded_hubs - names_read):
-        unlocked.append(
-            f"{lock_path.name} records crate repository `{name}`, which this check did not read "
-            "in MODULE.bazel: a call it cannot read, or a module lock that is out of date"
-        )
-
-    recorded = recorded_main_repo_files(lock)
     if not recorded:
         print(f"{lock_path}: records no main-repo file inputs", file=sys.stderr)
         print(
@@ -219,29 +582,105 @@ def main() -> int:
             "this check can no longer see staleness.",
             file=sys.stderr,
         )
-        return 1
+        print("  Write the module lock anew: make buildbuddy-lock-update", file=sys.stderr)
+        return REFUSED
 
+    # From here on nothing ends the check early. What cannot be read is
+    # refused in its own lines (`not_read`, status 1), what can still be
+    # judged is judged, and a judgment that the lock does not record the
+    # workspace as it is decides the status whatever else is refused (4).
+    not_read: list[str] = []
+
+    # The recorded inputs against their files. A file that is not there was
+    # judged: the lock records what does not exist (also when a part of its
+    # path is a file, not a directory). A file that is there and cannot be
+    # read was not judged, and is not called out of date.
     stale: list[str] = []
-    for relative_path, digest in sorted(recorded.items()):
+    unread_inputs = False
+    for relative_path, digests in sorted(recorded.items()):
         candidate = root / relative_path
         try:
             actual = hashlib.sha256(candidate.read_bytes()).hexdigest()
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             stale.append(f"{relative_path}: recorded as an extension input but no longer exists")
             continue
-        if actual != digest:
-            stale.append(f"{relative_path}: recorded {digest[:12]}, on disk {actual[:12]}")
+        except OSError as error:
+            unread_inputs = True
+            not_read.append(
+                f"{candidate}: recorded as an extension input, and it cannot be read "
+                f"({error.strerror or error}), so whether its record matches it was not judged.\n"
+                "  It has to be a file this check can read."
+            )
+            continue
+        for digest in sorted(digests):
+            if actual != digest:
+                stale.append(f"{relative_path}: recorded {digest[:12]}, on disk {actual[:12]}")
 
-    missing = [path for path in workspace_input_files(root) if path not in recorded]
-    unrecorded_locks = [
-        f"{path}: Cargo lockfile of crate repository `{name}` is not recorded as an extension input"
-        for name, path in sorted(crate_lockfiles.items())
-        if path not in recorded and path not in missing
-    ]
-    unrecorded_locks += [
-        f"crate repository `{name}` is declared in MODULE.bazel, but the module lock records no such repository"
-        for name in sorted(names_read - recorded_hubs)
-    ]
+    # What the lock has to record. The root manifest and the root lockfile
+    # always; the member manifests as far as the members can be found.
+    root_files = [path for path in ("Cargo.toml", "Cargo.lock") if path not in recorded]
+    try:
+        missing = [path for path in workspace_input_files(root) if path not in recorded]
+    except WorkspaceUnreadable as error:
+        missing = root_files
+        not_read.append(
+            f"{root / 'Cargo.toml'}: the root manifest cannot be read as a workspace manifest "
+            f"({error}), so the member manifests the module lock has to record were not checked.\n"
+            "  It has to be a workspace manifest this check can read."
+        )
+    except MembersUnreadable as error:
+        missing = root_files
+        not_read.append(
+            f"{root / 'Cargo.toml'}: the members of the workspace cannot be found ({error}), so "
+            "the member manifests the module lock has to record were not checked.\n"
+            "  Each `workspace.members` pattern has to be relative, and each directory it names "
+            "one this check can list and search."
+        )
+
+    # The crate repositories MODULE.bazel declares.
+    crate_lockfiles: dict[str, str] = {}
+    unlocked: list[str] = []
+    unrecorded_locks: list[str] = []
+    try:
+        module_text = module_path.read_text(encoding=ENCODING)
+    except FileNotFoundError:
+        not_read.append(
+            f"{module_path}: module file is missing, so no crate repository was checked.\n"
+            "  Restore it: git restore MODULE.bazel"
+        )
+    except (OSError, UnicodeDecodeError) as error:
+        reason = (error.strerror or error) if isinstance(error, OSError) else "it is not UTF-8"
+        not_read.append(
+            f"{module_path}: module file cannot be read as text ({reason}), so no crate "
+            "repository was checked.\n"
+            "  It has to be a text file this check can read."
+        )
+    else:
+        crate_lockfiles, unlocked, names_read = crate_repository_lockfiles(module_text)
+        recorded_hubs = recorded_crate_repositories(scopes)
+        for name in sorted(recorded_hubs - names_read):
+            unlocked.append(
+                f"{lock_path.name} records crate repository `{name}`, which this check did not read "
+                "in MODULE.bazel: a call it cannot read, or a module lock that is out of date"
+            )
+        unrecorded_locks = [
+            f"{path}: Cargo lockfile of crate repository `{name}` is not recorded as an extension input"
+            for name, path in sorted(crate_lockfiles.items())
+            if path not in recorded and path not in missing
+        ]
+        unrecorded_locks += [
+            f"crate repository `{name}` is declared in MODULE.bazel, but the module lock records no such repository"
+            for name in sorted(names_read - recorded_hubs)
+        ]
+
+    # The generated rows against the Cargo lockfiles.
+    foreign_rows, unreadable_lockfiles, generated = foreign_generated_rows(
+        root, scopes, crate_lockfiles
+    )
+    out_of_date = bool(stale or missing or unrecorded_locks)
+
+    for error in not_read:
+        print(error, file=sys.stderr)
 
     if unlocked:
         print(
@@ -254,7 +693,7 @@ def main() -> int:
         print("Give each one (cargo_lockfile = \"//package:file\"), as meerkat_live_crates has in", file=sys.stderr)
         print("tools/bazel/meerkat_live_crates.Cargo.lock, then: make buildbuddy-lock-update", file=sys.stderr)
 
-    if stale or missing or unrecorded_locks:
+    if out_of_date:
         print(f"{lock_path} is out of date:", file=sys.stderr)
         for error in stale:
             print(f"  - {error}", file=sys.stderr)
@@ -262,17 +701,62 @@ def main() -> int:
             print(f"  - {path}: workspace file is not recorded as an extension input", file=sys.stderr)
         for error in unrecorded_locks:
             print(f"  - {error}", file=sys.stderr)
+        # A recorded input that changed without a refresh leaves such rows
+        # too; the refresh writes them anew.
+        for error in foreign_rows:
+            print(f"  - {error}", file=sys.stderr)
         print("", file=sys.stderr)
         print("Refresh with: make buildbuddy-lock-update", file=sys.stderr)
         print("Then stage MODULE.bazel.lock (and tools/bazel/meerkat_live_crates.Cargo.lock when", file=sys.stderr)
         print("the refresh changed it). Bazel refuses stale module locks in", file=sys.stderr)
         print("error mode, which is every BuildBuddy release-binary lane.", file=sys.stderr)
+    elif foreign_rows:
+        print(
+            f"{lock_path} generates rows that the Cargo lockfiles do not account for:",
+            file=sys.stderr,
+        )
+        for error in foreign_rows:
+            print(f"  - {error}", file=sys.stderr)
+        print("", file=sys.stderr)
+        if unread_inputs:
+            # Whether every recorded input matches was not judged, so
+            # neither was what a refresh would do with these rows.
+            print("A recorded input could not be read (above), so whether a refresh would write these", file=sys.stderr)
+            print("rows anew was not judged.", file=sys.stderr)
+        else:
+            print("Every recorded input matches the tree, so Bazel takes this module lock as it stands", file=sys.stderr)
+            print("and the refresh command has nothing to evaluate: running it does not change these", file=sys.stderr)
+            print("rows. A module lock changed as text, by hand or by a merge of two versions of it,", file=sys.stderr)
+            print("can hold them. Put back a module lock that an evaluation wrote, then refresh:", file=sys.stderr)
+            print("  git restore --source=<commit> MODULE.bazel.lock", file=sys.stderr)
+            print("  make buildbuddy-lock-update", file=sys.stderr)
+            print("<commit>: the commit this branch started from, a parent of the merge, or origin/main.", file=sys.stderr)
+            print("The recorded inputs that differ from that commit make the crate extension evaluate", file=sys.stderr)
+            print("on this tree; if none differs, that commit's module lock is already the right one.", file=sys.stderr)
 
-    if unlocked or stale or missing or unrecorded_locks:
-        return 1
+    if unreadable_lockfiles:
+        print(
+            f"{lock_path}: a Cargo lockfile that a crate repository names cannot be read,"
+            " so its generated rows were not checked:",
+            file=sys.stderr,
+        )
+        for error in unreadable_lockfiles:
+            print(f"  - {error}", file=sys.stderr)
+        print("", file=sys.stderr)
+        print("It has to be a Cargo lockfile this check can read.", file=sys.stderr)
 
-    print(f"{lock_path}: {len(recorded)} recorded workspace inputs match on-disk content")
-    return 0
+    if out_of_date:
+        return OUT_OF_DATE
+    if not_read or unlocked or unreadable_lockfiles:
+        return REFUSED
+    if foreign_rows:
+        return FOREIGN_ROWS_ONLY
+
+    print(
+        f"{lock_path}: {len(recorded)} recorded workspace inputs match on-disk content; "
+        f"{generated} generated crate repositories are rows of their Cargo lockfiles"
+    )
+    return ACCEPTED
 
 
 if __name__ == "__main__":

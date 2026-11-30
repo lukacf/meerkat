@@ -865,6 +865,26 @@ impl<'rt> MobEntryRef<'rt> {
         .await
     }
 
+    /// What the raw member door of the same-process peer mob
+    /// `remote_mob_id` refuses `content` with, asked before
+    /// [`Self::send_cross_mob_with_identity_runtime`]
+    /// (see `raw_door_content_refusal_in`): `None` when that door takes the
+    /// content or is not the door the send goes through.
+    pub(crate) async fn raw_door_content_refusal(
+        &self,
+        remote_member_id: &str,
+        remote_mob_id: &str,
+        content: &meerkat_core::ContentInput,
+    ) -> Option<crate::mob_handle_runtime::MobRuntimeError> {
+        super::cross_mob::raw_door_content_refusal_in(
+            self,
+            remote_member_id,
+            remote_mob_id,
+            content,
+        )
+        .await
+    }
+
     /// Wire a member of the resolved mob to a peer, on the mob's side
     /// alone, as [`UnifiedRuntime::wire_local`] does for a member of the
     /// default mob. The member is looked up under `identity_runtime`, or

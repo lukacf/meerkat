@@ -2501,6 +2501,18 @@ pub struct MobHandleControlHandler {
     candidate_launch: bool,
     /// Which members the member verbs answer as a name no member has.
     members_apart: MembersApart,
+    /// What `Inject` reads beside the member's mob.
+    inject: InjectContext,
+}
+
+/// What a handler's `Inject` reads beside the mob it serves. A handler built
+/// without it judges with the static model catalog alone.
+#[derive(Clone, Default)]
+pub(crate) struct InjectContext {
+    /// The host config the mob's members are built with: a self-hosted
+    /// model's capabilities are judged with it before content reaches a
+    /// member through the raw member door.
+    pub(crate) member_model_config: Option<std::sync::Arc<meerkat::Config>>,
 }
 
 /// Which members of a mob a peer gateway's control request does not reach.
@@ -2611,6 +2623,7 @@ impl MobHandleControlHandler {
             keyed_inject: super::keyed_inject::pending_keyed_inject_slot(),
             candidate_launch: false,
             members_apart: MembersApart::default(),
+            inject: InjectContext::default(),
         }
     }
 
@@ -2628,6 +2641,7 @@ impl MobHandleControlHandler {
             keyed_inject: super::keyed_inject::pending_keyed_inject_slot(),
             candidate_launch: false,
             members_apart: MembersApart::default(),
+            inject: InjectContext::default(),
         }
     }
 
@@ -2648,6 +2662,7 @@ impl MobHandleControlHandler {
             keyed_inject: super::keyed_inject::pending_keyed_inject_slot(),
             candidate_launch: false,
             members_apart: MembersApart::default(),
+            inject: InjectContext::default(),
         }
     }
 
@@ -2715,6 +2730,13 @@ impl MobHandleControlHandler {
     #[must_use]
     pub(crate) fn with_members_apart(mut self, apart: MembersApart) -> Self {
         self.members_apart = apart;
+        self
+    }
+
+    /// Give `Inject` what it reads beside the mob (see [`InjectContext`]).
+    #[must_use]
+    pub(crate) fn with_inject_context(mut self, inject: InjectContext) -> Self {
+        self.inject = inject;
         self
     }
 }
@@ -2807,6 +2829,7 @@ impl ControlHandler for MobHandleControlHandler {
         let keyed_inject = self.keyed_inject.clone();
         let candidate_launch = self.candidate_launch;
         let members_apart = self.members_apart.clone();
+        let inject = self.inject.clone();
         Box::pin(async move {
             if candidate_launch
                 && let Some(refusal) = candidate_launch_control_refusal(request.verb())
@@ -2878,6 +2901,8 @@ impl ControlHandler for MobHandleControlHandler {
                         content,
                         identity_runtime.as_ref(),
                         &members_apart,
+                        session_service.as_ref(),
+                        &inject,
                     )
                     .await
                 }
@@ -3203,6 +3228,8 @@ async fn handle_inject(
     content: serde_json::Value,
     identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
     apart: &MembersApart,
+    session_service: Option<&std::sync::Arc<dyn meerkat_mob::MobSessionService>>,
+    inject: &InjectContext,
 ) -> ControlResponse {
     let content_input: meerkat_core::ContentInput = match serde_json::from_value(content) {
         Ok(c) => c,
@@ -3270,13 +3297,27 @@ async fn handle_inject(
     }
     let operation_handle = handle.clone();
     let operation_member = member_alias;
+    let operation_sessions = session_service.cloned();
+    let operation_model_config = inject.member_model_config.clone();
     match run_control_member_operation(identity_runtime, remote_member, move || async move {
         // Gated by `run_control_member_operation`, as in `handle_wire`.
         let mid = crate::member_comms_id::roster_member_id_for_supplied_id(&operation_member);
-        operation_handle
+        let member = operation_handle
             .member(&mid)
             .await
-            .map_err(|error| ("unknown_member".to_string(), error.to_string()))?
+            .map_err(|error| ("unknown_member".to_string(), error.to_string()))?;
+        // The raw member door takes an image only for a member whose model
+        // does, as a direct send to the member is judged, in its words.
+        crate::mob_handle_runtime::assert_member_accepts_images_with_config(
+            &operation_handle,
+            operation_sessions.as_ref(),
+            operation_model_config.as_deref(),
+            &operation_member,
+            &content_input,
+        )
+        .await
+        .map_err(|refusal| ("mob_error".to_string(), refusal.to_string()))?;
+        member
             .send(content_input, meerkat_core::types::HandlingMode::Queue)
             .await
             .map_err(|error| ("mob_error".to_string(), error.to_string()))?;
@@ -4480,6 +4521,8 @@ mod tests {
             serde_json::json!("hello"),
             Some(&identity_runtime),
             &MembersApart::default(),
+            None,
+            &InjectContext::default(),
         )
         .await;
         let remote_peer_id =

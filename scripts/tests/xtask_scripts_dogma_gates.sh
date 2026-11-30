@@ -1729,10 +1729,11 @@ census_lane_case run-by-the-whole-lane-only \
 census_lane_case shard-without-an-audit \
   "shard audits-g runs no hand audit" \
   's/^if run_part audits-g; then$/if run_part audits-i; then/'
-# The lane accepts a shard this script's list lacks (audits-p, a name main's
-# lane skips) and runs the audit there: the first finding is the accepted
-# name's, which only the edit of the lane's own list of shards can cause;
-# the second is the audit's, which only the gate's edit can cause.
+# The lane accepts a shard this script's list lacks (audits-p, a name of a
+# shard's form that the lane does not have) and runs the audit there: the
+# first finding is the accepted name's, which only the edit of the lane's
+# own list of shards can cause; the second is the audit's, which only the
+# gate's edit can cause.
 census_lane_case shard-missing-from-the-list \
   "the lane accepts part audits-p, which this script's list of shards lacks
 $ack_run is run by the whole lane and by no shard" \
@@ -1824,7 +1825,8 @@ fi
 # once across them, and the census above cannot see it: a run dropped from
 # every part leaves the runner's file run under its other arguments. The
 # durable decision runner has its row above, which reads the shards' own
-# outputs. The created identity, identity entry and member residency
+# outputs; this block passes that runner over only while that row has run
+# in this script. The created identity, identity entry and member residency
 # runners (split by --part) and the durable in-turn steer runner (its main
 # runs in one shard, its recovery scene in another) have theirs here; a
 # runner the census sees more than once, or with --part, and without a row
@@ -1856,7 +1858,14 @@ fi
 #   - the member residency runner's seeded defects, as a class: the lane
 #     gives that runner no --mutants, so neither side runs them;
 #   - for the steer runner, a third mode of the runner, or a run it drops
-#     in both modes.
+#     in both modes;
+#   - an argument given to every part of a runner alike: a row's reference
+#     is derived from the argument lists it judges (the parts' common other
+#     arguments; for the steer runner the recorded bound), so it moves with
+#     them. A row sees such a change only when a whole kind of line goes
+#     with it (--mutants dropped from every part leaves the reference
+#     without a seeded defect line). The durable decision row above pins
+#     its reference.
 created_identity_runner=specs/machines/mob_machine/created_identity_audit.sh
 identity_entry_runner=specs/machines/mob_machine/identity_entry_audit.sh
 member_residency_runner=specs/machines/mob_machine/member_residency_audit.sh
@@ -1981,7 +1990,13 @@ lane_split_findings() {
   } | LC_ALL=C sort -u > "$split_tmp/split-runners"
   while IFS= read -r runner; do
     case "$runner" in
-      specs/machines/durable_decision/durable_decision_audit.sh) ;;
+      # Held by the durable decision row above, not by this block: the arm
+      # stands only while that row has run in this script (it sets
+      # decision_shard_runs).
+      specs/machines/durable_decision/durable_decision_audit.sh)
+        [ -n "${decision_shard_runs+set}" ] \
+          || echo "$runner is run more than once by the shards, or with --part, and the durable decision row that holds it has not run in this script"
+        ;;
       "$created_identity_runner" | "$identity_entry_runner" | "$member_residency_runner" | "$durable_steer_runner") ;;
       *) echo "$runner is run more than once by the shards, or with --part, and has no exactly-once row" ;;
     esac
@@ -2005,8 +2020,8 @@ fi
 # without its seeded defects, a run repeated through a second part (the
 # held run beside the hosted part that holds it), parts that differ in
 # their other arguments, a runner run twice without a row, a row whose
-# runner the shards run once and whole, and a row that reads no line of one
-# of its kinds.
+# runner the shards run once and whole, a row that reads no line of one of
+# its kinds, and the durable decision runner passed over without its row.
 #
 # A case judges the lane's own shard runs with its change: some of the
 # lane's lines taken out, some put in. It is set up only when the lane's
@@ -2091,8 +2106,14 @@ kind_unread_findings="$(split_runner_findings "$member_residency_runner" spaces_
 if ! grep -qFx "$member_residency_runner: its reference prints no witness line" <<< "$kind_unread_findings"; then
   split_case_failures+=" a-kind-of-run-line-unread"
 fi
+# The durable decision runner's arm without its row: the block judged where
+# that row has not run (its variable unset).
+row_gone_findings="$(unset decision_shard_runs; lane_split_findings "$census_tmp/lane-shard-runs")"
+if ! grep -qFx "specs/machines/durable_decision/durable_decision_audit.sh is run more than once by the shards, or with --part, and the durable decision row that holds it has not run in this script" <<< "$row_gone_findings"; then
+  split_case_failures+=" durable-decision-row-gone"
+fi
 if [ -z "$split_case_failures" ] && [ -z "$split_cases_not_set_up" ]; then
-  ok "TLC lane parts: the exactly-once rows refuse, each by its own finding: a part dropped, a mode dropped or run without its seeded defects, a run repeated through a second part, parts that differ in their other arguments, a runner run twice without a row, a row whose runner the shards run once and whole, and a row that reads no line of one of its kinds"
+  ok "TLC lane parts: the exactly-once rows refuse, each by its own finding: a part dropped, a mode dropped or run without its seeded defects, a run repeated through a second part, parts that differ in their other arguments, a runner run twice without a row, a row whose runner the shards run once and whole, a row that reads no line of one of its kinds, and the durable decision runner passed over without its row"
 else
   bad "TLC lane parts: an exactly-once case did not get its own finding${split_case_failures:+ (not refused, or refused by another finding:${split_case_failures})}${split_cases_not_set_up:+ (not set up, the runs of the lane already differ where the case changes them:${split_cases_not_set_up})}"
 fi

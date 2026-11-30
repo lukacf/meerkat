@@ -879,6 +879,19 @@ printf '%s\n' \
   'echo "Error: Action property AuditWithdrawRemovesOnlyBeforeTheEnd is violated."' \
   'echo "Error: Action property AuditEvictRemovesTheFact is violated."' \
   'echo "Error: Action property AuditOperationBeginsWithoutAFact is violated."' \
+  'echo "Error: Action property NotAuditWitnessEvictionHeldForAnOwedEnd is violated."' \
+  'echo "Error: Action property NotAuditWitnessRefusalMarked is violated."' \
+  'echo "Error: Action property NotAuditWitnessRefusalBeforeTheEndMarksNothing is violated."' \
+  'echo "Error: Action property NotAuditWitnessRefusedEndEvicted is violated."' \
+  'echo "Error: Action property NotAuditWitnessTakenEndEvicted is violated."' \
+  'echo "Error: Invariant AuditEvictionAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditARefusedMarkNamesAnEndedStarter is violated."' \
+  'echo "Error: Invariant AuditReleaseAnswersForEveryOperation is violated."' \
+  'echo "Error: Action property AuditNoEvictionOfAnOwedEnd is violated."' \
+  'echo "Error: Action property AuditOnlyTheReleaseMarks is violated."' \
+  'echo "Error: Action property AuditTheReleaseOnlyMarks is violated."' \
+  'echo "Error: Action property AuditAMarkGoesOnlyWithItsOperation is violated."' \
+  'echo "Error: Action property AuditAnOwedEndStaysResumable is violated."' \
   'echo "Error: Action property NotAuditWitnessQueuedInputKept is violated."' \
   'echo "Error: Action property NotAuditWitnessStoppedWithdrawn is violated."' \
   'echo "Error: Action property AuditAbortWithdrawsOnlyTheRequest is violated."' \

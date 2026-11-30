@@ -1070,7 +1070,7 @@ jobs:
   # shards (audits-aa and audits-ab) take five whole audits from audits-r,
   # audits-h, audits-u and audits-s, which took up to 1271 s, 1089 s,
   # 1152 s and 1049 s on those pull requests. Two shards (audits-ad and
-  # audits-ah) hold the two audits of the job-end turn (0.9.20), not yet
+  # audits-ah) hold the two audits of the job-end turn, not yet
   # measured on a hosted runner.
   # The `machine-verify --all` sweep stays on nightly, the release gate and
   # the release-tag graph.

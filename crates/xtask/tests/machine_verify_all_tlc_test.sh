@@ -1935,8 +1935,8 @@ run_machine_verify() {
 # audits-u, and the scoped tool grant gate audit, from audits-s: 429 s
 # and 461 s of those shards on those runs, so about 450-480 s, and about
 # 680 s at the pace of those shards' slowest runs (337 s locally);
-# audits-ad = the starter continuation chain audit with --mutants (0.9.20;
-# forty-two runs of the MeerkatMachine model; its whole-space run, which
+# audits-ad = the starter continuation chain audit with --mutants
+# (forty-two runs of the MeerkatMachine model; its whole-space run, which
 # compares states without the reservation serial and by the sum of the
 # audit's two counts, finds 7462 states in 63 s, 18831 in 313 s
 # with the two counts compared apart), alone: 453 s locally with 4 TLC
@@ -1944,8 +1944,8 @@ run_machine_verify() {
 # audit's seven runs of the same model take 52-64 s hosted, about what they
 # take here; this shard's witness runs search twelve steps deep and take
 # longer, so from the local time about 450-560 s is expected;
-# audits-ah = the operation starter job audit with --mutants (0.9.20;
-# fifty-six runs of the same model; its whole-space run, under the same
+# audits-ah = the operation starter job audit with --mutants
+# (fifty-six runs of the same model; its whole-space run, under the same
 # kind of view, finds 10123 states in 67 s, 27436 in 194 s without it, and
 # two seeded defects search that space without it), alone: 453 s locally
 # with 4 TLC workers, not yet measured on a hosted runner; about 450-700 s

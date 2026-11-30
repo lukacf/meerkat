@@ -53699,6 +53699,18 @@
         "default": false,
         "type": "boolean"
       },
+      "exclude_own": {
+        "description": "Leave out the events the caller itself wrote. The caller is the one\nthe host bound to the service ([`crate::WorkGraphService::caller`]);\na service value with no caller refuses the request.",
+        "type": "boolean"
+      },
+      "labels": {
+        "description": "Keep only the events of items that carried every one of these labels\nwhen the event was written (the item's snapshot in the event). An\nevent with no item matches no label. Empty keeps every event.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
       "limit": {
         "format": "uint",
         "minimum": 0,

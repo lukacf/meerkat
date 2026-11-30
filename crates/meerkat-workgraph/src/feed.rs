@@ -20,6 +20,7 @@ use crate::types::{WorkGraphEvent, WorkOwnerKey};
 /// object with `actor` and `previous_labels` beside the event's members,
 /// each left out when it is not recorded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct WorkGraphEventRecord {
     /// The event.
@@ -80,29 +81,36 @@ impl From<WorkGraphEvent> for WorkGraphEventRecord {
 
 /// One page of the event feed
 /// ([`WorkGraphService::events_page_in_feed`](crate::WorkGraphService::events_page_in_feed)):
-/// the members of the event page answer, with each event as its store
-/// recorded it.
-#[derive(Debug, Clone, Serialize)]
+/// the members of the event page answer
+/// ([`WorkGraphEventsResponse`](crate::WorkGraphEventsResponse)), with each
+/// event as its store recorded it. As JSON it is that answer with `actor`
+/// and `previous_labels` beside the members of each event, so a reader of
+/// the event page answer reads it as that answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct WorkGraphFeedPage {
     pub events: Vec<WorkGraphEventRecord>,
-    /// Matching events exist after the last event returned.
-    pub truncated: bool,
+    /// Matching events exist after the last event returned. Absent only from
+    /// a server that predates the field, which does not mean the page is
+    /// complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     /// Pass back as `after_seq` for the next page: the `seq` of the last
     /// event returned. Present exactly when `truncated` is true, except on a
     /// `limit: 0` page.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_after_seq: Option<i64>,
     /// The ledger's highest sequence in the namespace at this read, internal
     /// execution events included. Absent when the ledger is empty.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_high_water_mark: Option<i64>,
 }
 
 impl WorkGraphFeedPage {
     pub(crate) fn new(
         events: Vec<WorkGraphEventRecord>,
-        truncated: bool,
+        truncated: Option<bool>,
         next_after_seq: Option<i64>,
         event_high_water_mark: Option<i64>,
     ) -> Self {

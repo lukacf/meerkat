@@ -2208,7 +2208,7 @@ impl WorkGraphService {
                     .into_iter()
                     .map(WorkGraphEventRecord::new)
                     .collect(),
-                page.truncated.unwrap_or(false),
+                page.truncated,
                 page.next_after_seq,
                 page.event_high_water_mark,
             ));
@@ -2267,7 +2267,7 @@ impl WorkGraphService {
         let event_high_water_mark = self.ledger_high_water_mark(&realm_id, &namespace).await?;
         Ok(WorkGraphFeedPage::new(
             kept,
-            truncated,
+            Some(truncated),
             next_after_seq,
             event_high_water_mark,
         ))

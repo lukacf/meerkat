@@ -5,8 +5,8 @@ built through the self-hosted model route with no credential, so the row
 needs no provider key. The model is the local chat-completions fake of the
 cross-mob rows.
 
-``DispatchInput.connector`` checks the pair where the input is built; the
-gateway checks it again before anything is delivered. This row is about the
+``DispatchInput.connector`` builds what it is given and checks nothing; the
+gateway checks the pair before anything is delivered. This row is about the
 gateway's side of a plain ``meta/dispatch`` (no ``expected_scope``) with the
 connector origin and a canonical UUID as the correlation id, so nothing in
 it depends on how another route or another origin treats the pair:
@@ -15,9 +15,9 @@ it depends on how another route or another origin treats the pair:
 - it kept the idempotency key: a repeat of the pair is answered with the
   first admission's turn ticket, and another key under the same correlation
   id with a ticket of its own;
-- it reads each key at admission: a half pair, which only the full
-  constructor can build, is refused with the gateway's own words for the
-  missing half;
+- it reads each key at admission: a half pair, built here with the full
+  constructor, is refused with the gateway's own words for the missing
+  half;
 - it admits the helper's input with neither key as well, with a ticket of
   its own.
 

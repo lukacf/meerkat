@@ -310,3 +310,542 @@ async fn an_ephemeral_inputs_run_cut_at_a_committed_round_is_closed_and_the_queu
     an_ephemeral_inputs_run_cut_at_a_committed_round_is_closed_and_the_queued_prompt_runs(false)
         .await;
 }
+
+/// Progress on a request this session sent, as the comms bridge admits it:
+/// ephemeral, with no handling mode of its own.
+fn response_progress() -> Input {
+    Input::Peer(meerkat_runtime::input::PeerInput {
+        directed_interaction_id: None,
+        objective_id: None,
+        system_prompts: Vec::new(),
+        injected_context: Vec::new(),
+        sender_taint: None,
+        header: meerkat_runtime::input::InputHeader {
+            ingress_context: None,
+            retained_resume: None,
+            authority_association: None,
+            id: meerkat_core::lifecycle::InputId::new(),
+            timestamp: chrono::Utc::now(),
+            source: meerkat_runtime::input::InputOrigin::Peer {
+                peer_id: "11111111-1111-4111-8111-111111111111".into(),
+                display_identity: Some("analyst-rt".into()),
+                runtime_id: None,
+            },
+            durability: InputDurability::Ephemeral,
+            visibility: meerkat_runtime::input::InputVisibility::default(),
+            idempotency_key: None,
+            supersession_key: None,
+            correlation_id: None,
+            requester: None,
+        },
+        convention: Some(meerkat_runtime::input::PeerConvention::ResponseProgress {
+            request_id: "22222222-2222-4222-8222-222222222222".into(),
+            phase: meerkat_runtime::input::ResponseProgressPhase::InProgress,
+        }),
+        content: "the peer is working on it".into(),
+        payload: None,
+        handling_mode: None,
+        in_reply_to: None,
+    })
+}
+
+/// What is read of a run with a durable input and a peer's response
+/// progress beside it, before and after a power cut at a committed round.
+#[derive(Debug, PartialEq, Eq)]
+struct MixedRun {
+    /// Whether a status read answered the run for the progress input before
+    /// the cut: the run holds it.
+    progress_bound_to_the_run: bool,
+    /// The progress input's stored row before the cut: its phase and whether
+    /// it names the run.
+    progress_stored_before_the_cut: Option<(InputLifecycleState, bool)>,
+    /// How the durable input's stored row ends on the next host.
+    durable_input: Option<(
+        InputLifecycleState,
+        Option<meerkat_runtime::InputTerminalOutcome>,
+    )>,
+    /// Whether the store still holds the progress input's row afterwards.
+    progress_row_in_the_store: bool,
+    /// The run the next host keeps marked as resumable, if any.
+    resumable_run: Option<RunId>,
+    /// The run whose provisional tail still stands, if any.
+    standing_tail: Option<RunId>,
+    /// The model requests the next host made.
+    model_requests: usize,
+    /// The tools the next host ran.
+    tool_runs: usize,
+    /// The session's committed rows on the next host.
+    rows: Vec<String>,
+}
+
+/// A peer's response progress arrives while a durable prompt's run is in a
+/// tool round. The run does not take it: the progress waits on its lane for
+/// the next run, a status read answers no run for it, and the run's cursor
+/// never names it. The run commits another tool round and waits on the
+/// model when the power goes out. The durable prompt is served once: the
+/// next host continues its run from the tail, asks the model once more and
+/// completes it, with no tool run again and no interrupted notice; the
+/// waiting progress is discarded.
+async fn a_response_progress_arriving_during_a_durable_run_is_not_taken_and_the_run_continues(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = DiskStores::new(head_canonical, &root);
+    let client = Arc::new(ScriptedModel::new());
+    let first = stores.open(&root, &client);
+    let id = materialize_session(&first, meerkat_core::Session::new()).await;
+
+    client.push(Step::Tool);
+    client.push(Step::Tool);
+    client.push(Step::Held);
+    client.hold_next_tool_call();
+    let durable = admit(&first, &id, durable_prompt("a durable prompt")).await;
+    tokio::time::timeout(DEADLINE, client.tool_entered.acquire())
+        .await
+        .expect("the durable prompt's run runs its tool")
+        .expect("tool gate")
+        .forget();
+    let run = tail_run(&first, &id)
+        .await
+        .expect("the run's round commit stands as the provisional tail");
+
+    // The peer's progress arrives while the tool runs.
+    let progress = admit(&first, &id, response_progress()).await;
+    client.tool_release.add_permits(1);
+    tokio::time::timeout(DEADLINE, client.entered.acquire())
+        .await
+        .expect("the run holds at its third model call")
+        .expect("model gate")
+        .forget();
+    let progress_bound_to_the_run = first
+        .machine
+        .input_state(&id, &progress)
+        .await
+        .expect("the status read answers")
+        .and_then(|read| read.seed.last_run_id)
+        .as_ref()
+        == Some(&run);
+    let progress_stored_before_the_cut = stored_row(&first, &id, &progress)
+        .await
+        .map(|row| (row.seed.phase, row.seed.last_run_id.as_ref() == Some(&run)));
+
+    // The power goes out while the run waits on the model.
+    let after_the_cut = TempDir::new().expect("temp");
+    let restarted = stores.power_cut_copy(&after_the_cut);
+    let next_client = Arc::new(ScriptedModel::new());
+    next_client.push(Step::Text("answer after the restart"));
+    let second = restarted.open(&after_the_cut, &next_client);
+    let opened =
+        try_materialize_session(&second, restarted.stored_session(&second, &id).await).await;
+    let read = MixedRun {
+        progress_bound_to_the_run,
+        progress_stored_before_the_cut,
+        durable_input: stored_end(&second, &id, &durable).await,
+        progress_row_in_the_store: stored_row(&second, &id, &progress).await.is_some(),
+        resumable_run: second.machine.resumable_run_id(&id).await,
+        standing_tail: tail_run(&second, &id).await,
+        model_requests: next_client.requests.load(Ordering::SeqCst),
+        tool_runs: next_client.tool_runs.load(Ordering::SeqCst),
+        rows: committed_rows(&second, &id).await,
+    };
+    assert_eq!(
+        read,
+        MixedRun {
+            progress_bound_to_the_run: false,
+            progress_stored_before_the_cut: Some((InputLifecycleState::Queued, false)),
+            durable_input: consumed(),
+            progress_row_in_the_store: false,
+            resumable_run: None,
+            standing_tail: None,
+            model_requests: 1,
+            tool_runs: 0,
+            rows: vec![
+                "user a durable prompt".to_string(),
+                "assistant tool use".to_string(),
+                "tool results".to_string(),
+                "assistant tool use".to_string(),
+                "tool results".to_string(),
+                "assistant answer after the restart".to_string(),
+            ],
+        },
+        "the durable prompt is served once: its run continues from the tail and completes, \
+         and the progress that waited beside it is discarded (the session opened: {}; the \
+         tools before the cut: {})",
+        opened.is_ok(),
+        client.tool_runs.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn a_response_progress_arriving_during_a_durable_run_is_not_taken_and_the_run_continues_head_canonical()
+ {
+    a_response_progress_arriving_during_a_durable_run_is_not_taken_and_the_run_continues(true)
+        .await;
+}
+
+#[tokio::test]
+async fn a_response_progress_arriving_during_a_durable_run_is_not_taken_and_the_run_continues_whole_blob()
+ {
+    a_response_progress_arriving_during_a_durable_run_is_not_taken_and_the_run_continues(false)
+        .await;
+}
+
+/// A peer's message admitted as a steer: durable.
+fn durable_peer_steer(body: &str) -> Input {
+    Input::Peer(meerkat_runtime::input::PeerInput {
+        directed_interaction_id: None,
+        objective_id: None,
+        system_prompts: Vec::new(),
+        injected_context: Vec::new(),
+        sender_taint: None,
+        header: meerkat_runtime::input::InputHeader {
+            ingress_context: None,
+            retained_resume: None,
+            authority_association: None,
+            id: meerkat_core::lifecycle::InputId::new(),
+            timestamp: chrono::Utc::now(),
+            source: meerkat_runtime::input::InputOrigin::Peer {
+                peer_id: "11111111-1111-4111-8111-111111111111".into(),
+                display_identity: Some("analyst-rt".into()),
+                runtime_id: None,
+            },
+            durability: InputDurability::Durable,
+            visibility: meerkat_runtime::input::InputVisibility::default(),
+            idempotency_key: None,
+            supersession_key: None,
+            correlation_id: None,
+            requester: None,
+        },
+        convention: Some(meerkat_runtime::input::PeerConvention::Message),
+        content: body.into(),
+        payload: None,
+        handling_mode: Some(meerkat_core::types::HandlingMode::Steer),
+        in_reply_to: None,
+    })
+}
+
+/// What is read of the session once a waiting response progress and a
+/// durable peer steer have both been admitted and a run holds a committed
+/// tool round, and after the power cut that follows.
+#[derive(Debug, PartialEq, Eq)]
+struct ProgressAndSteer {
+    /// Whether a status read answered the standing run for the progress
+    /// input, and for the steer, before the cut.
+    bound_to_the_run_before_the_cut: (bool, bool),
+    /// The steer's stored row before the cut: its phase and whether it
+    /// names the run.
+    steer_stored_before_the_cut: Option<(InputLifecycleState, bool)>,
+    /// The progress input's stored row before the cut, likewise.
+    progress_stored_before_the_cut: Option<(InputLifecycleState, bool)>,
+    /// How the steer's stored row ends on the next host.
+    steer: Option<(
+        InputLifecycleState,
+        Option<meerkat_runtime::InputTerminalOutcome>,
+    )>,
+    /// Whether the store still holds the progress input's row afterwards.
+    progress_row_in_the_store: bool,
+    /// The run the next host keeps marked as resumable, if any.
+    resumable_run: Option<RunId>,
+    /// The run whose provisional tail still stands, if any.
+    standing_tail: Option<RunId>,
+    /// The model requests the next host made.
+    model_requests: usize,
+    /// The tools the next host ran.
+    tool_runs: usize,
+    /// The session's committed rows on the next host.
+    rows: Vec<String>,
+}
+
+/// A peer's response progress waits at an idle session (it wakes nothing),
+/// then a durable peer steer arrives and one run starts with both. That run
+/// commits a tool round and waits on the model when the power goes out. Its
+/// cursor names an input the next host discards, so the run is not
+/// continued: the next host opens the session, marks no run resumable and
+/// closes the run as interrupted with its committed round kept. The durable
+/// steer is served once: its notice and the round stand in the transcript
+/// once, it ends consumed with the close, and it does not run again.
+async fn a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = DiskStores::new(head_canonical, &root);
+    let client = Arc::new(ScriptedModel::new());
+    let first = stores.open(&root, &client);
+    let id = materialize_session(&first, meerkat_core::Session::new()).await;
+
+    client.push(Step::Tool);
+    client.push(Step::Held);
+    let progress = admit(&first, &id, response_progress()).await;
+    let steer = admit(&first, &id, durable_peer_steer("a word from the peer")).await;
+    tokio::time::timeout(DEADLINE, client.entered.acquire())
+        .await
+        .expect("a run reaches its second model call")
+        .expect("model gate")
+        .forget();
+    let run = tail_run(&first, &id)
+        .await
+        .expect("the run's round commit stands as the provisional tail");
+    let names_the_run = |read: Option<meerkat_runtime::input_state::StoredInputState>| {
+        read.and_then(|read| read.seed.last_run_id).as_ref() == Some(&run)
+    };
+    let bound_to_the_run_before_the_cut = (
+        names_the_run(
+            first
+                .machine
+                .input_state(&id, &progress)
+                .await
+                .expect("the status read answers"),
+        ),
+        names_the_run(
+            first
+                .machine
+                .input_state(&id, &steer)
+                .await
+                .expect("the status read answers"),
+        ),
+    );
+    let steer_stored_before_the_cut = stored_row(&first, &id, &steer)
+        .await
+        .map(|row| (row.seed.phase, row.seed.last_run_id.as_ref() == Some(&run)));
+    let progress_stored_before_the_cut = stored_row(&first, &id, &progress)
+        .await
+        .map(|row| (row.seed.phase, row.seed.last_run_id.as_ref() == Some(&run)));
+
+    // The power goes out while the run waits on the model.
+    let after_the_cut = TempDir::new().expect("temp");
+    let restarted = stores.power_cut_copy(&after_the_cut);
+    let next_client = Arc::new(ScriptedModel::new());
+    next_client.push(Step::Text("answer after the restart"));
+    next_client.push(Step::Text("a second answer"));
+    let second = restarted.open(&after_the_cut, &next_client);
+    let opened =
+        try_materialize_session(&second, restarted.stored_session(&second, &id).await).await;
+    let read = ProgressAndSteer {
+        bound_to_the_run_before_the_cut,
+        steer_stored_before_the_cut,
+        progress_stored_before_the_cut,
+        steer: stored_end(&second, &id, &steer).await,
+        progress_row_in_the_store: stored_row(&second, &id, &progress).await.is_some(),
+        resumable_run: second.machine.resumable_run_id(&id).await,
+        standing_tail: tail_run(&second, &id).await,
+        model_requests: next_client.requests.load(Ordering::SeqCst),
+        tool_runs: next_client.tool_runs.load(Ordering::SeqCst),
+        rows: committed_rows(&second, &id).await,
+    };
+    assert_eq!(
+        read,
+        ProgressAndSteer {
+            bound_to_the_run_before_the_cut: (true, true),
+            steer_stored_before_the_cut: Some((InputLifecycleState::Staged, true)),
+            progress_stored_before_the_cut: Some((InputLifecycleState::Queued, false)),
+            steer: consumed(),
+            progress_row_in_the_store: false,
+            resumable_run: None,
+            standing_tail: None,
+            model_requests: 0,
+            tool_runs: 0,
+            rows: vec![
+                "notice Comms".to_string(),
+                "notice Comms".to_string(),
+                "assistant tool use".to_string(),
+                "tool results".to_string(),
+                "notice Generic".to_string(),
+            ],
+        },
+        "the run that held both is closed as interrupted with its round kept, and the durable \
+         steer ends consumed with that close, once (the session opened: {}; the tools before \
+         the cut: {})",
+        opened.is_ok(),
+        client.tool_runs.load(Ordering::SeqCst)
+    );
+    opened.expect("the next host opens the session");
+}
+
+#[tokio::test]
+async fn a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart_head_canonical()
+ {
+    a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart(
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart_whole_blob()
+ {
+    a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart(
+        false,
+    )
+    .await;
+}
+
+/// A peer's message admitted as a steer, as an input a restart discards.
+fn ephemeral_peer_steer(body: &str) -> Input {
+    let mut steer = durable_peer_steer(body);
+    if let Input::Peer(peer) = &mut steer {
+        peer.header.durability = InputDurability::Ephemeral;
+    }
+    steer
+}
+
+/// What is read of a durable prompt's run that an ephemeral steer joined,
+/// before and after a power cut at a committed round.
+#[derive(Debug, PartialEq, Eq)]
+struct JoinedByAnEphemeralSteer {
+    /// Whether a status read answered the run for the steer before the cut:
+    /// the run took it.
+    steer_bound_to_the_run: bool,
+    /// The steer's stored row before the cut: its phase and whether it names
+    /// the run.
+    steer_stored_before_the_cut: Option<(InputLifecycleState, bool)>,
+    /// How the durable prompt's stored row ends on the next host.
+    durable_prompt: Option<(
+        InputLifecycleState,
+        Option<meerkat_runtime::InputTerminalOutcome>,
+    )>,
+    /// Whether the store still holds the steer's row afterwards.
+    steer_row_in_the_store: bool,
+    /// The run the next host keeps marked as resumable, if any.
+    resumable_run: Option<RunId>,
+    /// The run whose provisional tail still stands, if any.
+    standing_tail: Option<RunId>,
+    /// The model requests the next host made.
+    model_requests: usize,
+    /// The tools the next host ran.
+    tool_runs: usize,
+    /// The session's committed rows on the next host.
+    rows: Vec<String>,
+}
+
+/// A durable prompt's run holds in its first tool call while an ephemeral
+/// steer is admitted and waits at the run's next model boundary; the run
+/// reaches that boundary, the steer joins it, and the model call after it
+/// answers with a tool call, so that round's commit lists the steer. The
+/// run then waits on the model and the power goes out. The run's cursor
+/// names an input the next host discards, so the run is not continued: the
+/// next host closes it as interrupted with its committed rounds kept. The
+/// durable prompt is served once: its content and its rounds stand in the
+/// transcript once, it ends consumed with the close, and it does not run
+/// again.
+async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = DiskStores::new(head_canonical, &root);
+    let client = Arc::new(ScriptedModel::new());
+    let first = stores.open(&root, &client);
+    let id = materialize_session(&first, meerkat_core::Session::new()).await;
+
+    client.push(Step::Tool);
+    client.push(Step::Tool);
+    client.push(Step::Held);
+    client.hold_next_tool_call();
+    let durable = admit(&first, &id, durable_prompt("a durable prompt")).await;
+    tokio::time::timeout(DEADLINE, client.tool_entered.acquire())
+        .await
+        .expect("the durable prompt's run runs its tool")
+        .expect("tool gate")
+        .forget();
+    let run = tail_run(&first, &id)
+        .await
+        .expect("the run's round commit stands as the provisional tail");
+
+    // The steer waits at the run's next model boundary before the tool is
+    // released: released earlier, the run can pass the boundary first.
+    let boundary = client
+        .boundary
+        .lock()
+        .expect("boundary")
+        .clone()
+        .expect("the live agent's turn boundary");
+    let steer = admit(
+        &first,
+        &id,
+        ephemeral_peer_steer("an ephemeral word from the peer"),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while !boundary.has_waiting_delivery_for_test() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the steer's delivery never waited at the run's next model boundary"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    client.tool_release.add_permits(1);
+    tokio::time::timeout(DEADLINE, client.entered.acquire())
+        .await
+        .expect("the run holds at its third model call, after the steer's round")
+        .expect("model gate")
+        .forget();
+    let steer_bound_to_the_run = first
+        .machine
+        .input_state(&id, &steer)
+        .await
+        .expect("the status read answers")
+        .and_then(|read| read.seed.last_run_id)
+        .as_ref()
+        == Some(&run);
+    let steer_stored_before_the_cut = stored_row(&first, &id, &steer)
+        .await
+        .map(|row| (row.seed.phase, row.seed.last_run_id.as_ref() == Some(&run)));
+
+    // The power goes out while the run waits on the model.
+    let after_the_cut = TempDir::new().expect("temp");
+    let restarted = stores.power_cut_copy(&after_the_cut);
+    let next_client = Arc::new(ScriptedModel::new());
+    next_client.push(Step::Text("answer after the restart"));
+    next_client.push(Step::Text("a second answer"));
+    let second = restarted.open(&after_the_cut, &next_client);
+    let opened =
+        try_materialize_session(&second, restarted.stored_session(&second, &id).await).await;
+    let read = JoinedByAnEphemeralSteer {
+        steer_bound_to_the_run,
+        steer_stored_before_the_cut,
+        durable_prompt: stored_end(&second, &id, &durable).await,
+        steer_row_in_the_store: stored_row(&second, &id, &steer).await.is_some(),
+        resumable_run: second.machine.resumable_run_id(&id).await,
+        standing_tail: tail_run(&second, &id).await,
+        model_requests: next_client.requests.load(Ordering::SeqCst),
+        tool_runs: next_client.tool_runs.load(Ordering::SeqCst),
+        rows: committed_rows(&second, &id).await,
+    };
+    assert_eq!(
+        read,
+        JoinedByAnEphemeralSteer {
+            steer_bound_to_the_run: true,
+            steer_stored_before_the_cut: Some((InputLifecycleState::Queued, false)),
+            durable_prompt: consumed(),
+            steer_row_in_the_store: false,
+            resumable_run: None,
+            standing_tail: None,
+            model_requests: 0,
+            tool_runs: 0,
+            rows: vec![
+                "user a durable prompt".to_string(),
+                "assistant tool use".to_string(),
+                "tool results".to_string(),
+                "notice Comms".to_string(),
+                "assistant tool use".to_string(),
+                "tool results".to_string(),
+                "notice Generic".to_string(),
+            ],
+        },
+        "the durable prompt is served once after the restart (the session opened: {}; the \
+         tools before the cut: {})",
+        opened.is_ok(),
+        client.tool_runs.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart_head_canonical()
+ {
+    a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart(true).await;
+}
+
+#[tokio::test]
+async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart_whole_blob()
+ {
+    a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart(false).await;
+}

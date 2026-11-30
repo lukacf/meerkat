@@ -573,3 +573,57 @@ async fn a_peer_response_progress_input_joins_the_next_run_and_its_stored_row_is
          holds it bound (the prompt is {prompt_id})"
     );
 }
+
+/// A caller that submits a keyed ephemeral input again while its turn runs
+/// is told the input's live state, the one a status read answers: the
+/// store's row of the input is still its admission row.
+#[tokio::test]
+async fn a_duplicate_of_a_keyed_ephemeral_input_in_its_turn_is_answered_its_live_seed() {
+    fn keyed_ephemeral_prompt() -> Input {
+        let mut input = ephemeral_prompt("a keyed ephemeral prompt");
+        if let Input::Prompt(prompt) = &mut input {
+            prompt.header.idempotency_key =
+                Some(crate::identifiers::IdempotencyKey::new("ephemeral-once"));
+        }
+        input
+    }
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let rig = DurableSteerRig::persistent(Arc::clone(&store)).await;
+
+    let first = keyed_ephemeral_prompt();
+    let first_id = first.id().clone();
+    rig.admit(first).await;
+    rig.wait_for_apply_calls(1).await;
+    let run = active_run(&rig);
+    assert_eq!(
+        stored_row(&store, &rig.session_id, &first_id)
+            .await
+            .map(|stored| (stored.seed.phase, stored.seed.last_run_id)),
+        Some((InputLifecycleState::Queued, None)),
+        "the store holds the keyed input's admission row while its turn runs"
+    );
+
+    let (outcome, _completion) = rig
+        .adapter
+        .accept_input_with_completion(&rig.session_id, keyed_ephemeral_prompt())
+        .await
+        .expect("the duplicate is answered");
+    let answered = match &outcome {
+        crate::accept::AcceptOutcome::Deduplicated {
+            existing_id,
+            existing_seed,
+            ..
+        } => Some((
+            existing_id.clone(),
+            existing_seed.phase,
+            existing_seed.last_run_id.clone(),
+        )),
+        _ => None,
+    };
+    assert_eq!(
+        answered,
+        Some((first_id, InputLifecycleState::Staged, Some(run))),
+        "the duplicate is told the input it repeats, in its live phase and run: {outcome:?}"
+    );
+}

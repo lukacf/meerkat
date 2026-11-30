@@ -907,7 +907,23 @@ impl PersistentRuntimeDriver {
             input,
             replay_policy,
         )?;
-        Ok(Some((stored.state.input_id, stored.seed)))
+        // The store never holds an ephemeral input as bound to its run
+        // (`input_rows_for_store_write`), so while this process runs such an
+        // input its stored seed is the admission's. The duplicate is told
+        // what a status read answers: the live driver's seed.
+        let existing_seed = if stored.seed.terminal_outcome.is_none()
+            && crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+                &stored.state,
+                false,
+            )? == crate::meerkat_machine::dsl::RecoveredInputRecoveryDisposition::Discard
+        {
+            self.inner
+                .stored_input_state(&stored.state.input_id)
+                .map_or(stored.seed, |live| live.seed)
+        } else {
+            stored.seed
+        };
+        Ok(Some((stored.state.input_id, existing_seed)))
     }
 
     /// Get immutable reference to the inner ephemeral driver.

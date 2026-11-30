@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Mob announcements, delivery handling: an item whose input was abandoned with the reason `resumed_run_failed` is held under `redeliver` and under `hold`, also when the run's failure receipt is present. The runtime stores that reason for an input bound by a run that resumed from its committed rounds after a restart, when the resumed run then fails in one of these ways (its dispatch refused before the session's turn started, an ordinary apply failure the executor answered, a request refused with nothing applied, or a turn the runtime could not prepare); the input's receipt is the failed run's own (`abandoned_with_error`, with the run's failure), and the public status of the input reads `abandoned` and carries neither the reason nor the failure. `handling.cause` is the receipt's completion type and does not name the reason; should the input have no receipt, it is `resumed_run_failed`. The reason does not say that the turn did not run: the run had committed at least one round with the input before it failed. Under `report` the item is recorded and counted only. A cancelled resumed run does not get this reason, nor does one whose failure the session service answers with a stop or whose failure requires the runtime's teardown (the last two read from the source, not run); what the runtime does here is stated from its own tests and source and has not been run end to end through a gateway. An input abandoned for a reason this Meta does not know, or ended with an outcome type it does not know, reads `unknown` whatever its receipt says of how the turn ended (completed or failed), and without a receipt: nothing of it is redelivered or held, and it never counts as handled. While its receipt waits on a callback, it reads `pending`. A receipt that says the outcome is unknown holds the item, whatever reason or outcome type stands beside it.
 - **The agent's `memory` tool: the id of a record is now stable across edits, and an id from before an edit still names it; an `update` changes only the fields it names; a `recall` answers the whole record.** Over the bundled SQLite store:
   - `update` is a field-level edit. It takes `memory_id` and any of `title`, `body`, `description`, `tags`, `kind` and `epistemic`; a field it names replaces that field, every other field stays. Before, `update` required `title` and `body` and wrote a whole new record, so a description, tags or kind it did not repeat were lost. The store reads the record's active revision and writes the new one in a single operation.
   - The id the tool answers and takes names the record, not one revision of it: it is the id of the record's first revision and stays the same however often the record is edited. Before, every `update` answered a new id and the old one named a superseded revision; an id an agent had written into a work item, a schedule or a handover went stale at the first edit: an `update` on it was refused, and a `forget` of it answered that the memory was forgotten while the record's current revision stayed active. Now any revision's id names its record: `update`, `forget` and `recall` resolve it to the active revision. Nothing is migrated and no schema changes: the id is read from the stored `supersedes` edges, and revisions are never deleted.
@@ -178,6 +179,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+- Identity calls (`meta/identity/*`, and an agent's identity tools) no
+  longer treat the members of a mob the host loaded a moment ago as private
+  to a person until the host has read who they are private to. The host
+  reads that just after it loads the mob, and a call that arrived before
+  the read finished took every member this process had not built itself
+  for one private to a person. By the source, and not run on the release
+  without the fix: a peer named in a create or an update was then answered
+  as a name no agent holds (`peer_unknown`), and an agent's list, get or
+  directory did not show it the agents of a mob not yet read. An agent's
+  identity call, and anyone's change or plan that names peers, now waits
+  for the read, at most 2 seconds, as a control request for the mob already
+  does, and is answered from what the read found. A read that has not
+  finished by then is answered as before. The wait is the control request's
+  own, so it also lasts while the host's first reading of any of its mobs
+  (at its start, or of another mob it has just loaded) is on its first
+  attempt: such a call for another mob can wait for that too, within the
+  same 2 seconds. While a mob's read keeps failing, each such call waits
+  its own 2 seconds and is then answered as before, as each control request
+  does. Calls that do not depend on who is private (a host's or a
+  person's reads, and their changes that name no peer) do not wait.
 
 - Console: a key typed into the composer while a reply streams no longer
   reads the document's selection, in a browser that announces a text

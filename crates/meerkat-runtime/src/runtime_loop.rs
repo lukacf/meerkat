@@ -5454,7 +5454,7 @@ fn primitive_dispatched_as_resumed_run(primitive: &RunPrimitive) -> bool {
 /// The reason the executor stop of a resumed run's failure carries.
 fn resumed_run_stop_reason(run_id: &RunId, failure: &str) -> String {
     format!(
-        "resumed run {run_id} failed: {failure}; a resumed run never replays its inputs: the \
+        "resumed run {run_id} failed: {failure}; the failure of a resumed run is not replayed: the \
          executor stops with the run's round commits kept, and the next start repairs the run \
          from its tail or resumes it"
     )

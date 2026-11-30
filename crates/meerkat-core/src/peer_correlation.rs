@@ -350,9 +350,14 @@ pub enum InboundIdClaim {
 ///   degraded only after a committed end, it still applies the claim of an
 ///   answer it owes, and no other input, so the pass sends. An answer that
 ///   pass does not send (its transport refuses it, or the pass's bound is
-///   reached first) is discarded with the registration at the reload: no
-///   store holds which answers were sent, so the registration loaded in its
-///   place cannot owe them again.
+///   reached first, which its wait for a change to the session that is
+///   under way counts in) is discarded with the registration at the reload:
+///   no store holds which answers were sent, so the registration loaded in
+///   its place cannot owe them again. Where a commit of an unregister after
+///   its sweep's commit does not land, the session needs an ordinary
+///   durability reload, since a commit of its own is missing: it refuses the
+///   pass's claims, nothing is sent though the end is in the store, and the
+///   answers are discarded with the registration at the reload.
 ///
 /// A sender that reads nothing has learned nothing about its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -3,17 +3,23 @@
 //! commits to a store.
 //!
 //! Each of these ends sweeps the runtime's inputs and commits that sweep,
-//! and each still runs its pass when it fails. Two failures are told apart
+//! and each still runs its pass when it fails. The failures are told apart
 //! by where they fall:
 //!
-//! - the commit does not land: the store holds the inputs as they were, a
-//!   registration loaded from it may still run them, and nothing is sent
-//!   for them. The registration needs a durability reload and refuses the
-//!   claim of an answer its sweep left in memory;
+//! - the sweep's commit does not land: the store holds the inputs as they
+//!   were, a registration loaded from it may still run them, and nothing is
+//!   sent for them. The registration needs a durability reload and refuses
+//!   the claim of an answer its sweep left in memory;
 //! - the commit lands and the archival of the ended inputs then fails: the
 //!   end is in the store and it has failed all the same. The registration
 //!   needs a durability reload too, but having degraded only after a
-//!   committed end it still applies the claim, so the answer is sent, once.
+//!   committed end it still applies the claim, so the answer is sent, once;
+//! - a commit of the end before its sweep does not land (an unregister and
+//!   a retire commit before they sweep): nothing was swept and nothing is
+//!   owed;
+//! - a commit of an unregister after its sweep's does not land: the end is
+//!   in the store, the registration needs an ordinary durability reload and
+//!   refuses the claim, and nothing is sent.
 //!
 //! The rows state, for each end and each failure, the step the end's error
 //! names, what was sent, what the store holds for the input, whether an
@@ -27,8 +33,13 @@ use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
-    /// The store refuses the end's commit.
+    /// The store refuses the first commit the end makes.
     CommitDoesNotLand,
+    /// The store lets that many commits of the end land and refuses the
+    /// next. An unregister and a retire of a runtime with no loop attached
+    /// commit before their sweep; the row's cases name the count after
+    /// which the refused commit is the sweep's own.
+    CommitDoesNotLandAfter(usize),
     /// The commit lands; the archival of the ended inputs fails.
     ArchivalAfterTheCommit,
 }
@@ -94,6 +105,9 @@ impl StoreBacked {
     async fn arm(&self, failure: Failure) {
         match failure {
             Failure::CommitDoesNotLand => self.store.fail_next_machine_lifecycle_commit(),
+            Failure::CommitDoesNotLandAfter(landing) => {
+                self.store.fail_machine_lifecycle_commit_after(landing);
+            }
             Failure::ArchivalAfterTheCommit => {
                 let driver = driver_of(&self.machine, &self.session_id).await;
                 let mut guard = driver.lock().await;
@@ -154,20 +168,49 @@ const PASS_SETTLE: Duration = Duration::from_millis(300);
 /// answered, the unregister's is the teardown's own and starts as the failed
 /// teardown lets go of it, and the retire runs its own.
 ///
-/// - The commit does not land: the store holds the message queued, as it
-///   was. The registration needs a durability reload and refuses the claim,
-///   so nothing is sent.
+/// - A commit does not land. For the stop the first commit is the sweep's;
+///   an unregister and a retire commit before their sweep, so the row fails
+///   the first commit of each and then the sweep's own. Where a commit
+///   before the sweep fails, nothing was swept: the store holds the message
+///   queued and nothing is owed. Where the sweep's own commit fails, the
+///   store holds the message queued as it was, and the answer the sweep
+///   made owed stays in the memory of a registration that needs a
+///   durability reload and refuses the claim. Nothing is sent in either.
 /// - The archival fails after the commit: the store holds the message
 ///   ended. The registration degraded only after a committed end, so the
 ///   claim is applied and the answer is sent, once. The retire reaches that
 ///   state through the driver's committing abandonment, which every caller
 ///   of it shares: before that state existed such a retire left the
 ///   registration refusing the claim, and nothing was sent.
+/// - A commit of the unregister after its sweep's does not land: the store
+///   holds the message ended, and the registration needs an ordinary
+///   durability reload, since a commit of its own is missing. It refuses the
+///   claim, so nothing is sent though the end is in the store, and the
+///   answer is discarded with the registration at the reload.
 #[tokio::test]
 async fn a_stop_an_unregister_or_a_retire_that_fails_on_a_store_backed_session() {
     let mut left: Vec<(FailingEnd, Failure, Left)> = Vec::new();
     for end in [FailingEnd::Stop, FailingEnd::Unregister, FailingEnd::Retire] {
-        for failure in [Failure::CommitDoesNotLand, Failure::ArchivalAfterTheCommit] {
+        let failures: &[Failure] = match end {
+            // A stop's first commit is its sweep's.
+            FailingEnd::Stop => &[Failure::CommitDoesNotLand, Failure::ArchivalAfterTheCommit],
+            // An unregister commits four times before its drain's sweep
+            // does: the fifth commit is the sweep's own, the sixth follows
+            // it.
+            FailingEnd::Unregister => &[
+                Failure::CommitDoesNotLand,
+                Failure::CommitDoesNotLandAfter(4),
+                Failure::CommitDoesNotLandAfter(5),
+                Failure::ArchivalAfterTheCommit,
+            ],
+            // A retire commits once before its sweep does.
+            FailingEnd::Retire => &[
+                Failure::CommitDoesNotLand,
+                Failure::CommitDoesNotLandAfter(1),
+                Failure::ArchivalAfterTheCommit,
+            ],
+        };
+        for &failure in failures {
             let session = StoreBacked::idle().await;
             let sender = PeerId::new();
             let message = PeerCorrelationId::new();
@@ -230,7 +273,7 @@ async fn a_stop_an_unregister_or_a_retire_that_fails_on_a_store_backed_session()
                     })
                     .await;
                 }
-                Failure::CommitDoesNotLand => {}
+                Failure::CommitDoesNotLand | Failure::CommitDoesNotLandAfter(_) => {}
             }
             tokio::time::sleep(PASS_SETTLE).await;
             let sent = session.runtime.sent();
@@ -295,6 +338,28 @@ async fn a_stop_an_unregister_or_a_retire_that_fails_on_a_store_backed_session()
             ),
             (
                 FailingEnd::Unregister,
+                Failure::CommitDoesNotLandAfter(4),
+                (
+                    step("lifecycle_commit"),
+                    Vec::new(),
+                    queued.clone(),
+                    true,
+                    true,
+                ),
+            ),
+            (
+                FailingEnd::Unregister,
+                Failure::CommitDoesNotLandAfter(5),
+                (
+                    step("ordinary_lifecycle_commit"),
+                    Vec::new(),
+                    abandoned.clone(),
+                    true,
+                    true,
+                ),
+            ),
+            (
+                FailingEnd::Unregister,
                 Failure::ArchivalAfterTheCommit,
                 (
                     step("stop_terminal_archive"),
@@ -307,7 +372,24 @@ async fn a_stop_an_unregister_or_a_retire_that_fails_on_a_store_backed_session()
             (
                 FailingEnd::Retire,
                 Failure::CommitDoesNotLand,
-                (step("lifecycle_commit"), Vec::new(), queued, false, true),
+                (
+                    step("lifecycle_commit"),
+                    Vec::new(),
+                    queued.clone(),
+                    false,
+                    true,
+                ),
+            ),
+            (
+                FailingEnd::Retire,
+                Failure::CommitDoesNotLandAfter(1),
+                (
+                    step("abandon_pending_inputs_commit"),
+                    Vec::new(),
+                    queued,
+                    true,
+                    true,
+                ),
             ),
             (
                 FailingEnd::Retire,

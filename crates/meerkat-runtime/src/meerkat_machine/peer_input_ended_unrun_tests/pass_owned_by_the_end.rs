@@ -28,6 +28,11 @@
 //!   its wait for the gate counts in its bound, and a pass that waits past
 //!   it sends nothing and leaves what is owed
 //!   ([`a_pass_that_waits_for_the_gate_past_its_bound_sends_nothing_and_leaves_what_is_owed`]);
+//! - a pass that meets a held gate on a degraded session waits for it only
+//!   where its claims still apply: after a committed end it waits
+//!   ([`a_pass_that_meets_a_held_gate_after_a_committed_end_waits_and_answers_the_sender`]),
+//!   and on a session that needs an ordinary reload it ends at once
+//!   ([`a_pass_that_meets_a_held_gate_on_a_session_needing_an_ordinary_reload_ends_at_once`]);
 //! - a destroy whose durable commit does not land sends nothing: the store
 //!   holds its inputs as they were, and a registration loaded from it may
 //!   still run them
@@ -739,9 +744,14 @@ impl StoreBackedWithAMessage {
 /// another end starts in between. The pass takes its list under the
 /// session's mutation gate, which the destroy holds, so it does not see the
 /// destroy's entry before the destroy has finished. The commit then fails:
-/// the store holds the message queued, the registration needs a durability
-/// reload, and the pass, which now gets the gate, has its claim refused.
-/// Nothing is sent for an end the store does not hold.
+/// the store holds the message queued and the registration needs a
+/// durability reload. The pass then either ends on that degradation while
+/// the destroy still holds the gate, with no list, or gets the gate first
+/// and has its claim refused; the row does not tell the two apart, and each
+/// has a row of its own
+/// ([`a_pass_that_meets_a_held_gate_on_a_session_needing_an_ordinary_reload_ends_at_once`],
+/// [`a_destroy_whose_commit_fails_sends_nothing_and_refuses_the_claim`]).
+/// Either way nothing is sent for an end the store does not hold.
 #[tokio::test]
 async fn a_pass_that_starts_before_a_later_ends_commit_sends_nothing_for_that_end() {
     let session = StoreBackedWithAMessage::new().await;
@@ -847,6 +857,185 @@ async fn a_pass_that_waits_for_the_gate_past_its_bound_sends_nothing_and_leaves_
         (1, 1, true, 2),
         "the transport was asked: (by the destroy's pass, by the pass that waited for the gate \
          past its bound), the answer still owed after it, (by the next pass, the gate free)"
+    );
+}
+
+/// A store-backed session whose destroy ended a queued plain peer message,
+/// with a transport that refuses every answer before it claims it: the
+/// destroy succeeded, its own pass asked the transport once, and the answer
+/// is still owed.
+async fn destroyed_with_its_answer_left_owed() -> (
+    Arc<MeerkatMachine>,
+    SessionId,
+    Arc<dyn PeerInteractionHandle>,
+    Arc<RefusingBeforeTheClaim>,
+    PeerCorrelationId,
+) {
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = Arc::new(
+        MeerkatMachine::persistent_without_blobs(store as Arc<dyn crate::store::RuntimeStore>)
+            .expect("a store-backed machine"),
+    );
+    let (session_id, handle) = idle_session(&machine).await;
+    let runtime = RefusingBeforeTheClaim::installed(&machine, &session_id, &handle).await;
+    let message = PeerCorrelationId::new();
+    let (_input, _waiter) = admit(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        message,
+        PeerId::new(),
+    )
+    .await;
+    let destroyed = destroy(&machine, &session_id).await;
+    assert_eq!(
+        (destroyed.is_ok(), handle.end_answer_owed(message).is_some()),
+        (true, true),
+        "(the destroy succeeded, its answer is still owed)"
+    );
+    (machine, session_id, handle, runtime, message)
+}
+
+/// A PASS THAT MEETS A HELD GATE ON A SESSION THAT NEEDS AN ORDINARY RELOAD.
+/// Another holder keeps the session's mutation gate, and the session has
+/// degraded by a failure that followed no committed end. Every claim would
+/// be refused there, so the pass does not wait: it ends at once, well
+/// inside its bound, has asked the transport for nothing, and what was owed
+/// is still owed.
+#[tokio::test]
+async fn a_pass_that_meets_a_held_gate_on_a_session_needing_an_ordinary_reload_ends_at_once() {
+    let (machine, session_id, handle, runtime, message) =
+        destroyed_with_its_answer_left_owed().await;
+    let after_the_destroy = runtime.passes().await;
+
+    let gate = machine
+        .session_mutation_gate(&session_id)
+        .await
+        .expect("the session's mutation gate");
+    let held = gate
+        .lock_settled(crate::meerkat_machine::session_mutation_gate::SettledGateWait::TestFixture)
+        .await;
+    assert!(
+        machine
+            .force_session_durability_reload_required_for_test(&session_id)
+            .await,
+        "the session degrades by a failure that followed no committed end"
+    );
+    let mut pass = machine.owed_peer_end_answer_pass(&session_id).await;
+    pass.owe();
+    let ended_at_once = tokio::time::timeout(Duration::from_secs(2), pass.release())
+        .await
+        .is_ok();
+    let while_the_gate_was_held = runtime.passes().await;
+    let still_owed = handle.end_answer_owed(message).is_some();
+    drop(held);
+
+    assert_eq!(
+        (
+            after_the_destroy,
+            ended_at_once,
+            while_the_gate_was_held,
+            still_owed,
+        ),
+        (1, true, 1, true),
+        "(the transport was asked by the destroy's pass, the pass that met the held gate ended \
+         within two seconds, the transport was asked by then, the answer is still owed)"
+    );
+}
+
+/// A PASS THAT MEETS A HELD GATE AFTER A COMMITTED END. A destroy ends a
+/// queued peer message; its commit lands and the archival after it fails,
+/// so the session needs a durability reload and still applies the claim of
+/// the answer it owes. A third holder was already waiting for the session's
+/// mutation gate and gets it as the destroy lets go, before the destroy's
+/// pass asks for it. The pass waits for the gate: no later pass comes
+/// before the registration is discarded at its reload. While the holder
+/// keeps the gate nothing is sent and the destroy has not answered; once
+/// the holder lets go, inside the pass's bound, the pass takes its list and
+/// the sender is answered, once.
+#[tokio::test]
+async fn a_pass_that_meets_a_held_gate_after_a_committed_end_waits_and_answers_the_sender() {
+    let session = StoreBackedWithAMessage::new().await;
+    fail_the_next_archival(&session.machine, &session.session_id).await;
+    let held_commit = session.store.hold_next_machine_lifecycle_commit();
+    let destroying = session.destroy_in_a_task();
+    tokio::time::timeout(BOUND, held_commit.reached())
+        .await
+        .expect("the destroy reaches its store commit");
+
+    // The third holder queues for the gate while the destroy holds it across
+    // its commit, so the gate is handed to it as the destroy lets go.
+    let gate = session
+        .machine
+        .session_mutation_gate(&session.session_id)
+        .await
+        .expect("the session's mutation gate");
+    let (got_the_gate, mut holding) = crate::tokio::sync::mpsc::unbounded_channel();
+    let let_go = Arc::new(crate::tokio::sync::Semaphore::new(0));
+    let third_holder = tokio::spawn({
+        let let_go = Arc::clone(&let_go);
+        async move {
+            let held = gate
+                .lock_settled(
+                    crate::meerkat_machine::session_mutation_gate::SettledGateWait::TestFixture,
+                )
+                .await;
+            let _ = got_the_gate.send(());
+            if let Ok(permit) = let_go.acquire().await {
+                permit.forget();
+            }
+            drop(held);
+        }
+    });
+    tokio::time::sleep(PASS_SETTLE).await;
+    assert!(
+        holding.try_recv().is_err(),
+        "the destroy holds the gate across its commit: the third holder waits behind it"
+    );
+
+    held_commit.release();
+    tokio::time::timeout(BOUND, holding.recv())
+        .await
+        .expect("the third holder gets the gate as the destroy lets go")
+        .expect("the third holder reports the gate");
+    tokio::time::sleep(PASS_SETTLE).await;
+    let sent_while_the_gate_was_held = session.runtime.sent();
+    let the_destroy_waited_for_its_pass = !destroying.is_finished();
+
+    let_go.add_permits(1);
+    let destroyed = tokio::time::timeout(BOUND, destroying)
+        .await
+        .expect("the destroy returns once its pass has run")
+        .expect("the destroy's caller is not dropped");
+    tokio::time::timeout(BOUND, third_holder)
+        .await
+        .expect("the third holder ends")
+        .expect("the third holder's task is not dropped");
+    assert_eq!(
+        (
+            sent_while_the_gate_was_held,
+            the_destroy_waited_for_its_pass,
+            destroyed.is_err(),
+            session.runtime.sent(),
+            session.handle.end_answer_owed(session.message),
+            session.store_row().await,
+        ),
+        (
+            Vec::new(),
+            true,
+            true,
+            vec![(
+                session.message,
+                session.sender,
+                PeerInputEndOutcome::EndedWithoutRun
+            )],
+            None,
+            Some("Abandoned".to_string()),
+        ),
+        "(answers sent while the third holder kept the gate, the destroy was still waiting for \
+         its pass then, the destroy failed, answers sent once the holder let go, still owed for \
+         the message, the message's row in the store)"
     );
 }
 

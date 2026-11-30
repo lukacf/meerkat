@@ -431,10 +431,13 @@ impl MeerkatMachine {
 
     /// Send, through `runtime`, every answer the session's machine holds as
     /// owed for an accepted peer input that ended before a run finished with it
-    /// (`peer_end_answers_owed`). The registration's teardown calls this
-    /// after its drain abandoned what was queued and before its final stage
-    /// closes the session's handles: past that point no claim can be
-    /// applied, and nothing is sent. Each send claims its entry first
+    /// (`peer_end_answers_owed`). An end of the session calls this once its
+    /// sweep is done (a retire, and a stop's cleanup whatever it answered),
+    /// and the pass an end owns runs it ([`OwedPeerEndAnswerPass`]: a
+    /// destroy, the sweep of a retired runtime, an unregister). Past the
+    /// unregister's final stage, which closes the session's handles, no
+    /// claim can be applied and nothing is sent. Each send claims its entry
+    /// first
     /// ([`meerkat_core::agent::CommsRuntime::send_peer_input_end_answer`]),
     /// so an entry a completion bridge already answered is skipped by the
     /// machine, and a send the transport refuses is not repeated. The whole
@@ -517,9 +520,14 @@ impl MeerkatMachine {
 /// the store may never hold. A list read under the gate names only entries
 /// of ends that have finished: committed, or failed, and then the session's
 /// durability health refuses the claim. The gate is taken as a live
-/// session's work takes it: a free gate is taken also on a degraded
-/// session, and where another holder keeps it while the session degrades
-/// the pass sends nothing. The wait for the gate counts in the bound.
+/// session's work takes it, with one difference
+/// ([`SessionMutationGate::lock_for_owed_peer_end_answers`]): a free gate
+/// is taken also on a degraded session; where another holder keeps it on a
+/// session that degraded only after a committed end, the pass waits for
+/// it, since that is the state in which its claims still apply; where
+/// another holder keeps it on a session degraded in any other way, the
+/// pass ends at once and sends nothing, since every claim would be
+/// refused. The wait for the gate counts in the bound.
 async fn send_owed_peer_end_answers_of(
     session_id: &SessionId,
     authority: &Arc<std::sync::Mutex<crate::meerkat_machine::dsl::MeerkatMachineAuthority>>,
@@ -528,10 +536,10 @@ async fn send_owed_peer_end_answers_of(
 ) {
     let send_all = async {
         let owed: Vec<uuid::Uuid> = {
-            let Ok(_gate) = mutation_gate.lock_live().await else {
+            let Ok(_gate) = mutation_gate.lock_for_owed_peer_end_answers().await else {
                 tracing::debug!(
                     %session_id,
-                    "the session degraded under another holder of its mutation gate; no answer for an ended peer input is sent by this pass"
+                    "the session needs a durability reload under another holder of its mutation gate; no answer for an ended peer input is sent by this pass"
                 );
                 return;
             };
@@ -571,18 +579,24 @@ async fn send_owed_peer_end_answers_of(
 }
 
 /// One pass over the answers a session's machine holds as owed for peer
-/// inputs that ended, owed by the end that made them owed: a destroy, or the
-/// sweep of a retired runtime.
+/// inputs that ended, owed by the end that made them owed: a destroy, the
+/// sweep of a retired runtime, or an unregister.
 ///
-/// The end takes it while it holds the session's mutation gate
-/// ([`MeerkatMachine::owed_peer_end_answer_pass`]) and [owes](Self::owe) it
-/// where its durable commit landed. The pass then runs once, in work the
+/// A destroy and the sweep take it while they hold the session's mutation
+/// gate ([`MeerkatMachine::owed_peer_end_answer_pass`]) and [owe](Self::owe)
+/// it where their durable commit landed. An unregister takes it through the
+/// runtime its drain served, once it has stopped that drain
+/// ([`MeerkatMachine::owed_peer_end_answer_pass_through`]), and owes it at
+/// once: its pass runs whatever the teardown then answers, and where the
+/// sweep's commit did not land the session's durability health refuses the
+/// pass's claims. The pass then runs once, in work the
 /// machine's cleanup runtime owns: when the end [releases](Self::release)
 /// it, which waits for the pass, or when it drops owing, which does not. So
 /// an end that fails after its commit still sends what it made owed, and a
 /// caller dropped while the end is in flight, or while the pass is sending,
-/// does not stop it. An end whose commit did not land never owes it: the
-/// store then holds its inputs as they were, and nothing is sent for them.
+/// does not stop it. A destroy or a sweep whose commit did not land never
+/// owes it: the store then holds its inputs as they were, and nothing is
+/// sent for them.
 ///
 /// It holds one bit and no list. What is owed stays the machine's
 /// (`peer_end_answers_owed`): the pass reads it there when it runs and
@@ -608,7 +622,8 @@ struct OwedPeerEndAnswerPassBinding {
 }
 
 impl OwedPeerEndAnswerPass {
-    /// The end's durable commit landed: what it made owed is to be sent.
+    /// What the end made owed is to be sent: a destroy's or a sweep's
+    /// durable commit landed, or an unregister has stopped its drain.
     pub(crate) fn owe(&mut self) {
         self.owed = true;
     }

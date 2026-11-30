@@ -3109,6 +3109,18 @@ enum RecoveredTurnRetention {
 /// abandoned with a receipt (a failed or refused run, a failed resumed run,
 /// a runtime termination) is a failure of its tracked turn, never a
 /// completion and never a turn left Pending. Nothing is dispatched for it.
+///
+/// One pair is refused: a receipt of the completed family (the runtime's
+/// class of the outcome is completed, completed without a result, or a
+/// pending callback) beside a terminal that is not consumed. A run that
+/// reaches any of those commits its output and consumes its inputs, so the
+/// pair is two stored facts in disagreement, and no completion is reported
+/// from it.
+///
+/// The caller does with a released receipt what it always did for a
+/// consumed input: it scans the durable log for the input's published
+/// interaction terminal within the bind budget and records the turn's
+/// outcome once, when that terminal binds.
 fn recovered_completion_read(
     terminal_outcome: Option<&meerkat_runtime::input_state::InputTerminalOutcome>,
     receipt: Result<
@@ -3118,6 +3130,7 @@ fn recovered_completion_read(
     bounded: bool,
 ) -> Result<DirectedCompletionRead, RecoveredTurnRetention> {
     use meerkat_runtime::RuntimeDriverError;
+    use meerkat_runtime::completion::CompletionClass;
     use meerkat_runtime::input_state::InputTerminalOutcome;
 
     let Some(terminal_outcome) = terminal_outcome else {
@@ -3125,6 +3138,17 @@ fn recovered_completion_read(
     };
     let consumed = matches!(terminal_outcome, InputTerminalOutcome::Consumed);
     match receipt {
+        Ok(Some(outcome))
+            if !consumed
+                && matches!(
+                    outcome.class(),
+                    CompletionClass::Completed
+                        | CompletionClass::CompletedWithoutResult
+                        | CompletionClass::CallbackPending
+                ) =>
+        {
+            Err(RecoveredTurnRetention::ReceiptContradictsTerminal)
+        }
         Ok(Some(outcome)) => Ok(DirectedCompletionRead::Released(
             CompletionTerminalExpectation::from_completion(outcome),
         )),

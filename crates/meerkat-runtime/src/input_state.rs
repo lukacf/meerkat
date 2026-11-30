@@ -4684,7 +4684,8 @@ mod tests {
     /// carried out, so a reader that cannot read it must not conclude
     /// anything from the row; it cannot. This row pins the decode failure of
     /// the released enums; what a whole binary without the reason does at
-    /// registration is a separate run (see the upgrade notes).
+    /// registration is a separate run (see the CHANGELOG entry of this
+    /// change, which says what two probes of an earlier build showed).
     #[test]
     fn a_released_v0_9_4_reader_fails_closed_on_the_resumed_run_failed_reason() {
         use released_v0_9_4_terminal_outcome as released;

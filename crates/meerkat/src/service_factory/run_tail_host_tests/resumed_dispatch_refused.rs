@@ -43,6 +43,64 @@ struct RefusesTheResumedDispatch {
     /// Refuse every dispatch before it runs, a resumed one or not. The
     /// counter then counts every dispatch the step refused.
     refuses_everything: bool,
+    /// Refuse the first dispatch the step sees, whatever its kind, and pass
+    /// every later one on. The counter counts the refused one.
+    refuses_the_first: bool,
+    /// Where set, the step also stands in for a terminal publication
+    /// capability, and records every interaction terminal the runtime hands
+    /// it to publish, by its kind, in order. The surface's own executor of
+    /// a plain session has no such capability, and the runtime admits a
+    /// directed input only to a session whose executor has one (a mob
+    /// member's has).
+    published: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+/// The publication capability the step stands in for: it records each
+/// terminal it is handed and answers it with a receipt.
+struct RecordingPublication {
+    published: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn record_published(published: &std::sync::Mutex<Vec<String>>, events: &[AgentEvent]) {
+    let mut published = published.lock().unwrap();
+    for event in events {
+        published.push(match event {
+            AgentEvent::InteractionFailed {
+                interaction_id,
+                reason,
+            } => format!("interaction_failed for {interaction_id} because {reason}"),
+            AgentEvent::InteractionComplete { interaction_id, .. } => {
+                format!("interaction_complete for {interaction_id}")
+            }
+            _ => "another event".to_string(),
+        });
+    }
+}
+
+/// The one terminal the runtime owes a directed input that ended with a
+/// failed resumed run: the interaction's failure, naming the interaction
+/// and carrying the refusal's own words.
+fn the_failed_terminal_of(directed: &meerkat_core::lifecycle::InputId) -> String {
+    format!(
+        "interaction_failed for {directed} because the resumed dispatch is refused ahead of the \
+         session service"
+    )
+}
+
+#[async_trait::async_trait]
+impl meerkat_core::lifecycle::CoreExecutorPublicationHandle for RecordingPublication {
+    async fn publish_interaction_terminals(
+        &self,
+        events: &[AgentEvent],
+    ) -> Result<Vec<CoreInteractionTerminalPublicationReceipt>, CoreExecutorError> {
+        let first_seq = self.published.lock().unwrap().len() as u64 + 1;
+        record_published(&self.published, events);
+        events
+            .iter()
+            .zip(first_seq..)
+            .map(|(event, seq)| CoreInteractionTerminalPublicationReceipt::try_new(event, seq))
+            .collect()
+    }
 }
 
 #[async_trait::async_trait]
@@ -63,7 +121,12 @@ impl CoreExecutor for RefusesTheResumedDispatch {
     fn publication_handle(
         &self,
     ) -> Option<Arc<dyn meerkat_core::lifecycle::CoreExecutorPublicationHandle>> {
-        self.inner.publication_handle()
+        match &self.published {
+            Some(published) => Some(Arc::new(RecordingPublication {
+                published: Arc::clone(published),
+            })),
+            None => self.inner.publication_handle(),
+        }
     }
     fn machine_managed_post_stop_unregister(&self) -> bool {
         self.inner.machine_managed_post_stop_unregister()
@@ -98,6 +161,12 @@ impl CoreExecutor for RefusesTheResumedDispatch {
             .turn_metadata()
             .and_then(|metadata| metadata.execution_kind)
             == Some(RuntimeExecutionKind::ResumeRun);
+        if std::mem::take(&mut self.refuses_the_first) {
+            self.resumed_dispatches.fetch_add(1, Ordering::SeqCst);
+            return Err(CoreExecutorError::apply_failed_primitive_rejected(
+                "the first dispatch is refused ahead of the session service",
+            ));
+        }
         if self.refuses_everything {
             self.resumed_dispatches.fetch_add(1, Ordering::SeqCst);
             return Err(CoreExecutorError::apply_failed_primitive_rejected(
@@ -158,6 +227,15 @@ impl CoreExecutor for RefusesTheResumedDispatch {
         &mut self,
         events: &[AgentEvent],
     ) -> Result<Vec<CoreInteractionTerminalPublicationReceipt>, CoreExecutorError> {
+        if let Some(published) = &self.published {
+            let first_seq = published.lock().unwrap().len() as u64 + 1;
+            record_published(published, events);
+            return events
+                .iter()
+                .zip(first_seq..)
+                .map(|(event, seq)| CoreInteractionTerminalPublicationReceipt::try_new(event, seq))
+                .collect();
+        }
         self.inner.publish_interaction_terminals(events).await
     }
     async fn publish_boundary_appends_discarded(
@@ -197,7 +275,7 @@ async fn materialize_behind_the_step(
     session: meerkat_core::Session,
     holds_instead: bool,
 ) -> Arc<AtomicUsize> {
-    materialize_with_step(start, session, holds_instead, false).await
+    materialize_with_step(start, session, holds_instead, false, false, None).await
 }
 
 /// Materialize `session` with the surface's executor behind a step that
@@ -206,7 +284,38 @@ async fn materialize_refusing_every_dispatch(
     start: &Start,
     session: meerkat_core::Session,
 ) -> Arc<AtomicUsize> {
-    materialize_with_step(start, session, false, true).await
+    materialize_with_step(start, session, false, true, false, None).await
+}
+
+/// Materialize `session` with the surface's executor behind a step that
+/// refuses the first dispatch it sees and passes every later one on.
+/// Returns how many it refused.
+async fn materialize_refusing_the_first_dispatch(
+    start: &Start,
+    session: meerkat_core::Session,
+) -> Arc<AtomicUsize> {
+    materialize_with_step(start, session, false, false, true, None).await
+}
+
+/// Materialize `session` with the surface's executor behind the step that
+/// refuses the resumed dispatch. Returns how many resumed dispatches it
+/// refused, and the interaction terminals the runtime handed the executor
+/// to publish.
+async fn materialize_refusing_the_resumed_dispatch_recording(
+    start: &Start,
+    session: meerkat_core::Session,
+) -> (Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+    let published = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let refused = materialize_with_step(
+        start,
+        session,
+        false,
+        false,
+        false,
+        Some(Arc::clone(&published)),
+    )
+    .await;
+    (refused, published)
 }
 
 async fn materialize_with_step(
@@ -214,6 +323,8 @@ async fn materialize_with_step(
     session: meerkat_core::Session,
     holds_instead: bool,
     refuses_everything: bool,
+    refuses_the_first: bool,
+    published: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 ) -> Arc<AtomicUsize> {
     let resumed_dispatches = Arc::new(AtomicUsize::new(0));
     let request = CreateSessionRequest {
@@ -243,6 +354,8 @@ async fn materialize_with_step(
                     resumed_dispatches,
                     holds_instead,
                     refuses_everything,
+                    refuses_the_first,
+                    published,
                 }) as Box<dyn CoreExecutor>
             }
         },
@@ -1175,6 +1288,8 @@ async fn a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_c
                 "current_state": "abandoned",
                 "terminal_outcome": "abandoned",
                 "attempt_count": 3,
+                "recovery_count": 0,
+                "last_boundary_sequence": null,
                 "names_the_run": null,
                 "history": [
                     "accepted -> queued (QueueAccepted)",
@@ -1281,6 +1396,8 @@ async fn public_reading_of(
             "current_state": status["current_state"],
             "terminal_outcome": status["terminal_outcome"],
             "attempt_count": status["attempt_count"],
+            "recovery_count": status["recovery_count"],
+            "last_boundary_sequence": status["last_boundary_sequence"],
             "names_the_run": run.map(|run| status["last_run_id"] == serde_json::json!(run.to_string())),
             "history": history,
         },
@@ -1330,6 +1447,8 @@ fn the_public_readings_of_the_settled_session() -> serde_json::Value {
                 "current_state": "abandoned",
                 "terminal_outcome": "abandoned",
                 "attempt_count": 1,
+                "recovery_count": 0,
+                "last_boundary_sequence": null,
                 "names_the_run": true,
                 "history": [
                     "accepted -> queued (QueueAccepted)",
@@ -1347,6 +1466,8 @@ fn the_public_readings_of_the_settled_session() -> serde_json::Value {
                 "current_state": "consumed",
                 "terminal_outcome": "completed",
                 "attempt_count": 1,
+                "recovery_count": 0,
+                "last_boundary_sequence": 1,
                 "names_the_run": null,
                 "history": [
                     "accepted -> queued (QueueAccepted)",
@@ -1368,7 +1489,9 @@ fn the_public_readings_of_the_settled_session() -> serde_json::Value {
 /// Both read "abandoned", and neither carries the reason. The status's
 /// history never shows the input applied, although run A's committed rounds
 /// took its content: its last step is staged to abandoned, after the steps
-/// in which recovery kept it bound to the resumable run. So the status by
+/// in which recovery kept it bound to the resumable run (the history holds
+/// that step twice; it is pinned as the product prints it, and why it is
+/// recorded twice is not established here). So the status by
 /// itself does not say whether the content was carried out; its last run id
 /// names the run whose own status and transcript say what happened. The
 /// input that ended at the attempt cap (the pin row above) reads the same
@@ -1449,4 +1572,487 @@ async fn the_status_and_the_recall_of_a_failed_resumed_runs_input_head_canonical
 #[tokio::test]
 async fn the_status_and_the_recall_of_a_failed_resumed_runs_input_whole_blob() {
     the_status_and_the_recall_of_a_failed_resumed_runs_input(false).await;
+}
+
+// ---------------------------------------------------------------------------
+// Controls of the status: an ordinary stop, and an ordinary failed run retried
+// ---------------------------------------------------------------------------
+
+/// CONTROL, unchanged by the settlement of a failed resumed run: what a
+/// caller reads of a queued input that an ordinary stop ended. A run is held
+/// at its first model call with a prompt queued behind it, and the
+/// session's registration is stopped with the default disposition, which
+/// ends every input that has not ended.
+async fn the_status_of_an_input_an_ordinary_stop_ended(head_canonical: bool) {
+    let root = TempDir::new().expect("temp");
+    let stores = DiskStores::new(head_canonical, &root);
+    let client = Arc::new(ScriptedModel::new());
+    let start = stores.open(&root, &client);
+    let id = materialize_session(&start, meerkat_core::Session::new()).await;
+    client.push(Step::Held);
+    let (accepted, _held_waiter) = start
+        .machine
+        .accept_input_with_completion(&id, Input::Prompt(PromptInput::new("held", None)))
+        .await
+        .expect("the runtime admits the first prompt");
+    assert!(accepted.is_accepted());
+    tokio::time::timeout(DEADLINE, client.entered.acquire())
+        .await
+        .expect("the run reaches its model call")
+        .expect("model gate")
+        .forget();
+    let prompt = Input::Prompt(PromptInput::new("behind", None));
+    let behind = prompt.id().clone();
+    let (accepted, _behind_waiter) = start
+        .machine
+        .accept_input_with_completion(&id, prompt)
+        .await
+        .expect("the runtime admits the prompt queued behind the run");
+    assert!(accepted.is_accepted());
+
+    let registration = start
+        .machine
+        .current_session_registration_witnesses()
+        .await
+        .into_iter()
+        .find(|registration| registration.session_id() == &id)
+        .expect("the session's registration");
+    let unregistered = start
+        .machine
+        .unregister_session_registration_until_terminal_with_queued_inputs_if_current(
+            &registration,
+            meerkat_runtime::UnregisterQueuedInputs::Stop,
+        )
+        .await
+        .expect("the ordinary stop");
+    assert!(unregistered, "the stop ends the registration");
+
+    assert_eq!(
+        public_reading_of(&start, &id, &behind, None).await,
+        serde_json::json!({
+            "status": {
+                "current_state": "abandoned",
+                "terminal_outcome": "abandoned",
+                "attempt_count": 0,
+                "recovery_count": 0,
+                "last_boundary_sequence": null,
+                "names_the_run": null,
+                "history": [
+                    "accepted -> queued (QueueAccepted)",
+                    "queued -> abandoned (Abandon)",
+                ],
+            },
+            "recall": { "outcome": "already_terminal", "terminal": "abandoned" },
+            "the_wire_names_a_reason": false,
+        }),
+        "what a caller reads of a queued input an ordinary stop ended"
+    );
+    assert_eq!(
+        client.requests.load(Ordering::SeqCst),
+        1,
+        "the stopped input was never sent to the model: the one request is the held run's"
+    );
+}
+
+#[tokio::test]
+async fn the_status_of_an_input_an_ordinary_stop_ended_head_canonical() {
+    the_status_of_an_input_an_ordinary_stop_ended(true).await;
+}
+
+#[tokio::test]
+async fn the_status_of_an_input_an_ordinary_stop_ended_whole_blob() {
+    the_status_of_an_input_an_ordinary_stop_ended(false).await;
+}
+
+/// CONTROL, unchanged by the settlement of a failed resumed run: what a
+/// caller reads of an input whose first ordinary dispatch was refused ahead
+/// of the session service and that then ran. The run has no tail, so the
+/// refusal is an ordinary failure: the input is queued for another attempt,
+/// runs, and reads completed.
+async fn the_status_of_an_input_whose_first_ordinary_dispatch_failed_and_that_then_ran(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = DiskStores::new(head_canonical, &root);
+    let client = Arc::new(ScriptedModel::new());
+    client.push(Step::Text("the answer"));
+    let start = stores.open(&root, &client);
+    let session = meerkat_core::Session::new();
+    let id = session.id().clone();
+    let refused = materialize_refusing_the_first_dispatch(&start, session).await;
+    let prompt = Input::Prompt(PromptInput::new("retried", None));
+    let retried = prompt.id().clone();
+    let (accepted, _waiter) = start
+        .machine
+        .accept_input_with_completion(&id, prompt)
+        .await
+        .expect("the runtime admits the prompt");
+    assert!(accepted.is_accepted());
+    let ended = ended_row(&start, &id, &retried).await;
+    assert_eq!(
+        (ended.seed.phase, ended.seed.terminal_outcome.clone()),
+        ran_and_consumed(),
+        "the input ran after its first dispatch was refused"
+    );
+    wait_for_committed_rows(
+        &start,
+        &id,
+        &[
+            "user retried".to_string(),
+            "assistant the answer".to_string(),
+        ],
+        "the retried run commits its turn",
+    )
+    .await;
+    assert_eq!(
+        public_reading_of(&start, &id, &retried, None).await,
+        serde_json::json!({
+            "status": {
+                "current_state": "consumed",
+                "terminal_outcome": "completed",
+                "attempt_count": 2,
+                "recovery_count": 0,
+                "last_boundary_sequence": 1,
+                "names_the_run": null,
+                "history": [
+                    "accepted -> queued (QueueAccepted)",
+                    "queued -> staged (StageForRun)",
+                    "staged -> queued (ResolveStagedRollback)",
+                    "queued -> staged (StageForRun)",
+                    "staged -> applied (MarkApplied)",
+                    "applied -> applied_pending_consumption (MarkAppliedPendingConsumption)",
+                    "applied_pending_consumption -> consumed (Consume)",
+                ],
+            },
+            "recall": { "outcome": "already_terminal", "terminal": "completed" },
+            "the_wire_names_a_reason": false,
+        }),
+        "what a caller reads of an input that ran at its second attempt"
+    );
+    assert_eq!(
+        (
+            refused.load(Ordering::SeqCst),
+            client.requests.load(Ordering::SeqCst)
+        ),
+        (1, 1),
+        "one dispatch was refused, and the model was asked once"
+    );
+}
+
+#[tokio::test]
+async fn the_status_of_an_input_whose_first_ordinary_dispatch_failed_and_that_then_ran_head_canonical()
+ {
+    the_status_of_an_input_whose_first_ordinary_dispatch_failed_and_that_then_ran(true).await;
+}
+
+#[tokio::test]
+async fn the_status_of_an_input_whose_first_ordinary_dispatch_failed_and_that_then_ran_whole_blob()
+{
+    the_status_of_an_input_whose_first_ordinary_dispatch_failed_and_that_then_ran(false).await;
+}
+
+// ---------------------------------------------------------------------------
+// A resumed run started by a directed input
+// ---------------------------------------------------------------------------
+
+/// A peer message that is the input of a directed interaction: the runtime
+/// owes the interaction a terminal when the input's run ends.
+fn directed_peer_message(
+    body: &str,
+    interaction: meerkat_core::interaction::InteractionId,
+) -> Input {
+    use meerkat_runtime::input::{
+        InputDurability, InputHeader, InputOrigin, InputVisibility, PeerConvention, PeerInput,
+    };
+    Input::Peer(PeerInput {
+        directed_interaction_id: Some(interaction),
+        objective_id: None,
+        system_prompts: Vec::new(),
+        injected_context: Vec::new(),
+        sender_taint: None,
+        header: InputHeader {
+            ingress_context: None,
+            retained_resume: None,
+            authority_association: None,
+            // A directed input's id is its interaction's id.
+            id: meerkat_core::lifecycle::InputId::from_uuid(interaction.0),
+            timestamp: chrono::Utc::now(),
+            source: InputOrigin::Peer {
+                peer_id: "peer-1".into(),
+                display_identity: None,
+                // A directed input names the runtime it came from.
+                runtime_id: Some(LogicalRuntimeId("peer-runtime-1".to_string())),
+            },
+            durability: InputDurability::Durable,
+            visibility: InputVisibility::default(),
+            // A directed input carries its interaction's id as its
+            // idempotency key and its correlation id too, as the runtime's
+            // admission requires.
+            idempotency_key: Some(meerkat_runtime::identifiers::IdempotencyKey(
+                interaction.to_string(),
+            )),
+            supersession_key: None,
+            correlation_id: Some(meerkat_runtime::identifiers::CorrelationId(interaction.0)),
+            requester: None,
+        },
+        convention: Some(PeerConvention::Message),
+        content: body.into(),
+        payload: None,
+        handling_mode: None,
+        in_reply_to: None,
+    })
+}
+
+/// The first host: a run started by a directed input holds a round commit
+/// and waits on the model when the power goes out. Returns the stores the
+/// power cut leaves, the session, the run and the directed input.
+async fn power_cut_with_a_directed_run_held(
+    head_canonical: bool,
+    root: &TempDir,
+    after_the_cut: &TempDir,
+) -> (
+    DiskStores,
+    SessionId,
+    RunId,
+    meerkat_core::lifecycle::InputId,
+) {
+    let stores = DiskStores::new(head_canonical, root);
+    let client = Arc::new(ScriptedModel::new());
+    let first = stores.open(root, &client);
+    // The first host's executor has the publication capability too: the
+    // runtime admits a directed input only to a session that has one.
+    let session = meerkat_core::Session::new();
+    let id = session.id().clone();
+    let _ = materialize_refusing_the_resumed_dispatch_recording(&first, session).await;
+    client.push(Step::Tool);
+    client.push(Step::Held);
+    let directed = directed_peer_message(
+        "first",
+        meerkat_core::interaction::InteractionId(uuid::Uuid::new_v4()),
+    );
+    let directed_id = directed.id().clone();
+    let (admitted, _waiter) = first
+        .machine
+        .accept_input_with_completion(&id, directed)
+        .await
+        .expect("the runtime admits the directed input");
+    assert!(admitted.is_accepted());
+    tokio::time::timeout(DEADLINE, client.entered.acquire())
+        .await
+        .expect("the directed run reaches its second model call")
+        .expect("model gate")
+        .forget();
+    let run = tail_run(&first, &id)
+        .await
+        .expect("the directed run's round commit stands as the provisional tail");
+    (stores.power_cut_copy(after_the_cut), id, run, directed_id)
+}
+
+/// Wait until the run's tail is closed.
+async fn wait_for_the_tail_to_close(start: &Start, id: &SessionId) {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while tail_run(start, id).await.is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run's tail is closed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until the executor was handed at least one interaction terminal.
+async fn wait_for_a_publication(published: &Arc<std::sync::Mutex<Vec<String>>>) {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while published.lock().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the runtime hands the directed input's terminal to the executor"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A resumed run started by a directed input, refused ahead of the session
+/// service: the input ends with the failed resumed run, the runtime hands
+/// its failed interaction terminal to the executor's publication exactly
+/// once, and the input is not dispatched again. A later host that opens
+/// what the settlement left publishes nothing more and resumes nothing.
+///
+/// What this row does not show: who receives the published terminal. The
+/// publication capability here is the step's stand-in, which records what
+/// the runtime hands it and answers with a receipt; no peer and no tracked
+/// turn of a mob listens, and a mob member's own executor is not in the
+/// row. Nor does it show a flow step's input, a cut between the hand-over
+/// of the terminal and the recording of its receipt, or a publication that
+/// fails or is absent and leaves the terminal owed (the stand-in always
+/// answers a receipt).
+async fn a_refused_resumed_dispatch_of_a_directed_input_publishes_its_failed_terminal_once(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let after_the_cut = TempDir::new().expect("temp");
+    let (restarted, id, run, directed) =
+        power_cut_with_a_directed_run_held(head_canonical, &root, &after_the_cut).await;
+
+    let client = Arc::new(ScriptedModel::new());
+    let start = restarted.open(&after_the_cut, &client);
+    let (resumed_dispatches, published) = materialize_refusing_the_resumed_dispatch_recording(
+        &start,
+        restarted.stored_session(&start, &id).await,
+    )
+    .await;
+    let ended = ended_row(&start, &id, &directed).await;
+    assert_eq!(
+        (ended.seed.phase, ended.seed.terminal_outcome.clone()),
+        run_a_input_ended_with_the_run(),
+        "the directed input ends with the failed resumed run"
+    );
+    assert_eq!(
+        ended.seed.last_run_id.as_ref(),
+        Some(&run),
+        "the directed input was not staged for another run"
+    );
+    wait_for_the_tail_to_close(&start, &id).await;
+    wait_for_a_publication(&published).await;
+
+    client.push(Step::Text("after the recovery"));
+    let outcome = turn(&start, &id, "again").await;
+    assert!(
+        matches!(outcome, Some(CompletionOutcome::Completed(ref run)) if run.text == "after the recovery"),
+        "a later ordinary prompt completes: {outcome:?}"
+    );
+    assert_eq!(
+        (
+            published.lock().unwrap().clone(),
+            resumed_dispatches.load(Ordering::SeqCst),
+            client.requests.load(Ordering::SeqCst),
+        ),
+        (vec![the_failed_terminal_of(&directed)], 1, 1),
+        "counted once the later prompt has ended: the directed input's failed terminal was \
+         handed to the publication once, the run was dispatched as a resumed run once, and only \
+         the later prompt called the model"
+    );
+
+    // The power goes out after the settlement. The next host publishes
+    // nothing more for the directed input and resumes nothing.
+    let after_the_settlement = TempDir::new().expect("temp");
+    let left = restarted.power_cut_copy(&after_the_settlement);
+    let later_client = Arc::new(ScriptedModel::new());
+    let later = left.open(&after_the_settlement, &later_client);
+    let (later_resumed, later_published) = materialize_refusing_the_resumed_dispatch_recording(
+        &later,
+        left.stored_session(&later, &id).await,
+    )
+    .await;
+    later_client.push(Step::Text("on the later host"));
+    let outcome = turn(&later, &id, "once more").await;
+    assert!(
+        matches!(outcome, Some(CompletionOutcome::Completed(ref run)) if run.text == "on the later host"),
+        "a prompt on the later host completes: {outcome:?}"
+    );
+    assert_eq!(
+        (
+            later_published.lock().unwrap().clone(),
+            later_resumed.load(Ordering::SeqCst),
+            later_client.requests.load(Ordering::SeqCst),
+        ),
+        (Vec::<String>::new(), 0, 1),
+        "counted once that prompt has ended: the later host published no terminal for the \
+         directed input, resumed nothing, and asked the model for its own prompt alone"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_resumed_dispatch_of_a_directed_input_publishes_its_failed_terminal_once_head_canonical()
+ {
+    a_refused_resumed_dispatch_of_a_directed_input_publishes_its_failed_terminal_once(true).await;
+}
+
+#[tokio::test]
+async fn a_refused_resumed_dispatch_of_a_directed_input_publishes_its_failed_terminal_once_whole_blob()
+ {
+    a_refused_resumed_dispatch_of_a_directed_input_publishes_its_failed_terminal_once(false).await;
+}
+
+/// The host that refused the directed run's resumed dispatch dies at the
+/// settlement boundary, before it handed the input's terminal to the
+/// publication. The next host hands it over, once.
+async fn a_restart_at_the_settlement_boundary_publishes_the_directed_terminal_once(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let after_the_cut = TempDir::new().expect("temp");
+    let (restarted, id, _run, directed) =
+        power_cut_with_a_directed_run_held(head_canonical, &root, &after_the_cut).await;
+
+    let second_client = Arc::new(ScriptedModel::new());
+    let second = restarted.open(&after_the_cut, &second_client);
+    let (reached, release) = second
+        .machine
+        .arm_runtime_loop_before_failed_resumed_run_tail_close_test_hook(id.clone());
+    let (second_resumed, second_published) = materialize_refusing_the_resumed_dispatch_recording(
+        &second,
+        restarted.stored_session(&second, &id).await,
+    )
+    .await;
+    tokio::time::timeout(DEADLINE, reached)
+        .await
+        .expect("the second host reaches the settlement boundary")
+        .expect("the gate reports");
+    let after_the_second_cut = TempDir::new().expect("temp");
+    let left_at_the_boundary = restarted.power_cut_copy(&after_the_second_cut);
+    assert_eq!(
+        (
+            second_published.lock().unwrap().clone(),
+            second_resumed.load(Ordering::SeqCst),
+        ),
+        (Vec::<String>::new(), 1),
+        "at the boundary the second host had refused the resumed dispatch once and had handed \
+         no terminal to the publication yet"
+    );
+
+    let client = Arc::new(ScriptedModel::new());
+    let start = left_at_the_boundary.open(&after_the_second_cut, &client);
+    let (resumed_dispatches, published) = materialize_refusing_the_resumed_dispatch_recording(
+        &start,
+        left_at_the_boundary.stored_session(&start, &id).await,
+    )
+    .await;
+    let ended = ended_row(&start, &id, &directed).await;
+    assert_eq!(
+        (ended.seed.phase, ended.seed.terminal_outcome.clone()),
+        run_a_input_ended_with_the_run(),
+        "the directed input stays as the second host ended it"
+    );
+    wait_for_the_tail_to_close(&start, &id).await;
+    wait_for_a_publication(&published).await;
+    client.push(Step::Text("after the recovery"));
+    let outcome = turn(&start, &id, "again").await;
+    assert!(
+        matches!(outcome, Some(CompletionOutcome::Completed(ref run)) if run.text == "after the recovery"),
+        "a later ordinary prompt completes: {outcome:?}"
+    );
+    assert_eq!(
+        (
+            published.lock().unwrap().clone(),
+            resumed_dispatches.load(Ordering::SeqCst),
+            client.requests.load(Ordering::SeqCst),
+        ),
+        (vec![the_failed_terminal_of(&directed)], 0, 1),
+        "counted once the later prompt has ended: the next host handed the directed input's \
+         failed terminal to the publication once, resumed nothing, and only the later prompt \
+         called the model"
+    );
+    drop(release);
+}
+
+#[tokio::test]
+async fn a_restart_at_the_settlement_boundary_publishes_the_directed_terminal_once_head_canonical()
+{
+    a_restart_at_the_settlement_boundary_publishes_the_directed_terminal_once(true).await;
+}
+
+#[tokio::test]
+async fn a_restart_at_the_settlement_boundary_publishes_the_directed_terminal_once_whole_blob() {
+    a_restart_at_the_settlement_boundary_publishes_the_directed_terminal_once(false).await;
 }

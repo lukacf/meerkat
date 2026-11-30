@@ -210,6 +210,30 @@ async fn settled_row(
     }
 }
 
+/// The completion type of `input_id`'s final receipt, waited for.
+async fn final_completion_type(rig: &DurableSteerRig, input_id: &InputId) -> serde_json::Value {
+    use crate::SessionServiceRuntimeExt as _;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let read = rig
+            .adapter
+            .input_terminal_completion(&rig.session_id, input_id)
+            .await;
+        match read {
+            Ok(Some(receipt)) => {
+                return serde_json::to_value(&receipt).expect("the receipt serializes")
+                    ["completion_type"]
+                    .clone();
+            }
+            other => assert!(
+                tokio::time::Instant::now() < deadline,
+                "the input's receipt becomes final: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// The run whose provisional tail the store holds for the session.
 async fn standing_tail_run(
     store: &Arc<dyn crate::store::RuntimeStore>,
@@ -1602,6 +1626,13 @@ fn a_stored_reason_no_binary_knows_does_not_decode() {
 /// its authority, so a successor cannot be reached by one. The row also
 /// reads what that reload dispatches: nothing of the run was settled, so the
 /// same run resumes from its tail and goes to an executor again.
+///
+/// Why no row fails on the earlier form of the mark (by the session's id,
+/// after the loop had released its authority): that form reaches a
+/// successor only when the successor registers between the release and the
+/// mark, a window inside one function of the loop that a test cannot open
+/// without a hook at that point in the product. This row therefore pins the
+/// property the present form relies on, and is green before and after.
 #[tokio::test]
 async fn a_reload_mark_of_a_failed_resumed_run_does_not_reach_a_successor_registration() {
     let (restarted, _steer) =
@@ -1925,6 +1956,17 @@ async fn an_input_a_committed_round_applied_ends_with_the_failed_resumed_run() {
         ended_with_the_run_row(),
         "the applied input ends with the run under the same reason, not as consumed"
     );
+    assert_eq!(
+        (
+            final_completion_type(rig, &restarted.batch).await,
+            final_completion_type(rig, &applied).await,
+        ),
+        (
+            serde_json::json!("abandoned_with_error"),
+            serde_json::json!("abandoned_with_error"),
+        ),
+        "each bound input keeps the failed run's receipt: the reason never stands without one"
+    );
 
     let later_id = a_later_input_runs(rig).await;
     assert_eq!(
@@ -1936,5 +1978,127 @@ async fn an_input_a_committed_round_applied_ends_with_the_failed_resumed_run() {
         rig.script.primitives()[1],
         vec![later_id],
         "the later input runs alone: neither bound input is dispatched again"
+    );
+}
+
+/// A terminal peer response of the kind that starts a run of its own: the
+/// runtime appends its notice and runs a content turn.
+fn terminal_peer_response() -> Input {
+    Input::Peer(crate::input::PeerInput {
+        directed_interaction_id: None,
+        objective_id: None,
+        system_prompts: Vec::new(),
+        injected_context: Vec::new(),
+        sender_taint: None,
+        header: steer_header(crate::input::InputOrigin::Peer {
+            peer_id: "11111111-1111-4111-8111-111111111111".into(),
+            display_identity: Some("analyst-rt".into()),
+            runtime_id: None,
+        }),
+        convention: Some(crate::input::PeerConvention::ResponseTerminal {
+            request_id: "22222222-2222-4222-8222-222222222222".into(),
+            status: crate::input::ResponseTerminalStatus::Completed,
+        }),
+        content: String::new().into(),
+        payload: Some(serde_json::json!({
+            "request_intent": "checksum_token",
+            "request_subject": "alpha beta gamma",
+            "token": "birch seventeen"
+        })),
+        handling_mode: None,
+        in_reply_to: None,
+    })
+}
+
+/// The turn-state site. A run started by a terminal peer response carries
+/// the intent "append the notice and run", which the loop's turn-state
+/// preparation accepts only for a content turn. When such a run resumes
+/// from its tail the resumed dispatch is stamped as a resumed run, so the
+/// preparation fails before the executor is asked, at every resume. That
+/// failure is one the loop hands over as replayable, so the run is settled
+/// as any failed resumed run is: its input ends with the run and is not
+/// dispatched again, the tail is closed, and a later input runs.
+///
+/// The tail is stood by the rig, as in the rows above; the first dispatch
+/// and the resume are the runtime's own.
+#[tokio::test]
+async fn a_resumed_run_of_a_terminal_peer_response_is_settled_at_its_turn_state_preparation() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let crashed = DurableSteerRig::persistent(Arc::clone(&store)).await;
+    let session_id = crashed.session_id.clone();
+    let response = terminal_peer_response();
+    let batch = response.id().clone();
+    crashed.admit(response).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crashed.script.apply_started.notified(),
+    )
+    .await
+    .expect("the response's own run starts");
+    let first = scripted_dispatches(&crashed);
+    assert_eq!(
+        first
+            .iter()
+            .map(|(_, kind, inputs)| (*kind, inputs.clone()))
+            .collect::<Vec<_>>(),
+        vec![(Some(RuntimeExecutionKind::ContentTurn), vec![batch.clone()])],
+        "the response starts a content turn of its own"
+    );
+    let crashed_run = crashed
+        .script
+        .active_run
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("active run");
+    super::next_request_recovery::observed_today::stand_continuable_run_tail(
+        &store,
+        &session_id,
+        &crashed_run,
+        std::slice::from_ref(&batch),
+    )
+    .await;
+    // The first runtime is never driven again, as when its process dies with
+    // the run open.
+    std::mem::forget(crashed);
+
+    let rig = DurableSteerRig::with_adapter_for_session(
+        Arc::new(
+            MeerkatMachine::persistent_without_blobs(Arc::clone(&store))
+                .expect("persistent machine"),
+        ),
+        session_id,
+    )
+    .await;
+    let end = settled_row(&store, &rig.session_id, &batch).await;
+    let resumed = scripted_dispatches(&rig);
+    assert_eq!(
+        (
+            end,
+            resumed
+                .iter()
+                .map(|(run_id, kind, _)| (run_id.clone(), *kind))
+                .collect::<Vec<_>>(),
+        ),
+        (ended_with_the_run_row(), Vec::new()),
+        "the resumed run's preparation fails before the executor is asked, and the input ends \
+         with the run"
+    );
+    assert!(
+        tail_closed(&store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    assert_eq!(
+        final_completion_type(&rig, &batch).await,
+        serde_json::json!("abandoned_with_error"),
+        "the input keeps the failed run's receipt"
+    );
+    let later_id = a_later_input_runs(&rig).await;
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![later_id]],
+        "counted once a later input has ended: the response was never handed to the executor \
+         after the restart, and the later input runs alone"
     );
 }

@@ -3587,14 +3587,17 @@ impl EphemeralRuntimeDriver {
             reason: Some(reason.into()),
         });
         state.updated_at = now;
-        // Every terminal phase this driver realizes passes here, in the
-        // critical section of the end itself: the end of a peer request's
-        // or a plain peer message's input is reported to the machine, which
-        // holds what the end was. An abandon may owe the peer an answer. A
-        // message whose input ended in any other way (a run finished with
-        // it, a later input superseded it, an aggregate absorbed it) owes
-        // nothing and its sender's record ends. A run that failed and whose
-        // input went back to its lane is no end and does not pass here.
+        // The terminal phases this driver realizes for an input it had
+        // queued pass here, in the critical section of the end itself: the
+        // end of a peer request's or a plain peer message's input is
+        // reported to the machine, which holds what the end was. An abandon
+        // may owe the peer an answer. A message whose input ended in any
+        // other way (a run finished with it, a later input superseded it,
+        // an aggregate absorbed it) owes nothing and its sender's record
+        // ends. Two things do not pass here. A run that failed and whose
+        // input went back to its lane is no end. An input consumed at its
+        // accept ends there: no completion is made for it, and the comms
+        // drain ends its sender's record itself.
         self.report_peer_input_end(input_id);
         Ok(())
     }

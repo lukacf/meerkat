@@ -883,11 +883,15 @@ async fn an_id_reused_across_two_peers_answers_only_the_peer_whose_input_held_it
 }
 
 /// The hold on an id ends with its reason. A peer's message holds its id
-/// until its input ended and its sender record was settled (or, where an
+/// until its input ended and its sender record ended with it (or, where an
 /// answer is owed for it, until that answer was claimed): once a run took
-/// the message and finished, and the bridge settled the record, another
-/// peer's message under the same id is admitted as any message is, and
-/// nobody is answered anything.
+/// the message and finished with it, the machine ended the record at the
+/// input's end, and another peer's message under the same id is admitted
+/// as any message is, and nobody is answered anything.
+///
+/// This is the row that drives the machine's arm for a message whose input
+/// ended with nothing owed, and it ends the input consumed. No row ends a
+/// message's input superseded or coalesced.
 #[tokio::test]
 async fn an_id_is_free_for_another_peer_once_the_message_that_held_it_ended_and_was_settled() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
@@ -937,6 +941,62 @@ async fn an_id_is_free_for_another_peer_once_the_message_that_held_it_ended_and_
         "(inputs admitted under the one id, answers sent)"
     );
     drain.abort();
+}
+
+/// A delivery admitted with nothing to wait for has no input left whose end
+/// could end the sender record it made. Where the drain starts no bridge it
+/// ends that record itself. A bridge it starts for a stream subscriber
+/// alone, with no completion, ends it the same way, so the id does not stay
+/// held for that sender until the registration ends. Nothing is owed,
+/// nobody is answered, and no terminal event is made up for the subscriber.
+///
+/// The row calls the bridge as the drain does. No peer delivery reaches the
+/// bridge this way today (a stream subscriber is a local reservation under
+/// the sender's own envelope id): the row holds the bridge to what the
+/// drain's other branch does.
+#[tokio::test]
+async fn a_bridge_with_no_completion_to_wait_for_ends_the_sender_record_of_its_delivery() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, _shown) = recording_session(&adapter).await;
+    let handle = peer_handle(&adapter, &session_id).await;
+    let sender = PeerId::new();
+    let id = InteractionId(Uuid::new_v4());
+    let corr_id = meerkat_core::PeerCorrelationId::from_uuid(id.0);
+    let runtime = AnsweringRuntime::new([], handle.clone());
+    handle
+        .message_received(corr_id, sender)
+        .expect("the message's sender is recorded");
+    assert_eq!(
+        handle.inbound_message_sender(corr_id),
+        Some(sender),
+        "before the bridge: the sender on record under the id"
+    );
+
+    let (subscriber, mut events) = mpsc::channel::<AgentEvent>(1);
+    let comms_runtime: Arc<dyn CommsRuntime> = runtime.clone();
+    spawn_completion_bridge(
+        Some(comms_runtime),
+        id,
+        Some(subscriber),
+        None,
+        Some(PeerInputEnd {
+            settles_message_from: Some(sender),
+        }),
+    );
+    until(
+        "the bridge ended the sender record of a delivery with no completion",
+        async || handle.inbound_message_sender(corr_id).is_none(),
+    )
+    .await;
+    assert_eq!(
+        (
+            runtime.answers(),
+            handle.end_answer_owed(corr_id),
+            events.try_recv().is_ok(),
+        ),
+        (Vec::new(), None, false),
+        "(answers sent, owed under the id, a terminal event handed to the subscriber)"
+    );
 }
 
 /// A loop that stops by itself, and the path of its watcher.

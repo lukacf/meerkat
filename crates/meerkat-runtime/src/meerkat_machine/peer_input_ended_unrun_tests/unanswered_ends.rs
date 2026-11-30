@@ -90,6 +90,18 @@
 //!   adapter unregisters none: nothing is ended or sent then. The mob
 //!   crate's rows run the other form only, a successor seated on a new
 //!   session;
+//! - a run that a store fence gap suspended resumes in the same process
+//!   with the peers' records standing, and its inputs' waiters were
+//!   answered at the suspension. When the resumed run then fails, the
+//!   runtime settles it in the process, which is no end of the session: an
+//!   input the run had only staged is owed an answer as unfinished, sent
+//!   at the session's next end, if one comes, and one a committed round
+//!   had applied keeps its record. No row drives a peer input through a
+//!   suspended or a resumed run;
+//! - a message whose input ended superseded or coalesced owes nothing and
+//!   its sender's record ends, as for one a run finished with (the row for
+//!   that arm of the machine, in the comms drain's rows, ends its input
+//!   consumed);
 //! - whether a send that the pass's bound cuts reached the peer.
 
 use super::*;

@@ -269,6 +269,8 @@ pub enum InboundIdClaim {
 /// - a reset of the runtime;
 /// - the recall of one queued input, which ends that input and no other;
 /// - a cancelled run;
+/// - a run that was resumed and then failed, which the runtime settles in
+///   the process;
 /// - the replacement of the runtime's executor;
 /// - a recycle of the runtime.
 ///
@@ -304,6 +306,12 @@ pub enum InboundIdClaim {
 ///   ended, and the peer's record stands. Its delivery has no waiter left
 ///   to observe a later end: when it ends while its session lives on, its
 ///   answer is owed and is sent at the session's next end, if one comes.
+///   The same holds for an input whose run a store fence gap suspended. Its
+///   waiter was answered at the suspension, and the run resumes in the same
+///   process with the peer's record standing: when the input then ends
+///   while its session lives on, for one because the resumed run failed,
+///   its answer is owed and is sent at the session's next end, if one
+///   comes.
 /// - A session whose comms drain serves no runtime runs no pass: what is
 ///   owed stays owed, unsent.
 /// - A stop whose cleanup fails runs no pass: what is still owed then is

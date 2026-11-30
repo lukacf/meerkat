@@ -877,8 +877,12 @@ pub fn spawn_comms_drain(
                                     .is_ok()
                                     .then_some(sender)
                             });
-                        // The end of a request's or a message's input is
-                        // answered or settled by the completion bridge below.
+                        // What the end of a request's or a message's input
+                        // owes is sent by the completion bridge below. A
+                        // message's sender record is ended by the machine
+                        // when its input ends with nothing owed, or below
+                        // where nothing was admitted with a completion to
+                        // wait for.
                         let peer_input_end = (is_inbound_peer_request
                             || candidate_class == PeerInputClass::ActionableMessage)
                             .then_some(PeerInputEnd {
@@ -19672,8 +19676,9 @@ struct PeerInputEnd {
 ///
 /// A completion bridge calls this when its waiter resolves, and nothing
 /// else: a waiter also resolves when its run failed and the input went back
-/// to its lane, and then the input has not ended, nothing is owed yet and
-/// the peer's record must stand for the input's real end.
+/// to its lane, or when a store fence gap suspended its run, and then the
+/// input has not ended, nothing is owed yet and the peer's record must
+/// stand for the input's real end.
 async fn answer_owed_peer_input_end(
     comms_runtime: &Arc<dyn CommsRuntime>,
     interaction_id: meerkat_core::interaction::InteractionId,
@@ -19796,6 +19801,7 @@ fn spawn_completion_bridge(
     peer_input_end: Option<PeerInputEnd>,
 ) {
     let comms_runtime = comms_runtime.map(|runtime| Arc::downgrade(&runtime));
+    let had_completion = handle.is_some();
     crate::tokio::spawn(async move {
         let delivered_terminal = if let Some(handle) = handle {
             match handle.try_wait().await {
@@ -19854,9 +19860,19 @@ fn spawn_completion_bridge(
         // holds an answer as owed for it. Whatever the waiter was answered,
         // the machine's own record decides, and the bridge ends no record:
         // a waiter also resolves when its run failed and the input went
-        // back to its lane, so the input may not have ended.
-        if let (Some(_), Some(runtime)) = (peer_input_end, runtime.as_ref()) {
-            answer_owed_peer_input_end(runtime, interaction_id).await;
+        // back to its lane, or when a store fence gap suspended its run,
+        // so the input may not have ended.
+        //
+        // A bridge started with no completion to wait for (a stream
+        // subscriber alone) has no input whose end the machine would see:
+        // the sender record its delivery made ends here, as it does where
+        // the drain starts no bridge.
+        if let (Some(end), Some(runtime)) = (peer_input_end, runtime.as_ref()) {
+            if had_completion {
+                answer_owed_peer_input_end(runtime, interaction_id).await;
+            } else {
+                settle_peer_input_end(runtime, interaction_id, end).await;
+            }
         }
         if !delivered_terminal && let Some(runtime) = runtime {
             runtime.abandon_interaction_stream(

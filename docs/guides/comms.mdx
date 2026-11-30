@@ -753,7 +753,8 @@ nothing is ended or sent then.
 
 These are not ends, and the session's record of such an input stands: a
 reset, the recall of one queued input (which ends that input and no other), a
-cancelled run, the replacement of the runtime's executor, and a recycle.
+cancelled run, a run that was resumed and then failed (the runtime settles it
+in the process), the replacement of the runtime's executor, and a recycle.
 
 What is not promised. The answer tells a sender what became of its input when
 it arrives. It is not a delivery promise, and a sender that reads nothing has
@@ -773,7 +774,12 @@ learned nothing about its input.
 - An input whose run failed and that went back to its lane has not ended,
   and the peer's record stands. Its delivery has no waiter left to observe a
   later end: when it ends while its session lives on, its answer is owed and
-  is sent at the session's next end, if one comes.
+  is sent at the session's next end, if one comes. The same holds for an
+  input whose run a store fence gap suspended. Its waiter was answered at the
+  suspension, and the run resumes in the same process with the peer's record
+  standing: when the input then ends while its session lives on, for one
+  because the resumed run failed, its answer is owed and is sent at the
+  session's next end, if one comes.
 - A session whose comms drain serves no runtime runs no pass.
 - A stop whose cleanup fails runs no pass: what is still owed then is sent at
   a retry of the stop or at the registration's next end, if one comes. An

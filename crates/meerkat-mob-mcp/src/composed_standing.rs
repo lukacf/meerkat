@@ -1387,6 +1387,14 @@ mod tests {
         state: &Arc<MobMcpState>,
         mobs: &[&MobId],
     ) -> Arc<dyn AgentToolDispatcher> {
+        Arc::new(surface_managing(state, mobs).await)
+    }
+
+    /// [`tools_managing`], as the surface itself.
+    async fn surface_managing(
+        state: &Arc<MobMcpState>,
+        mobs: &[&MobId],
+    ) -> crate::AgentMobToolSurface {
         let mut authority =
             meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
                 .expect("generated authority");
@@ -1403,7 +1411,7 @@ mod tests {
             )
             .expect("grant manage scope");
         }
-        Arc::new(crate::AgentMobToolSurface::new(
+        crate::AgentMobToolSurface::new(
             Arc::clone(state),
             None,
             authority,
@@ -1412,7 +1420,90 @@ mod tests {
             None,
             None,
             None,
-        ))
+        )
+    }
+
+    /// THE CALLER'S ADMISSION ASKS THE MOB'S ACTOR NOTHING. Whether the
+    /// tool's caller may view a mob is decided from the caller's own
+    /// authority, by MobMachine's stateless classification, before the mob
+    /// is observed. A caller that manages a mob is admitted to it and a
+    /// caller that does not is refused; both answers are the same, and are
+    /// given at once, after the mob's actor has ended, when there is no
+    /// actor left to ask. The tool's answer for the mob above then carries
+    /// no mark: the mob below cannot be observed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_callers_admission_is_decided_without_asking_the_mobs_actor() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = runtime_backed_state(root.path());
+        let (launch, helper) =
+            planner_owning_a_quiet_helper(&state, "composed-admit", "composed-admit-helper").await;
+        let manages_both = surface_managing(&state, &[&launch, &helper]).await;
+        let manages_the_launch = surface_managing(&state, &[&launch]).await;
+        let helper_handle = state
+            .handle_for(&helper)
+            .await
+            .expect("the helper's handle");
+
+        assert!(
+            manages_both
+                .may_view_for_standing(&helper, &helper_handle)
+                .await,
+            "a caller that manages the helper mob may view it"
+        );
+        assert!(
+            !manages_the_launch
+                .may_view_for_standing(&helper, &helper_handle)
+                .await,
+            "a caller that does not manage the helper mob may not"
+        );
+
+        // The helper mob's actor ends. The set still holds the mob's handle.
+        helper_handle
+            .shutdown()
+            .await
+            .expect("the helper mob's actor shuts down");
+        let asked_at = std::time::Instant::now();
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(5),
+            manages_both.may_view_for_standing(&helper, &helper_handle),
+        )
+        .await
+        .expect("the admission does not wait for an actor");
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            manages_the_launch.may_view_for_standing(&helper, &helper_handle),
+        )
+        .await
+        .expect("the refusal does not wait for an actor");
+        println!(
+            "ROW the helper mob's actor has ended: the caller that manages it admitted {admitted}, \
+             the caller that does not admitted {refused}, both after {:?}",
+            asked_at.elapsed()
+        );
+        assert!(admitted, "the verdict asked the ended actor");
+        assert!(!refused);
+
+        // The tool, for the caller that manages both: the mob below has no
+        // actor to observe, so nothing is composed over it; the answer is
+        // the mob's own and carries no mark.
+        let tools: Arc<dyn AgentToolDispatcher> =
+            Arc::new(surface_managing(&state, &[&launch, &helper]).await);
+        let listed = call_json(
+            &tools,
+            "mob_list_members",
+            json!({ "mob_id": launch.as_str(), "include_standing": true }),
+        )
+        .await;
+        let standing = &listed["standing"];
+        println!("ROW the tool, the helper mob's actor ended: {standing}");
+        assert!(standing["standing"].is_string(), "{standing}");
+        assert!(standing.get("composed").is_none(), "{standing}");
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
     }
 
     /// A LATE COMPOSED ANSWER IS UNKNOWN WITH THE TIMED-OUT CAUSE AND NO

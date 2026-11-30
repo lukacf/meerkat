@@ -1280,6 +1280,15 @@ impl AgentMobToolSurface {
     /// verdict), and the mob's host hides none of the mob's members from
     /// the caller's member tools. Nothing is granted here and nothing is
     /// kept; a refusal of either read answers `false`.
+    ///
+    /// The mob's actor is asked nothing for it. MobMachine's verdict is
+    /// taken from its stateless classification
+    /// ([`meerkat_mob::mob_machine_current_mob_admission`]), which is the
+    /// verdict the mob's own machine gives in every phase, and the rest is
+    /// read from the caller's authority, the mob's creation record and its
+    /// roster. So a mob the caller may not view is never waited on: how
+    /// long its actor takes to answer, or whether it answers at all,
+    /// cannot show in the caller's answer.
     pub(crate) async fn may_view_for_standing(&self, mob_id: &MobId, handle: &MobHandle) -> bool {
         let handle = handle.clone().with_command_authority(
             meerkat_mob::CommandAuthority::principal_for_agent(self.control_principal.clone()),
@@ -1289,7 +1298,7 @@ impl AgentMobToolSurface {
             .await
             .can_manage_mob(mob_id.as_str(), handle.incarnation());
         if !matches!(
-            handle.resolve_current_mob_admission(can_manage_mob).await,
+            meerkat_mob::mob_machine_current_mob_admission(can_manage_mob),
             Ok(meerkat_mob::CurrentMobAdmission::Allowed)
         ) {
             return false;

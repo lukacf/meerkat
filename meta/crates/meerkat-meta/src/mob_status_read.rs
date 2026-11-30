@@ -165,7 +165,7 @@ pub(crate) fn limits_of(handle: &MobHandle) -> MobStatusLimits {
 /// The facts of the member `identity` of `handle`'s mob, with the parked
 /// deliveries read from `backlog`, one reading of the lane gauge taken for
 /// the whole answer.
-pub(crate) fn member_facts(
+pub(crate) async fn member_facts(
     handle: &MobHandle,
     backlog: &MemberAdmissionBacklogSnapshot,
     identity: &AgentIdentity,
@@ -174,7 +174,7 @@ pub(crate) fn member_facts(
     let admission_parked = StatusFact::Observed {
         value: u64::try_from(parked).unwrap_or(u64::MAX),
     };
-    match handle.member_recorded_progress(identity) {
+    match handle.member_recorded_progress(identity).await {
         Some(progress) => MemberStatusAnswer::Facts {
             in_flight_work: StatusFact::Observed {
                 value: progress.in_flight_work,

@@ -2792,7 +2792,7 @@ The observation does not cover due schedules, deliveries held by another
 owner, or mobs that members created. The counts and `is_idle()` do not
 follow a peer message between the actor handing it off and the member
 accepting it as input; `standing()`, below, accounts for an item the mob
-hands to a member it hosts. From 0.9.20 one read of
+hands to a member it hosts. One read of
 the observation may wait, under a fixed bound: it asks a store about a
 member whose session the runtime does not hold, for two seconds at most in
 one observation.

@@ -1103,7 +1103,7 @@ Console answers a caller it does not show every member of the mob
 those members are doing, and hands a composed answer on to an administrator
 of the access configuration only: every other caller reads the
 `members_not_visible` answer in its place. The call needs the gateway's `mob_standing` feature capability
-(`supports_mob_standing`) beside `hosted_mobs`; a gateway before 0.9.20 has
+(`supports_mob_standing`) beside `hosted_mobs`; an earlier gateway has
 neither the capability nor the method, and the call raises
 `CapabilityUnavailableError` without sending anything.
 

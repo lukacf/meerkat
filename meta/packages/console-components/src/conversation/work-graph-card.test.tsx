@@ -210,6 +210,20 @@ describe("WorkGraphCard", () => {
     expect(onReadItem).toHaveBeenCalledTimes(3);
   });
 
+  test("a row's read is asked through each card's own handler", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const { rerender } = render(<WorkGraphCard entry={owedEntry(4)} actions={{ onReadItem: first }} />);
+    fireEvent.click(screen.getByTestId("workgraph-item:child-9"));
+    expect(first).toHaveBeenCalledTimes(1);
+    // Two work graphs can hold an item of the same id, each read through its
+    // own handler: what one handler was asked says nothing of the other.
+    rerender(<WorkGraphCard entry={owedEntry(4)} actions={{ onReadItem: second }} />);
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledWith({ itemId: "child-9", revision: 4 });
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+
   test("a row that owes no read asks for none, and a reader's card offers no button", () => {
     const onReadItem = vi.fn();
     render(<WorkGraphCard entry={owedEntry(4)} actions={{ onReadItem }} />);

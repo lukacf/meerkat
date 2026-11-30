@@ -64,8 +64,11 @@ const collapsedWorkGraphCards = new Set<string>();
 // The whole reads asked for while a row's detail is open, by item and
 // revision: a re-render or a remount of the open row asks nothing again. A
 // row forgets its own when its detail closes, so opening it again asks once
-// more if the read never came.
-const requestedWorkGraphItemReads = new Set<string>();
+// more if the read never came. The set is the handler's: two cards can hold
+// an item of the same id in two work graphs, each read through its own
+// handler, and one card's asking says nothing of the other's.
+type WorkGraphItemReader = NonNullable<WorkGraphCardActions["onReadItem"]>;
+let requestedWorkGraphItemReads = new WeakMap<WorkGraphItemReader, Set<string>>();
 
 function rememberFlag(registry: Set<string>, key: string, value: boolean): void {
   if (value) registry.add(key);
@@ -76,7 +79,7 @@ export const __workGraphCardUiState = {
   reset(): void {
     expandedWorkGraphItems.clear();
     collapsedWorkGraphCards.clear();
-    requestedWorkGraphItemReads.clear();
+    requestedWorkGraphItemReads = new WeakMap();
   },
 };
 
@@ -117,13 +120,15 @@ function ItemRow({
   actions?: WorkGraphCardActions | null;
 }) {
   const [expanded, setExpandedState] = useState(() => expandedWorkGraphItems.has(row.itemId));
+  const onReadItem = actions?.onReadItem;
   const setExpanded = (update: (value: boolean) => boolean) => {
     setExpandedState((value) => {
       const next = update(value);
       rememberFlag(expandedWorkGraphItems, row.itemId, next);
-      if (!next) {
-        for (const key of [...requestedWorkGraphItemReads]) {
-          if (key.startsWith(`${row.itemId}@`)) requestedWorkGraphItemReads.delete(key);
+      const asked = onReadItem ? requestedWorkGraphItemReads.get(onReadItem) : undefined;
+      if (!next && asked) {
+        for (const key of [...asked]) {
+          if (key.startsWith(`${row.itemId}@`)) asked.delete(key);
         }
       }
       return next;
@@ -131,14 +136,15 @@ function ItemRow({
   };
   const hasDetail = itemRowHasDetail(row);
   const detailOwed = row.detailOwed === true;
-  const onReadItem = actions?.onReadItem;
   // The open detail of a row whose text was not read at its revision asks
   // for the whole item, once for that revision while it stays open.
   useEffect(() => {
     if (!expanded || !detailOwed || !onReadItem) return;
+    const asked = requestedWorkGraphItemReads.get(onReadItem) ?? new Set<string>();
+    requestedWorkGraphItemReads.set(onReadItem, asked);
     const key = `${row.itemId}@${row.revision ?? ""}`;
-    if (requestedWorkGraphItemReads.has(key)) return;
-    requestedWorkGraphItemReads.add(key);
+    if (asked.has(key)) return;
+    asked.add(key);
     onReadItem({ itemId: row.itemId, revision: row.revision });
   }, [expanded, detailOwed, onReadItem, row.itemId, row.revision]);
   const terminal = row.status === "completed" || row.status === "cancelled" || row.status === "failed";
@@ -215,7 +221,7 @@ function ItemRow({
               className="cc-work-graph__item-also-under"
               data-testid={`workgraph-item:${row.itemId}:detail-owed`}
             >
-              The description, labels and evidence of this item were not read at this version.
+              The description of this item, and any labels or evidence not shown here, were not read at this version.
             </p>
           ) : null}
           {row.alsoUnder && row.alsoUnder.length > 0 ? (

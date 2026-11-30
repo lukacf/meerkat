@@ -241,6 +241,11 @@ keep each other turning. A writer whose bindings of the item are all of
 another mode (it coordinates, reviews, falsifies, judges or observes) is
 another writer, and its write is marked for every record of the item.
 
+A mark records that another wrote, and nothing more. It gives no binding
+a right to act, and it is no proof that a pursuer is still entitled when
+a turn is later asked for: that is decided then, from the binding, the
+item and the record as they stand.
+
 The answer of such a write keeps four things apart. The write was made:
 every record of the item took the mark, or was left on purpose by the
 ledger's rules, as when the goal's own pursuer wrote. The write was valid
@@ -255,9 +260,10 @@ nor makes it again on that answer.
 
 One consequence: while the ledger's head does not read, every write that
 carries a writer through a store that holds a witness is refused as a
-mark that could not be made, until the head reads again. A write made
-through the methods that carry no writer is still made, and marks
-nothing.
+mark that could not be made, until the head reads again. The caller
+refuses its operation and may ask again later. The methods that carry no
+writer are no way around it: a write made through them is committed
+without the mark it owes.
 
 One limit follows from how the first two cases are told apart: the ledger
 reads the count of stage attempts and nothing else. A turn the runtime

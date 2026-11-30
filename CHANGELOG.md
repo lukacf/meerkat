@@ -178,8 +178,10 @@ them.
   mark were committed is not known: the item read again tells which, and a
   caller neither reports the write as not made nor makes it again. While
   the ledger's head does not read, every write that carries a mark through
-  a handle that holds a witness answers `MarkNotMade`; the methods without
-  the suffix still write. A stored binding that is not known to be the
+  a handle that holds a witness answers `MarkNotMade`: the caller refuses
+  its operation and may ask again later; the methods without the suffix are
+  no way around it, since they commit the write without the mark it owes.
+  A stored binding that is not known to be the
   item's never fails the write: one of another item is not read, and one
   with no weighing record whose item cannot be told is passed over. A mark
   the ledger's rules leave on purpose is no error: the write is made. A
@@ -187,7 +189,11 @@ them.
   item. It pursues when it holds a Pursue binding of the item that is
   active or paused, as a member or as the host's operator that is the
   binding's target; a holder of bindings of other modes only is another
-  writer, and its write is marked. Each
+  writer, and its write is marked. A mark records that another wrote: it
+  gives no binding a right to act and proves nothing about who is entitled
+  when a turn is later asked for. The claim and the readiness observation
+  keep the answer `Ok(None)` of the methods they are named after: nothing
+  written, nothing marked. Each
   method has a default that drops the mark and calls the method it is named
   after, so an existing implementation compiles unchanged; a store that
   wraps a store with a ledger forwards them. `AttentionItemWriteMark` has

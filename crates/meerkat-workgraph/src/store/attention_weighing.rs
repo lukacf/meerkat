@@ -261,12 +261,13 @@ pub enum AttentionMarkedWriteError {
     /// or the mark could not be recorded: the weighing record named here,
     /// its binding or the ledger's head does not read. The write was not
     /// made, because a write that owes a mark is never committed without
-    /// it. It can be made again once the ledger reads, or through the
-    /// method without the suffix, which marks nothing. `binding_id` is
-    /// `None` when the ledger's head is what does not read: until the head
-    /// reads again every write that carries a mark through a handle that
-    /// holds a witness is answered so, and the methods without the suffix
-    /// still write.
+    /// it. A caller refuses its operation with this answer. Asking again
+    /// later through the same method is safe: nothing was committed. The
+    /// method without the suffix is no way around it: it would commit the
+    /// write without the mark it owes. `binding_id` is `None` when the
+    /// ledger's head is what does not read: every write that carries a
+    /// mark through a handle that holds a witness is then refused so,
+    /// until the head reads again.
     #[error(
         "the item write was not made: its mark for the attention weighing ledger could not be made (binding {binding_id:?}): {detail}"
     )]
@@ -4070,10 +4071,13 @@ pub(super) fn initialize_in_creating_transaction(
 /// of the item, neither its own nor another pursuer's: two pursuers of one
 /// item must not keep each other turning. The writer (a member, or the
 /// host's operator) pursues the item when it is the target of a binding of
-/// the item in the Pursue mode that is not terminal, paused ones included
+/// the item in the Pursue mode that is active or paused
 /// (`writer_pursues_through`), as the bindings read in this transaction,
 /// after the write's own binding updates. A writer that holds only
-/// bindings of other modes on the item is another writer. The ledger's
+/// bindings of other modes on the item is another writer. A mark records
+/// that another wrote: it gives no binding a right to act and proves
+/// nothing about who is entitled when a turn is later asked for. The
+/// ledger's
 /// rows alone do not say it (a row holds neither the binding's phase nor
 /// its mode, nor a binding that has no record
 /// yet), so the stored bindings of the item are read: those the rows
@@ -4181,8 +4185,9 @@ pub(super) fn mark_in_item_write_transaction(
 }
 
 /// Whether `writer` pursues `item` through `binding`: the binding is the
-/// item's, is of the Pursue mode, is not terminal (a paused one counts),
-/// and its target is the writer. This is the one place that says what
+/// item's, is of the Pursue mode, is active or paused (the two statuses
+/// are named, not "whatever is not terminal"), and its target is the
+/// writer. This is the one place that says what
 /// "the writer itself pursues the item" means for the mark of an item
 /// write; both stores ask it. A writer whose bindings of the item are all
 /// of other modes (it coordinates, reviews, falsifies, judges or observes)
@@ -4202,9 +4207,24 @@ fn writer_pursues_through(
     if binding.work_ref.realm_id != item.realm_id
         || binding.work_ref.namespace != item.namespace
         || binding.work_ref.item_id != item.id
-        || binding.mode != WorkAttentionMode::Pursue
-        || binding.status.is_terminal()
     {
+        return Ok(false);
+    }
+    // Both matches name every value, so a mode or a status added later
+    // does not compile here until somebody says whether it counts.
+    let pursuing_mode = match binding.mode {
+        WorkAttentionMode::Pursue => true,
+        WorkAttentionMode::Coordinate
+        | WorkAttentionMode::Review
+        | WorkAttentionMode::Falsify
+        | WorkAttentionMode::Judge
+        | WorkAttentionMode::Observe => false,
+    };
+    let active_or_paused = match binding.status {
+        WorkAttentionStatus::Active | WorkAttentionStatus::Paused { .. } => true,
+        WorkAttentionStatus::Superseded | WorkAttentionStatus::Stopped => false,
+    };
+    if !pursuing_mode || !active_or_paused {
         return Ok(false);
     }
     pursuit_of(
@@ -18545,6 +18565,137 @@ pub(super) mod tests {
         );
     }
 
+    /// Make the engine refuse the next commit calls that move an item, by
+    /// means the store's own connection allows and with nothing added to
+    /// the store: the file gets a deferred foreign key that every update
+    /// of an item violates, which the engine checks at the commit call and
+    /// nowhere before it.
+    fn refuse_commit_calls_that_move_an_item(scene: &Durable) {
+        scene
+            .raw()
+            .execute_batch(
+                "CREATE TABLE row_commit_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE row_commit_child (
+                     parent INTEGER NOT NULL REFERENCES row_commit_parent (id)
+                         DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER row_commit_refused AFTER UPDATE ON workgraph_items
+                 BEGIN
+                     INSERT INTO row_commit_child (parent) VALUES (1);
+                 END;",
+            )
+            .expect("the refusal of the commit call");
+    }
+
+    /// AT EACH OF THE FOUR SITES A MARKED WRITE THAT IS NOT MADE LEAVES
+    /// NOTHING, AND A FAILED COMMIT CALL IS ANSWERED "NOT KNOWN". Through
+    /// the update, the update with its bindings, the readiness observation
+    /// and the claim: a record of the item that does not read answers
+    /// `MarkNotMade` naming its binding; a ledger head that does not read
+    /// answers `MarkNotMade` naming none; and a commit call the engine
+    /// refuses answers `CommitNotKnown`. Each time a second store object
+    /// reads the item whole as it stood before the write, and the ledger's
+    /// rows are what they were.
+    #[tokio::test]
+    async fn attention_item_write_that_is_not_made_leaves_nothing_at_every_item_moving_site() {
+        let gate = Utc::now() + Duration::hours(1);
+        for site in ITEM_WRITE_SITES {
+            // A record of the item that does not read.
+            let scene = Durable::new(true);
+            let (item, one) = scene.gated_goal("a mark that cannot be made", gate).await;
+            let other = scene.bind(&item, session_target()).await;
+            let item = scene.item(&item).await;
+            let read_last = if one.binding_id.as_str() < other.binding_id.as_str() {
+                &other
+            } else {
+                &one
+            };
+            let damaged = scene
+                .raw()
+                .execute(
+                    "UPDATE workgraph_attention_weighing SET weighing_json = '{'
+                      WHERE binding_id = ?1",
+                    [read_last.binding_id.as_str()],
+                )
+                .expect("the record");
+            assert_eq!(damaged, 1);
+            let rows = scene.ledger_rows();
+            let answer = write_item_through(
+                scene.store.as_ref(),
+                site,
+                &item,
+                gate,
+                written_by(operator()),
+            )
+            .await;
+            assert!(
+                matches!(
+                    &answer,
+                    Err(AttentionMarkedWriteError::MarkNotMade { binding_id: Some(binding_id), .. })
+                        if binding_id == read_last.binding_id.as_str()
+                ),
+                "{site:?}: {answer:?}"
+            );
+            assert_eq!(scene.item_read_again(&item).await, item, "{site:?}");
+            assert_eq!(scene.ledger_rows(), rows, "{site:?}");
+
+            // A ledger head that does not read.
+            let scene = Durable::new(true);
+            let (item, _) = scene.gated_goal("the head does not read", gate).await;
+            scene
+                .raw()
+                .execute(
+                    "UPDATE workgraph_attention_weighing_head SET epoch = 'not a number'",
+                    [],
+                )
+                .expect("the head");
+            let rows = scene.ledger_rows();
+            let answer = write_item_through(
+                scene.store.as_ref(),
+                site,
+                &item,
+                gate,
+                written_by(operator()),
+            )
+            .await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(AttentionMarkedWriteError::MarkNotMade {
+                        binding_id: None,
+                        ..
+                    })
+                ),
+                "{site:?}: {answer:?}"
+            );
+            assert_eq!(scene.item_read_again(&item).await, item, "{site:?}");
+            assert_eq!(scene.ledger_rows(), rows, "{site:?}");
+
+            // A commit call the engine refuses.
+            let scene = Durable::new(true);
+            let (item, binding) = scene.gated_goal("the commit call fails", gate).await;
+            let item = scene.start_a_turn(&binding, &item).await;
+            let rows = scene.ledger_rows();
+            refuse_commit_calls_that_move_an_item(&scene);
+            let answer = write_item_through(
+                scene.store.as_ref(),
+                site,
+                &item,
+                gate,
+                written_by(operator()),
+            )
+            .await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(AttentionMarkedWriteError::CommitNotKnown { .. })
+                ),
+                "{site:?}: {answer:?}"
+            );
+            assert_eq!(scene.item_read_again(&item).await, item, "{site:?}");
+            assert_eq!(scene.ledger_rows(), rows, "{site:?}");
+        }
+    }
+
     /// A COMMIT CALL THAT FAILS IS ANSWERED "NOT KNOWN", A TYPE APART FROM A
     /// REFUSAL AND FROM A STORAGE FAILURE BEFORE THE COMMIT. The engine is
     /// made to refuse the commit call by means the store's own connection
@@ -18566,19 +18717,7 @@ pub(super) mod tests {
         let (item, binding) = scene.goal("the commit call fails").await;
         let item = scene.start_a_turn(&binding, &item).await;
         let rows = scene.ledger_rows();
-        scene
-            .raw()
-            .execute_batch(
-                "CREATE TABLE row_commit_parent (id INTEGER PRIMARY KEY);
-                 CREATE TABLE row_commit_child (
-                     parent INTEGER NOT NULL REFERENCES row_commit_parent (id)
-                         DEFERRABLE INITIALLY DEFERRED);
-                 CREATE TRIGGER row_commit_refused AFTER UPDATE ON workgraph_items
-                 BEGIN
-                     INSERT INTO row_commit_child (parent) VALUES (1);
-                 END;",
-            )
-            .expect("the refusal of the commit call");
+        refuse_commit_calls_that_move_an_item(&scene);
 
         let answer = write_item_through(
             scene.store.as_ref(),
@@ -18729,7 +18868,7 @@ pub(super) mod tests {
         }
 
         // A member whose binding is paused still pursues the item.
-        let (scene, item, _, other) = two_pursuers("one pursuer paused").await;
+        let (scene, item, one, other) = two_pursuers("one pursuer paused").await;
         let paused = pause(&scene, &other).await;
         let item = scene.item(&item).await;
         let rows = scene.ledger_rows();
@@ -18748,6 +18887,17 @@ pub(super) mod tests {
             rows,
             "the write of a member with a paused binding marks none"
         );
+        // The entry suppresses no mark of a caller that reads the write
+        // otherwise: the mark sent by its own call is still taken.
+        let marked = scene
+            .mark_written_by(
+                &one,
+                AttentionWriteAttribution::AnotherThanAPursuer {
+                    writer: member(&paused),
+                },
+            )
+            .expect("the mark by its own call");
+        assert_eq!(marked.record, Record::NeverWeighed);
 
         // So does a member whose binding has no record yet.
         let (scene, item, _, other) = two_pursuers("one pursuer has no record").await;
@@ -18944,6 +19094,15 @@ pub(super) mod tests {
                 scene.row(&other).expect("row").weighing.record,
                 Record::NeverWeighed,
                 "{mode:?}: the holder's own record"
+            );
+            // What that costs, as the store answers today: a decision asked
+            // for the holder's own binding after its own write starts a
+            // turn. The mark grants nothing by itself; whether a decision
+            // is ever asked for a binding of that mode is the host's.
+            assert_eq!(
+                scene.decide(&other, &written, 0),
+                AttentionTurnStartDecision::Started { starts: 1 },
+                "{mode:?}: the holder's own record, asked"
             );
         }
 
@@ -19251,6 +19410,62 @@ pub(super) mod tests {
             before,
             "a paused Pursue binding still makes its holder a pursuer"
         );
+
+        // A member whose binding was stopped, and one whose binding was
+        // superseded, pursue the item no longer in this store either: the
+        // write of each marks the pursuer that remains.
+        for superseded in [false, true] {
+            let scene = Scene::new("a pursuer whose binding ended").await;
+            let ended = bind_in_memory(&scene, session_target(), WorkAttentionMode::Pursue).await;
+            let holder = AttentionWriter::Member(ended.target.owner_key().expect("target key"));
+            if superseded {
+                let reassigned = scene
+                    .service
+                    .break_glass_reassign_attention(BreakGlassAttentionReassignRequest {
+                        binding_id: ended.binding_id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: ended.machine_state.revision,
+                        target: session_target(),
+                        principal: "operator".to_string(),
+                        reason: "the row replaces the binding".to_string(),
+                    })
+                    .await
+                    .expect("reassign");
+                assert_eq!(reassigned.previous.status, WorkAttentionStatus::Superseded);
+            } else {
+                let now = Utc::now();
+                let stopped =
+                    WorkAttentionMachine::stop(ended.clone(), ended.machine_state.revision, now)
+                        .expect("the stop");
+                let event = crate::store::attention_transition_event(&stopped, now);
+                let stopped = scene
+                    .store
+                    .update_attention_cas(stopped, ended.machine_state.revision, event)
+                    .await
+                    .expect("the stopped binding");
+                assert_eq!(stopped.status, WorkAttentionStatus::Stopped);
+            }
+            assert_eq!(
+                stored_row(&scene).await.weighing.record,
+                Record::Baselined,
+                "the remaining pursuer's record before the write"
+            );
+            write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &scene.item,
+                gate,
+                written_by(holder),
+            )
+            .await
+            .expect("the write of a member that pursued");
+            assert_eq!(
+                stored_row(&scene).await.weighing.record,
+                Record::NeverWeighed,
+                "superseded {superseded}: its write is another's for the pursuer that remains"
+            );
+        }
 
         // A store that holds no witness: its ledger is closed, and no item
         // write through it is marked.

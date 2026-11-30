@@ -315,16 +315,19 @@ pub trait WorkGraphStore: Send + Sync {
     ///
     /// The answer keeps four things apart. `Ok` is the write, made: every
     /// weighing record of the item took the mark, or was left on purpose
-    /// (the writer itself pursues the item, or the ledger's machine has no
-    /// arm for the mark). `AttentionMarkedWriteError::Write` is the write's
-    /// own refusal or a storage failure before its commit call, as the
-    /// method without the suffix answers it: nothing was committed.
-    /// `AttentionMarkedWriteError::MarkNotMade` is a valid write whose mark
-    /// could not be made: it was not committed, because a write that owes
-    /// a mark is never committed without it. A ledger head that does not
-    /// read answers so for every write that carries a mark through a
-    /// handle that holds a witness, until it reads again; the methods
-    /// without the suffix still write.
+    /// (the writer itself pursues the item, which means that it holds a
+    /// Pursue binding of it that is active or paused; or the ledger's
+    /// machine has no arm for the mark). `AttentionMarkedWriteError::Write`
+    /// is the write's own refusal or a storage failure before its commit
+    /// call, as the method without the suffix answers it: nothing was
+    /// committed. `AttentionMarkedWriteError::MarkNotMade` is a valid write
+    /// whose mark could not be made: it was not committed, because a write
+    /// that owes a mark is never committed without it. A caller refuses
+    /// its operation with that answer and may ask again later through the
+    /// same method; the method without the suffix is no way around it. A
+    /// ledger head that does not read answers so for every write that
+    /// carries a mark through a handle that holds a witness, until it
+    /// reads again.
     ///
     /// `AttentionMarkedWriteError::CommitNotKnown` is the transaction's
     /// commit call failing: whether the write and its mark were committed
@@ -333,6 +336,15 @@ pub trait WorkGraphStore: Send + Sync {
     /// again on that answer. The default below cannot tell that case
     /// apart: a store with no ledger answers it as `Write`, as
     /// `update_item_cas` answers it.
+    ///
+    /// Two of the four have a fifth answer. `Ok(None)` from the claim and
+    /// from the readiness observation is the answer of the methods they
+    /// are named after: nothing was written, and so nothing was marked.
+    ///
+    /// A mark records that another wrote. It gives nobody a right to act
+    /// and proves nothing about who is entitled when a turn is later
+    /// asked for: that is decided then, from the binding, the item and the
+    /// record as they stand.
     ///
     /// The remaining item-moving method, `reconcile_child_join_atomically`,
     /// has no such sibling: its transaction stops every attention binding
@@ -351,6 +363,8 @@ pub trait WorkGraphStore: Send + Sync {
 
     /// `claim_item_atomically` with what the write carries for the
     /// attention weighing ledger: see `update_item_cas_written_by`.
+    /// `Ok(None)` is that method's own answer: nothing was written and
+    /// nothing was marked.
     async fn claim_item_atomically_written_by(
         &self,
         realm_id: &str,
@@ -366,6 +380,8 @@ pub trait WorkGraphStore: Send + Sync {
 
     /// `observe_readiness_atomically` with what the write carries for the
     /// attention weighing ledger: see `update_item_cas_written_by`.
+    /// `Ok(None)` is that method's own answer: nothing was written and
+    /// nothing was marked.
     async fn observe_readiness_atomically_written_by(
         &self,
         realm_id: &str,

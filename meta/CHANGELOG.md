@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Mob announcements, delivery handling: an item whose input was abandoned with the reason `resumed_run_failed` is held under `redeliver` and under `hold`, also when the run's failure receipt is present. The runtime stores that reason for an input bound by a run that resumed from its committed rounds after a restart, when the resumed run then fails in one of these ways (its dispatch refused before the session's turn started, an ordinary apply failure the executor answered, a request refused with nothing applied, or a turn the runtime could not prepare); the input's receipt is the failed run's own (`abandoned_with_error`, with the run's failure), and the public status of the input reads `abandoned` and carries neither the reason nor the failure. `handling.cause` is the receipt's completion type and does not name the reason; should the input have no receipt, it is `resumed_run_failed`. The reason does not say that the turn did not run: the run had committed at least one round with the input before it failed. Under `report` the item is recorded and counted only. A cancelled resumed run does not get this reason, nor does one whose failure the session service answers with a stop or whose failure requires the runtime's teardown (the last two read from the source, not run); what the runtime does here is stated from its own tests and source and has not been run end to end through a gateway. An input abandoned for a reason this Meta does not know, or ended with an outcome type it does not know, reads `unknown` whatever its receipt says of how the turn ended (completed or failed), and without a receipt: nothing of it is redelivered or held, and it never counts as handled. While its receipt waits on a callback, it reads `pending`. A receipt that says the outcome is unknown holds the item, whatever reason or outcome type stands beside it.
 - Console: a work card follows the receipts of WorkGraph writes. With this release of Meerkat a member's `workgraph_create`, `workgraph_claim`, `workgraph_release`, `workgraph_update`, `workgraph_policy_escalate`, `workgraph_block`, `workgraph_close` and `workgraph_add_evidence` answer a short receipt of the write and not the item (see Meerkat's changelog). The card's row now moves from that receipt: its status, revision and owner (the receipt names who holds the item after the write, and no owner means nobody does), a created or updated title, priority and due time, and the reference a `workgraph_add_evidence` added. What a receipt does not carry stays as the last read of the item left it. Three things read differently from before, until the item is next read (`workgraph_get`, a list, a snapshot, or the card's own re-read after a conflict or a reload): a row made from a create's receipt has no description, labels or initial evidence; a row whose update changed the description or the labels shows none, since its copy is no longer the item's; and a title, an owner name and an evidence id or kind are the first 120 characters. A receipt of a revision the row already shows, or of an earlier one, changes nothing. An answer asked for whole (`answer: "full"`) folds as the item, as before, and so do the card's own actions and reads. A member's `workgraph_list` and `workgraph_ready` answer short rows (`rows`) where they answered whole items; the card folds a row the same way: a row of a later revision moves the short facts of its item's row (title, status, priority, owner, due time, labels, the two times) and keeps the description and the evidence a read of the item left; a row of the revision already shown only fills what the row lacks; an earlier row changes nothing.
 - The decision verbs (`meta/decisions/list`, `get`, `rendering`, `present`,
   `decide` and `withdraw` on the stdio gateway, and the Console's
@@ -171,6 +172,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+- Identity calls (`meta/identity/*`, and an agent's identity tools) no
+  longer treat the members of a mob the host loaded a moment ago as private
+  to a person until the host has read who they are private to. The host
+  reads that just after it loads the mob, and a call that arrived before
+  the read finished took every member this process had not built itself
+  for one private to a person. By the source, and not run on the release
+  without the fix: a peer named in a create or an update was then answered
+  as a name no agent holds (`peer_unknown`), and an agent's list, get or
+  directory did not show it the agents of a mob not yet read. An agent's
+  identity call, and anyone's change or plan that names peers, now waits
+  for the read, at most 2 seconds, as a control request for the mob already
+  does, and is answered from what the read found. A read that has not
+  finished by then is answered as before. The wait is the control request's
+  own, so it also lasts while the host's first reading of any of its mobs
+  (at its start, or of another mob it has just loaded) is on its first
+  attempt: such a call for another mob can wait for that too, within the
+  same 2 seconds. While a mob's read keeps failing, each such call waits
+  its own 2 seconds and is then answered as before, as each control request
+  does. Calls that do not depend on who is private (a host's or a
+  person's reads, and their changes that name no peer) do not wait.
 
 - Console: a key typed into the composer while a reply streams no longer
   reads the document's selection, in a browser that announces a text

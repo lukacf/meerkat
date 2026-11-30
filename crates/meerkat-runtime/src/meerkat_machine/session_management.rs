@@ -9567,14 +9567,33 @@ impl MeerkatMachine {
                 let worker = crate::tokio::spawn(runtime_stop_coordinator_poll_scope(
                     coordinator_id,
                     async move {
-                        worker_machine
+                        let result = worker_machine
                             .run_owned_runtime_stop_cleanup(
                                 &worker_session_id,
                                 &worker_epoch_id,
                                 teardown_slot,
                                 work,
                             )
-                            .await
+                            .await;
+                        // The stop swept the runtime's inputs: that is the
+                        // end of the session for the peer records the
+                        // machine held marked, and no completion bridge is
+                        // left for such an input. What the stop made owed
+                        // is sent by its own cleanup, before any caller is
+                        // answered, so a caller that left at its grace
+                        // loses nothing. A failed cleanup sends nothing:
+                        // what is still owed then is sent at a retry of the
+                        // stop or at the registration's next end, if one
+                        // comes.
+                        if result.is_ok() {
+                            worker_machine
+                                .send_owed_peer_end_answers_of_stopped_registration(
+                                    &worker_session_id,
+                                    &worker_epoch_id,
+                                )
+                                .await;
+                        }
+                        result
                     },
                 ));
                 crate::tokio::spawn(async move {
@@ -11770,6 +11789,7 @@ ControlFlow::Break(()) => return Ok(()),
             loop_interrupt_handle,
             loop_interrupt_run_id,
             teardown_slot,
+            peer_ingress_runtime,
             drain_handle,
             rotation_handle,
             teardown_observations,
@@ -11784,6 +11804,7 @@ ControlFlow::Break(()) => return Ok(()),
                 loop_interrupt_handle,
                 loop_interrupt_run_id,
                 teardown_slot,
+                peer_ingress_runtime,
                 drain_handle,
                 rotation_slot,
                 teardown_observations,
@@ -11813,6 +11834,11 @@ ControlFlow::Break(()) => return Ok(()),
                             interrupt_handle,
                             interrupt_run_id,
                             entry.runtime_loop_teardown.clone(),
+                            // The runtime the session's drain serves,
+                            // read before the abort empties the slot:
+                            // the answers this teardown comes to owe
+                            // are sent through it (before Phase 7).
+                            entry.drain_slot.task_runtime(),
                             entry.drain_slot.abort_keeping_handle(),
                             Some(Arc::clone(&entry.supervisor_rotation_task)),
                             Arc::clone(&entry.unregister_teardown_observations),
@@ -11834,6 +11860,7 @@ ControlFlow::Break(()) => return Ok(()),
                 loop_interrupt_handle,
                 loop_interrupt_run_id,
                 teardown_slot,
+                peer_ingress_runtime,
                 drain_handle,
                 rotation_handle,
                 teardown_observations,
@@ -12523,6 +12550,14 @@ Ok::<_, RuntimeDriverError>(ControlFlow::Continue(ops_lifecycle))
 ControlFlow::Continue(ops_lifecycle) => ops_lifecycle,
 ControlFlow::Break(()) => return Ok(()),
 };
+        // The drain abandoned what was still queued. Staging the final
+        // transition closes the session's handles, so the answers the
+        // machine owes for peer inputs this teardown ended unfinished
+        // are sent now, bounded, while a claim can still be applied.
+        crate::stack_relief::box_in_own_frame(|| {
+            self.send_owed_peer_end_answers(session_id, peer_ingress_runtime.as_ref())
+        })
+        .await;
         crate::stack_relief::box_in_own_frame(|| async {
         // Phase 7: stage + commit the final UnregisterSession.
         #[cfg(feature = "live")]
@@ -14488,6 +14523,17 @@ Ok::<(), RuntimeDriverError>(())
                 .await
             }
         };
+        // The sweep ended the session for the peer records the machine held
+        // marked (a run cancelled after the retire marks the input a
+        // committed round of it had applied): what the sweep made owed is
+        // sent now, whatever the publication of the inputs it ended
+        // answered, since no completion bridge is left for such an input.
+        // This point is reached only when the sweep's durable step
+        // succeeded and its publication could be prepared: a sweep that
+        // failed before it has returned above and runs no pass, and what is
+        // owed then is sent at the registration's next end, if one comes.
+        self.send_owed_peer_end_answers_through_drain_runtime(session_id)
+            .await;
         directed_result.and(nondirected_result)?;
         Ok(abandoned)
     }

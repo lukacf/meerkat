@@ -1146,6 +1146,102 @@ async fn a_label_read_holds_no_event_outside_the_label_on_a_store_that_applies_n
     assert_eq!(pages, 2, "two events under the label, two pages");
 }
 
+/// A label feed is whole across a long stretch of other work: two events
+/// under the label with more events between them than one read of the store
+/// asks for. The first page holds the first and says that more follow, its
+/// continuation finds the second, and nothing outside the label is returned.
+#[tokio::test]
+async fn a_label_feed_is_whole_across_a_long_stretch_of_other_events() {
+    const BETWEEN: usize = 300;
+    for sqlite in [false, true] {
+        let (store, _dir): (Arc<dyn WorkGraphStore>, Option<tempfile::TempDir>) = if sqlite {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let store = SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+                .expect("open store");
+            (Arc::new(store), Some(dir))
+        } else {
+            (Arc::new(MemoryWorkGraphStore::new()), None)
+        };
+        let service = WorkGraphService::new(store);
+        let surface = WorkGraphToolSurface::new(service.clone());
+        let labelled = |title: &str, label: &str| CreateWorkItemRequest {
+            title: title.to_string(),
+            labels: BTreeSet::from([label.to_string()]),
+            ..Default::default()
+        };
+        let first = service
+            .create(labelled("the first under x", "x"))
+            .await
+            .expect("the first item under x");
+        for index in 0..BETWEEN {
+            service
+                .create(labelled(&format!("other work {index}"), "y"))
+                .await
+                .expect("an item outside x");
+        }
+        let second = service
+            .create(labelled("the second under x", "x"))
+            .await
+            .expect("the second item under x");
+
+        let page_one = call(
+            &surface,
+            Some(SESSION_A),
+            "workgraph_events",
+            json!({ "labels": ["x"], "limit": 1 }),
+        )
+        .await;
+        assert_eq!(
+            events_of(&page_one)
+                .iter()
+                .map(|event| told(event).0)
+                .collect::<Vec<_>>(),
+            vec![first.id.as_str().to_string()],
+            "sqlite={sqlite}: the first page holds the first event under x: {page_one}"
+        );
+        assert_eq!(
+            page_one["truncated"],
+            json!(true),
+            "sqlite={sqlite}: the first page says more follow, {BETWEEN} events on: {page_one}"
+        );
+        let page_two = call(
+            &surface,
+            Some(SESSION_A),
+            "workgraph_events",
+            json!({ "labels": ["x"], "limit": 1, "after_seq": page_one["next_after_seq"] }),
+        )
+        .await;
+        assert_eq!(
+            events_of(&page_two)
+                .iter()
+                .map(|event| told(event).0)
+                .collect::<Vec<_>>(),
+            vec![second.id.as_str().to_string()],
+            "sqlite={sqlite}: the continuation finds the second event under x: {page_two}"
+        );
+        assert_eq!(
+            page_two["truncated"],
+            json!(false),
+            "sqlite={sqlite}: nothing under x follows the second: {page_two}"
+        );
+
+        let whole = events_of(
+            &call(
+                &surface,
+                Some(SESSION_A),
+                "workgraph_events",
+                json!({ "labels": ["x"] }),
+            )
+            .await,
+        );
+        assert_eq!(
+            whole.len(),
+            2,
+            "sqlite={sqlite}: the whole x feed is its two events"
+        );
+    }
+}
+
 /// A store written against the released methods compiles as it stands and
 /// still serves: a claim, a parent's end and a readiness observation made
 /// through the service reach its own overrides. Such a store names no actor

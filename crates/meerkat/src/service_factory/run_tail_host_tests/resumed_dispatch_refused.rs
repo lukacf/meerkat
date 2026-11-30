@@ -1168,6 +1168,29 @@ async fn a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_c
          and no request at the next start"
     );
     assert_eq!(tail_run(&start, &id).await, None, "no tail stands");
+    assert_eq!(
+        public_reading_of(&start, &id, &suspended, None).await,
+        serde_json::json!({
+            "status": {
+                "current_state": "abandoned",
+                "terminal_outcome": "abandoned",
+                "attempt_count": 3,
+                "names_the_run": null,
+                "history": [
+                    "accepted -> queued (QueueAccepted)",
+                    "queued -> staged (StageForRun)",
+                    "staged -> queued (recovery: RollbackStaged)",
+                    "queued -> staged (StageForRun)",
+                    "staged -> queued (ResolveStagedRollback)",
+                    "queued -> staged (StageForRun)",
+                    "staged -> abandoned (ResolveStagedRollback->Abandon)",
+                ],
+            },
+            "recall": { "outcome": "already_terminal", "terminal": "abandoned" },
+            "the_wire_names_a_reason": false,
+        }),
+        "what a caller reads of an input that ended at the attempt cap"
+    );
 }
 
 #[tokio::test]
@@ -1179,4 +1202,251 @@ async fn a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_c
 #[tokio::test]
 async fn a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_cap_whole_blob() {
     a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_cap(false).await;
+}
+
+// ---------------------------------------------------------------------------
+// What a caller reads: the status and the recall
+// ---------------------------------------------------------------------------
+
+/// What a caller reads of one input: its status, through the projection
+/// `session/input_status` answers with ([`crate::surface::wire_input_state`]
+/// over the runtime's own read of the input), and the answer of a recall of
+/// it (`session/recall_input`'s projection). Reduced to what does not vary
+/// between runs: the two classes, the attempt count, whether the status
+/// names `run` as the input's last run, and each history step as
+/// `from -> to (label)` with the label cut before its arguments. Also
+/// whether any abandon reason of the stored row appears anywhere in the
+/// status as it is serialized.
+async fn public_reading_of(
+    start: &Start,
+    id: &SessionId,
+    input: &meerkat_core::lifecycle::InputId,
+    run: Option<&RunId>,
+) -> serde_json::Value {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+    let stored = start
+        .machine
+        .input_state(id, input)
+        .await
+        .expect("the runtime reads the input's state")
+        .expect("the session holds the input");
+    let status = serde_json::to_value(
+        crate::surface::wire_input_state(stored).expect("the public projection of the state"),
+    )
+    .expect("the status serializes");
+    let serialized = status.to_string();
+    let names_a_reason = [
+        "resumed_run_failed",
+        "never_executed",
+        "max_attempts_exhausted",
+        "stopped",
+    ]
+    .iter()
+    .any(|reason| serialized.contains(reason));
+    let history: Vec<String> = status["history"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    let label = entry["reason"].as_str().unwrap_or("");
+                    let label = label.split('(').next().unwrap_or(label);
+                    format!(
+                        "{} -> {} ({label})",
+                        entry["from"].as_str().unwrap_or("?"),
+                        entry["to"].as_str().unwrap_or("?"),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let recall = start
+        .machine
+        .recall_queued_input(id, input)
+        .await
+        .expect("the recall answers")
+        .expect("the session holds the input");
+    let recall = serde_json::to_value(
+        meerkat_runtime::queued_input_recall_wire::wire_queued_input_recall(&recall)
+            .expect("the public projection of the recall"),
+    )
+    .expect("the recall serializes");
+    assert_eq!(
+        recall["input_id"],
+        serde_json::json!(input.to_string()),
+        "the recall answers for the input asked"
+    );
+    serde_json::json!({
+        "status": {
+            "current_state": status["current_state"],
+            "terminal_outcome": status["terminal_outcome"],
+            "attempt_count": status["attempt_count"],
+            "names_the_run": run.map(|run| status["last_run_id"] == serde_json::json!(run.to_string())),
+            "history": history,
+        },
+        "recall": { "outcome": recall["outcome"], "terminal": recall["terminal"] },
+        "the_wire_names_a_reason": names_a_reason,
+    })
+}
+
+/// The ids of the session's two inputs once both ended: run A's own, which
+/// ended with run A, and the prompt queued behind it, which ran.
+async fn run_a_input_and_the_prompt_behind(
+    start: &Start,
+    id: &SessionId,
+) -> (
+    meerkat_core::lifecycle::InputId,
+    meerkat_core::lifecycle::InputId,
+) {
+    let mut ended_with_run_a = None;
+    let mut ran = None;
+    for row in start
+        .runtime_store
+        .load_input_states(&LogicalRuntimeId::for_session(id))
+        .await
+        .expect("read the input rows")
+    {
+        if let InputStateRow::Decoded(stored) = row {
+            match stored.seed.phase {
+                InputLifecycleState::Abandoned => {
+                    ended_with_run_a = Some(stored.state.input_id.clone());
+                }
+                InputLifecycleState::Consumed => ran = Some(stored.state.input_id.clone()),
+                _ => {}
+            }
+        }
+    }
+    (
+        ended_with_run_a.expect("run A's input is the abandoned row"),
+        ran.expect("the prompt queued behind run A is the consumed row"),
+    )
+}
+
+/// What a caller reads of the two inputs of the settled session.
+fn the_public_readings_of_the_settled_session() -> serde_json::Value {
+    serde_json::json!({
+        "the_input_of_the_failed_resumed_run": {
+            "status": {
+                "current_state": "abandoned",
+                "terminal_outcome": "abandoned",
+                "attempt_count": 1,
+                "names_the_run": true,
+                "history": [
+                    "accepted -> queued (QueueAccepted)",
+                    "queued -> staged (StageForRun)",
+                    "staged -> staged (recovery: kept bound to the resumable run)",
+                    "staged -> staged (recovery: kept bound to the resumable run)",
+                    "staged -> abandoned (Abandon)",
+                ],
+            },
+            "recall": { "outcome": "already_terminal", "terminal": "abandoned" },
+            "the_wire_names_a_reason": false,
+        },
+        "the_prompt_that_ran_behind_it": {
+            "status": {
+                "current_state": "consumed",
+                "terminal_outcome": "completed",
+                "attempt_count": 1,
+                "names_the_run": null,
+                "history": [
+                    "accepted -> queued (QueueAccepted)",
+                    "queued -> staged (StageForRun)",
+                    "staged -> applied (MarkApplied)",
+                    "applied -> applied_pending_consumption (MarkAppliedPendingConsumption)",
+                    "applied_pending_consumption -> consumed (Consume)",
+                ],
+            },
+            "recall": { "outcome": "already_terminal", "terminal": "completed" },
+            "the_wire_names_a_reason": false,
+        },
+    })
+}
+
+/// The status and the recall of the input of a failed resumed run, read the
+/// way a caller reads them: in the process that settled the run, and after
+/// a restart by a host that opens the stores and does not load the session.
+/// Both read "abandoned", and neither carries the reason. The status's
+/// history never shows the input applied, although run A's committed rounds
+/// took its content: its last step is staged to abandoned, after the steps
+/// in which recovery kept it bound to the resumable run. So the status by
+/// itself does not say whether the content was carried out; its last run id
+/// names the run whose own status and transcript say what happened. The
+/// input that ended at the attempt cap (the pin row above) reads the same
+/// two classes, with three attempts and no such recovery step. Beside it
+/// the ordinary end of the prompt that ran behind it, unchanged. Neither a
+/// read nor a recall dispatches anything.
+async fn the_status_and_the_recall_of_a_failed_resumed_runs_input(head_canonical: bool) {
+    let root = TempDir::new().expect("temp");
+    let after_the_cut = TempDir::new().expect("temp");
+    let (restarted, id, run_a) =
+        power_cut_with_a_prompt_queued_behind_run_a(head_canonical, &root, &after_the_cut).await;
+    let client = Arc::new(ScriptedModel::new());
+    client.push(Step::Text("answer to behind"));
+    let start = restarted.open(&after_the_cut, &client);
+    let resumed_dispatches = materialize_refusing_the_resumed_dispatch(
+        &start,
+        restarted.stored_session(&start, &id).await,
+    )
+    .await;
+    wait_for_committed_rows(
+        &start,
+        &id,
+        &run_a_closed_and_behind_answered(),
+        "run A is closed once and the prompt queued behind it runs once",
+    )
+    .await;
+    assert_eq!(
+        reading_of_run_a_input(&start, &id).await,
+        the_reading_of_a_failed_resumed_runs_input(),
+        "the stored reading, with the failed run's receipt made final"
+    );
+    let (ended_with_run_a, behind) = run_a_input_and_the_prompt_behind(&start, &id).await;
+
+    let in_the_settling_process = serde_json::json!({
+        "the_input_of_the_failed_resumed_run":
+            public_reading_of(&start, &id, &ended_with_run_a, Some(&run_a)).await,
+        "the_prompt_that_ran_behind_it": public_reading_of(&start, &id, &behind, None).await,
+    });
+    assert_eq!(
+        in_the_settling_process,
+        the_public_readings_of_the_settled_session(),
+        "what a caller reads in the process that settled run A"
+    );
+
+    // The power goes out after the settlement; the next host opens the
+    // stores and answers from them, with the session not loaded.
+    let after_the_settlement = TempDir::new().expect("temp");
+    let left = restarted.power_cut_copy(&after_the_settlement);
+    let later_client = Arc::new(ScriptedModel::new());
+    let later = left.open(&after_the_settlement, &later_client);
+    let after_a_restart = serde_json::json!({
+        "the_input_of_the_failed_resumed_run":
+            public_reading_of(&later, &id, &ended_with_run_a, Some(&run_a)).await,
+        "the_prompt_that_ran_behind_it": public_reading_of(&later, &id, &behind, None).await,
+    });
+    assert_eq!(
+        after_a_restart,
+        the_public_readings_of_the_settled_session(),
+        "what a caller reads after a restart, from the store"
+    );
+    assert_eq!(
+        (
+            resumed_dispatches.load(Ordering::SeqCst),
+            client.requests.load(Ordering::SeqCst),
+            later_client.requests.load(Ordering::SeqCst),
+        ),
+        (1, 1, 0),
+        "the reads and the recalls dispatched nothing: run A was dispatched once and refused, \
+         the one model request is the queued prompt's, and the later host asked no model"
+    );
+}
+
+#[tokio::test]
+async fn the_status_and_the_recall_of_a_failed_resumed_runs_input_head_canonical() {
+    the_status_and_the_recall_of_a_failed_resumed_runs_input(true).await;
+}
+
+#[tokio::test]
+async fn the_status_and_the_recall_of_a_failed_resumed_runs_input_whole_blob() {
+    the_status_and_the_recall_of_a_failed_resumed_runs_input(false).await;
 }

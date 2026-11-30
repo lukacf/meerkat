@@ -53,10 +53,10 @@ pub use rest_contract::{
 };
 pub use service::{AttentionTargetRealmResolver, WorkExecutionBridge, WorkGraphService};
 pub use store::{
-    AttentionBindingCreator, AttentionLedgerHostStart, AttentionLedgerHostStartOutcome,
-    AttentionTurnsClosed, AttentionWitnessPlace, DisabledWorkGraphStore, MemoryWorkGraphStore,
-    WorkGraphAdmissionFence, WorkGraphEventFilter, WorkGraphNamespaceRead, WorkGraphStore,
-    WorkGraphStoreKind, WorkItemAdmissionInsert,
+    AttentionBindingCreator, AttentionItemWriteMark, AttentionLedgerHostStart,
+    AttentionLedgerHostStartOutcome, AttentionTurnsClosed, AttentionWitnessPlace,
+    DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence, WorkGraphEventFilter,
+    WorkGraphNamespaceRead, WorkGraphStore, WorkGraphStoreKind, WorkItemAdmissionInsert,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{SqliteWorkGraphStore, WORKGRAPH_DOMAIN, prepare_pre_0_8_10_workgraph_attention};

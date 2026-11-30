@@ -61,7 +61,11 @@
 //! that is not carried is the machine's: the bind takes its continuity
 //! answer and its arm guards on it. A mark asks no continuity: it starts
 //! nothing, raises neither count, and binds only the item's own claim as
-//! the item's transaction reads it.
+//! the item's transaction reads it. That is what lets an item write carry
+//! its own mark: the store's item-moving methods that end in `_written_by`
+//! make it inside the write's transaction
+//! (`mark_in_item_write_transaction`), so a write and its mark commit
+//! together or not at all.
 //!
 //! The acts take the machine's continuity answer as a boolean. That the
 //! boolean is the answer for the values of the act's own transaction is
@@ -199,6 +203,36 @@ impl AttentionWriteAttribution {
             Self::NotStated => None,
             Self::AnotherThanAPursuer { writer } => Some(writer),
         }
+    }
+}
+
+/// What an item write carries for the weighing ledger: who made the write,
+/// as the origin of the commit says, and the clock the caller read. The
+/// store's item-moving methods that end in `_written_by` take one and make
+/// the mark in the write's own transaction, so the write and its mark
+/// commit together or not at all. Only this crate builds one, from the
+/// authenticated origin of the operation that makes the write: it has no
+/// public constructor and no request carries it. A store that wraps a store
+/// with a ledger hands it on unchanged.
+#[derive(Debug, Clone)]
+pub struct AttentionItemWriteMark {
+    /// `None` for a write that carries no mark: the store's plain
+    /// item-moving methods, for which nothing is marked.
+    mark: Option<(AttentionWriteAttribution, DateTime<Utc>)>,
+}
+
+impl AttentionItemWriteMark {
+    /// The mark of a write made by `written_by`, read at `now`: the same
+    /// two facts `mark_attention_unweighed_at` takes.
+    pub(crate) fn new(written_by: AttentionWriteAttribution, now: DateTime<Utc>) -> Self {
+        Self {
+            mark: Some((written_by, now)),
+        }
+    }
+
+    /// A write that carries no mark.
+    pub(crate) fn none() -> Self {
+        Self { mark: None }
     }
 }
 
@@ -1342,6 +1376,57 @@ fn mark_in(
     )
     .map(|(marked, _)| marked)
     .map_err(|refusal| machine_refused("the unweighed mark", refusal))
+}
+
+/// The mark of one binding for an item write, made where the write is
+/// made: the machine's mark arms over the binding and the record as the
+/// write's own transaction reads them, with the item as the write left it,
+/// so the revision the mark stores is exactly the one the write made. The
+/// binding's revision is the one read there. `Ok(None)` when the arm the
+/// machine took left the record and the name beside its mark as they were:
+/// nothing is written then, so a mark made twice is one mark.
+fn mark_row_for_item_write(
+    binding: &WorkAttentionBinding,
+    item: &WorkItem,
+    row: &AttentionLedgerRow,
+    ledger_epoch: u64,
+    written_by: &AttentionWriteAttribution,
+    now: DateTime<Utc>,
+) -> Result<Option<AttentionLedgerRow>, AttentionLedgerError> {
+    let scene = weighing_scene(binding, item, Some(row), ledger_epoch, now)?;
+    let marked = mark_in(&scene, binding.machine_state.revision, written_by)?;
+    let next = next_row_written_by(
+        binding,
+        Some(row),
+        marked,
+        ledger_epoch,
+        written_by.writer(),
+    );
+    if next.weighing == row.weighing && next.marked_by == row.marked_by {
+        return Ok(None);
+    }
+    Ok(Some(next))
+}
+
+/// An item write's mark that was not made, said in the log. The write
+/// stands either way: the ledger refuses no item write. A mark the machine
+/// has no arm for is the ordinary case (a write by the binding's own
+/// target on a started record, a binding that is not active, a record of
+/// another epoch) and is said quietly; anything else is a warning.
+fn log_item_write_mark_not_made(binding_id: &str, error: &AttentionLedgerError) {
+    match error {
+        AttentionLedgerError::Refused { act, refusal } => tracing::debug!(
+            %binding_id,
+            act,
+            ?refusal,
+            "the machine took no mark for an item write; the write stands"
+        ),
+        other => tracing::warn!(
+            %binding_id,
+            error = ?other,
+            "the mark of an item write was not made; the write stands"
+        ),
+    }
 }
 
 /// The decision, and the only writer of a start. The observation, the
@@ -2548,6 +2633,51 @@ impl MemoryWorkGraphState {
             ),
         );
         Ok(marked)
+    }
+
+    /// The mark of an item write in the memory store, under the one lock
+    /// the write holds: see `mark_in_item_write_transaction`, whose rules
+    /// are these. `item` is the item as the write left it.
+    pub(super) fn mark_attention_in_item_write(
+        &mut self,
+        item: &WorkItem,
+        written_by: &AttentionItemWriteMark,
+    ) {
+        let Some((written_by, now)) = &written_by.mark else {
+            return;
+        };
+        if self.attention_continuity_witness.is_none() {
+            return;
+        }
+        let Some(ledger_epoch) = self.attention_ledger_epoch else {
+            return;
+        };
+        let keys: Vec<WeighingKey> = self
+            .attention_weighing
+            .iter()
+            .filter(|((realm_id, namespace, _), row)| {
+                *realm_id == item.realm_id
+                    && *namespace == item.namespace
+                    && row.item_id == item.id.as_str()
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            let marked = match (self.attention.get(&key), self.attention_weighing.get(&key)) {
+                (Some(binding), Some(row)) => {
+                    mark_row_for_item_write(binding, item, row, ledger_epoch, written_by, *now)
+                }
+                // The binding was removed: its row is marked by nothing.
+                _ => continue,
+            };
+            match marked {
+                Ok(Some(next)) => {
+                    self.attention_weighing.insert(key, next);
+                }
+                Ok(None) => {}
+                Err(error) => log_item_write_mark_not_made(key.2.as_str(), &error),
+            }
+        }
     }
 
     fn decide_attention_turn_start(
@@ -3775,6 +3905,140 @@ pub(super) fn initialize_in_creating_transaction(
             "the first weighing record of a new attention binding was not written; the binding has no weighing record"
         );
     }
+}
+
+/// The mark of an item write, made inside the transaction that moves the
+/// item: the write and its mark commit together or not at all, so a write
+/// that was answered is marked even when the process is killed right after
+/// the answer. The store's item-moving transactions call it after their
+/// last write and before their commit; `item` is the item as the write
+/// left it. It opens no transaction and commits nothing.
+///
+/// It writes only when all of these hold, and nothing otherwise:
+/// the write carries a mark (the plain item-moving methods carry none);
+/// this store handle holds the host's continuity witness (the store's
+/// step of a host's start, `attention_ledger_host_start`, does nothing
+/// for a host that did not opt in, so such a host's handle holds none);
+/// and the file has a ledger of the version this binary knows. A ledger
+/// with no witness enrolled, and one the witness does not carry, are
+/// marked like any other: a mark asks no continuity. No witness is read
+/// and no member of the ledger's head is touched.
+///
+/// For each ledger row of the item it runs the machine's mark arms, as
+/// `mark_attention_unweighed_at` does for one binding, and writes the row
+/// with the same compare-and-set. The machine refuses what it refuses
+/// there: a row of another epoch, a row that does not name its binding, a
+/// binding that is not active, a write by the binding's own target or by
+/// nobody named on a started record. A binding with no row gets none here.
+///
+/// It never fails the item write: moving an item is a released act, and
+/// the ledger refuses none. A mark that is not made is said in the log. A
+/// storage failure that ends the transaction fails the write and the mark
+/// together.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn mark_in_item_write_transaction(
+    conn: &Connection,
+    handle_holds_witness: bool,
+    item: &WorkItem,
+    written_by: &AttentionItemWriteMark,
+) {
+    let Some((written_by, now)) = &written_by.mark else {
+        return;
+    };
+    if !handle_holds_witness {
+        return;
+    }
+    let ledger_epoch = match ledger_head(conn) {
+        LedgerHead::Absent | LedgerHead::UnknownVersion { .. } | LedgerHead::Earlier { .. } => {
+            return;
+        }
+        LedgerHead::Current { epoch } => epoch,
+        LedgerHead::Unreadable { detail } => {
+            tracing::warn!(
+                item_id = %item.id,
+                %detail,
+                "the weighing ledger's head cannot be read; the item write is not marked"
+            );
+            return;
+        }
+    };
+    let rows =
+        match list_ledger_rows_of_item(conn, &item.realm_id, &item.namespace, item.id.as_str()) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    item_id = %item.id,
+                    %error,
+                    "the weighing records of the item cannot be read; the item write is not marked"
+                );
+                return;
+            }
+        };
+    for (binding_id, row) in rows {
+        let Some(row) = row else {
+            tracing::warn!(
+                %binding_id,
+                "a weighing record that cannot be read takes no mark of an item write"
+            );
+            continue;
+        };
+        if let Err(error) = mark_binding_in_item_write_transaction(
+            conn,
+            item,
+            &binding_id,
+            &row,
+            ledger_epoch,
+            written_by,
+            *now,
+        ) {
+            log_item_write_mark_not_made(&binding_id, &error);
+        }
+    }
+}
+
+/// One binding's part of `mark_in_item_write_transaction`.
+#[cfg(not(target_arch = "wasm32"))]
+fn mark_binding_in_item_write_transaction(
+    conn: &Connection,
+    item: &WorkItem,
+    binding_id: &str,
+    row: &AttentionLedgerRow,
+    ledger_epoch: u64,
+    written_by: &AttentionWriteAttribution,
+    now: DateTime<Utc>,
+) -> Result<(), AttentionLedgerError> {
+    let stored = conn
+        .query_row(
+            "SELECT attention_json FROM workgraph_attention
+             WHERE realm_id = ?1 AND namespace = ?2 AND binding_id = ?3",
+            params![item.realm_id, item.namespace.as_str(), binding_id],
+            |found| Ok(found.get_ref(0)?.as_str().ok().map(str::to_string)),
+        )
+        .optional()
+        .map_err(ledger_store_error)?;
+    // The binding was removed: its row is marked by nothing.
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let binding = stored
+        .as_deref()
+        .ok_or_else(|| ledger_store_error("the stored binding is not text"))
+        .and_then(|json| {
+            serde_json::from_str::<WorkAttentionBinding>(json).map_err(ledger_store_error)
+        })?;
+    if let Some(next) = mark_row_for_item_write(&binding, item, row, ledger_epoch, written_by, now)?
+    {
+        write_ledger_row(
+            conn,
+            &item.realm_id,
+            &item.namespace,
+            binding_id,
+            &next,
+            Some(row.row_revision),
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5316,21 +5580,23 @@ pub(super) mod tests {
 
     use super::{
         AttentionAttemptAsk, AttentionAttemptId, AttentionContinuityReading,
-        AttentionContinuityWitness, AttentionEnrolledLedger, AttentionLedgerCreation,
-        AttentionLedgerError, AttentionLedgerHeadFacts, AttentionLedgerNotEnrolled,
-        AttentionLedgerRow, AttentionLedgerView, AttentionReconciliation,
-        AttentionReconciliationReceipt, AttentionTurnEnd, AttentionTurnStartDecision,
-        AttentionTurnStartOffer, AttentionWeighing, AttentionWriteAttribution, AttentionWriter,
-        ContinuityObservation, WeighingRefusal, attention_dsl,
+        AttentionContinuityWitness, AttentionEnrolledLedger, AttentionItemWriteMark,
+        AttentionLedgerCreation, AttentionLedgerError, AttentionLedgerHeadFacts,
+        AttentionLedgerNotEnrolled, AttentionLedgerRow, AttentionLedgerView,
+        AttentionReconciliation, AttentionReconciliationReceipt, AttentionTurnEnd,
+        AttentionTurnStartDecision, AttentionTurnStartOffer, AttentionWeighing,
+        AttentionWriteAttribution, AttentionWriter, ContinuityObservation, WeighingRefusal,
+        attention_dsl,
     };
     use crate::{
         AttentionBindingRequest, AttentionDelegatedAuthority, AttentionPauseRequest,
         AttentionProjectionPolicy, AttentionProjectionRequest, AttentionPruneRequest,
         AttentionReassignRequest, BreakGlassAttentionReassignRequest, ClaimWorkItemRequest,
         GoalAttentionTarget, GoalBindExistingRequest, GoalCreateRequest, MemoryWorkGraphStore,
-        ReleaseWorkItemRequest, SqliteWorkGraphStore, UpdateWorkItemRequest, WorkAttentionBinding,
-        WorkAttentionMode, WorkCompletionPolicy, WorkGraphError, WorkGraphService, WorkItem,
-        WorkNamespace, WorkOwner, WorkOwnerKey,
+        ObserveReadinessRequest, ReleaseWorkItemRequest, SqliteWorkGraphStore,
+        UpdateWorkItemRequest, WorkAttentionBinding, WorkAttentionMode, WorkCompletionPolicy,
+        WorkGraphError, WorkGraphEvent, WorkGraphMachine, WorkGraphService, WorkGraphStore,
+        WorkItem, WorkNamespace, WorkOwner, WorkOwnerKey,
     };
 
     /// The hand-over target the rows' starts are recorded for.
@@ -16670,5 +16936,694 @@ pub(super) mod tests {
         let settled = store.settle_attention_continuity();
         assert!(matches!(settled, Ok(true)), "{settled:?}");
         assert_eq!(kept.calls(), "enroll reading reading reading reading");
+    }
+
+    // --- the mark of an item write, made in the write's own transaction ---
+
+    /// The host's operator, as the rows' item writes name it.
+    fn operator() -> AttentionWriter {
+        AttentionWriter::HostOperator {
+            principal: "operator".to_string(),
+        }
+    }
+
+    /// What an item write by `writer` carries for the ledger.
+    fn written_by(writer: AttentionWriter) -> AttentionItemWriteMark {
+        AttentionItemWriteMark::new(
+            AttentionWriteAttribution::AnotherThanAPursuer { writer },
+            Utc::now(),
+        )
+    }
+
+    /// What an item write carries when its commit's origin names nobody.
+    fn written_by_nobody_named() -> AttentionItemWriteMark {
+        AttentionItemWriteMark::new(AttentionWriteAttribution::NotStated, Utc::now())
+    }
+
+    /// A rename of the item as the service makes one, nothing stored: the
+    /// item to write and its event.
+    fn renamed(item: &WorkItem) -> (WorkItem, WorkGraphEvent) {
+        WorkGraphMachine::update_item(
+            item.clone(),
+            UpdateWorkItemRequest {
+                id: item.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: item.revision,
+                title: Some(format!("{} (renamed)", item.title)),
+                description: None,
+                priority: None,
+                completion_policy: None,
+                labels: None,
+                due_at: None,
+                not_before: None,
+                snoozed_until: None,
+                finish_by: None,
+                external_refs: Vec::new(),
+            },
+            Utc::now(),
+        )
+        .expect("the rename")
+    }
+
+    /// The store's item-moving methods that take what the write carries.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ItemWriteSite {
+        Update,
+        UpdateWithAttention,
+        Claim,
+        Readiness,
+    }
+
+    /// The claim comes last: a claim made at the gate observes the item's
+    /// readiness itself and leaves a later observation nothing to record.
+    const ITEM_WRITE_SITES: [ItemWriteSite; 4] = [
+        ItemWriteSite::Update,
+        ItemWriteSite::UpdateWithAttention,
+        ItemWriteSite::Readiness,
+        ItemWriteSite::Claim,
+    ];
+
+    /// One write that moves `item` through `site`, carrying `mark`: the
+    /// item as the store answered it. `gate` is the time the item waits
+    /// for, which the readiness observation is made at.
+    async fn write_item_through(
+        store: &dyn WorkGraphStore,
+        site: ItemWriteSite,
+        item: &WorkItem,
+        gate: DateTime<Utc>,
+        mark: AttentionItemWriteMark,
+    ) -> Result<WorkItem, WorkGraphError> {
+        match site {
+            ItemWriteSite::Update => {
+                let (next, event) = renamed(item);
+                store
+                    .update_item_cas_written_by(next, item.revision, event, mark)
+                    .await
+            }
+            ItemWriteSite::UpdateWithAttention => {
+                let (next, event) = renamed(item);
+                store
+                    .update_item_and_attention_cas_written_by(
+                        next,
+                        item.revision,
+                        event,
+                        Vec::new(),
+                        mark,
+                    )
+                    .await
+            }
+            ItemWriteSite::Claim => store
+                .claim_item_atomically_written_by(
+                    &item.realm_id,
+                    &item.namespace,
+                    ClaimWorkItemRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        owner: WorkOwner::new(
+                            WorkOwnerKey::agent("another-writer").expect("owner key"),
+                        ),
+                        lease_seconds: Some(3600),
+                        lease_expires_at: None,
+                    },
+                    gate,
+                    mark,
+                )
+                .await
+                .map(|claimed| claimed.expect("the claim is admitted")),
+            ItemWriteSite::Readiness => store
+                .observe_readiness_atomically_written_by(
+                    &item.realm_id,
+                    &item.namespace,
+                    ObserveReadinessRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        observed_at: gate,
+                    },
+                    mark,
+                )
+                .await
+                .map(|observed| observed.expect("the readiness is observed")),
+        }
+    }
+
+    impl Durable {
+        /// A goal that waits for `gate`, so that a readiness observation at
+        /// `gate` moves it.
+        async fn gated_goal(
+            &self,
+            title: &str,
+            gate: DateTime<Utc>,
+        ) -> (WorkItem, WorkAttentionBinding) {
+            let goal = self
+                .service
+                .create_goal(GoalCreateRequest {
+                    not_before: Some(gate),
+                    ..goal_request(title, WorkAttentionMode::Pursue, session_target())
+                })
+                .await
+                .expect("create goal");
+            (goal.item, goal.attention)
+        }
+
+        /// A store object over the same file that holds no witness: the
+        /// handle of a host that did not opt in.
+        fn handle_with_no_witness(&self) -> SqliteWorkGraphStore {
+            SqliteWorkGraphStore::open(Self::path(&self.dir)).expect("open")
+        }
+    }
+
+    /// A WRITE THAT WAS ANSWERED IS MARKED WHEN THE PROCESS DIES RIGHT AFTER
+    /// THE ANSWER. At each of the store's item-moving methods that take
+    /// what the write carries: a start is outstanding, the operator's write
+    /// is answered, and the store object is dropped with no further call.
+    /// The file, opened again, holds the mark at exactly the revision the
+    /// write made, beside the operator's name, and neither count of the
+    /// ledger's head moved.
+    #[tokio::test]
+    async fn attention_item_write_and_its_mark_are_one_commit_at_every_item_moving_site() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        for site in ITEM_WRITE_SITES {
+            let scene = Durable::new(true);
+            let gate = Utc::now() + Duration::hours(1);
+            let (item, binding) = scene.gated_goal("answered, then killed", gate).await;
+            let item = scene.start_a_turn(&binding, &item).await;
+            let started = scene.row(&binding).expect("row");
+            let counts = head_counts(&scene);
+
+            let written = write_item_through(
+                scene.store.as_ref(),
+                site,
+                &item,
+                gate,
+                written_by(operator()),
+            )
+            .await;
+            assert!(written.is_ok(), "{site:?}: the write: {written:?}");
+            let written = written.expect("the write");
+            assert!(
+                written.revision > item.revision,
+                "{site:?}: the write moves the item"
+            );
+
+            // Nothing is called between the answer and the end of the process.
+            let scene = scene.reopen();
+            let row = scene.row(&binding).expect("row");
+            assert_eq!(
+                row.weighing,
+                AttentionWeighing {
+                    marked_item_revision: written.revision,
+                    ..started.weighing
+                },
+                "{site:?}: the mark stands at the revision the write made"
+            );
+            assert_eq!(row.weighing.record, Record::Started);
+            assert_eq!(
+                row.marked_by,
+                Some(operator()),
+                "{site:?}: beside its writer"
+            );
+            assert_eq!(row.row_revision, started.row_revision + 1);
+            assert_eq!(
+                head_counts(&scene),
+                counts,
+                "{site:?}: no count of the head moved"
+            );
+            assert_eq!(scene.item(&item).await.revision, written.revision);
+        }
+    }
+
+    /// A HOST THAT DID NOT OPT IN WRITES NOTHING TO A LEDGER THROUGH AN ITEM
+    /// WRITE, AND A WRITE THAT CARRIES NO MARK MARKS NOTHING. Over a file
+    /// whose ledger holds an outstanding start: a store object that holds
+    /// no continuity witness moves the item with the operator named, at
+    /// every site, and the ledger's rows and head are byte for byte what
+    /// they were; so are they after the plain item-moving methods on the
+    /// handle that holds the witness. Nothing is filled in afterwards for
+    /// those writes: the next write that carries a mark is marked at its
+    /// own revision.
+    #[tokio::test]
+    async fn attention_item_write_marks_nothing_without_the_hosts_witness_or_without_a_mark() {
+        let scene = Durable::new(true);
+        let gate = Utc::now() + Duration::hours(1);
+        let (item, binding) = scene
+            .gated_goal("moved by a host that did not opt in", gate)
+            .await;
+        let mut item = scene.start_a_turn(&binding, &item).await;
+        let rows = scene.ledger_rows();
+        let started = scene.row(&binding).expect("row");
+        let counts = head_counts(&scene);
+
+        let not_opted_in = scene.handle_with_no_witness();
+        assert!(!not_opted_in.holds_attention_continuity_witness());
+        for site in ITEM_WRITE_SITES {
+            let written =
+                write_item_through(&not_opted_in, site, &item, gate, written_by(operator())).await;
+            assert!(written.is_ok(), "{site:?}: the write: {written:?}");
+            let written = written.expect("the write");
+            assert!(
+                written.revision > item.revision,
+                "{site:?}: the write stands"
+            );
+            item = written;
+            assert_eq!(scene.ledger_rows(), rows, "{site:?}: no row was written");
+            assert_eq!(scene.row(&binding), Some(started.clone()));
+            assert_eq!(head_counts(&scene), counts);
+        }
+        drop(not_opted_in);
+
+        // The plain methods, on the handle that holds the witness.
+        let (next, event) = renamed(&item);
+        let item = scene
+            .store
+            .update_item_cas(next, item.revision, event)
+            .await
+            .expect("the plain write");
+        let (next, event) = renamed(&item);
+        let item = scene
+            .store
+            .update_item_and_attention_cas(next, item.revision, event, Vec::new())
+            .await
+            .expect("the plain write with no binding update");
+        assert_eq!(
+            scene.ledger_rows(),
+            rows,
+            "a write that carries no mark marks nothing"
+        );
+
+        // A file with no ledger takes the write and has no ledger after it.
+        let bare = Durable::new(false);
+        let (bare_item, bare_binding) = bare.goal("no ledger").await;
+        let moved = write_item_through(
+            bare.store.as_ref(),
+            ItemWriteSite::Update,
+            &bare_item,
+            gate,
+            written_by(operator()),
+        )
+        .await
+        .expect("the write");
+        assert_eq!(moved.revision, bare_item.revision + 1);
+        assert!(matches!(
+            bare.store.attention_ledger_row(
+                &bare_binding.work_ref.realm_id,
+                &bare_binding.work_ref.namespace,
+                &bare_binding.binding_id,
+            ),
+            Err(AttentionLedgerError::NoLedger)
+        ));
+
+        // Nothing was filled in for the writes above: the next marked write
+        // is marked at its own revision.
+        let written = write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &item,
+            gate,
+            written_by(operator()),
+        )
+        .await
+        .expect("the marked write");
+        let row = scene.row(&binding).expect("row");
+        assert_eq!(row.weighing.marked_item_revision, written.revision);
+        assert_eq!(row.marked_by, Some(operator()));
+        assert_eq!(row.row_revision, started.row_revision + 1);
+    }
+
+    /// THE MARK IS AT THE REVISION THE WRITE MADE, AND A LATER WRITE BY THE
+    /// TARGET OR BY NOBODY NAMED LEAVES IT. While a start is outstanding a
+    /// member's write is marked at its revision beside the member's name.
+    /// A later write by the binding's own target, and one whose origin
+    /// names nobody, are answered and leave the record and the name as
+    /// they were: the machine has no arm for them, the refusal is said in
+    /// the log and the item write stands. The member's write made once
+    /// more over the revision it was made over is refused as stale and
+    /// marks nothing. The operator's later write moves the mark to its own
+    /// revision and name, and a mark of that same write sent once more by
+    /// the separate call is refused by the machine: one write, one mark.
+    #[tokio::test]
+    async fn attention_item_write_mark_is_exact_and_is_left_by_the_targets_and_unnamed_writes() {
+        let scene = Durable::new(true);
+        let gate = Utc::now() + Duration::hours(1);
+        let (item, binding) = scene.goal("several writers").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let store: &dyn WorkGraphStore = scene.store.as_ref();
+
+        let by_the_member = write_item_through(
+            store,
+            ItemWriteSite::Update,
+            &item,
+            gate,
+            written_by(another_member()),
+        )
+        .await
+        .expect("the member's write");
+        let marked = scene.row(&binding).expect("row");
+        assert_eq!(marked.weighing.marked_item_revision, by_the_member.revision);
+        assert_eq!(marked.marked_by, Some(another_member()));
+
+        let target = AttentionWriter::Member(binding.target.owner_key().expect("target key"));
+        let by_the_target = write_item_through(
+            store,
+            ItemWriteSite::Update,
+            &by_the_member,
+            gate,
+            written_by(target),
+        )
+        .await
+        .expect("the target's write stands");
+        assert_eq!(by_the_target.revision, by_the_member.revision + 1);
+        assert_eq!(scene.row(&binding), Some(marked.clone()));
+
+        let by_nobody = write_item_through(
+            store,
+            ItemWriteSite::Update,
+            &by_the_target,
+            gate,
+            written_by_nobody_named(),
+        )
+        .await
+        .expect("the unnamed write stands");
+        assert_eq!(by_nobody.revision, by_the_target.revision + 1);
+        assert_eq!(scene.row(&binding), Some(marked.clone()));
+
+        // The member's write made once more over the revision it was made
+        // over: the store refuses it as stale, and nothing is marked for it.
+        let told_again = renamed(&by_the_member);
+        let stale = store
+            .update_item_cas_written_by(
+                told_again.0,
+                by_the_member.revision,
+                told_again.1,
+                written_by(another_member()),
+            )
+            .await;
+        assert!(
+            matches!(stale, Err(WorkGraphError::StaleRevision { .. })),
+            "{stale:?}"
+        );
+        assert_eq!(scene.row(&binding), Some(marked.clone()));
+
+        let by_the_operator = write_item_through(
+            store,
+            ItemWriteSite::Update,
+            &by_nobody,
+            gate,
+            written_by(operator()),
+        )
+        .await
+        .expect("the operator's write");
+        let row = scene.row(&binding).expect("row");
+        assert_eq!(row.weighing.marked_item_revision, by_the_operator.revision);
+        assert_eq!(row.marked_by, Some(operator()));
+        assert_eq!(row.row_revision, marked.row_revision + 1);
+
+        // A mark of the same revision sent again by the separate call is
+        // refused by the machine and leaves the row.
+        assert!(
+            scene
+                .mark_written_by(
+                    &binding,
+                    AttentionWriteAttribution::AnotherThanAPursuer { writer: operator() },
+                )
+                .as_ref()
+                .is_err_and(machine_refused_through_the_store),
+            "the mark is never lowered and never made twice"
+        );
+        assert_eq!(scene.row(&binding), Some(row));
+    }
+
+    /// A LEDGER THAT IS CLOSED IS MARKED; A LEDGER OF A LATER VERSION, A ROW
+    /// OF ANOTHER EPOCH AND A RE-CREATED ITEM GET NOTHING. A ledger created
+    /// on a handle with no witness has none enrolled: a write through a
+    /// handle that holds one still takes the record of a binding back to
+    /// never weighed, as the mark does. After a declared restore every row
+    /// is of an older epoch and the machine takes no mark for it. The
+    /// binding of a re-created goal begins unresolved and takes none. Under
+    /// a later version stamp nothing of the ledger is read or written.
+    /// Every one of those writes is answered and moves its item.
+    #[tokio::test]
+    async fn attention_item_write_marks_a_closed_ledger_and_nothing_it_cannot_trust() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        let gate = Utc::now() + Duration::hours(1);
+
+        // A ledger with no witness enrolled.
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let bare = SqliteWorkGraphStore::open(Durable::path(&dir)).expect("open");
+        let created = bare.ensure_attention_weighing_ledger();
+        assert!(
+            matches!(created, Ok(AttentionLedgerCreation::CreatedClosed { .. })),
+            "{created:?}"
+        );
+        drop(bare);
+        let scene = Durable::over(dir, Arc::new(KeptWitness::default()));
+        let (item, binding) = scene.goal("on a closed ledger").await;
+        let baselined = scene.row(&binding).expect("row");
+        assert_eq!(baselined.weighing, baselined_at(item.revision));
+        let written = write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &item,
+            gate,
+            written_by(operator()),
+        )
+        .await
+        .expect("the write");
+        let row = scene.row(&binding).expect("row");
+        assert_eq!(row.weighing.record, Record::NeverWeighed);
+        assert_eq!(row.row_revision, baselined.row_revision + 1);
+        assert_eq!(scene.item(&item).await.revision, written.revision);
+
+        // A row of another epoch.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("put back from a copy").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        scene
+            .store
+            .declare_attention_weighing_restored()
+            .expect("the declared restore");
+        let rows = scene.ledger_rows();
+        let written = write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &item,
+            gate,
+            written_by(operator()),
+        )
+        .await
+        .expect("the write stands");
+        assert_eq!(written.revision, item.revision + 1);
+        assert_eq!(
+            scene.ledger_rows(),
+            rows,
+            "a row of another epoch takes no mark"
+        );
+
+        // A re-created goal.
+        let recreated = scene
+            .service
+            .recreate_goal(goal_request(
+                "re-created",
+                WorkAttentionMode::Pursue,
+                session_target(),
+            ))
+            .await
+            .expect("recreate goal");
+        let rows = scene.ledger_rows();
+        let written = write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &recreated.item,
+            gate,
+            written_by(operator()),
+        )
+        .await
+        .expect("the write stands");
+        assert_eq!(written.revision, recreated.item.revision + 1);
+        assert_eq!(scene.ledger_rows(), rows, "a re-created item takes no mark");
+
+        // A ledger of a later version.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("beside a later ledger").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let rows = scene.ledger_rows();
+        let later = super::ATTENTION_WEIGHING_DOMAIN.supported_version() + 1;
+        scene
+            .raw()
+            .execute(
+                "UPDATE meerkat_schema SET version = ?1
+                  WHERE domain = 'workgraph-attention-weighing'",
+                [later],
+            )
+            .expect("a later ledger version");
+        let scene = scene.reopen();
+        let written = write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &item,
+            gate,
+            written_by(operator()),
+        )
+        .await
+        .expect("the write stands");
+        assert_eq!(written.revision, item.revision + 1);
+        assert_eq!(
+            scene.ledger_rows(),
+            rows,
+            "no row is written into a ledger of an unknown version"
+        );
+    }
+
+    /// THE MEMORY STORE MARKS AN ITEM WRITE UNDER THE LOCK THE WRITE HOLDS.
+    /// The same rules as the durable store's, over the same machine: at
+    /// every site the operator's write is marked at its revision beside
+    /// the operator's name while a start is outstanding; a write that
+    /// carries no mark marks nothing; and a store that holds no witness
+    /// marks nothing.
+    #[tokio::test]
+    async fn attention_item_write_in_the_memory_store_follows_the_same_rules() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        async fn stored_row(scene: &Scene) -> AttentionLedgerRow {
+            let key = super::attention_key(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                &scene.binding.binding_id,
+            );
+            scene
+                .store
+                .inner
+                .read()
+                .await
+                .attention_weighing
+                .get(&key)
+                .cloned()
+                .expect("row")
+        }
+
+        let gate = Utc::now() + Duration::hours(1);
+        for site in ITEM_WRITE_SITES {
+            let scene = Scene::new("marked under the write's lock").await;
+            let now = Utc::now();
+            scene.mark_at(now).await;
+            assert_eq!(
+                scene.decide_at(scene.item.revision, 0, now).await,
+                AttentionTurnStartDecision::Started { starts: 1 }
+            );
+            let started = stored_row(&scene).await;
+            let mut item = scene.item.clone();
+            if site == ItemWriteSite::Readiness {
+                // The item waits for the gate from here on.
+                item = scene
+                    .service
+                    .update(UpdateWorkItemRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        title: None,
+                        description: None,
+                        priority: None,
+                        completion_policy: None,
+                        labels: None,
+                        due_at: None,
+                        not_before: Some(gate),
+                        snoozed_until: None,
+                        finish_by: None,
+                        external_refs: Vec::new(),
+                    })
+                    .await
+                    .expect("the gate");
+            }
+            assert_eq!(
+                stored_row(&scene).await,
+                started,
+                "{site:?}: a write that carries no mark marks nothing"
+            );
+
+            let written = write_item_through(
+                scene.store.as_ref(),
+                site,
+                &item,
+                gate,
+                written_by(operator()),
+            )
+            .await;
+            assert!(written.is_ok(), "{site:?}: the write: {written:?}");
+            let written = written.expect("the write");
+            let row = stored_row(&scene).await;
+            assert_eq!(
+                row.weighing,
+                AttentionWeighing {
+                    marked_item_revision: written.revision,
+                    ..started.weighing
+                },
+                "{site:?}: the mark stands at the revision the write made"
+            );
+            assert_eq!(row.weighing.record, Record::Started);
+            assert_eq!(
+                row.marked_by,
+                Some(operator()),
+                "{site:?}: beside its writer"
+            );
+        }
+
+        // A store that holds no witness: its ledger is closed, and no item
+        // write through it is marked.
+        let store = Arc::new(MemoryWorkGraphStore::new());
+        assert!(matches!(
+            store.ensure_attention_weighing_ledger().await,
+            AttentionLedgerCreation::CreatedClosed { .. }
+        ));
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+        let goal = service
+            .create_goal(goal_request(
+                "no witness",
+                WorkAttentionMode::Pursue,
+                session_target(),
+            ))
+            .await
+            .expect("create goal");
+        let key = super::attention_key(
+            &goal.item.realm_id,
+            &goal.item.namespace,
+            &goal.attention.binding_id,
+        );
+        let before = store
+            .inner
+            .read()
+            .await
+            .attention_weighing
+            .get(&key)
+            .cloned();
+        assert!(before.is_some(), "the binding has its first record");
+        let written = write_item_through(
+            store.as_ref(),
+            ItemWriteSite::Update,
+            &goal.item,
+            gate,
+            written_by(operator()),
+        )
+        .await
+        .expect("the write stands");
+        assert_eq!(written.revision, goal.item.revision + 1);
+        assert_eq!(
+            store
+                .inner
+                .read()
+                .await
+                .attention_weighing
+                .get(&key)
+                .cloned(),
+            before,
+            "a store with no witness marks nothing"
+        );
     }
 }

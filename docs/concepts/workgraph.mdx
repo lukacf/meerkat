@@ -224,6 +224,16 @@ writer's name as well. The ledger takes that name from its caller and
 derives it from nothing: which write counts as a named one, a member's or
 the operator's, is the part of the path that marks, not the ledger's.
 
+A store can make that mark in the transaction of the write it stands for.
+Its item-moving methods that end in `_written_by` take who made the write
+from the operation that makes it, and the write and its mark commit
+together or not at all: a write that was answered is marked even when the
+process is killed right after the answer, at exactly the revision that
+write made. A path that writes first and marks in a commit of its own can
+lose the mark to a kill between the two. A store whose host did not opt in
+holds no continuity witness and marks nothing this way, and a write that
+carries no writer marks nothing either.
+
 One limit follows from how the first two cases are told apart: the ledger
 reads the count of stage attempts and nothing else. A turn the runtime
 ended as never executed after one counted stage attempt is read as ended

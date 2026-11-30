@@ -158,6 +158,22 @@ them.
   turns and goes on with them closed: a state of its attention weighing
   ledger, not a failure of the start. An exhaustive `match` on the answer
   has an arm for it.
+- `meerkat-workgraph`: `WorkGraphStore` has four methods that take what an
+  item write carries for the attention weighing ledger,
+  `update_item_cas_written_by`, `claim_item_atomically_written_by`,
+  `observe_readiness_atomically_written_by` and
+  `update_item_and_attention_cas_written_by`, and the public type
+  `AttentionItemWriteMark` they take. A store that keeps the ledger makes
+  the ledger's mark for the write's named writer in the write's own
+  transaction: a write that was answered is marked even when the process
+  is killed right after the answer, at exactly the revision the write
+  made. Each method has a default that drops the mark and calls the method
+  it is named after, so an existing implementation compiles unchanged; a
+  store that wraps a store with a ledger forwards them.
+  `AttentionItemWriteMark` has no public constructor: this crate builds
+  one from the operation that makes the write. A store handle that holds
+  no continuity witness marks nothing, and neither do the methods without
+  the suffix.
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 

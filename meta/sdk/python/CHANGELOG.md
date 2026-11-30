@@ -25,10 +25,11 @@ All notable changes to the Python SDK are documented here.
   receives the kept notices only before the next notice that arrives. A
   host that registers no handler sees no change. See Changed and Upgrade
   notes in Meta's changelog.
-
-### Upgrade notes
-
-- `DispatchInput.connector` now accepts `correlation_id` and `idempotency_key` together, or neither. **Behavior change:** a correlation-only call previously returned an input that was refused at dispatch; it now raises `ValueError` before dispatch. Pass both keywords for keyed input, omit both for unkeyed input, and handle invalid pairs where you construct the input. `idempotency_key` is a new helper keyword; supplying it alone also raises `ValueError`. The gateway rule and wire format do not change.
+- `DispatchInput.connector` accepts the keyword `idempotency_key` beside
+  `correlation_id`, so a keyed connector input can be built with the helper.
+  The helper builds what it is given and checks nothing; a dispatch that
+  carries one of the two keys without the other is refused by the gateway,
+  as before.
 
 ## 0.9.19
 

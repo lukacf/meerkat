@@ -58,6 +58,7 @@ import {
   rowKey,
   waveOf,
   compiledInDocKeys,
+  readerEntryParts,
   readerLibraryParts,
   readerRows,
   touchesGuardLane,
@@ -3589,6 +3590,58 @@ for (const path of [
     readerLibraryParts(split, meta, ["meta/crates/meerkat-meta/src/no_listed_module_has_this_name.rs"]).parts,
     [1],
     "a source no listed module is at, under, over or named after builds part 1",
+  );
+
+  // An inventory entry may state its parts, where the planner's reading of
+  // its sources' paths would not find its tests: a source that is the parent
+  // of gated modules of several parts is read as holding all of them. The
+  // stated parts replace that reading (the reader guard checks them like
+  // any other placement).
+  const parent = "meta/crates/meerkat-meta/src/lib.rs";
+  const statedSelection = { package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], paths: ["meta/x.txt"], reads: ["meta/x.txt"] };
+  const entryWith = (parts) => [{ path: "meta/x.txt", package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], sources: [parent], parts }];
+  assert.deepEqual(
+    rowsFor(statedSelection, entryWith(null)).rows,
+    Array.from({ length: split.parts }, (_, index) => `${partFlags(index + 1)} | ${named(["reads_a_file"])}`),
+    "by its path, the library's root file is placed in every part",
+  );
+  assert.deepEqual(
+    rowsFor(statedSelection, entryWith([2])).rows,
+    [`${partFlags(2)} | ${named(["reads_a_file"])}`],
+    "an entry that states part 2 gets the row of part 2 only",
+  );
+  assert.deepEqual(readerEntryParts(split, meta, entryWith([2])[0]), { parts: [2] });
+  assert.deepEqual(readerEntryParts(split, meta, entryWith(null)[0]), readerLibraryParts(split, meta, [parent]));
+  assert.throws(
+    () => rowsFor(statedSelection, entryWith([split.parts + 1])),
+    new RegExp(`states part ${split.parts + 1} of meerkat-meta, whose library tests compile in ${split.parts} parts`),
+    "a stated part the split does not have is an inventory error",
+  );
+}
+
+// A reader row that keeps a split library's whole test binary is named where
+// a person reads a hosted run: the plan's GitHub output carries
+// reader_whole_library, the changes job passes it on, and the gate prints it
+// as a warning.
+{
+  const github = run(["--format", "github", "--event", "push", "--", "meta/console/vite.config.ts"]);
+  assert.equal(github.status, 0, github.stderr);
+  const lines = Object.fromEntries(github.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+  assert.ok(Object.hasOwn(lines, "reader_whole_library"), "the plan's GitHub output has reader_whole_library");
+  assert.equal(lines.reader_whole_library, "", "and it is empty when every reader row builds a part");
+  const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  assert.ok(
+    jobLines(ciWorkflow, "changes").includes("      reader_whole_library: ${{ steps.plan.outputs.reader_whole_library }}"),
+    "the changes job passes reader_whole_library on",
+  );
+  const gate = jobLines(ciWorkflow, "gate");
+  assert.ok(gate.includes("          READER_WHOLE_LIBRARY: ${{ needs.changes.outputs.reader_whole_library }}"), "the gate reads it");
+  const at = gate.indexOf('          if [[ -n "${READER_WHOLE_LIBRARY}" ]]; then');
+  assert.ok(at >= 0, "the gate looks at it");
+  assert.equal(
+    gate[at + 1],
+    '            echo "::warning title=Reader row builds a whole library test binary::a reader row keeps the whole library test binary of a package whose library tests compile in parts: ${READER_WHOLE_LIBRARY}"',
+    "and prints the rows as a warning",
   );
 }
 

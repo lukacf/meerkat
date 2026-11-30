@@ -16,6 +16,7 @@
     clippy::useless_vec
 )]
 use std::fs;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use meerkat_meta::{
@@ -37,6 +38,44 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// What the kernel answers a signal-0 probe of process `pid`: the question
+/// the store asks of an aged lock's owner on these systems, asked here by the
+/// rows themselves, so that a red row says whether its own premise or the
+/// store's answer failed. `Ok` is a process this one may signal,
+/// `Err(Errno::PERM)` a process it may not, `Err(Errno::SRCH)` no process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn signal_0(pid: u32) -> Result<(), rustix::io::Errno> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .expect("a process id");
+    rustix::process::test_kill_process(pid)
+}
+
+/// The id of a process that is not alive: a child of this test that has
+/// exited and been waited for.
+///
+/// A fixed number (the row once wrote 999999) is not such an owner: where
+/// process ids pass it, a live process can hold it, and the store then
+/// answers `LockHeld`, correctly. The id of a waited-for child names no
+/// process until the kernel hands it out again, which takes a whole turn of
+/// its id counter.
+///
+/// The child is this test binary printing its help, so the row starts no
+/// program of the host.
+fn exited_child_pid() -> u32 {
+    let mut child = Command::new(std::env::current_exe().expect("this test binary's path"))
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a child process (this test binary, --help)");
+    let pid = child.id();
+    child.wait().expect("wait for the child's exit");
+    pid
+}
+
 #[test]
 fn phase5_json_store_recovers_stale_lock_and_persists_rows() {
     let temp = tempdir().expect("tempdir");
@@ -44,8 +83,16 @@ fn phase5_json_store_recovers_stale_lock_and_persists_rows() {
     let store = JsonFileSessionStore::new(&sessions_path)
         .with_stale_lock_threshold(Duration::from_millis(10));
 
+    // The store calls an aged lock stale only when its owner is not alive.
+    let dead_owner = exited_child_pid();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(
+        signal_0(dead_owner),
+        Err(rustix::io::Errno::SRCH),
+        "premise of the row: the kernel knows no process {dead_owner}, an exited child of this test"
+    );
     let stale_record = JsonStoreLockRecord {
-        owner_pid: 999_999,
+        owner_pid: dead_owner,
         created_at_ms: now_ms().saturating_sub(10_000),
     };
     fs::write(
@@ -144,6 +191,68 @@ async fn phase5_json_store_does_not_evict_aged_lock_with_live_owner() {
     assert!(
         store.lock_path().exists(),
         "live-owner lock file should not be evicted"
+    );
+}
+
+/// An aged lock whose owner is alive stays held when the store may not
+/// signal that owner.
+///
+/// Process 1 is alive wherever these rows run, and a row that does not run as
+/// its user may not signal it: the kernel answers a signal-0 probe of it
+/// "operation not permitted", which is not "no such process". Where the row
+/// does run as that user (a container that runs its tests as root) the probe
+/// succeeds and the row still holds, without exercising that answer: there it
+/// is green with and without the store reading the answer. It prints which of
+/// the two it ran. The store reads the answer on Linux and macOS only.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn phase5_json_store_does_not_evict_aged_lock_whose_live_owner_it_may_not_signal() {
+    let temp = tempdir().expect("tempdir");
+    let sessions_path = temp.path().join("sessions.json");
+    let store = JsonFileSessionStore::new(&sessions_path)
+        .with_stale_lock_threshold(Duration::from_millis(10));
+
+    let owner = 1;
+    match signal_0(owner) {
+        Ok(()) => eprintln!(
+            "the kernel lets this row signal process 1: the refusal is not exercised here"
+        ),
+        Err(errno) if errno == rustix::io::Errno::PERM => {
+            eprintln!("the kernel refuses this row's probe of process 1: operation not permitted");
+        }
+        Err(errno) => {
+            panic!("premise of the row: process 1 is alive, but its probe answered {errno:?}")
+        }
+    }
+    let aged_record = JsonStoreLockRecord {
+        owner_pid: owner,
+        created_at_ms: now_ms().saturating_sub(10_000),
+    };
+    fs::write(
+        store.lock_path(),
+        serde_json::to_vec(&aged_record).expect("serialize aged lock record"),
+    )
+    .expect("write aged lock file");
+
+    let err = store
+        .append_rows(&[SessionPersistenceRow {
+            session_id: "s2-other-user".to_string(),
+            updated_at_ms: 260,
+            deleted: false,
+            payload: json!({"step":"create"}),
+            ..Default::default()
+        }])
+        .expect_err("an aged lock whose live owner may not be signalled must block the writer");
+
+    assert_eq!(
+        err,
+        JsonFileSessionStoreError::LockHeld {
+            lock_path: store.lock_path().display().to_string(),
+        }
+    );
+    assert!(
+        store.lock_path().exists(),
+        "the lock of a live owner must not be evicted"
     );
 }
 

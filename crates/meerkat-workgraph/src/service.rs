@@ -13,6 +13,7 @@ use crate::machines::workgraph_lifecycle as wg_dsl;
 use crate::read_page::{self, PageCursor, PageRead, ReadyKey, UpdatedKey};
 use crate::store::{
     WorkGraphAdmissionFence, WorkGraphEventFilter, WorkGraphStore, WorkItemAdmissionInsert,
+    event_passes_feed_filters,
 };
 use crate::types::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
@@ -2145,18 +2146,35 @@ impl WorkGraphService {
 
     /// The public events after the filter's `after_seq`, in sequence order,
     /// cut at its `limit`. See [`Self::events_page`] for the continuation.
+    ///
+    /// The feed filters (`labels`, the caller's own events) are this
+    /// service's to keep: it applies them to what the store returned, so a
+    /// store whose own read applies none never answers an event outside
+    /// them. Such a store cut its answer at the limit before the filters,
+    /// so the answer here can hold fewer events than the limit while more
+    /// match further on; the bundled stores filter inside their read.
     pub async fn events(
         &self,
         filter: WorkGraphEventFilter,
     ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
         let filter = self.normalize_event_filter(filter)?;
-        self.store.list_public_events(filter).await
+        let mut events = self.store.list_public_events(filter.clone()).await?;
+        events.retain(|event| event_passes_feed_filters(event, &filter));
+        Ok(events)
     }
 
     /// One page of [`Self::events`] with `truncated`, the `next_after_seq`
-    /// that continues it (the last returned `seq`) and the ledger's
-    /// `event_high_water_mark`. It reads one event past the page to tell
-    /// whether the page ended early.
+    /// that continues it and the ledger's `event_high_water_mark`. It reads
+    /// one event past the page to tell whether the page ended early.
+    ///
+    /// `truncated` and `next_after_seq` follow the store's own answer: the
+    /// continuation is the sequence of the last event the store returned
+    /// for the page. On the bundled stores, which apply the feed filters
+    /// inside their read, that is the last event of the page and a page
+    /// that says `truncated` is full. On a store whose read applies none,
+    /// the service leaves out what the filters exclude after the cut: a
+    /// page can then hold fewer events than its limit, or none, and its
+    /// continuation still walks the whole feed.
     pub async fn events_page(
         &self,
         filter: WorkGraphEventFilter,
@@ -2166,7 +2184,7 @@ impl WorkGraphService {
             self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
         let limit = filter.limit.unwrap_or(DEFAULT_COLLECTION_LIMIT);
         filter.limit = Some(limit.saturating_add(1));
-        let mut events = self.store.list_public_events(filter).await?;
+        let mut events = self.store.list_public_events(filter.clone()).await?;
         let truncated = events.len() > limit;
         events.truncate(limit);
         let next_after_seq = if truncated {
@@ -2174,6 +2192,7 @@ impl WorkGraphService {
         } else {
             None
         };
+        events.retain(|event| event_passes_feed_filters(event, &filter));
         let event_high_water_mark = self.ledger_high_water_mark(&realm_id, &namespace).await?;
         Ok(WorkGraphEventsResponse {
             events,

@@ -269,6 +269,13 @@ pub trait WorkGraphStore: Send + Sync {
     /// ([`WorkGraphEventFilter::exclude_own`]) needs every event to name its
     /// writer, so the service refuses it on a store that answers `false`
     /// instead of answering it with those events left in.
+    ///
+    /// This answer is about the write side only. On the read side the
+    /// service applies [`event_passes_feed_filters`] to whatever
+    /// [`Self::list_public_events`] returned, so `true` promises nothing
+    /// about that method: a store that overrides it and applies the rule
+    /// before its limit keeps its pages whole, and one that does not gets
+    /// shorter pages, never an event the filters exclude.
     fn records_event_actors(&self) -> bool {
         false
     }
@@ -2706,10 +2713,11 @@ fn event_item_labels(event: &WorkGraphEvent) -> Option<BTreeSet<&str>> {
 ///   before it (`previous_labels`, present on an event that changed the
 ///   labels). An event that holds no item snapshot is in no label's feed.
 ///
-/// A [`WorkGraphStore`](crate::WorkGraphStore) that overrides
-/// `list_public_events` applies this rule to each event before it counts
-/// the event against the limit. The SQLite store states the same rule in
-/// its query.
+/// The service applies this rule to what a store's `list_public_events`
+/// returned, on every store. A [`WorkGraphStore`](crate::WorkGraphStore)
+/// that overrides that method and applies the rule to each event before it
+/// counts the event against the limit keeps its pages whole, as the
+/// provided read does; the SQLite store states the same rule in its query.
 pub fn event_passes_feed_filters(event: &WorkGraphEvent, filter: &WorkGraphEventFilter) -> bool {
     if let Some(excluded) = &filter.exclude_actor
         && event.actor.as_ref() == Some(excluded)

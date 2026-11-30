@@ -282,6 +282,12 @@ impl CompositeDispatcher {
     }
 
     /// Create a composite with session-canonical operation and detached-job authority.
+    ///
+    /// `project_root` roots the file tools; the shell runs in
+    /// `shell_config.project_root`. Pass one root for both (or leave
+    /// `project_root` unset, which takes the shell's): an explicit root that
+    /// differs from the shell's is not refused, and a relative path then names
+    /// one file for the file tools and another for a shell command.
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_ops_lifecycle_and_durable_shell(
@@ -303,6 +309,13 @@ impl CompositeDispatcher {
         // whichever directory the host process happens to be in into
         // apply_patch / view_image. Fail closed when no concrete root is supplied
         // (dogma row #299).
+        //
+        // An explicit root wins over the shell config's. The two are not
+        // compared: a caller that passes an explicit root different from
+        // `shell_config.project_root` roots the file tools (apply_patch,
+        // view_image, the blob file tools) on the explicit one and runs the
+        // shell in the other, so a relative path then names different files
+        // for them. The factory passes one root for both.
         let project_root = project_root
             .or_else(|| shell_config.as_ref().map(|cfg| cfg.project_root.clone()))
             .ok_or_else(|| CompositeDispatcherError::ToolInitFailed {
@@ -1548,6 +1561,9 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod builtin_owner_tests;
+
+#[cfg(all(test, unix))]
+mod shell_beside_file_tools_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

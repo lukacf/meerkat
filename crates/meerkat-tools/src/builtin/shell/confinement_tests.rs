@@ -812,4 +812,86 @@ mod platform {
         );
         assert_environment(&fixture.work);
     }
+
+    /// A confined launch reads the text its call gave on `stdin`, whole and
+    /// then end of input: a foreground call, a background job, and a
+    /// foreground call behind the custody gate.
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux positive confinement acceptance lane; requires an eligible host"
+    )]
+    async fn required_confinement_launch_reads_the_text_given_on_stdin() {
+        use super::super::{ProcessCustody, ProcessCustodyScope};
+        const TEXT: &str = "first line of the text\nsecond line of the text\n";
+
+        let fixture = JobsFixture::new();
+        let config = configured(&fixture.work);
+        let tool = ShellTool::with_job_manager(config.clone(), fixture.manager(config.clone()));
+
+        assert_success(
+            tool.call(json!({
+                "command": format!("{RECORD_ENVIRONMENT}cat > foreground-stdin"),
+                "stdin": TEXT,
+            }))
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            std::fs::read(fixture.work.join("foreground-stdin")).unwrap(),
+            TEXT.as_bytes(),
+            "the confined foreground command read the text given on stdin"
+        );
+        assert_environment(&fixture.work);
+
+        let ToolOutput::Json(receipt) = tool
+            .call(json!({
+                "command": "cat > background-stdin",
+                "stdin": TEXT,
+                "background": true,
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!("a background call answers its receipt");
+        };
+        let id = meerkat_jobs::JobId::new(receipt["job_id"].as_str().unwrap()).unwrap();
+        let state = fixture.completed(&id).await;
+        assert!(matches!(
+            state.terminal_result,
+            Some(JobTerminalResult::Succeeded { .. })
+        ));
+        assert_eq!(
+            std::fs::read(fixture.work.join("background-stdin")).unwrap(),
+            TEXT.as_bytes(),
+            "the confined background job read the text given on stdin"
+        );
+
+        // Behind the custody gate the prologue reads its own descriptor and
+        // takes nothing of the text.
+        let (custody, _) = ProcessCustody::recover_and_open(
+            &fixture._root.path().join("custody"),
+            ProcessCustodyScope::session(&fixture.session),
+        )
+        .await
+        .unwrap();
+        let gated_manager = fixture.manager(config.clone());
+        gated_manager.bind_process_custody(custody).unwrap();
+        let gated = ShellTool::with_job_manager(config, gated_manager);
+        assert_success(
+            gated
+                .call_with_tool_call_id(
+                    json!({"command": "cat > gated-stdin", "stdin": TEXT}),
+                    Some("confined-gated-stdin"),
+                    None,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            std::fs::read(fixture.work.join("gated-stdin")).unwrap(),
+            TEXT.as_bytes(),
+            "the confined command behind the custody gate read the text given on stdin"
+        );
+    }
 }

@@ -75,11 +75,12 @@ use self::meerkat_mob::runtime::bridge_protocol::{
     WireSpawnContinuityIntent, portable_member_spec_digest,
 };
 use self::meerkat_mob::runtime::host_actor::{
-    HostBindingDeletionAuthority, HostBindingPersistenceAuthority, HostCapabilityFacts,
-    HostDescriptorSink, HostMemberSubstrate, MemberRowPersistenceAuthority, MobHostActorConfig,
-    MobHostActorError, MobHostActorHandle, MobHostBindingPersistence, MobHostBindingRecord,
-    MobHostRevocationReceipt, ProviderPresenceProbe, ProviderPresenceProbeError,
-    RuntimeStoreHostBindingPersistence, TurnOutcomeAckPersistenceAuthority,
+    ForkedParticipantObligationAuthority, HostBindingDeletionAuthority,
+    HostBindingPersistenceAuthority, HostCapabilityFacts, HostDescriptorSink, HostMemberSubstrate,
+    MemberRowPersistenceAuthority, MobHostActorConfig, MobHostActorError, MobHostActorHandle,
+    MobHostBindingPersistence, MobHostBindingRecord, MobHostRevocationReceipt,
+    ProviderPresenceProbe, ProviderPresenceProbeError, RuntimeStoreHostBindingPersistence,
+    TrackedInputCancelPersistenceAuthority, TurnOutcomeAckPersistenceAuthority,
     TurnOutcomePendingPersistenceAuthority, TurnOutcomePersistenceAuthority,
     build_host_comms_runtime, spawn_mob_host_actor,
 };
@@ -375,6 +376,11 @@ pub struct HostFixtureOptions {
     /// actor must fail-stop; a fresh actor over the same store recovers the
     /// committed terminal exactly.
     pub persistence_ack_loss: HostPersistenceAckLossFault,
+    /// Lose the host's turn-outcome record writes before they commit (see
+    /// [`TurnOutcomeRecordWriteFault`]). The actor keeps serving and the
+    /// tracked turn stays Pending. A restore composes the ordinary
+    /// persistence again.
+    pub turn_outcome_record_write_fault: Option<Arc<TurnOutcomeRecordWriteFault>>,
     /// Stable host identity across fixture "restarts" (§20.3 identity_dir
     /// analogue). `None` ⇒ fresh keypair.
     pub identity_secret: Option<[u8; 32]>,
@@ -494,6 +500,7 @@ impl HostFixtureOptions {
             runtime_store: None,
             failing_persistence: false,
             persistence_ack_loss: HostPersistenceAckLossFault::None,
+            turn_outcome_record_write_fault: None,
             identity_secret: None,
             member_substrate: MemberSubstrateOption::None,
             member_realm: None,
@@ -715,6 +722,8 @@ pub struct FailingOnceSessionService {
     session_load_faults:
         std::sync::Mutex<std::collections::BTreeMap<meerkat_core::SessionId, SessionLoadFault>>,
     session_loads: std::sync::Mutex<std::collections::BTreeMap<meerkat_core::SessionId, u64>>,
+    runtime_turn_refusals_remaining: AtomicU64,
+    runtime_turns_refused: AtomicU64,
 }
 
 /// What [`FailingOnceSessionService::fail_session_loads`] answers for every
@@ -829,7 +838,34 @@ impl FailingOnceSessionService {
             durable_tail_settle_failed: AtomicBool::new(false),
             session_load_faults: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             session_loads: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            runtime_turn_refusals_remaining: AtomicU64::new(0),
+            runtime_turns_refused: AtomicU64::new(0),
         })
+    }
+
+    /// Answer the next `count` runtime turns with a refused reasoning effort
+    /// level before anything is applied, as a session's build refuses one:
+    /// the request is refused with nothing applied, so the runtime ends the
+    /// turn's input as never executed, with the failed run's receipt.
+    pub fn refuse_next_runtime_turns(&self, count: u64) {
+        self.runtime_turn_refusals_remaining
+            .store(count, Ordering::SeqCst);
+    }
+
+    /// How many runtime turns this service refused so far.
+    pub fn runtime_turns_refused(&self) -> u64 {
+        self.runtime_turns_refused.load(Ordering::SeqCst)
+    }
+
+    /// The refusal [`Self::refuse_next_runtime_turns`] answers with.
+    pub fn refused_runtime_turn() -> meerkat_core::ReasoningEffortRefusal {
+        serde_json::from_value(serde_json::json!({
+            "requested": "max", "provider": "anthropic", "model": "claude-opus-4-5",
+            "route": {"backend": "anthropic_api", "api": "messages"},
+            "reason": "unsupported_level", "supported": ["low", "medium", "high"],
+            "facts": "catalog",
+        }))
+        .expect("a reasoning effort refusal")
     }
 
     /// Answer every persisted read of `session_id` with `fault`'s typed
@@ -1528,8 +1564,38 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         meerkat_core::lifecycle::core_executor::CoreApplyOutput,
         meerkat_core::service::SessionError,
     > {
+        if self
+            .runtime_turn_refusals_remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            self.runtime_turns_refused.fetch_add(1, Ordering::SeqCst);
+            return Err(meerkat_core::service::SessionError::Agent(
+                meerkat_core::error::AgentError::ReasoningEffortRefused(Box::new(
+                    Self::refused_runtime_turn(),
+                )),
+            ));
+        }
         self.inner
             .apply_runtime_turn(session_id, run_id, req, boundary, contributing_input_ids)
+            .await
+    }
+
+    /// A refused turn's directed input ends with an interaction terminal the
+    /// runtime publishes through this service: forwarded, since the trait's
+    /// default refuses every publication.
+    async fn publish_interaction_terminals_for_actor(
+        &self,
+        actor_witness: &meerkat_session::LiveSessionActorWitness,
+        events: &[meerkat_core::event::AgentEvent],
+    ) -> Result<
+        Vec<meerkat_core::lifecycle::core_executor::CoreInteractionTerminalPublicationReceipt>,
+        meerkat_core::service::SessionError,
+    > {
+        self.inner
+            .publish_interaction_terminals_for_actor(actor_witness, events)
             .await
     }
 
@@ -2072,6 +2138,203 @@ impl MobHostBindingPersistence for PostCommitUncertainHostBindingPersistence {
             });
         }
         Ok(revoked)
+    }
+}
+
+/// How many of a host's turn-outcome record writes are lost before they
+/// commit, shared between the fixture's persistence and the row that reads
+/// it. Such a write changes nothing in the store and answers a typed error,
+/// so the actor's exact re-read proves a definite no-write: the actor keeps
+/// serving, its authority keeps the tracked turn Pending, and the watcher
+/// that asked for the record ends without one. Unlike
+/// [`HostPersistenceAckLossFault::TurnOutcomeRecord`], which commits the
+/// record and loses only its answer, nothing here is recorded.
+pub struct TurnOutcomeRecordWriteFault {
+    remaining: AtomicU64,
+    lost: AtomicU64,
+}
+
+impl TurnOutcomeRecordWriteFault {
+    /// Lose the first `count` record writes.
+    pub fn losing_first(count: u64) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: AtomicU64::new(count),
+            lost: AtomicU64::new(0),
+        })
+    }
+
+    /// Lose every record write until [`Self::heal`].
+    pub fn losing_every_write() -> Arc<Self> {
+        Self::losing_first(u64::MAX)
+    }
+
+    /// Let every later record write through.
+    pub fn heal(&self) {
+        self.remaining.store(0, Ordering::SeqCst);
+    }
+
+    /// How many record writes were lost so far.
+    pub fn lost_writes(&self) -> u64 {
+        self.lost.load(Ordering::SeqCst)
+    }
+
+    fn loses_this_write(&self) -> bool {
+        let loses = self
+            .remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                if remaining == u64::MAX {
+                    Some(remaining)
+                } else {
+                    remaining.checked_sub(1)
+                }
+            })
+            .is_ok();
+        if loses {
+            self.lost.fetch_add(1, Ordering::SeqCst);
+        }
+        loses
+    }
+}
+
+/// The ordinary R8 persistence, except that the turn-outcome record write
+/// is lost before it commits while its [`TurnOutcomeRecordWriteFault`] says
+/// so. Every other region is written honestly.
+pub struct LosingTurnOutcomeRecordHostBindingPersistence {
+    inner: RuntimeStoreHostBindingPersistence,
+    fault: Arc<TurnOutcomeRecordWriteFault>,
+}
+
+#[async_trait::async_trait]
+impl MobHostBindingPersistence for LosingTurnOutcomeRecordHostBindingPersistence {
+    async fn list_records(&self) -> Result<Vec<(String, MobHostBindingRecord)>, MobHostActorError> {
+        self.inner.list_records().await
+    }
+
+    async fn load(&self, mob_id: &str) -> Result<Option<MobHostBindingRecord>, MobHostActorError> {
+        self.inner.load(mob_id).await
+    }
+
+    async fn list_revocations(
+        &self,
+    ) -> Result<Vec<(String, MobHostRevocationReceipt)>, MobHostActorError> {
+        self.inner.list_revocations().await
+    }
+
+    async fn load_revocation(
+        &self,
+        mob_id: &str,
+    ) -> Result<Option<MobHostRevocationReceipt>, MobHostActorError> {
+        self.inner.load_revocation(mob_id).await
+    }
+
+    async fn put_if_absent(
+        &self,
+        mob_id: &str,
+        record: &MobHostBindingRecord,
+        authority: &HostBindingPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner.put_if_absent(mob_id, record, authority).await
+    }
+
+    async fn compare_and_put(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &HostBindingPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_member_rows(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &MemberRowPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_member_rows(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_turn_outcome_pending(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &TurnOutcomePendingPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_turn_outcome_pending(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_turn_outcomes(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &TurnOutcomePersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        if self.fault.loses_this_write() {
+            return Err(MobHostActorError::Internal {
+                detail: "injected turn-outcome record write loss before commit".to_string(),
+            });
+        }
+        self.inner
+            .compare_and_put_turn_outcomes(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_turn_outcome_ack(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &TurnOutcomeAckPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_turn_outcome_ack(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_tracked_input_cancel(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &TrackedInputCancelPersistenceAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_tracked_input_cancel(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn compare_and_put_forked_participant_obligations(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        next: &MobHostBindingRecord,
+        authority: &ForkedParticipantObligationAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .compare_and_put_forked_participant_obligations(mob_id, expected, next, authority)
+            .await
+    }
+
+    async fn revoke(
+        &self,
+        mob_id: &str,
+        expected: &MobHostBindingRecord,
+        receipt: &MobHostRevocationReceipt,
+        authority: &HostBindingDeletionAuthority,
+    ) -> Result<bool, MobHostActorError> {
+        self.inner
+            .revoke(mob_id, expected, receipt, authority)
+            .await
     }
 }
 
@@ -2694,6 +2957,11 @@ pub async fn spawn_host_daemon_fixture(
             RuntimeStoreHostBindingPersistence::new(Arc::clone(&store)),
             opts.persistence_ack_loss,
         ))
+    } else if let Some(fault) = opts.turn_outcome_record_write_fault.clone() {
+        Arc::new(LosingTurnOutcomeRecordHostBindingPersistence {
+            inner: RuntimeStoreHostBindingPersistence::new(Arc::clone(&store)),
+            fault,
+        })
     } else if opts.failing_member_region_persistence {
         Arc::new(FailingCasHostBindingPersistence {
             inner: RuntimeStoreHostBindingPersistence::new(Arc::clone(&store)),

@@ -8398,9 +8398,39 @@ fn resumed_run_primitive(
     // input, so it recalls nothing rather than replay a stale value.
     metadata.request_only_context.clear();
     if from_tail {
-        metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
+        mark_dispatch_resumed_from_tail(&mut primitive);
     }
     Ok(primitive)
+}
+
+/// Mark the primitive of a run that resumes from its provisional tail as the
+/// run's resumed dispatch. `primitive` is built from the recorded semantics
+/// of the run's bound inputs, so it still has the kind the run started with
+/// and the apply intent of a terminal peer response among them.
+///
+/// The dispatch kind becomes `ResumeRun`.
+///
+/// A terminal peer response's apply intent, "append the notice and run", is
+/// the content turn's that the response started: that turn appended the
+/// notice, the run's tail holds it, and a resumed dispatch appends nothing.
+/// So where the recorded kind is the content turn, the intent is carried out
+/// and the resumed dispatch does not carry it. The intent's own check is a
+/// first dispatch's (one notice, at a run start, as a content turn): a
+/// resumed dispatch is no content turn, and it lists every input the run
+/// bound since, a steer a committed round applied among them, so that check
+/// would refuse the resumed run of every terminal peer response. A recorded
+/// kind other than the content turn keeps the intent, and the turn-state
+/// preparation refuses that resumed dispatch as it refuses a first dispatch
+/// of that kind.
+fn mark_dispatch_resumed_from_tail(primitive: &mut RunPrimitive) {
+    let RunPrimitive::StagedInput(staged) = primitive else {
+        return;
+    };
+    let metadata = staged.turn_metadata.get_or_insert_with(Default::default);
+    if metadata.execution_kind == Some(meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn) {
+        metadata.peer_response_terminal_apply_intent = None;
+    }
+    metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
 }
 
 async fn process_queue(
@@ -13015,6 +13045,205 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    const TERMINAL_INTENT_NEEDS_A_CONTENT_TURN: &str =
+        "terminal peer-response apply intent requires ContentTurn execution kind";
+
+    /// The primitive of a run a terminal peer response started, built from
+    /// the response's recorded semantics the way a resumed run's primitive is
+    /// built before its dispatch is marked. `recorded_kind` stands in for the
+    /// execution kind the machine recorded at the response's admission.
+    fn terminal_peer_response_primitive(
+        recorded_kind: meerkat_core::lifecycle::RuntimeExecutionKind,
+    ) -> RunPrimitive {
+        let input =
+            make_terminal_peer_response(TEST_PEER_RESPONSE_ROUTE_ID, TEST_PEER_RESPONSE_REQUEST_ID);
+        let mut semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(&input, true)
+                .expect("generated admission semantics");
+        semantics.execution_kind = recorded_kind;
+        try_inputs_to_primitive_with_boundary(
+            &[(input.id().clone(), input)],
+            semantics.boundary,
+            &[semantics],
+        )
+        .expect("single input metadata cannot conflict")
+    }
+
+    /// `recorded` as its resumed dispatch is expected: the same primitive with
+    /// the given dispatch kind and apply intent, and nothing else changed.
+    fn with_dispatch_kind_and_intent(
+        recorded: &RunPrimitive,
+        intent: Option<PeerResponseTerminalApplyIntent>,
+    ) -> RunPrimitive {
+        let mut expected = recorded.clone();
+        let RunPrimitive::StagedInput(staged) = &mut expected else {
+            panic!("a staged primitive: {recorded:?}");
+        };
+        let metadata = staged
+            .turn_metadata
+            .as_mut()
+            .expect("the primitive carries turn metadata");
+        metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
+        metadata.peer_response_terminal_apply_intent = intent;
+        expected
+    }
+
+    /// The run a terminal peer response started, resumed from its tail: the
+    /// recorded primitive is the content turn the first dispatch passed the
+    /// check with, and its resumed dispatch is a resumed run without the apply
+    /// intent, so the check has nothing to refuse. Nothing else of the
+    /// primitive changes: the notice append is still listed, and the session
+    /// layer appends none of a resumed run's inputs again.
+    #[test]
+    fn the_resumed_dispatch_of_a_terminal_peer_responses_content_turn_carries_no_apply_intent() {
+        let recorded = terminal_peer_response_primitive(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        );
+        assert!(recorded.is_peer_response_terminal_notice_and_run());
+        assert_eq!(
+            recorded.peer_response_terminal_apply_intent_violation(),
+            None,
+            "the first dispatch, a content turn with the intent, passes the check"
+        );
+
+        let mut resumed = recorded.clone();
+        mark_dispatch_resumed_from_tail(&mut resumed);
+        assert_eq!(
+            resumed,
+            with_dispatch_kind_and_intent(&recorded, None),
+            "the resumed dispatch is a resumed run without the apply intent, otherwise unchanged"
+        );
+        assert_eq!(
+            resumed.peer_response_terminal_apply_intent_violation(),
+            None,
+            "the turn-state preparation admits the resumed dispatch"
+        );
+    }
+
+    /// The same run with a second bound input whose projection is a notice
+    /// too (a peer's message here, standing in for a steer a committed round
+    /// applied). As a first dispatch that primitive would be refused: two
+    /// notices. Its resumed dispatch carries no apply intent and is admitted.
+    #[test]
+    fn the_resumed_dispatch_of_a_terminal_peer_responses_run_with_a_second_bound_input_carries_no_apply_intent()
+     {
+        let response =
+            make_terminal_peer_response(TEST_PEER_RESPONSE_ROUTE_ID, TEST_PEER_RESPONSE_REQUEST_ID);
+        let joined = make_peer_message(TEST_PEER_RESPONSE_ROUTE_ID, "bound to the run since");
+        let response_semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(
+                &response, true,
+            )
+            .expect("generated admission semantics");
+        let joined_semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(
+                &joined, true,
+            )
+            .expect("generated admission semantics");
+        let recorded = try_inputs_to_primitive_with_boundary(
+            &[
+                (response.id().clone(), response),
+                (joined.id().clone(), joined),
+            ],
+            response_semantics.boundary,
+            &[response_semantics, joined_semantics],
+        )
+        .expect("the two inputs' metadata merge");
+        assert_eq!(
+            recorded.peer_response_terminal_apply_intent_violation(),
+            Some("terminal peer-response apply intent requires exactly one SystemNotice append"),
+            "as a first dispatch the two-notice primitive is refused"
+        );
+
+        let mut resumed = recorded.clone();
+        mark_dispatch_resumed_from_tail(&mut resumed);
+        assert_eq!(
+            resumed,
+            with_dispatch_kind_and_intent(&recorded, None),
+            "the resumed dispatch is a resumed run without the apply intent, otherwise unchanged"
+        );
+        assert_eq!(
+            resumed.peer_response_terminal_apply_intent_violation(),
+            None,
+            "the turn-state preparation admits the resumed dispatch"
+        );
+    }
+
+    /// A recorded primitive that carries the apply intent with a kind other
+    /// than the content turn is refused as a first dispatch, and its resumed
+    /// dispatch keeps the intent and is refused with the same words. (The
+    /// machine's recovery refuses such a row, so no restart records one; the
+    /// kinds here stand in for it.)
+    #[test]
+    fn a_resumed_dispatch_whose_recorded_kind_is_not_a_content_turn_keeps_the_intent_and_is_refused()
+     {
+        for recorded_kind in [
+            meerkat_core::lifecycle::RuntimeExecutionKind::ResumePending,
+            meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun,
+        ] {
+            let recorded = terminal_peer_response_primitive(recorded_kind);
+            assert_eq!(
+                recorded.peer_response_terminal_apply_intent_violation(),
+                Some(TERMINAL_INTENT_NEEDS_A_CONTENT_TURN),
+                "a first dispatch recorded as {recorded_kind:?} is refused"
+            );
+
+            let mut resumed = recorded.clone();
+            mark_dispatch_resumed_from_tail(&mut resumed);
+            assert_eq!(
+                resumed,
+                with_dispatch_kind_and_intent(
+                    &recorded,
+                    Some(PeerResponseTerminalApplyIntent::AppendContentAndRun)
+                ),
+                "the resumed dispatch of a run recorded as {recorded_kind:?} keeps the intent"
+            );
+            assert_eq!(
+                resumed.peer_response_terminal_apply_intent_violation(),
+                Some(TERMINAL_INTENT_NEEDS_A_CONTENT_TURN),
+                "the turn-state preparation refuses it with the same words"
+            );
+        }
+    }
+
+    /// An ordinary run's resumed dispatch is marked as before: the dispatch
+    /// kind becomes `ResumeRun` and nothing else changes.
+    #[test]
+    fn the_resumed_dispatch_of_an_ordinary_run_changes_only_its_kind() {
+        let input = make_prompt("an ordinary prompt");
+        let semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(&input, true)
+                .expect("generated admission semantics");
+        let recorded = try_inputs_to_primitive_with_boundary(
+            &[(input.id().clone(), input)],
+            semantics.boundary,
+            &[semantics],
+        )
+        .expect("single input metadata cannot conflict");
+        let recorded_metadata = recorded
+            .turn_metadata()
+            .expect("the primitive carries turn metadata");
+        assert_eq!(
+            (
+                recorded_metadata.execution_kind,
+                recorded_metadata.peer_response_terminal_apply_intent,
+            ),
+            (
+                Some(meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn),
+                None,
+            ),
+            "an ordinary prompt is recorded as a content turn without an apply intent"
+        );
+
+        let mut resumed = recorded.clone();
+        mark_dispatch_resumed_from_tail(&mut resumed);
+        assert_eq!(
+            resumed,
+            with_dispatch_kind_and_intent(&recorded, None),
+            "only the dispatch kind changes"
+        );
     }
 
     fn make_peer_message(peer_id: &str, body: &str) -> Input {

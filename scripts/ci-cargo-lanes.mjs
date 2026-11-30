@@ -73,7 +73,11 @@
 // bins for a reader in library, binary or build-script code, whose test
 // targets are the push's closure-tests rows', as they are for a pull
 // request's code change; the nested-Cargo canaries run only there too) and
-// a filter on the tests the inventory names. A pull request plans them
+// a filter on the tests the inventory names. A library row of a package
+// whose library test binary compiles in parts (UNIT_SPLIT_PACKAGES) builds
+// the parts that hold its tests, with the split and part features, never
+// the whole binary; a row that cannot be placed keeps it and is named
+// (reader_whole_library). A pull request plans them
 // where no other lane of its plan runs them, except the readers that
 // compile meerkat-mob (left to the push and named) and the readers keyed
 // only by the whole checkout (live audits that every path selects, left
@@ -1247,10 +1251,11 @@ function parseMakeFeatureMatrix(byName) {
   return rows;
 }
 
+const LIBRARY_KINDS = ["lib", "rlib", "cdylib", "dylib", "staticlib", "proc-macro"];
 function targetFlags(pkgs, { tests }) {
   const kinds = new Set(pkgs.flatMap((pkg) => pkg.targets.flatMap((target) => target.kind)));
   const flags = [];
-  if (["lib", "rlib", "cdylib", "dylib", "staticlib", "proc-macro"].some((kind) => kinds.has(kind))) flags.push("--lib");
+  if (LIBRARY_KINDS.some((kind) => kinds.has(kind))) flags.push("--lib");
   if (kinds.has("bin")) flags.push("--bins");
   if (tests) flags.push("--tests");
   return flags;
@@ -2003,7 +2008,7 @@ export const LIVE_ONLY_FEATURES = ["integration-real-tests", "openai-live-e2e"];
 // integration lane waits for ci.yml's stagger job (the rest wave), so a
 // reader row, such as the whole-checkout one every push plans, never takes
 // a runner before the long rows.
-export function readerRows({ selections, result, byName, heavyChain, deferToPush, deferred, compiledInDocs, unified, canary = null }) {
+export function readerRows({ selections, result, byName, heavyChain, deferToPush, deferred, compiledInDocs, unified, canary = null, entries = [] }) {
   const mainUnit = result.main_unit_shards.length > 0;
   // The unit lane of this plan runs the package's lib and bins (default
   // features): a pull request's unit lane, a push's main unit lane (every
@@ -2028,6 +2033,7 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
   // required features are off.
   const closureBuilds = (selection) => selection.features.every((feature) => unified.get(selection.package)?.has(feature));
   const notRun = [];
+  const wholeLibrary = [];
   const rows = [];
   for (const selection of selections) {
     // Documentation the package compiles in selects the package like its
@@ -2107,14 +2113,45 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
     }
     if (testsDeferred) deferred.reader_rows.push(`${label} test targets`);
     if (targets.length === 0) continue;
+    const flags = `-p ${selection.package}${selection.features.length ? ` --features ${selection.features.join(",")}` : ""}`;
+    // A row that builds the library test binary of a package whose library
+    // tests compile in parts (UNIT_SPLIT_PACKAGES) builds parts of it, as
+    // that package's unit rows do, never the whole binary: a row with named
+    // tests the parts its inventory entries' sources are placed in, each
+    // with the tests of the entries placed there; a row without (its whole
+    // target) every part, as the unit lane's own part rows. A row that
+    // cannot be placed keeps the whole binary and the plan names it
+    // (reader_whole_library).
+    const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === selection.package);
+    if (split && targets.some((word) => word === "--lib" || word === "--tests")) {
+      const mine = entries.filter((entry) => entry.package === selection.package && entry.target === selection.target && selection.reads.includes(entry.path));
+      const placed = readerPartRows(split, pkg, targets, tests, mine);
+      if (placed.whole) {
+        wholeLibrary.push(`${label} (${placed.whole})`);
+      } else {
+        for (const [part, names] of placed.parts) {
+          const own = names ? `test(/(^|::)(${names.join("|")})$/)` : unitPartFilter(split, part);
+          // Only the first part keeps the package's bin targets (see
+          // unitRowsSplit).
+          const partTargets = part === 1 ? targets : ["--lib"];
+          rows.push({
+            name: `reader ${label} part ${part} of ${split.parts}`,
+            packages: [selection.package],
+            package_flags: withTestFeatures(withRowFeatures(flags, [split.split, `${split.part}${part}`]), byName),
+            test_flags: [...partTargets, ...(own ? ["-E", own] : [])].join(" "),
+            targets: partTargets,
+            filtered: own !== null,
+            reads: selection.paths,
+          });
+        }
+        continue;
+      }
+    }
     const filter = tests?.length ? ["-E", `test(/(^|::)(${tests.join("|")})$/)`] : [];
     rows.push({
       name: `reader ${label}`,
       packages: [selection.package],
-      package_flags: withTestFeatures(
-        `-p ${selection.package}${selection.features.length ? ` --features ${selection.features.join(",")}` : ""}`,
-        byName,
-      ),
+      package_flags: withTestFeatures(flags, byName),
       test_flags: [...targets, ...filter].join(" "),
       targets,
       filtered: filter.length > 0,
@@ -2137,6 +2174,7 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
     (target.startsWith("--bin ") && wide.has("--bins")) ||
     (target.startsWith("--test ") && wide.has("--tests"));
   result.reader_not_run = [...new Set(notRun)].sort();
+  result.reader_whole_library = [...new Set(wholeLibrary)].sort();
   const unique = [...new Map(rows.map((row) => [`${row.package_flags}\0${row.test_flags}`, row])).values()];
   return unique
     .filter((row) => {
@@ -2323,6 +2361,71 @@ export function unitPartList(split) {
 function unitPartFilter(split, part) {
   if (part === 1) return null;
   return `test(/^(${unitPartList(split).modules[String(part)].join("|")})::/)`;
+}
+
+// The parts of a split package's library test binary that hold the tests
+// reading through `sources` (repository paths of Rust files: a reader
+// inventory entry's). A source file stands for a module (src/a/b.rs and
+// src/a/b/mod.rs are a::b; the library's root file is the crate): its parts
+// are the parts whose listed modules lie at or under that module, or over it
+// (a listed module over the file gates all of it). Failing those, the parts
+// of a listed module that carries the file's name (a module declared
+// elsewhere with `#[path]`). A source with none of these
+// holds only ungated tests, which every part compiles and the first
+// part's rows run: part 1. The module is read from the file's path and name
+// alone, not from the declarations: the reader guard
+// (scripts/ci-non-rust-readers-guard.mjs), which walks the crate's modules,
+// checks every named test against the parts this returns, and fails a row
+// placed where its tests do not compile.
+// Returns { parts: [k, ...] } in order, or { whole: <reason> } when a source
+// cannot be placed (it lies outside the library's source directory): a row
+// for it keeps the whole binary.
+export function readerLibraryParts(split, pkg, sources) {
+  const lib = pkg.targets.find((target) => LIBRARY_KINDS.some((kind) => target.kind.includes(kind)));
+  if (!lib?.src_path) return { whole: `${split.package} has no library source` };
+  const rootFile = normalizePath(relative(root, lib.src_path));
+  const dir = rootFile.slice(0, rootFile.lastIndexOf("/"));
+  if (sources.length === 0) return { whole: "its inventory entry lists no source" };
+  const listed = Object.entries(unitPartList(split).modules);
+  const parts = new Set();
+  for (const source of sources) {
+    if (!source.startsWith(`${dir}/`) || !source.endsWith(".rs")) return { whole: `${source} is outside ${dir}` };
+    const words = source === rootFile ? [] : source.slice(dir.length + 1, -".rs".length).split("/");
+    if (words.at(-1) === "mod") words.pop();
+    const module = words.join("::");
+    const partsOf = (holds) => listed.filter(([, modules]) => modules.some(holds)).map(([part]) => Number(part));
+    let own = partsOf((name) => module === "" || name === module || name.startsWith(`${module}::`) || module.startsWith(`${name}::`));
+    // A module declared elsewhere with `#[path = "<file>"]` is listed under
+    // the module that declares it, and keeps the file's name (src/x_tests.rs
+    // as a::x_tests): a listed module with a name of its path equal to the
+    // file's.
+    if (own.length === 0 && words.length > 0) own = partsOf((name) => name.split("::").includes(words.at(-1)));
+    for (const part of own.length > 0 ? own : [1]) parts.add(part);
+  }
+  return { parts: [...parts].sort((a, b) => a - b) };
+}
+
+// The part rows of a reader row that builds a split package's library test
+// binary (`targets` hold --lib): Map of part to the test names its row
+// selects, or to null for a row that runs the part's whole share (the unit
+// lane's own filter). `tests` are the row's named tests (null or empty: the
+// whole target), `entries` the inventory entries that selected the row.
+// Returns { parts } or { whole: <reason> } (see readerLibraryParts): a row
+// is never given a part its tests were not placed in.
+function readerPartRows(split, pkg, targets, tests, entries) {
+  if (targets.includes("--tests")) return { whole: "its test targets run in the same row" };
+  if (!tests?.length) return { parts: new Map(Array.from({ length: split.parts }, (_, index) => [index + 1, null])) };
+  const parts = new Map();
+  for (const entry of entries) {
+    if (!entry.tests?.length) continue;
+    const placed = readerLibraryParts(split, pkg, entry.sources);
+    if (placed.whole) return placed;
+    for (const part of placed.parts) parts.set(part, [...new Set([...(parts.get(part) ?? []), ...entry.tests])].sort());
+  }
+  const named = new Set([...parts.values()].flat());
+  const unplaced = tests.filter((test) => !named.has(test));
+  if (unplaced.length > 0) return { whole: `no inventory entry names the test ${unplaced.join(", ")}` };
+  return { parts: new Map([...parts].sort(([a], [b]) => a - b)) };
 }
 
 // A split package's features leave test modules out of a test build and must
@@ -3028,6 +3131,7 @@ function plan(args) {
   };
   const downstreamRows = [];
   result.reader_not_run = [];
+  result.reader_whole_library = [];
 
   const archivedPackages = new Map(
     ARCHIVED_UNIT_LANES.map((lane) => {
@@ -3572,6 +3676,7 @@ function plan(args) {
     compiledInDocs,
     unified: laneFeatures,
     canary: canaryGroup(nextestText),
+    entries: readerInventory.entries,
   });
   // A product's published-floor check runs when its own packages changed
   // (by path, by a scoped lock entry or by its build configuration), or
@@ -4137,7 +4242,7 @@ function main() {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   }
   process.stderr.write(
-    `ci-cargo-lanes: event=${result.event} mode=${result.mode} release_projection=${result.release_projection !== null} packages=${result.packages.length} closure=${result.closure.length} clippy_shards=${result.shards.length} unit_shards=${result.unit_shards.length} feature_suites=${result.unit_feature_shards.length}/${result.main_feature_unit_shards.length} unit_deferred=${result.unit_deferred.length} unit_rows_on_main=${result.unit_rows_on_main.length} integration=${result.integration_suites.length} reader_rows=${result.reader_rows.length} reader_not_run=${result.reader_not_run.length} feature_check_jobs=${result.feature_check_jobs.length} test_scope=${result.test_scope.length} closure_tests=${result.closure_test_rows.length} first_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.first.length, 0)} rest_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.rest.length, 0)} hook_binaries=${result.hook_coverage.hook_binaries} hook_retained=${result.hook_coverage.hook_retained} products=[${result.products?.changed.join(",") ?? ""}] floor_checks=[${result.products?.floor_checks.join(",") ?? ""}] downstream=[${result.products?.downstream.map((row) => row.product).join(",") ?? ""}] product_lanes=[${result.products?.lanes.join(",") ?? ""}] deferred_to_push=[${deferredSummary(result.deferred_to_push)}] (${result.reason})\n`,
+    `ci-cargo-lanes: event=${result.event} mode=${result.mode} release_projection=${result.release_projection !== null} packages=${result.packages.length} closure=${result.closure.length} clippy_shards=${result.shards.length} unit_shards=${result.unit_shards.length} feature_suites=${result.unit_feature_shards.length}/${result.main_feature_unit_shards.length} unit_deferred=${result.unit_deferred.length} unit_rows_on_main=${result.unit_rows_on_main.length} integration=${result.integration_suites.length} reader_rows=${result.reader_rows.length} reader_not_run=${result.reader_not_run.length} reader_whole_library=[${result.reader_whole_library.join("; ")}] feature_check_jobs=${result.feature_check_jobs.length} test_scope=${result.test_scope.length} closure_tests=${result.closure_test_rows.length} first_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.first.length, 0)} rest_wave=${Object.values(result.waves).reduce((sum, wave) => sum + wave.rest.length, 0)} hook_binaries=${result.hook_coverage.hook_binaries} hook_retained=${result.hook_coverage.hook_retained} products=[${result.products?.changed.join(",") ?? ""}] floor_checks=[${result.products?.floor_checks.join(",") ?? ""}] downstream=[${result.products?.downstream.map((row) => row.product).join(",") ?? ""}] product_lanes=[${result.products?.lanes.join(",") ?? ""}] deferred_to_push=[${deferredSummary(result.deferred_to_push)}] (${result.reason})\n`,
   );
 }
 

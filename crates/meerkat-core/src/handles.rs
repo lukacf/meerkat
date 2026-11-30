@@ -3094,29 +3094,63 @@ pub trait PeerInteractionHandle: Send + Sync {
         )
     }
 
-    /// Who holds `candidate`'s interaction id among the inbound requests this
-    /// handle records, judged for the candidate's admitted sender
-    /// ([`crate::interaction::PeerInputCandidate::from_peer_id`]) by
-    /// [`Self::resolve_response_addressee`]. Ingress admits any candidate,
-    /// request or not, only while the id is [`InboundIdClaim::Unclaimed`] or
-    /// [`InboundIdClaim::ClaimedBySender`]. A request answered between the
-    /// two reads leaves the id unclaimed.
+    /// Who holds `candidate`'s interaction id on this side, judged for the
+    /// candidate's admitted sender
+    /// ([`crate::interaction::PeerInputCandidate::from_peer_id`]) and its
+    /// kind: an outstanding inbound request, a queued plain message's sender
+    /// record ([`Self::inbound_message_sender`]) or an answer owed for an
+    /// input that ended ([`Self::end_answer_owed`]). See [`InboundIdClaim`]
+    /// for the rule. Read-only. Ingress asks once before admission and
+    /// obeys the answer: a candidate, request or not, is admitted only
+    /// while the id is [`InboundIdClaim::Unclaimed`] or
+    /// [`InboundIdClaim::ClaimedBySender`].
+    ///
+    /// Production handles override this with one classification by the
+    /// generated MeerkatMachine authority, which holds all three records,
+    /// and return its error when it cannot judge. The default serves
+    /// handles without a machine: it composes the same rule from this
+    /// handle's own reads and never fails.
+    fn resolve_inbound_id_claim(
+        &self,
+        candidate: &crate::interaction::PeerInputCandidate,
+    ) -> Result<InboundIdClaim, DslTransitionError> {
+        let corr_id = PeerCorrelationId::from_uuid(candidate.interaction.id.0);
+        let sender = candidate.from_peer_id();
+        if self.inbound_state(corr_id).is_some() {
+            let Some(sender) = sender else {
+                return Ok(InboundIdClaim::ClaimedByAnother);
+            };
+            return Ok(match self.resolve_response_addressee(corr_id, sender) {
+                Ok(PeerResponseAddresseeVerdict::Requester) => InboundIdClaim::ClaimedBySender,
+                Ok(PeerResponseAddresseeVerdict::UnknownRequest) => InboundIdClaim::Unclaimed,
+                _ => InboundIdClaim::ClaimedByAnother,
+            });
+        }
+        let holder = self
+            .inbound_message_sender(corr_id)
+            .or_else(|| self.end_answer_owed(corr_id).map(|owed| owed.addressee));
+        Ok(match holder {
+            None => InboundIdClaim::Unclaimed,
+            Some(holder)
+                if sender == Some(holder)
+                    && candidate.class()
+                        == crate::interaction::PeerInputClass::ActionableMessage =>
+            {
+                InboundIdClaim::ClaimedBySender
+            }
+            Some(_) => InboundIdClaim::ClaimedByAnother,
+        })
+    }
+
+    /// [`Self::resolve_inbound_id_claim`] for a caller that only refuses:
+    /// a classification the machine could not make is
+    /// [`InboundIdClaim::ClaimedByAnother`].
     fn inbound_id_claim(
         &self,
         candidate: &crate::interaction::PeerInputCandidate,
     ) -> InboundIdClaim {
-        let corr_id = PeerCorrelationId::from_uuid(candidate.interaction.id.0);
-        if self.inbound_state(corr_id).is_none() {
-            return InboundIdClaim::Unclaimed;
-        }
-        let Some(sender) = candidate.from_peer_id() else {
-            return InboundIdClaim::ClaimedByAnother;
-        };
-        match self.resolve_response_addressee(corr_id, sender) {
-            Ok(PeerResponseAddresseeVerdict::Requester) => InboundIdClaim::ClaimedBySender,
-            Ok(PeerResponseAddresseeVerdict::UnknownRequest) => InboundIdClaim::Unclaimed,
-            _ => InboundIdClaim::ClaimedByAnother,
-        }
+        self.resolve_inbound_id_claim(candidate)
+            .unwrap_or(InboundIdClaim::ClaimedByAnother)
     }
 
     /// Ask the generated machine authority whether a response to the inbound
@@ -3162,6 +3196,131 @@ pub trait PeerInteractionHandle: Send + Sync {
 
     /// Observe the DSL-owned handling-mode default for an inbound peer request.
     fn inbound_handling_mode(&self, corr_id: PeerCorrelationId) -> Option<HandlingMode>;
+
+    /// Fire `PeerMessageSent { corr_id, addressee }`: record the peer a
+    /// plain peer message is sent to, before its frame can leave. The record
+    /// is what admits that peer's answer for a message that ended there
+    /// ([`Self::message_end_answer_arrived`]), and nothing else rests on it:
+    /// a send is never refused or delayed because it could not be recorded.
+    /// The machine keeps the last sends only; an answer for a send no longer
+    /// on record is refused.
+    ///
+    /// The default records nothing and says so.
+    fn message_sent(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, addressee);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::message_sent",
+            "this handle keeps no record of sent peer messages",
+        ))
+    }
+
+    /// Fire `PeerMessageEndAnswerArrived { corr_id, responder }`: the answer
+    /// of a receiver at which the plain message `corr_id` ended before a run
+    /// finished with it. `responder` is the answer frame's verified signer as
+    /// ingress admitted it
+    /// ([`crate::interaction::PeerInputCandidate::from_peer_id`]).
+    ///
+    /// Guard: the message is on record and `responder` is the addressee
+    /// [`Self::message_sent`] recorded for it. The record is removed, so a
+    /// second answer for the same send is refused. Rejects an unknown id and
+    /// any other responder; the default rejects everything.
+    fn message_end_answer_arrived(
+        &self,
+        corr_id: PeerCorrelationId,
+        responder: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, responder);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::message_end_answer_arrived",
+            "this handle keeps no record of sent peer messages",
+        ))
+    }
+
+    /// Fire `PeerMessageReceived { corr_id, sender }`: record the verified
+    /// sender of an admitted inbound plain peer message
+    /// ([`crate::interaction::PeerInputCandidate::from_peer_id`]) when the
+    /// message is handed to the runtime. If the message's input then ends
+    /// before a run finished with it, that peer is owed one answer
+    /// ([`Self::end_answer_owed`]).
+    ///
+    /// Guard: the id holds no message, request or owed answer yet. The
+    /// default records nothing and says so.
+    fn message_received(
+        &self,
+        corr_id: PeerCorrelationId,
+        sender: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, sender);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::message_received",
+            "this handle keeps no record of received peer messages",
+        ))
+    }
+
+    /// The verified sender the machine holds on record for the inbound
+    /// plain message `corr_id` whose input has not ended
+    /// ([`Self::message_received`]). `None` when no message is on record
+    /// under the id, which is also the default.
+    fn inbound_message_sender(&self, corr_id: PeerCorrelationId) -> Option<crate::comms::PeerId> {
+        let _ = corr_id;
+        None
+    }
+
+    /// The answer the machine owes for the accepted peer input `corr_id` (a
+    /// request or a plain message) that ended here before a run finished
+    /// with it: the peer it is owed to and which end it was
+    /// ([`crate::PeerInputEndOutcome`]). `None` when nothing is owed for the
+    /// id. The runtime's driver reports the end where it abandons the input
+    /// and the machine decides from what the driver observed; no caller of
+    /// this handle can make an answer owed.
+    fn end_answer_owed(&self, corr_id: PeerCorrelationId) -> Option<crate::OwedPeerEndAnswer> {
+        let _ = corr_id;
+        None
+    }
+
+    /// Fire `PeerEndAnswerClaimed { corr_id, addressee }` before the one
+    /// answer is sent.
+    ///
+    /// Guard: an answer is owed for `corr_id` to `addressee`. The entry is
+    /// removed, so the answer is sent at most once and a send the wire
+    /// refuses is not repeated. The default rejects.
+    fn end_answer_claimed(
+        &self,
+        corr_id: PeerCorrelationId,
+        addressee: crate::comms::PeerId,
+    ) -> Result<(), DslTransitionError> {
+        let _ = (corr_id, addressee);
+        Err(DslTransitionError::no_matching(
+            "PeerInteractionHandle::end_answer_claimed",
+            "this handle holds no owed answers",
+        ))
+    }
+
+    /// Fire `PeerMessageInputSettled { corr_id, sender }` for the inbound
+    /// plain message `corr_id` from `sender` when its delivery recorded the
+    /// sender and nothing was admitted with an input to end: its sender
+    /// record ends. The record of an admitted input is not ended this way:
+    /// the machine ends it when the runtime reports that input's end, and
+    /// a completion waiter that resolved is no proof of an end (it also
+    /// resolves when a run failed and the input was queued again).
+    /// Returns whether a record was
+    /// removed; an id with no record of that sender is `Ok(false)`, which is
+    /// also the default. So is a record the machine keeps because the
+    /// message's input was abandoned with its effect already in the
+    /// session's history: it stands until the session is retired, destroyed
+    /// or stopped, and then becomes an owed answer.
+    fn message_input_settled(
+        &self,
+        corr_id: PeerCorrelationId,
+        sender: crate::comms::PeerId,
+    ) -> Result<bool, DslTransitionError> {
+        let _ = (corr_id, sender);
+        Ok(false)
+    }
 
     /// Install a projection-cleanup observer for the peer-interaction
     /// lifecycle. The runtime handle invokes the observer whenever a DSL

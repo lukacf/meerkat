@@ -125,6 +125,11 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
   `--context-root`) and the listed subtrees, the `command_runtime_v1`
   baseline, and IP sockets only with `network = "unrestricted"`; a server
   without `--context-root` refuses to start with it.
+- Only launched processes are confined. The file tools (`apply_patch`,
+  `view_image`, `blob_save_file`, `blob_load_file`) run inside the host, so a
+  `custom` requirement for `shell` whose `write` list leaves the project root
+  out gives a shell that cannot change the files the file tools write there
+  (and without it in `read`, cannot read them).
 - From the user document through the realm chain, a requirement only holds
   or is added: a less trusted document that states a required kind
   differently is refused (`ConfinementLayerConflict`).
@@ -481,8 +486,10 @@ pattern (an empty list refuses all); `deny_list` refuses matching commands. The
 legacy key `allowlist` sets the patterns and, without `security_mode`, selects
 `allow_list`. These are text filters on the command line, not isolation: they
 do not limit what an allowed program does, and neither does the shell's
-`restrict_to_project` working-directory check. For an OS boundary use
-confinement.
+`restrict_to_project` working-directory check. They judge `command` only,
+never the text a call gives on `stdin`: an allowed interpreter (`sh -s`,
+`python3 -`) runs whatever script it is given there, exactly as it runs a
+script file. For an OS boundary use confinement.
 
 ## Tool access policy and read-only
 

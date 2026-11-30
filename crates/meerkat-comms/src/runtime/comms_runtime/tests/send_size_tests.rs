@@ -1,0 +1,278 @@
+//! What a send answers when the message is larger than the stream
+//! transport carries, through the agent's own `send_message` tool.
+//!
+//! The stream transport (TCP, unix sockets) carries one frame of at most
+//! [`crate::transport::MAX_PAYLOAD_SIZE`] bytes. The in-process lane hands the
+//! message over without a frame and has no such limit.
+
+use super::*;
+use crate::mcp::tools::{RuntimeCommsCommandHandle, ToolContext, handle_tools_call};
+use serde_json::json;
+
+/// The stream transport's frame limit, in bytes.
+const LIMIT: usize = crate::transport::MAX_PAYLOAD_SIZE as usize;
+
+/// A blob id the rows store their image under.
+const IMAGE_BLOB_ID: &str = "sha256:send-size-image";
+
+/// Base64 text of `LIMIT` plus one kibibyte: an image that alone is larger
+/// than one frame. Its length is a multiple of four.
+fn image_over_the_limit() -> String {
+    "A".repeat(LIMIT + 1024)
+}
+
+/// A blob store that holds `data` as a PNG under [`IMAGE_BLOB_ID`].
+fn blob_store_holding(data: String) -> Arc<dyn BlobStore> {
+    let store = TestBlobStore::default();
+    let blob_id = BlobId::from(IMAGE_BLOB_ID.to_string());
+    store.blobs.lock().insert(
+        blob_id.clone(),
+        BlobPayload {
+            blob_id,
+            media_type: "image/png".to_string(),
+            data,
+        },
+    );
+    Arc::new(store)
+}
+
+/// A sender, the tool context an agent of it calls `send_message` with, and
+/// a receiver the two trust each other with.
+struct Pair {
+    context: ToolContext,
+    receiver: Arc<CommsRuntime>,
+    receiver_name: String,
+    finalizer: Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer>,
+}
+
+impl Pair {
+    /// `sender` and `receiver` trusting each other, the sender reaching the
+    /// receiver at `receiver_address`.
+    async fn trusting(
+        sender: CommsRuntime,
+        receiver: CommsRuntime,
+        receiver_address: &str,
+    ) -> Self {
+        let sender_name = sender.participant_name().to_string();
+        let receiver_name = receiver.participant_name().to_string();
+        let finalizer = install_test_peer_ingress_runtime(&receiver);
+        add_trusted_peer_with_generated_authority(
+            &sender,
+            trusted_descriptor(&receiver_name, receiver.public_key(), receiver_address),
+        )
+        .await;
+        add_trusted_peer_with_generated_authority(
+            &receiver,
+            trusted_descriptor(
+                &sender_name,
+                sender.public_key(),
+                &format!("inproc://{sender_name}"),
+            ),
+        )
+        .await;
+        let sender = Arc::new(sender);
+        Self {
+            context: ToolContext {
+                router: sender.router_arc(),
+                trusted_peers: sender.trusted_peers_shared(),
+                runtime: Some(RuntimeCommsCommandHandle::new(sender)),
+            },
+            receiver: Arc::new(receiver),
+            receiver_name,
+            finalizer,
+        }
+    }
+
+    fn receiver_peer_id(&self) -> String {
+        crate::router::peer_id_from_pubkey(&self.receiver.public_key()).to_string()
+    }
+
+    /// How many entries the receiver's ingress queue holds.
+    async fn receiver_queue_depth(&self) -> usize {
+        CoreCommsRuntime::peer_ingress_queue_snapshot(self.receiver.as_ref())
+            .await
+            .expect("the receiver's queue snapshot")
+            .total_count
+    }
+
+    /// The receiver's runtime taking the next message of its queue, as a
+    /// running member's runtime does. A send over the stream transport is
+    /// acknowledged only once the receiver has taken the message.
+    fn receive(&self) -> tokio::task::JoinHandle<meerkat_core::interaction::PeerInputCandidate> {
+        spawn_runtime_finalization(Arc::clone(&self.receiver), Arc::clone(&self.finalizer))
+    }
+
+    /// The agent's `send_message` call with `body` and, when `with_image`,
+    /// the stored image as a blob-backed `image_ref`.
+    async fn send_message(
+        &self,
+        body: &str,
+        with_image: bool,
+    ) -> Result<serde_json::Value, String> {
+        let mut args = json!({
+            "peer_id": self.receiver_peer_id(),
+            "display_name": self.receiver_name,
+            "body": body,
+            "handling_mode": "queue",
+        });
+        if with_image {
+            args["blocks"] = json!([{
+                "type": "image_ref",
+                "source": "blob",
+                "blob_id": IMAGE_BLOB_ID,
+                "media_type": "image/png",
+            }]);
+        }
+        handle_tools_call(&self.context, "send_message", &args).await
+    }
+}
+
+/// The message `received` took: its body, and the length of its first inline
+/// image if it has one.
+async fn taken(
+    received: tokio::task::JoinHandle<meerkat_core::interaction::PeerInputCandidate>,
+) -> (String, Option<usize>) {
+    let interaction = timeout(Duration::from_secs(30), received)
+        .await
+        .expect("the receiver takes the message")
+        .expect("the receiver's runtime ends its take")
+        .interaction;
+    let meerkat_core::InteractionContent::Message { body, blocks, .. } = interaction.content else {
+        panic!("the receiver takes a message, not another kind of interaction");
+    };
+    let image = blocks.iter().flatten().find_map(|block| match block {
+        ContentBlock::Image {
+            data: ImageData::Inline { data },
+            ..
+        } => Some(data.len()),
+        _ => None,
+    });
+    (body, image)
+}
+
+fn runtimes(blob_store: Option<Arc<dyn BlobStore>>) -> (CommsRuntime, CommsRuntime) {
+    let suffix = Uuid::new_v4().simple().to_string();
+    let mut sender =
+        CommsRuntime::inproc_only(&format!("send-size-sender-{suffix}")).expect("sender runtime");
+    if let Some(blob_store) = blob_store {
+        sender.set_blob_store(blob_store);
+    }
+    let receiver = CommsRuntime::inproc_only(&format!("send-size-receiver-{suffix}"))
+        .expect("receiver runtime");
+    (sender, receiver)
+}
+
+/// A sender whose peer listens on a loopback TCP socket of its own: the
+/// message crosses the stream transport, and the peer is there to take it.
+async fn sender_and_listening_receiver(blob_store: Option<Arc<dyn BlobStore>>) -> Pair {
+    let (sender, mut receiver) = runtimes(blob_store);
+    receiver
+        .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("configure the receiver's TCP listener");
+    receiver
+        .start_listeners()
+        .await
+        .expect("start the receiver's TCP listener");
+    let listener = receiver
+        .bound_tcp_listener_address()
+        .expect("the receiver's TCP listener is bound");
+    Pair::trusting(sender, receiver, &format!("tcp://{listener}")).await
+}
+
+/// A sender whose peer is in its own process.
+async fn sender_and_receiver_of_one_process(blob_store: Option<Arc<dyn BlobStore>>) -> Pair {
+    let (sender, receiver) = runtimes(blob_store);
+    let address = format!("inproc://{}", receiver.participant_name());
+    Pair::trusting(sender, receiver, &address).await
+}
+
+/// The refusal a send over the limit answers: its own code, the limit, and
+/// that nothing was sent. Never the answer of an uncertain delivery or of an
+/// unreachable peer, which tell the sender something else happened.
+fn assert_answered_as_too_large(answer: Result<serde_json::Value, String>) -> String {
+    let refusal = answer.expect_err("a message over the limit is refused");
+    assert!(
+        refusal.starts_with("message_too_large:"),
+        "the refusal has its own code: {refusal}"
+    );
+    assert!(
+        refusal.contains(&LIMIT.to_string()),
+        "the refusal names the limit: {refusal}"
+    );
+    assert!(
+        refusal.contains("nothing was sent"),
+        "the refusal says nothing was sent: {refusal}"
+    );
+    assert!(
+        !refusal.contains("ambiguous"),
+        "the delivery is not uncertain: {refusal}"
+    );
+    assert!(
+        !refusal.contains("peer_unreachable"),
+        "the peer is not unreachable: {refusal}"
+    );
+    refusal
+}
+
+/// A message whose text alone is larger than one frame is refused as too
+/// large, and the listening peer's queue holds nothing.
+#[tokio::test]
+async fn a_message_over_the_stream_limit_is_answered_as_too_large_and_nothing_is_sent() {
+    let pair = sender_and_listening_receiver(None).await;
+
+    let answer = pair.send_message(&"a".repeat(LIMIT + 1024), false).await;
+
+    assert_answered_as_too_large(answer);
+    assert_eq!(pair.receiver_queue_depth().await, 0);
+}
+
+/// A short message with an image larger than one frame is refused as too
+/// large, the refusal names the image's media type, and the listening peer's
+/// queue holds nothing.
+#[tokio::test]
+async fn an_image_over_the_stream_limit_is_answered_as_too_large_and_nothing_is_sent() {
+    let pair =
+        sender_and_listening_receiver(Some(blob_store_holding(image_over_the_limit()))).await;
+
+    let answer = pair.send_message("the image is attached", true).await;
+
+    let refusal = assert_answered_as_too_large(answer);
+    assert!(
+        refusal.contains("image/png"),
+        "the refusal names what made the message too large: {refusal}"
+    );
+    assert_eq!(pair.receiver_queue_depth().await, 0);
+}
+
+/// A message under the limit reaches the listening peer whole: the pair's
+/// socket carries a send, so a refusal in the rows above comes from the size
+/// alone.
+#[tokio::test]
+async fn a_message_under_the_stream_limit_reaches_the_listening_peer() {
+    let pair = sender_and_listening_receiver(None).await;
+    let body = "a".repeat(LIMIT / 2);
+
+    let received = pair.receive();
+    pair.send_message(&body, false)
+        .await
+        .expect("a message under the limit is sent");
+
+    let (taken_body, _) = taken(received).await;
+    assert_eq!(taken_body.len(), body.len(), "the message arrives whole");
+}
+
+/// The in-process lane has no frame: the same image reaches a peer of the
+/// sender's own process whole.
+#[tokio::test]
+async fn an_image_over_the_stream_limit_reaches_a_peer_of_the_same_process() {
+    let image = image_over_the_limit();
+    let pair = sender_and_receiver_of_one_process(Some(blob_store_holding(image.clone()))).await;
+
+    let received = pair.receive();
+    pair.send_message("the image is attached", true)
+        .await
+        .expect("the in-process lane carries the image");
+
+    let (_, taken_image) = taken(received).await;
+    assert_eq!(taken_image, Some(image.len()), "the image arrives whole");
+}

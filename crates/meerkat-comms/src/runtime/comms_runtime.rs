@@ -4753,6 +4753,12 @@ mod tests {
     use super::*;
     use crate::classify::test_support;
 
+    // What a send answers when the message is larger than the stream
+    // transport carries.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "send_size_tests.rs"]
+    mod send_size_tests;
+
     async fn snapshot_runtime_candidates(
         runtime: &CommsRuntime,
     ) -> Vec<meerkat_core::interaction::PeerInputCandidate> {

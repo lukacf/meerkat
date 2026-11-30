@@ -132,6 +132,33 @@ fn registered(read: SessionQuiescenceRead) -> SessionQuiescence {
     }
 }
 
+/// The session's evidence for a row that polls. The read never waits:
+/// beside a run that is starting or ending the runtime loop holds the
+/// session map or the operations registry for a moment, and the read then
+/// answers a typed `Unavailable` (`SessionMapBusy`, `OperationsRegistryBusy`).
+/// That is no evidence of the session, so a row that polls there asks
+/// again, inside the row's bound. Every other answer that is not a
+/// registered session's evidence still fails the row.
+async fn registered_when_readable(
+    machine: &MeerkatMachine,
+    session_id: &SessionId,
+    comms: &Arc<dyn CommsRuntime>,
+) -> SessionQuiescence {
+    tokio::time::timeout(ROW_BOUND, async {
+        loop {
+            match machine.session_quiescence(session_id, comms) {
+                SessionQuiescenceRead::Unavailable(
+                    SessionQuiescenceUnavailable::SessionMapBusy
+                    | SessionQuiescenceUnavailable::OperationsRegistryBusy,
+                ) => tokio::time::sleep(Duration::from_millis(1)).await,
+                read => break registered(read),
+            }
+        }
+    })
+    .await
+    .expect("the read answers within the row's bound")
+}
+
 struct EntryParts {
     driver: SharedDriver,
     authority: Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
@@ -183,6 +210,34 @@ async fn session_quiescence_is_unavailable_while_the_session_map_is_write_held()
     );
     drop(held);
     assert!(registered(machine.session_quiescence(&session_id, &comms)).is_quiet());
+}
+
+/// A row that polls the read beside a run that is ending can fall inside a
+/// write hold of the session map by the runtime loop. The read does not
+/// wait, so it answers the typed busy; that is no evidence of the session
+/// and no defect of the read. The rows' polling helper asks again until the
+/// hold is gone, inside the row's bound.
+#[tokio::test]
+async fn a_poll_inside_a_write_hold_of_the_session_map_asks_again() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    let hold = async {
+        let held = machine.sessions.write().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+    };
+    let poll = async {
+        // The hold is taken before this side reads.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            machine.session_quiescence(&session_id, &comms),
+            SessionQuiescenceRead::Unavailable(SessionQuiescenceUnavailable::SessionMapBusy),
+            "the map is write-held while the row polls"
+        );
+        registered_when_readable(&machine, &session_id, &comms).await
+    };
+    let ((), read) = tokio::join!(hold, poll);
+    assert!(read.is_quiet(), "{read:#?}");
 }
 
 #[tokio::test]
@@ -336,7 +391,7 @@ async fn a_run_reads_not_quiet_and_moves_the_generation_until_it_has_ended() {
         .expect("the run ends");
     let after = tokio::time::timeout(ROW_BOUND, async {
         loop {
-            let read = registered(machine.session_quiescence(&session_id, &comms));
+            let read = registered_when_readable(&machine, &session_id, &comms).await;
             if read.is_quiet() {
                 break read;
             }
@@ -1534,7 +1589,7 @@ async fn the_counter_moves_at_the_archive_of_a_terminal_input() {
         .expect("the run ends");
     let quiet = tokio::time::timeout(ROW_BOUND, async {
         loop {
-            let read = registered(machine.session_quiescence(&session_id, &comms));
+            let read = registered_when_readable(&machine, &session_id, &comms).await;
             if read.is_quiet() {
                 break read;
             }
@@ -1743,7 +1798,7 @@ mod live_close_replay {
             .expect("the session is registered");
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let now = read(machine, session_id, comms);
+                let now = registered_when_readable(machine, session_id, comms).await;
                 if now.live_close_replay != SessionLiveCloseReplay::Running {
                     return now;
                 }

@@ -76,9 +76,9 @@ impl BuiltinTool for ShellJobsListTool {
 mod tests {
     use super::*;
     use crate::builtin::shell::config::ShellConfig;
-    use serde_json::json;
     #[cfg(feature = "integration-real-tests")]
-    use tempfile::TempDir;
+    use crate::builtin::shell::real_shell_job_fixture::RealShellJobs;
+    use serde_json::json;
 
     // ==================== ShellJobsListTool Struct Tests ====================
 
@@ -139,34 +139,49 @@ mod tests {
     #[cfg(feature = "integration-real-tests")]
     #[ignore = "integration-real: spawns shell processes"]
     async fn integration_real_shell_jobs_list_tool_output() {
-        let temp_dir = TempDir::new().unwrap();
-        let mut config = ShellConfig::with_project_root(temp_dir.path().to_path_buf());
-        config.shell = "sh".to_string();
-
-        let manager = Arc::new(JobManager::new(config));
-        let tool = ShellJobsListTool::new(Arc::clone(&manager));
+        let jobs = RealShellJobs::on_sh();
+        let tool = ShellJobsListTool::new(Arc::clone(&jobs.manager));
 
         // Initially empty
         let result = tool.call(json!({})).await.unwrap().into_json().unwrap();
-        let jobs = result.as_array().unwrap();
-        assert!(jobs.is_empty());
+        let listed = result.as_array().unwrap();
+        assert!(listed.is_empty());
 
         // Spawn some jobs
-        let _id1 = manager.spawn_job("echo one", None, 30).await.unwrap();
-        let _id2 = manager.spawn_job("echo two", None, 30).await.unwrap();
+        let id1 = jobs.manager.spawn_job("echo one", None, 30).await.unwrap();
+        let id2 = jobs.manager.spawn_job("echo two", None, 30).await.unwrap();
 
         // Now should have 2 jobs
         let result = tool.call(json!({})).await.unwrap().into_json().unwrap();
-        let jobs = result.as_array().unwrap();
-        assert_eq!(jobs.len(), 2);
+        let listed = result.as_array().unwrap();
+        assert_eq!(listed.len(), 2);
 
         // Each job should have JobSummary fields
-        for job in jobs {
+        for job in listed {
             assert!(job.get("id").is_some());
             assert!(job.get("command").is_some());
             assert!(job.get("status").is_some());
             assert!(job.get("started_at_unix").is_some());
         }
+
+        // They are the two that were spawned, each with its command.
+        let mut pairs: Vec<(&str, &str)> = listed
+            .iter()
+            .map(|job| {
+                (
+                    job["id"].as_str().unwrap(),
+                    job["command"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        pairs.sort_unstable();
+        let mut spawned = vec![(id1.0.as_str(), "echo one"), (id2.0.as_str(), "echo two")];
+        spawned.sort_unstable();
+        assert_eq!(pairs, spawned);
+
+        // Both run to their end before the stores go.
+        jobs.terminal_status(&id1).await;
+        jobs.terminal_status(&id2).await;
     }
 
     #[tokio::test]

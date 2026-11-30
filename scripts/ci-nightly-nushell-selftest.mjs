@@ -41,9 +41,17 @@ const STEP = "Nushell rows against the pinned Nushell";
 const COMMAND = `bash ${ROWS} "\${RUNNER_TEMP}/pinned-nushell"`;
 const VARIABLE = "MEERKAT_REQUIRE_NUSHELL";
 const CONDITION = "    if: ${{ !cancelled() && !inputs.graph_only }}";
+const JOB_TOOLS = ["job_cancel_tool", "job_status_tool", "jobs_list_tool"];
+const JOBS_TARGET = "integration_shell_jobs";
 const FILTER =
-  "test(/^builtin::shell::tool::tests::integration_real_/) | test(/^builtin::composite::shell_beside_file_tools_tests::a_nushell_launch_/)";
-const TOOL = "crates/meerkat-tools/src/builtin/shell/tool.rs";
+  `test(/^builtin::shell::(tool|${JOB_TOOLS.join("|")})::tests::integration_real_/) | ` +
+  "test(/^builtin::composite::shell_beside_file_tools_tests::a_nushell_launch_/) | " +
+  `(binary(${JOBS_TARGET}) & test(/^integration_real_/))`;
+const TARGETS = `-p meerkat-tools --lib --test ${JOBS_TARGET} --features integration-real-tests`;
+const SHELL = "crates/meerkat-tools/src/builtin/shell";
+const TOOL = `${SHELL}/tool.rs`;
+const JOB_FIXTURE = `${SHELL}/real_shell_job_fixture.rs`;
+const JOBS_TARGET_FILE = `crates/meerkat-tools/tests/${JOBS_TARGET}.rs`;
 const COMPOSITE = "crates/meerkat-tools/src/builtin/composite/shell_beside_file_tools_tests.rs";
 
 for (const path of [PIN, FETCH, ROWS]) assert.ok(existsSync(resolve(root, path)), `the tree has ${path}`);
@@ -182,13 +190,15 @@ assert.ok(
   "the failure workflow lists every job that failed, timed out or was cancelled",
 );
 
-// 5. The rows the filter selects, read from the sources. Under the first
-// prefix: every ignored real-shell row of the shell tool's own tests, and
-// each of them either takes the Nushell guard or sets the shell to `sh`, so
-// none can pass on another shell in a run that asked for Nushell. Under the
-// second prefix: the composite tests' Nushell launches, when the tree has
-// them. The numbers are printed, since the rows script's --no-tests=fail
-// judges the filter as a whole and says nothing of a prefix without rows.
+// 5. The rows the filter selects, read from the sources. Of the library:
+// every ignored real-shell row of the shell tool's own tests, each of which
+// either takes the Nushell guard or sets the shell to `sh`, so none can
+// pass on another shell in a run that asked for Nushell; the job tools'
+// rows, which launch `sh`; and the composite tests' Nushell launches, when
+// the tree has them. Of the integration target: its ignored rows, which
+// launch `sh`. The numbers are printed, since the rows script's
+// --no-tests=fail judges the filter as a whole and says nothing of a part
+// without rows.
 const tool = read(TOOL).split("\n");
 const MARK = '    #[ignore = "integration-real: executes shell commands"]';
 const marked = tool.flatMap((line, index) => (line === MARK ? [index + 1] : []));
@@ -219,18 +229,70 @@ assert.ok(
   text.includes("        assert_ne!(\n            decision,\n            NushellPrerequisite::Fail,\n"),
   "the decision fails the row where Nushell was asked for and is absent",
 );
+// The job tools' rows, under the same name prefix in their own modules:
+// each launches `sh` on the one job manager fixture, which sets the shell
+// and binds the durable stores a background launch needs. A manager without
+// them refuses the launch, which is how these rows stood red while no lane
+// ran them.
+const JOB_MARK = '    #[ignore = "integration-real: spawns shell processes"]';
+let jobRows = 0;
+for (const name of JOB_TOOLS) {
+  const source = read(`${SHELL}/${name}.rs`).split("\n");
+  const rowsAt = source.flatMap((line, index) => (line === JOB_MARK ? [index + 1] : []));
+  assert.ok(rowsAt.length > 0, `${name} has ignored real-shell rows`);
+  for (const at of rowsAt) {
+    assert.match(source[at], /^    async fn integration_real_[a-z0-9_]+\(\) \{$/, `an ignored real-shell row of ${name} is under the filter's prefix: ${source[at].trim()}`);
+    const end = source.findIndex((line, index) => index > at && line === "    }");
+    assert.ok(end > at, `the row's end is found: ${source[at].trim()}`);
+    assert.ok(
+      source.slice(at + 1, end).includes("        let jobs = RealShellJobs::on_sh();"),
+      `the row runs on the job manager fixture: ${source[at].trim()}`,
+    );
+    jobRows += 1;
+  }
+}
+const jobFixture = read(JOB_FIXTURE).split("\n");
+for (const line of [
+  "    pub(super) fn on_sh() -> Self {",
+  '        config.shell = "sh".to_string();',
+  "                .bind_canonical_async_ops(session_id, registry)",
+  "                .with_durable_job_runtime(durable),",
+]) {
+  assert.ok(jobFixture.includes(line), `the job manager fixture holds the whole line: ${line}`);
+}
+// The integration target's ignored rows launch `sh` through a dispatcher
+// built over a durable job runtime; the target's default-lane row keeps the
+// dispatcher without one.
+const jobsTarget = read(JOBS_TARGET_FILE).split("\n");
+const targetRowsAt = jobsTarget.flatMap((line, index) => (line === '#[ignore = "integration-real: spawns shell processes"]' ? [index + 1] : []));
+assert.ok(targetRowsAt.length > 0, `${JOBS_TARGET} has ignored real-shell rows`);
+for (const at of targetRowsAt) {
+  assert.match(jobsTarget[at], /^async fn integration_real_[a-z0-9_]+\(\)$/, `an ignored real-shell row of ${JOBS_TARGET} is under the filter's prefix: ${jobsTarget[at]}`);
+  const end = jobsTarget.findIndex((line, index) => index > at && line === "}");
+  assert.ok(end > at, `the row's end is found: ${jobsTarget[at]}`);
+  assert.ok(
+    jobsTarget.slice(at + 1, end).includes("    let dispatcher = create_dispatcher_with_durable_shell(&temp_dir)?;"),
+    `the row runs on the dispatcher with the durable shell: ${jobsTarget[at]}`,
+  );
+}
+for (const line of [
+  "    let dispatcher = CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(",
+  "        Some(durable),",
+]) {
+  assert.ok(jobsTarget.includes(line), `${JOBS_TARGET} holds the whole line: ${line}`);
+}
 let launches = 0;
 if (existsSync(resolve(root, COMPOSITE))) {
   // The composite tests' Nushell launches find the program through one
   // helper that fails the row where it is not on PATH. Every ignored row
-  // under the second prefix must call it for `nu`, so none can join the
+  // under their prefix must call it for `nu`, so none can join the
   // filter and pass without Nushell.
   const composite = read(COMPOSITE).split("\n");
   composite.forEach((line, index) => {
     const found = /^(\s*)(?:async )?fn ([a-z0-9_]*nushell[a-z0-9_]*)\(/.exec(line);
     if (!found || !composite.slice(Math.max(0, index - 4), index).some((above) => above.includes("#[ignore"))) return;
     const [, indent, name] = found;
-    assert.match(name, /^a_nushell_launch_/, `an ignored Nushell row of the composite tests is under the filter's second prefix: ${name}`);
+    assert.match(name, /^a_nushell_launch_/, `an ignored Nushell row of the composite tests is under the filter's prefix for them: ${name}`);
     const end = composite.findIndex((later, at) => at > index && later === `${indent}}`);
     assert.ok(end > index, `the row's end is found: ${name}`);
     assert.ok(
@@ -248,8 +310,48 @@ if (existsSync(resolve(root, COMPOSITE))) {
 }
 console.log(
   `rows under the filter, by the sources: ${marked.length} of the shell tool (${guarded} take the Nushell guard, ${onSh} set sh), ` +
+    `${jobRows} of the job tools (on sh, on the job manager fixture), ` +
     `${launches} Nushell launches of the composite tests` +
-    (launches === 0 ? " (the second prefix selects no row on this tree)" : ""),
+    (launches === 0 ? " (that prefix selects no row on this tree)" : "") +
+    `, ${targetRowsAt.length} of the integration target ${JOBS_TARGET} (on sh, on the dispatcher with the durable shell)`,
+);
+
+// Every ignored test of meerkat-tools is under the filter or is named here
+// with what it is. A new ignored test must be one or the other, so none is
+// added that the job leaves out without a word.
+const OUTSIDE = new Map([
+  ["a_zsh_launch_passes_the_text_on_to_the_command", "launches zsh, which the job does not install"],
+  ["custody_gateway_child_role", "a helper role its parent test runs as a child process"],
+  ["custody_foreign_namespace_host_role", "a helper role its parent test runs in a new pid namespace"],
+  ["custody_foreign_procfs_host_role", "a helper role its parent test runs in a new pid namespace"],
+]);
+const selectedFiles = new Map([
+  [TOOL, /^integration_real_/],
+  ...JOB_TOOLS.map((name) => [`${SHELL}/${name}.rs`, /^integration_real_/]),
+  [COMPOSITE, /^a_nushell_launch_/],
+  [JOBS_TARGET_FILE, /^integration_real_/],
+]);
+function rustFiles(dir) {
+  return readdirSync(resolve(root, dir), { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? rustFiles(`${dir}/${entry.name}`) : entry.name.endsWith(".rs") ? [`${dir}/${entry.name}`] : [],
+  );
+}
+const outsideSeen = new Set();
+for (const file of [...rustFiles("crates/meerkat-tools/src"), ...rustFiles("crates/meerkat-tools/tests")]) {
+  const source = read(file).split("\n");
+  source.forEach((line, index) => {
+    if (!/^\s*#\[(ignore|cfg_attr\(.*\bignore\b)/.test(line)) return;
+    const at = source.findIndex((later, after) => after > index && /^\s*(?:pub(?:\([a-z]+\))? )?(?:async )?fn /.test(later));
+    const name = at === -1 ? null : /fn ([a-z0-9_]+)/.exec(source[at])[1];
+    assert.ok(name, `the function an ignore attribute of ${file} stands on is found (line ${index + 1})`);
+    if (selectedFiles.get(file)?.test(name)) return;
+    assert.ok(OUTSIDE.has(name), `an ignored test of meerkat-tools is under the filter or named as outside it: ${file} ${name}`);
+    outsideSeen.add(name);
+  });
+}
+for (const name of OUTSIDE.keys()) assert.ok(outsideSeen.has(name), `a test named as outside the filter is still an ignored test: ${name}`);
+console.log(
+  `ignored tests of meerkat-tools outside the filter, each named: ${[...OUTSIDE].map(([name, why]) => `${name} (${why})`).join("; ")}`,
 );
 
 // 6. The rows script, as text and as run against stand-ins: it fetches
@@ -261,7 +363,7 @@ for (const line of [
   `nu="$(python3 -I ${FETCH} "\${dir}")"`,
   `filter='${FILTER}'`,
   `PATH="\${nu_dir}:\${PATH}" ${VARIABLE}=1 ./scripts/repo-cargo nextest run \\`,
-  "  -p meerkat-tools --lib --features integration-real-tests \\",
+  `  ${TARGETS} \\`,
   '  --run-ignored ignored-only -E "${filter}" \\',
   "  --locked --no-tests=fail --no-fail-fast \\",
 ]) {
@@ -313,7 +415,7 @@ function runRows({ fetchStatus = 0, cargoStatus = 0, version = pin.version, args
     calls,
     [
       `fetch ${target}`,
-      `cargo nextest run -p meerkat-tools --lib --features integration-real-tests --run-ignored ignored-only -E ${FILTER} --locked --no-tests=fail --no-fail-fast --status-level all --final-status-level fail --success-output immediate`,
+      `cargo nextest run ${TARGETS} --run-ignored ignored-only -E ${FILTER} --locked --no-tests=fail --no-fail-fast --status-level all --final-status-level fail --success-output immediate`,
       "variable=1",
       `nu=${nu}`,
     ],

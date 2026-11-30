@@ -993,7 +993,9 @@ jobs:
   # a row that needs Nushell and finds no `nu` fails. The
   # rows script installs no Nushell on the runner: the binary stays in the
   # job's temporary directory. The rows that set the shell to `sh` are under
-  # the same filter and run too. So are the composite tests' Nushell
+  # the same filter and run too, and so do the job tools' rows and the
+  # ignored rows of the integration target integration_shell_jobs, which
+  # launch `sh` over durable job stores. So are the composite tests' Nushell
   # launches, which fail where `nu` is absent with or without the variable.
   # The same command runs the rows on a developer's host.
   #
@@ -1007,11 +1009,10 @@ jobs:
   # contracts (scripts/ci-nightly-nushell-selftest.mjs) run here too, as the
   # first step, and in no push or pull-request lane.
   #
-  # Not run here: any Nushell version but the pinned one, and the crate's
-  # other ignored rows of that feature (the job tools' rows, which launch
-  # `sh`, and the composite tests' zsh launch). The time limit is generous
-  # on purpose: no hosted run of this build exists yet, and it is to be set
-  # from the first nights.
+  # Not run here: any Nushell version but the pinned one, and the composite
+  # tests' zsh launch behind that feature (the job installs no zsh). The
+  # time limit is generous on purpose: no hosted run of this build exists
+  # yet, and it is to be set from the first nights.
   nushell-rows:
     name: Nushell rows of the shell tool
     needs: sdk-host

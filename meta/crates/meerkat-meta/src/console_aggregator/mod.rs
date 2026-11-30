@@ -5,42 +5,56 @@ pub(crate) use assistant_history_refresh::core_status_reads;
 mod tool_application_projection;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod assistant_message_identity_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod conflict_signal_replay_tests;
 mod council;
 mod delta_compaction;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod delta_compaction_tests;
 pub(crate) mod faults;
 mod last_activity;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod last_activity_tests;
 mod member_cut;
 #[cfg(test)]
 mod member_cut_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod member_frame_access_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_lookup_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mob_read_bound_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_registration_tests;
 pub(crate) mod mob_writers;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod provenance_search_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod provenance_store_revision_tests;
 mod query_error;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_notice_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_plane_writer_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod send_mob_tests;
 mod send_recovery;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod send_recovery_tests;
 mod send_scope;
 mod state;
@@ -52,6 +66,7 @@ mod store;
 mod thread;
 mod types;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod version_4_log_tests;
 
 use member_cut::{

@@ -12,8 +12,12 @@
 #      boundary into workspace_runfiles for nested Cargo builds.
 #   3. scripts/check_bazel_module_lock_inputs.py
 #      Verifies MODULE.bazel.lock still matches the workspace files it
-#      recorded as crate_universe extension inputs (Cargo.lock and every
-#      member manifest). Offline and always runs: this is the class that
+#      recorded as crate_universe extension inputs (Cargo.lock, every
+#      member manifest, and the Bazel-only crate set's own Cargo lockfile,
+#      tools/bazel/meerkat_live_crates.Cargo.lock), that every crate
+#      repository MODULE.bazel declares names such a lockfile, and that the
+#      crate rows the module lock generates are rows of those lockfiles.
+#      Offline and always runs: this is the class that
 #      broke every BuildBuddy release-binary lane in 0.8.22, when a
 #      one-line Cargo.lock heal landed without a module-lock refresh.
 #   4. scripts/check-bazel-release-features.py
@@ -81,15 +85,18 @@ else
   failed=1
 fi
 
-# ---- Gate 3: recorded workspace inputs vs on-disk content -------------------
+# ---- Gate 3: the module lock against the workspace files and Cargo lockfiles -
 
+# The gate prints what it refused in its own lines (a recorded input out of
+# step, generated rows that a Cargo lockfile does not account for, a file it
+# cannot read). This script adds no claim of its own to them: it reads no
+# status, and any one sentence about the cause or the cure would be false of
+# some of those outcomes.
 if "${PYTHON}" scripts/check_bazel_module_lock_inputs.py "${ROOT}"; then
   printf '%bMODULE.bazel.lock matches its recorded workspace inputs%b\n' "${GREEN}" "${NC}"
 else
-  printf '%bMODULE.bazel.lock no longer matches the workspace files it recorded.%b\n' \
+  printf '%bThe module lock gate did not accept MODULE.bazel.lock; its lines are above.%b\n\n' \
     "${RED}" "${NC}"
-  printf '%bEvery BuildBuddy lane reads this lock in error mode; it fails there instead.%b\n\n' \
-    "${YELLOW}" "${NC}"
   failed=1
 fi
 

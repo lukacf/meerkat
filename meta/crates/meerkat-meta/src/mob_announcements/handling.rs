@@ -310,6 +310,7 @@ pub(crate) fn ended(cause: &str) -> &'static str {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;

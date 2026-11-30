@@ -1298,6 +1298,37 @@ fn meerkat_reasoning_effort_refusal_arms_follow_every_published_variant() {
     );
 }
 
+/// MeerkatMachine's defer-sweep no-op for an input its staged rollback
+/// resolution ended is declared beside the other arms of
+/// `DeferInputBehindBacklog` in the catalog and emitted on the late tail:
+/// its five arms directly follow
+/// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
+/// variant 0.9.19 published, which keeps index 2890, so no published
+/// `TransitionId` discriminant moves. The input is declared before the
+/// appended-input section, so rendering does not refuse an arm of its that
+/// the late tail leaves out: this row does.
+#[test]
+fn meerkat_defer_sweep_staged_rollback_arms_follow_every_published_variant() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    let variants = transition_id_variants(&rendered);
+    let index = |name: &str| {
+        variants
+            .iter()
+            .position(|variant| variant == name)
+            .expect("the named variant is a rendered TransitionId variant")
+    };
+    // The last TransitionId variant 0.9.19 published.
+    let published_last = index("RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning");
+    assert_eq!(published_last, 2890);
+    let arms = ["Idle", "Attached", "Running", "Retired", "Stopped"]
+        .map(|phase| format!("DeferInputBehindBacklogEndedByStagedRollback{phase}"));
+    assert_eq!(
+        variants[published_last + 1..published_last + 1 + arms.len()].to_vec(),
+        arms.to_vec(),
+        "the no-op's arms directly follow the last variant 0.9.19 published"
+    );
+}
+
 /// The evidence a switch request carries about its target and the reasoning
 /// effort level the session holds has exactly these five values, in this
 /// order: `Refused` denies, the other four admit. The switch arms name the

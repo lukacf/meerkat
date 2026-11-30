@@ -4460,7 +4460,10 @@ impl RuntimeStore for InMemoryRuntimeStore {
                         changed.push(mutation);
                     }
                 }
-                PreparedRecoveryInputStateMutation::Delete { .. } => changed.push(mutation),
+                PreparedRecoveryInputStateMutation::Delete { .. } => {
+                    super::refuse_recovery_delete_of_a_kept_input_row(runtime_id, current)?;
+                    changed.push(mutation);
+                }
             }
         }
         let prepared = prepare_memory_input_state_mutations(
@@ -4524,7 +4527,10 @@ impl RuntimeStore for InMemoryRuntimeStore {
                             changed.push(mutation);
                         }
                     }
-                    PreparedRecoveryInputStateMutation::Delete { .. } => changed.push(mutation),
+                    PreparedRecoveryInputStateMutation::Delete { .. } => {
+                        super::refuse_recovery_delete_of_a_kept_input_row(runtime_id, current)?;
+                        changed.push(mutation);
+                    }
                 }
             }
             let prepared = prepare_memory_input_state_mutations(
@@ -5704,7 +5710,9 @@ pub(crate) mod tests {
     async fn a_fenced_recovery_cas_retries_a_backoff_with_the_store_lock_released() {
         let store = InMemoryRuntimeStore::new();
         let rid = LogicalRuntimeId::new("fenced-recovery-cas-retry");
-        let input = StoredInputState::new_accepted(InputId::new());
+        // The one row a recovery deletes: unfinished ephemeral work.
+        let mut input = StoredInputState::new_accepted(InputId::new());
+        input.state.durability = Some(crate::input::InputDurability::Ephemeral);
         let input_id = input.state.input_id.clone();
         store
             .persist_input_states_atomically(&rid, &[persistable(input)])
@@ -5748,6 +5756,65 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// The fenced recovery write applies the store's rule for a delete as
+    /// the unfenced one does: a durable unfinished row is kept, with the
+    /// typed refusal, and the fence is never asked.
+    #[tokio::test]
+    async fn a_fenced_recovery_delete_of_a_kept_input_row_is_refused() {
+        let store = InMemoryRuntimeStore::new();
+        let rid = LogicalRuntimeId::new("fenced-recovery-delete-refused");
+        let mut input = StoredInputState::new_accepted(InputId::new());
+        input.state.durability = Some(crate::input::InputDurability::Durable);
+        let input_id = input.state.input_id.clone();
+        store
+            .persist_input_states_atomically(&rid, &[persistable(input)])
+            .await
+            .unwrap();
+        let (revision, digest) = {
+            let inner = store.inner.lock().await;
+            let revision = RecoveryInputSetRevision::from_store_generation(
+                inner
+                    .recovery_input_set_revisions
+                    .get(&rid.0)
+                    .copied()
+                    .unwrap_or(0),
+            );
+            let current = &inner.input_states[&rid.0][&input_id];
+            (revision, memory_input_row_version_digest(current).unwrap())
+        };
+        let mutations = [RecoveryInputStateMutation::delete(input_id.clone(), digest).unwrap()];
+        let fence = BackoffThenAdmit::new(0);
+        let answer = store
+            .compare_and_swap_recovery_input_states_atomically_with_fence(
+                &rid,
+                revision,
+                &mutations,
+                fence.clone(),
+            )
+            .await;
+        assert!(
+            matches!(
+                &answer,
+                Err(RuntimeStoreError::RecoveryInputDeleteRefused {
+                    refusal: crate::store::RecoveryInputDeleteRefusal::NotEphemeral,
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+        assert!(
+            fence.call_starts.lock().unwrap().is_empty(),
+            "a refused delete never reaches the write fence"
+        );
+        assert!(
+            store
+                .load_input_state(&rid, &input_id)
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 

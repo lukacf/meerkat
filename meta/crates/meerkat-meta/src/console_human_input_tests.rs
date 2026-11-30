@@ -3001,6 +3001,34 @@ comms = true
 }
 
 /// The model request `client` records after its first `after` requests.
+/// The report events the desk's merged events hold, read once `owed` of
+/// them are there. The host publishes the event after the delivery and the
+/// member event forwarder carries it to the drain, so the row waits for the
+/// fact, bounded, and judges what it then reads.
+async fn report_received_events(desk: &UnifiedRuntime, owed: usize) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        desk.drain_mob_agent_events().await.unwrap();
+        let events: Vec<serde_json::Value> = desk
+            .module_events()
+            .await
+            .into_iter()
+            .filter(|envelope| {
+                matches!(
+                    &envelope.event,
+                    crate::types::UnifiedEvent::Agent { event_type, .. }
+                        if event_type == "cross_mob_report_received"
+                )
+            })
+            .map(|envelope| serde_json::to_value(&envelope.event).unwrap())
+            .collect();
+        if events.len() >= owed || tokio::time::Instant::now() >= deadline {
+            return events;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 async fn request_after(client: &RecordingClient, after: usize) -> LlmRequest {
     let mut seen = client.seen.subscribe();
     tokio::time::timeout(WAIT, seen.wait_for(|count| *count > after))
@@ -3118,19 +3146,10 @@ async fn a_report_from_another_mob_names_its_source_kind_and_no_mob() {
         );
     }
 
-    desk.drain_mob_agent_events().await.unwrap();
-    let events: Vec<String> = desk
-        .module_events()
+    let events: Vec<String> = report_received_events(&desk, scenes.len())
         .await
-        .into_iter()
-        .filter(|envelope| {
-            matches!(
-                &envelope.event,
-                crate::types::UnifiedEvent::Agent { event_type, .. }
-                    if event_type == "cross_mob_report_received"
-            )
-        })
-        .map(|envelope| serde_json::to_string(&envelope.event).unwrap())
+        .iter()
+        .map(serde_json::Value::to_string)
         .collect();
     assert_eq!(
         events.len(),
@@ -3242,20 +3261,7 @@ async fn a_report_through_a_peer_gateway_names_its_source_kind_by_the_hosts_cont
          {answers:#?}"
     );
 
-    desk.drain_mob_agent_events().await.unwrap();
-    let events: Vec<serde_json::Value> = desk
-        .module_events()
-        .await
-        .into_iter()
-        .filter(|envelope| {
-            matches!(
-                &envelope.event,
-                crate::types::UnifiedEvent::Agent { event_type, .. }
-                    if event_type == "cross_mob_report_received"
-            )
-        })
-        .map(|envelope| serde_json::to_value(&envelope.event).unwrap())
-        .collect();
+    let events = report_received_events(&desk, scenes.len()).await;
     assert_eq!(
         events.len(),
         scenes.len(),

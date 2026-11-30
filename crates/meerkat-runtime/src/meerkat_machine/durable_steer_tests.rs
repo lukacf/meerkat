@@ -2566,6 +2566,78 @@ async fn stop_run_never_replays_the_batch_when_the_stopped_run_fails() {
     assert_eq!(contributions(&rig.script.primitives(), &batch), 1);
 }
 
+/// The same failure racing the stop on a persistent runtime, with a turn
+/// queued behind the stopped run. The stopped batch ends cancelled and is
+/// archived with its receipt before the runtime puts the failed batch
+/// behind the queued work; the turn queued behind it still runs next,
+/// alone, and the runtime serves a turn accepted after it.
+#[tokio::test]
+async fn persistent_stop_of_a_failing_run_leaves_the_turn_queued_behind_it_to_run() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let rig = DurableSteerRig::persistent(Arc::clone(&store)).await;
+    let batch = rig.start_busy_turn().await;
+    let stopped_run = current_run(&rig);
+    let behind = queued_prompt("queued behind the stopped run");
+    let behind_id = behind.id().clone();
+    let behind_completion = rig
+        .admit(behind)
+        .await
+        .expect("the turn queued behind has a completion handle");
+    assert_eq!(
+        rig.phase(&behind_id).await,
+        Some(InputLifecycleState::Queued)
+    );
+    *rig.script.interrupt_step.lock().unwrap() = Some(RunnerStep::FailDiscardingImage);
+    let contributors = stopped_contributors(
+        stop_bounded(&rig, &stopped_run, "stop R")
+            .await
+            .expect("stop R"),
+        &stopped_run,
+    );
+    assert_eq!(contributors.len(), 1);
+    assert_eq!(contributors[0].input_id, batch);
+    assert_eq!(contributors[0].terminal, cancelled_terminal());
+
+    // The turn queued behind runs next, alone.
+    rig.wait_for_apply_calls(2).await;
+    assert_eq!(rig.script.primitives()[1], vec![behind_id.clone()]);
+    rig.script.step(RunnerStep::Finish);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), behind_completion.wait())
+        .await
+        .expect("the turn queued behind resolves")
+        .expect("the turn queued behind has a completion");
+    assert!(
+        !matches!(
+            outcome,
+            crate::completion::CompletionOutcome::Cancelled
+                | crate::completion::CompletionOutcome::RuntimeTerminated { .. }
+        ),
+        "{outcome:?}"
+    );
+    rig.wait_for_phase(&behind_id, InputLifecycleState::Consumed)
+        .await;
+    assert_next_run_carries_only_a_fresh_sentinel(&rig).await;
+    assert_eq!(contributions(&rig.script.primitives(), &batch), 1);
+    // Read after the sweep and two later runs: the stopped input's stored
+    // record is what the stop left, with the one start it was staged for.
+    let runtime_id = MeerkatMachine::logical_runtime_id(&rig.session_id);
+    let row = store
+        .load_input_state(&runtime_id, &batch)
+        .await
+        .expect("load the stopped row")
+        .expect("the stopped row is stored");
+    assert_eq!(
+        (
+            row.seed.phase,
+            row.seed.terminal_outcome,
+            row.seed.attempt_count
+        ),
+        (InputLifecycleState::Abandoned, cancelled_terminal(), 1),
+        "the stopped input's stored record (phase, terminal record, attempts counted)"
+    );
+}
+
 /// Once the stop is committed, a failed interrupt dispatch does not fail the
 /// stop: the run still ends as a stopped run, and the contributors' terminals
 /// are the outcome.

@@ -91,9 +91,11 @@ on every pull request, push and dispatch that reaches Meta's paths
 (`scripts/ci-changes.py --monorepo`): `meta-checks`, `test-typescript` and
 lanes, of which a pull request runs only those its changed files reach:
 
-- A Rust change runs `rust-unit-build` (the lib test harness, compiled once
-  into a nextest archive) and the `rust-unit` legs (the lib tests, one
-  nextest partition each, run from that archive without compiling),
+- A Rust change runs `rust-unit-build` (the lib test harness, a part of the
+  unit-test build per leg, each compiled once into a nextest archive; see
+  "Unit-test modules and parts") and the `rust-unit` legs (the lib tests,
+  two nextest partitions of each part, run from its archive without
+  compiling),
   `rust-examples` (every example; on a pull request also
   the bin tests and the `meta-extension-state` suite), `rust-conformance`
   (the `meta-store-conformance` suite), the `rust-integration` shards (the
@@ -138,6 +140,51 @@ reports them. The `Meta gate` runs the root CI's own budget step. Every job
 compiles Meta's crates only: Core's come from the root CI's sccache objects,
 which its main push rows and Meta CI's `warm-cache` job (on a push that
 reaches no Meta lane) keep current for Meta's configurations.
+
+### Unit-test modules and parts
+
+`meerkat-meta`'s library test binary is one compile of the whole crate with
+every unit test, and its memory grows with the crate. CI therefore builds
+the unit tests in parts. A unit-test module that belongs to part N is
+declared at the top level of its parent file with a part attribute under
+its `#[cfg(test)]`
+
+```rust
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-N"))]
+mod my_tests;
+```
+
+and a CI unit row builds with `--features unit-split,unit-part-N`: it
+compiles part N's modules and every module that carries no part attribute,
+and leaves the other parts' modules out. Plain `cargo test` and a build with
+every feature compile every test, so nothing changes for a local run or for
+Clippy. The `#[cfg(test)]` line stays as it is: the source checks that know
+a test module by it still do.
+
+- A new test module can start with `#[cfg(test)]` alone: it compiles in
+  every part, and its tests run in the first part's row. The ungated modules
+  have a line budget (`ungated_lines_budget` in
+  `ci/meerkat-meta-unit-parts.json`).
+- `python3 scripts/unit-test-parts.py apply` (from the repository root)
+  writes the gates and the list together: a module that must share a part
+  moves to it, and past the budget (or with `--rebalance`) it assigns the
+  unassigned modules to the lightest part. `check` (run by
+  `make ci-lanes-selftest`) fails when a module names a module of another
+  part, when an ungated module names a gated one, when the budget is
+  exceeded, when the list and the gates differ, or when a line names a part
+  feature where the tool reads no part attribute, and says which.
+- Write a part attribute only in the form above, or let `apply` write it:
+  one line, directly under the `#[cfg(test)]` of a top-level `mod`, with
+  nothing but one-line attributes between it and the `mod` line. In any
+  other place the module would compile in one part and run in no later
+  part's row, so `check` refuses it.
+- A module that other test modules use for helpers either shares their part
+  or stays ungated. `apply` keeps a module in its part while that is
+  consistent, so adding one does not move the others.
+- The split features are for unit rows only. They are in no default set, the
+  planner refuses them behind another feature or in a dependency, and no
+  release workflow may name them.
 
 ### Dependency builds for a Meerkat Core bump
 

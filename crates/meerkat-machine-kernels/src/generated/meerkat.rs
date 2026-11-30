@@ -14916,6 +14916,8 @@ pub struct State {
     pub peer_projection_epoch: u64,
     pub mob_overlay_epoch: u64,
     pub compaction_requested: bool,
+    pub staged_rollback_ended_run: Option<RunId>,
+    pub staged_rollback_ended_inputs: std::collections::BTreeSet<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16515,6 +16517,11 @@ impl std::fmt::Debug for State {
             .field("peer_projection_epoch", &self.peer_projection_epoch)
             .field("mob_overlay_epoch", &self.mob_overlay_epoch)
             .field("compaction_requested", &self.compaction_requested)
+            .field("staged_rollback_ended_run", &self.staged_rollback_ended_run)
+            .field(
+                "staged_rollback_ended_inputs",
+                &self.staged_rollback_ended_inputs,
+            )
             .finish()
     }
 }
@@ -26645,6 +26652,11 @@ pub enum TransitionId {
     RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle,
     RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached,
     RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning,
+    DeferInputBehindBacklogEndedByStagedRollbackIdle,
+    DeferInputBehindBacklogEndedByStagedRollbackAttached,
+    DeferInputBehindBacklogEndedByStagedRollbackRunning,
+    DeferInputBehindBacklogEndedByStagedRollbackRetired,
+    DeferInputBehindBacklogEndedByStagedRollbackStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27202,5 +27214,7 @@ pub fn initial_state() -> State {
         peer_projection_epoch: 0,
         mob_overlay_epoch: 0,
         compaction_requested: false,
+        staged_rollback_ended_run: None,
+        staged_rollback_ended_inputs: Default::default(),
     }
 }

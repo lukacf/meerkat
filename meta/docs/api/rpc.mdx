@@ -3529,7 +3529,11 @@ of what the caller may see may follow.
 
 ### Notices on the stdio gateway
 
-The gateway tells the stdio host of each open decision with a
+**Meta 0.9.19:** call `meta/decisions/list` to receive notices on the stdio
+connection. The gateway writes notices for open decisions on the requested
+page before returning the list. A host that never lists receives no notices.
+
+**Development version:** the gateway also tells the stdio host of an open decision with a
 `meta/decisions/notice` notification, without being asked: when a decision
 its own runtime opens is held (after the hold is stored), and, once the
 connection serves, for each decision that was open when the gateway read

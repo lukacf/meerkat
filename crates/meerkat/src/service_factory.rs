@@ -2042,11 +2042,11 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
     ) -> Result<(), SessionError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // A shell-capable build records its background jobs in this
-            // builder's detached-job store, under the realm the build
+            // A shell-capable build records its background jobs in the job
+            // store of this builder's sessions, under the realm the build
             // resolved, which the session's metadata keeps. Where either is
             // absent, no build of the session recorded a job to end.
-            let Some(job_store) = self.default_detached_job_store.clone() else {
+            let Some(job_store) = self.session_detached_job_store() else {
                 return Ok(());
             };
             let Some(realm_id) = session
@@ -2097,6 +2097,16 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
 }
 
 impl FactoryAgentBuilder {
+    /// The detached-job store the sessions of this builder record their
+    /// background jobs in. A session request names no job store of its own
+    /// (its build options carry none), so every build of this builder
+    /// records in this one; the end of an archived session's jobs reads the
+    /// same store through this one place.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn session_detached_job_store(&self) -> Option<Arc<dyn meerkat_jobs::DetachedJobStore>> {
+        self.default_detached_job_store.clone()
+    }
+
     /// Build the agent for `req`, with `external_tools` as the request's
     /// external tool dispatcher.
     ///
@@ -2219,7 +2229,7 @@ impl FactoryAgentBuilder {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if build_config.detached_job_store_override.is_none()
-            && let Some(job_store) = self.default_detached_job_store.clone()
+            && let Some(job_store) = self.session_detached_job_store()
         {
             build_config.detached_job_store_override = Some(job_store);
         }

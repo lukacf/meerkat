@@ -19166,6 +19166,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .converge_archive_lease_terminals_before(id, lease, None, deadline)
                     .await?;
                 if converged_recovered_terminal {
+                    self.end_background_work_of_an_archive_found_committed_before(id, deadline)
+                        .await;
                     return Err(SessionError::NotFound { id: id.clone() });
                 }
                 continue;
@@ -19272,6 +19274,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     )
                     .await?;
                 if converged_recovered_terminal {
+                    self.end_background_work_of_an_archive_found_committed_before(id, deadline)
+                        .await;
                     return Err(SessionError::NotFound { id: id.clone() });
                 }
                 // The arbitrary publication callback ran without M. Rebuild
@@ -19637,19 +19641,97 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // Nothing of an archived session reads the result of work it
         // started, so the work it left running is asked to end. The archive
         // stands whatever this answers: its own result is returned unchanged.
-        if let Some(session) = durably_archived_session.as_ref()
-            && let Err(error) = self
-                .inner
-                .end_archived_session_background_work(session)
-                .await
-        {
-            tracing::warn!(
-                session_id = %id,
-                error = %error,
-                "the background work of an archived session could not be asked to end"
-            );
+        if let Some(session) = durably_archived_session.as_ref() {
+            self.end_archived_session_background_work_before(id, session, deadline)
+                .await;
         }
         result
+    }
+
+    /// Ask the background work the archived session `session` left running
+    /// to end, through the builder
+    /// ([`SessionAgentBuilder::end_archived_session_background_work`]),
+    /// within what is left of the archive's own `deadline`.
+    ///
+    /// The archive is durable when this runs and nothing here changes its
+    /// answer: a refusal and an expired deadline are logged. The step never
+    /// holds the archive past `deadline`. What the deadline cuts off is left
+    /// as it is: a request that was written stays written, and work that was
+    /// not reached yet is untouched.
+    async fn end_archived_session_background_work_before(
+        &self,
+        id: &SessionId,
+        session: &Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) {
+        let Some(remaining) =
+            deadline.checked_duration_since(meerkat_core::time_compat::Instant::now())
+        else {
+            tracing::warn!(
+                session_id = %id,
+                "the archive's deadline left no time to ask the archived session's background work to end"
+            );
+            return;
+        };
+        match tokio::time::timeout(
+            remaining,
+            self.inner.end_archived_session_background_work(session),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    session_id = %id,
+                    error = %error,
+                    "the background work of an archived session could not be asked to end"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    session_id = %id,
+                    "asking the archived session's background work to end did not finish within the archive's deadline"
+                );
+            }
+        }
+    }
+
+    /// The same step for an archive attempt that leaves early because it
+    /// found the archive of an earlier attempt committed: that attempt may
+    /// have stopped before it asked. The stored session is read for it, and
+    /// the step runs only where the store's own authority says the session
+    /// is archived. A session that cannot be read is left as it is.
+    async fn end_background_work_of_an_archive_found_committed_before(
+        &self,
+        id: &SessionId,
+        deadline: meerkat_core::time_compat::Instant,
+    ) {
+        let session = match self.load_persisted_session_for_archive(id).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::debug!(
+                    session_id = %id,
+                    error = %error,
+                    "the session of an archive found committed could not be read; its background work is not asked to end"
+                );
+                return;
+            }
+        };
+        match self.session_archived_by_authority(id, &session).await {
+            Ok(true) => {
+                self.end_archived_session_background_work_before(id, &session, deadline)
+                    .await;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!(
+                    session_id = %id,
+                    error = %error,
+                    "whether the session of an archive found committed is archived could not be read; its background work is not asked to end"
+                );
+            }
+        }
     }
 
     /// Apply a live hard cancel from a `MeerkatMachine` executor handle.
@@ -50255,6 +50337,195 @@ mod tests {
                 .expect("revived session body remains present");
             assert_handoff_abandoned(&revived, &handoff);
         }
+    }
+
+    /// How a [`BackgroundWorkProbeBuilder`] answers the archive's step.
+    #[derive(Clone, Copy)]
+    enum BackgroundWorkAnswer {
+        Ends,
+        Refuses,
+        NeverAnswers,
+    }
+
+    /// A builder that records each session the archive asks it to end the
+    /// background work of, and answers as told.
+    struct BackgroundWorkProbeBuilder {
+        asked: Arc<std::sync::Mutex<Vec<SessionId>>>,
+        answer: BackgroundWorkAnswer,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionAgentBuilder for BackgroundWorkProbeBuilder {
+        type Agent = DummyAgent;
+
+        fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
+            meerkat_core::SessionCommsIdentityRoot::NotKept
+        }
+
+        async fn build_agent(
+            &self,
+            req: &CreateSessionRequest,
+            event_tx: tokio::sync::mpsc::Sender<meerkat_core::event::AgentEvent>,
+        ) -> Result<Self::Agent, SessionError> {
+            DummyBuilder.build_agent(req, event_tx).await
+        }
+
+        async fn end_archived_session_background_work(
+            &self,
+            session: &Session,
+        ) -> Result<(), SessionError> {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(session.id().clone());
+            match self.answer {
+                BackgroundWorkAnswer::Ends => Ok(()),
+                BackgroundWorkAnswer::Refuses => Err(SessionError::Unsupported(
+                    "synthetic refusal to end background work".to_string(),
+                )),
+                BackgroundWorkAnswer::NeverAnswers => std::future::pending().await,
+            }
+        }
+    }
+
+    /// A persistent service over `answer`, one created session of it, the
+    /// machine that archives it, and the sessions the archive asked about.
+    async fn a_session_whose_archive_asks_for_its_background_work(
+        answer: BackgroundWorkAnswer,
+    ) -> (
+        PersistentSessionService<BackgroundWorkProbeBuilder>,
+        MeerkatMachine,
+        SessionId,
+        Arc<std::sync::Mutex<Vec<SessionId>>>,
+    ) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            BackgroundWorkProbeBuilder {
+                asked: Arc::clone(&asked),
+                answer,
+            },
+            4,
+            store,
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        );
+        let machine = MeerkatMachine::persistent(runtime_store, memory_blob_store())
+            .expect("construct runtime authority");
+        let created = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("create_session should succeed");
+        (service, machine, created.session_id, asked)
+    }
+
+    fn asked_sessions(asked: &Arc<std::sync::Mutex<Vec<SessionId>>>) -> Vec<SessionId> {
+        asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// An archive asks the builder to end the archived session's background
+    /// work once, after it committed. A second archive of the same session
+    /// answers not found, as before, and asks again: an attempt that
+    /// committed and stopped before it asked is healed by its retry, and
+    /// asking twice changes nothing.
+    #[tokio::test]
+    async fn an_archive_asks_for_the_archived_sessions_background_work_and_a_retry_asks_again() {
+        let (service, machine, id, asked) =
+            a_session_whose_archive_asks_for_its_background_work(BackgroundWorkAnswer::Ends).await;
+        assert!(
+            asked_sessions(&asked).is_empty(),
+            "staging: a session that is kept is not asked about"
+        );
+
+        service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&machine),
+            )
+            .await
+            .expect("archive the session");
+        assert_eq!(
+            asked_sessions(&asked),
+            vec![id.clone()],
+            "the archive asks once, for the archived session"
+        );
+
+        let again = service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&machine),
+            )
+            .await;
+        assert!(
+            matches!(again, Err(SessionError::NotFound { .. })),
+            "a second archive answers not found: {again:?}"
+        );
+        assert_eq!(
+            asked_sessions(&asked),
+            vec![id.clone(), id],
+            "the archive that finds the session archived asks again"
+        );
+    }
+
+    /// A builder that refuses to end the background work leaves the
+    /// archive's answer as it was: the session is archived and the archive
+    /// answers success.
+    #[tokio::test]
+    async fn a_refused_end_of_background_work_leaves_the_archives_answer_as_it_was() {
+        let (service, machine, id, asked) =
+            a_session_whose_archive_asks_for_its_background_work(BackgroundWorkAnswer::Refuses)
+                .await;
+
+        service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&machine),
+            )
+            .await
+            .expect("the archive succeeds although the builder refused");
+        assert_eq!(asked_sessions(&asked), vec![id.clone()]);
+        assert!(
+            matches!(service.read(&id).await, Err(SessionError::NotFound { .. })),
+            "the session is archived"
+        );
+    }
+
+    /// The step runs under the archive's own deadline. A builder that never
+    /// answers does not hold the archive: the archive answers success when
+    /// its deadline ends (two seconds in a test build), and the session is
+    /// archived.
+    #[tokio::test]
+    async fn an_end_of_background_work_that_never_answers_does_not_hold_the_archive() {
+        let (service, machine, id, asked) = a_session_whose_archive_asks_for_its_background_work(
+            BackgroundWorkAnswer::NeverAnswers,
+        )
+        .await;
+
+        let started = std::time::Instant::now();
+        let archived = tokio::time::timeout(
+            ARCHIVE_RUNTIME_RETIRE_TIMEOUT + std::time::Duration::from_secs(8),
+            service.archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&machine),
+            ),
+        )
+        .await
+        .expect("the archive answers although the builder never does");
+        archived.expect("the archive succeeds");
+        assert!(
+            started.elapsed() >= ARCHIVE_RUNTIME_RETIRE_TIMEOUT / 2,
+            "staging: the archive waited for the builder up to its deadline ({:?})",
+            started.elapsed()
+        );
+        assert_eq!(asked_sessions(&asked), vec![id.clone()]);
+        assert!(
+            matches!(service.read(&id).await, Err(SessionError::NotFound { .. })),
+            "the session is archived"
+        );
     }
 
     #[tokio::test]

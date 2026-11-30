@@ -1239,15 +1239,20 @@ It commits and returns a stable job ID and enables durable status/list/cancel
 operations. This does not claim that the subprocess survives a host restart:
 the durable record survives and reports the non-resumable worker loss.
 
-A background job and a monitor end with the session that started them. When
-that session is archived (an archive a caller asks for, a mob member's
+A background job and a monitor end with the session they were started for.
+When that session is archived (an archive a caller asks for, a mob member's
 retirement, or the old session of a member that is respawned or reset onto a
-fresh one), each of its shell jobs and monitors that has not ended is asked to
-end, as `shell_job_cancel` asks. A job no worker runs is cancelled at once; a
-running job's worker ends its process group at its next lease heartbeat, ten
-seconds apart, and the job ends as `cancelled`. The archive does not wait for
-that. A session that is kept keeps its jobs. A command that has to outlive the
-session that starts it does not belong in a background job of that session.
+fresh one), each shell job and monitor whose origin is that session and that
+has not ended is asked to end, as `shell_job_cancel` asks; a monitor an
+operator started for the session through the host's route is one of them. A
+job no worker runs is cancelled at once. A running job's worker ends its
+process group at its next lease heartbeat, ten seconds apart, and the job
+ends as `cancelled`; until then its record reads `cancel_requested` without a
+terminal result. The archive makes the requests under its own deadline and
+does not wait for a job to end. A session that is not archived keeps its
+jobs, and a session revived after its archive comes back with them
+cancelled. A command that has to outlive the session that starts it does not
+belong in a background job of that session.
 
 ### Timeout hierarchy
 

@@ -3689,7 +3689,10 @@ pub trait SessionAgentBuilder: Send + Sync {
     /// is the default; a builder that wraps another forwards it.
     ///
     /// The archive stands whatever this answers: an error says the work
-    /// could not be asked to end, and is the caller's to report.
+    /// could not be asked to end, and is the caller's to report. The call
+    /// is made under the archive's own deadline and is dropped when that
+    /// ends, so each step of an implementation must leave the work either
+    /// asked or untouched.
     async fn end_archived_session_background_work(
         &self,
         session: &meerkat_core::Session,

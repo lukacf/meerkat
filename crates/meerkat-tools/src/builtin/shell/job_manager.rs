@@ -3024,15 +3024,17 @@ pub struct SessionShellJobsEnd {
     pub unanswered: Vec<(meerkat_jobs::JobId, String)>,
 }
 
-/// Request the end of every shell job and monitor the session
-/// `origin_session_id` started under the realm tag `realm_id` that is not
-/// ended yet.
+/// Request the end of every shell job and monitor whose origin is the
+/// session `origin_session_id` under the realm tag `realm_id` and that is
+/// not ended yet.
 ///
 /// For a session that is over (archived): nothing of it reads a job's
 /// result any more, so a job it left running is ended instead of running on
 /// without an owner. The jobs are found as [`own_stored_job`] finds one: the
 /// same realm tag, the same origin session, a runner this module starts. A
-/// job of another session, realm tag or kind is not touched.
+/// monitor an operator started for the session through the host's route is
+/// one of them: its notices have nowhere to go. A job of another session,
+/// realm tag or kind is not touched.
 ///
 /// The request is the durable one a `shell_job_cancel` call makes, so it
 /// reaches an attempt whichever process runs it. A job whose worker's lease
@@ -3040,6 +3042,10 @@ pub struct SessionShellJobsEnd {
 /// observes it, and the request then ends it at once: the session will not
 /// be built again, so no later recovery would. One job's refused request
 /// does not stop the others: it is listed and the rest are still asked.
+///
+/// A caller may drop this future at any await (an archive bounds it by its
+/// deadline): every request is one atomic write, so a job is then either
+/// asked or untouched.
 ///
 /// # Errors
 ///

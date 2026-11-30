@@ -1462,3 +1462,40 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
         "the same read without exclude_own is answered: {plain:?}"
     );
 }
+
+/// The event is the struct the last release published: code that builds one
+/// with a literal of its eight members, and takes one apart with a pattern
+/// that names all eight and no rest, compiles as it stands. Who wrote an
+/// event and the labels before it are not members of it.
+#[test]
+fn the_event_is_built_and_matched_by_its_eight_released_members() {
+    let at = Utc::now();
+    let event = WorkGraphEvent {
+        seq: Some(7),
+        realm_id: "realm".to_string(),
+        namespace: WorkNamespace::default_namespace(),
+        item_id: None,
+        kind: crate::types::WorkGraphEventKind::Linked,
+        at,
+        payload: json!({ "edge": "a-b" }),
+        facts: Vec::new(),
+    };
+    let WorkGraphEvent {
+        seq,
+        realm_id,
+        namespace,
+        item_id,
+        kind,
+        at: written_at,
+        payload,
+        facts,
+    } = event;
+    assert_eq!(seq, Some(7));
+    assert_eq!(realm_id, "realm");
+    assert_eq!(namespace, WorkNamespace::default_namespace());
+    assert!(item_id.is_none());
+    assert_eq!(kind, crate::types::WorkGraphEventKind::Linked);
+    assert_eq!(written_at, at);
+    assert_eq!(payload, json!({ "edge": "a-b" }));
+    assert!(facts.is_empty());
+}

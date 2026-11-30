@@ -40,6 +40,9 @@ struct RefusesTheResumedDispatch {
     /// Take the resumed dispatch and never answer it, instead of refusing
     /// it: the host then commits nothing about the dispatch.
     holds_instead: bool,
+    /// Refuse every dispatch before it runs, a resumed one or not. The
+    /// counter then counts every dispatch the step refused.
+    refuses_everything: bool,
 }
 
 #[async_trait::async_trait]
@@ -95,6 +98,12 @@ impl CoreExecutor for RefusesTheResumedDispatch {
             .turn_metadata()
             .and_then(|metadata| metadata.execution_kind)
             == Some(RuntimeExecutionKind::ResumeRun);
+        if self.refuses_everything {
+            self.resumed_dispatches.fetch_add(1, Ordering::SeqCst);
+            return Err(CoreExecutorError::apply_failed_primitive_rejected(
+                "the dispatch is refused ahead of the session service",
+            ));
+        }
         if resumed {
             self.resumed_dispatches.fetch_add(1, Ordering::SeqCst);
             if self.holds_instead {
@@ -188,6 +197,24 @@ async fn materialize_behind_the_step(
     session: meerkat_core::Session,
     holds_instead: bool,
 ) -> Arc<AtomicUsize> {
+    materialize_with_step(start, session, holds_instead, false).await
+}
+
+/// Materialize `session` with the surface's executor behind a step that
+/// refuses every dispatch before it runs. Returns how many it refused.
+async fn materialize_refusing_every_dispatch(
+    start: &Start,
+    session: meerkat_core::Session,
+) -> Arc<AtomicUsize> {
+    materialize_with_step(start, session, false, true).await
+}
+
+async fn materialize_with_step(
+    start: &Start,
+    session: meerkat_core::Session,
+    holds_instead: bool,
+    refuses_everything: bool,
+) -> Arc<AtomicUsize> {
     let resumed_dispatches = Arc::new(AtomicUsize::new(0));
     let request = CreateSessionRequest {
         model: "claude-sonnet-4-5".into(),
@@ -215,6 +242,7 @@ async fn materialize_behind_the_step(
                     inner: crate::surface::default_persistent_executor(service, machine, id),
                     resumed_dispatches,
                     holds_instead,
+                    refuses_everything,
                 }) as Box<dyn CoreExecutor>
             }
         },
@@ -833,4 +861,322 @@ async fn a_refused_resumed_dispatch_keeps_a_call_whose_outcome_is_unknown_head_c
 #[tokio::test]
 async fn a_refused_resumed_dispatch_keeps_a_call_whose_outcome_is_unknown_whole_blob() {
     a_refused_resumed_dispatch_keeps_a_call_whose_outcome_is_unknown(false).await;
+}
+
+// ---------------------------------------------------------------------------
+// A graceful requeueing stop, then a refusal at the next start
+// ---------------------------------------------------------------------------
+
+/// A host's graceful stop, with the disposition its shutdown uses, of the
+/// session's registration. The prompt's waiter is answered that the stop
+/// kept it.
+async fn graceful_requeue_stop(
+    start: &Start,
+    id: &SessionId,
+    waiter: meerkat_runtime::completion::CompletionHandle,
+) {
+    let registration = start
+        .machine
+        .current_session_registration_witnesses()
+        .await
+        .into_iter()
+        .find(|registration| registration.session_id() == id)
+        .expect("the session's registration");
+    let unregistered = start
+        .machine
+        .unregister_session_registration_until_terminal_with_queued_inputs_if_current(
+            &registration,
+            start.machine.graceful_shutdown_queued_inputs(),
+        )
+        .await
+        .expect("the graceful stop");
+    assert!(unregistered, "the graceful stop ends the registration");
+    let waited = tokio::time::timeout(DEADLINE, waiter.wait())
+        .await
+        .expect("the prompt's waiter is answered");
+    assert!(
+        matches!(&waited, Err(error) if error.is_requeued_across_stop()),
+        "the stop keeps the prompt: {waited:?}"
+    );
+    start.service.try_shutdown().await.expect("shutdown");
+}
+
+/// Wait until the stored row of `input` holds a terminal, and return it.
+async fn ended_row(
+    start: &Start,
+    id: &SessionId,
+    input: &meerkat_core::lifecycle::InputId,
+) -> meerkat_runtime::input_state::StoredInputState {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let row = kept_prompt_row(start, id, input).await;
+        if row.seed.terminal_outcome.is_some() {
+            return row;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the input ends: {:?}",
+            row.seed
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The final receipt of `input`, waited for.
+async fn final_receipt(
+    start: &Start,
+    id: &SessionId,
+    input: &meerkat_core::lifecycle::InputId,
+) -> CompletionOutcome {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let read = start.machine.input_terminal_completion(id, input).await;
+        match read {
+            Ok(Some(receipt)) => return receipt,
+            other => assert!(
+                tokio::time::Instant::now() < deadline,
+                "the input's receipt becomes final: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A run WITH a round commit that a graceful requeueing stop kept, refused
+/// at the next start ahead of the session service. The next start resumes
+/// that run under its own id from its tail, so the refusal is a refused
+/// resumed dispatch and the run is settled at that first refusal: its input
+/// ends `resumed_run_failed`, is not staged again, and keeps the failed
+/// run's receipt; the run's round stays in the transcript with one
+/// interrupted notice; no model is asked for the run; and a later prompt
+/// completes. Main's row beside it
+/// (`a_run_admitted_long_before_a_graceful_restart_resumes_and_completes_once`)
+/// is the same stop with a next start that is not refused.
+async fn a_kept_run_refused_at_the_next_start_is_settled_at_the_first_refusal(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = DiskStores::new(head_canonical, &root);
+    let first_client = Arc::new(ScriptedModel::new());
+    let first = stores.open(&root, &first_client);
+    let id = materialize_session(&first, meerkat_core::Session::new()).await;
+    first_client.push(Step::Tool);
+    first_client.push(Step::Held);
+    let prompt = Input::Prompt(PromptInput::new("kept", None));
+    let kept = prompt.id().clone();
+    let (accepted, kept_waiter) = first
+        .machine
+        .accept_input_with_completion(&id, prompt)
+        .await
+        .expect("the runtime admits the prompt");
+    assert!(accepted.is_accepted());
+    tokio::time::timeout(DEADLINE, first_client.entered.acquire())
+        .await
+        .expect("the run reaches its second model call")
+        .expect("model gate")
+        .forget();
+    let run = tail_run(&first, &id)
+        .await
+        .expect("the run's round commit stands as the provisional tail");
+    graceful_requeue_stop(&first, &id, kept_waiter.expect("the prompt's waiter")).await;
+    let stopped = kept_prompt_row(&first, &id, &kept).await;
+    assert_eq!(
+        (
+            stopped.seed.last_run_id.as_ref(),
+            stopped.seed.terminal_outcome.as_ref()
+        ),
+        (Some(&run), None),
+        "the stop keeps the prompt bound to its run"
+    );
+
+    let after_the_stop = TempDir::new().expect("temp");
+    let restarted = stores.power_cut_copy(&after_the_stop);
+    let client = Arc::new(ScriptedModel::new());
+    let start = restarted.open(&after_the_stop, &client);
+    let refused = materialize_refusing_the_resumed_dispatch(
+        &start,
+        restarted.stored_session(&start, &id).await,
+    )
+    .await;
+
+    let ended = ended_row(&start, &id, &kept).await;
+    assert_eq!(
+        (ended.seed.phase, ended.seed.terminal_outcome.clone()),
+        run_a_input_ended_with_the_run(),
+        "the kept run's input ends with the failed resumed run"
+    );
+    assert_eq!(
+        ended.seed.last_run_id.as_ref(),
+        Some(&run),
+        "the input was not staged for another run"
+    );
+    let receipt = final_receipt(&start, &id, &kept).await;
+    assert!(
+        matches!(&receipt, CompletionOutcome::AbandonedWithError { error, .. }
+            if error.outcome == Some(meerkat_core::TurnTerminalOutcome::Failed)),
+        "the failed run's receipt is kept: {receipt:?}"
+    );
+    wait_for_committed_rows(
+        &start,
+        &id,
+        &[
+            "user kept".to_string(),
+            "assistant tool use".to_string(),
+            "tool results".to_string(),
+            "notice Generic".to_string(),
+        ],
+        "the kept run is closed once with its round kept",
+    )
+    .await;
+    assert_eq!(
+        client.requests.load(Ordering::SeqCst),
+        0,
+        "no model is asked for the kept run"
+    );
+    assert_eq!(
+        tail_run(&start, &id).await,
+        None,
+        "the run's tail is closed"
+    );
+
+    client.push(Step::Text("after the recovery"));
+    let outcome = turn(&start, &id, "again").await;
+    assert!(
+        matches!(outcome, Some(CompletionOutcome::Completed(ref run)) if run.text == "after the recovery"),
+        "a later ordinary prompt completes: {outcome:?}"
+    );
+    assert_eq!(
+        (
+            refused.load(Ordering::SeqCst),
+            client.requests.load(Ordering::SeqCst)
+        ),
+        (1, 1),
+        "counted once the later prompt has ended: the kept run was dispatched as a resumed run \
+         once and settled at that first refusal, and only the later prompt called the model"
+    );
+    assert_eq!(
+        committed_rows(&start, &id).await,
+        vec![
+            "user kept".to_string(),
+            "assistant tool use".to_string(),
+            "tool results".to_string(),
+            "notice Generic".to_string(),
+            "user again".to_string(),
+            "assistant after the recovery".to_string(),
+        ],
+        "the kept run stays closed once, with its round kept"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_run_refused_at_the_next_start_is_settled_at_the_first_refusal_head_canonical() {
+    a_kept_run_refused_at_the_next_start_is_settled_at_the_first_refusal(true).await;
+}
+
+#[tokio::test]
+async fn a_kept_run_refused_at_the_next_start_is_settled_at_the_first_refusal_whole_blob() {
+    a_kept_run_refused_at_the_next_start_is_settled_at_the_first_refusal(false).await;
+}
+
+/// PIN, green before and after: the ordinary stop path, which the settlement
+/// of a failed resumed run does not take. A run with NO round commit is
+/// suspended by a graceful requeueing stop; at the next start every
+/// dispatch is refused before it runs. The run has no tail, so nothing is a
+/// resumed dispatch: the input is staged again until its attempts are
+/// exhausted, and it ends `max_attempts_exhausted` with the failed run's
+/// receipt.
+///
+/// What that reading does not tell: whether the run the stop suspended had
+/// already sent a request to the model before the stop. It says how often
+/// the runtime staged the input and that the last run failed before it ran;
+/// a reader cannot conclude from it that the turn did not act. Ordinary
+/// restaging and its stored state are not changed here.
+async fn a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_cap(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = DiskStores::new(head_canonical, &root);
+    let first_client = Arc::new(ScriptedModel::new());
+    let first = stores.open(&root, &first_client);
+    let id = materialize_session(&first, meerkat_core::Session::new()).await;
+    first_client.push(Step::Held);
+    let prompt = Input::Prompt(PromptInput::new("suspended", None));
+    let suspended = prompt.id().clone();
+    let (accepted, waiter) = first
+        .machine
+        .accept_input_with_completion(&id, prompt)
+        .await
+        .expect("the runtime admits the prompt");
+    assert!(accepted.is_accepted());
+    tokio::time::timeout(DEADLINE, first_client.entered.acquire())
+        .await
+        .expect("the run reaches its first model call")
+        .expect("model gate")
+        .forget();
+    assert_eq!(
+        tail_run(&first, &id).await,
+        None,
+        "the run has no round commit"
+    );
+    graceful_requeue_stop(&first, &id, waiter.expect("the prompt's waiter")).await;
+    let stopped = kept_prompt_row(&first, &id, &suspended).await;
+    assert_eq!(
+        stopped.seed.terminal_outcome, None,
+        "the stop keeps the prompt: {:?}",
+        stopped.seed
+    );
+    assert_eq!(
+        first_client.requests.load(Ordering::SeqCst),
+        1,
+        "the suspended run had sent one request to the model"
+    );
+
+    let after_the_stop = TempDir::new().expect("temp");
+    let restarted = stores.power_cut_copy(&after_the_stop);
+    let client = Arc::new(ScriptedModel::new());
+    let start = restarted.open(&after_the_stop, &client);
+    let refused =
+        materialize_refusing_every_dispatch(&start, restarted.stored_session(&start, &id).await)
+            .await;
+
+    let ended = ended_row(&start, &id, &suspended).await;
+    assert!(
+        matches!(
+            ended.seed.terminal_outcome,
+            Some(meerkat_runtime::InputTerminalOutcome::Abandoned {
+                reason: meerkat_runtime::InputAbandonReason::MaxAttemptsExhausted { .. }
+            })
+        ),
+        "the input ends at the attempt cap, not as a failed resumed run's input: {:?}",
+        ended.seed
+    );
+    let receipt = final_receipt(&start, &id, &suspended).await;
+    assert!(
+        matches!(&receipt, CompletionOutcome::AbandonedWithError { error, .. }
+            if error.outcome == Some(meerkat_core::TurnTerminalOutcome::Failed)),
+        "the failed run's receipt: {receipt:?}"
+    );
+    assert_eq!(
+        (
+            ended.seed.attempt_count,
+            refused.load(Ordering::SeqCst),
+            client.requests.load(Ordering::SeqCst),
+        ),
+        (3, 2, 0),
+        "three stage attempts in all: one before the stop, two refused dispatches after it, \
+         and no request at the next start"
+    );
+    assert_eq!(tail_run(&start, &id).await, None, "no tail stands");
+}
+
+#[tokio::test]
+async fn a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_cap_head_canonical()
+{
+    a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_cap(true).await;
+}
+
+#[tokio::test]
+async fn a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_cap_whole_blob() {
+    a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_cap(false).await;
 }

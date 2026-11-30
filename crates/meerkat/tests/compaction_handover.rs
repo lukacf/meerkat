@@ -319,8 +319,8 @@ mod tests {
         }
     }
 
-    /// The structured handovers `messages` hold: the structured data of every
-    /// compaction-summary row, in order.
+    /// The structured handovers `messages` hold: the `handover` member of the
+    /// structured data of every compaction-summary row, in order.
     fn handovers_held(messages: &[Message]) -> Vec<serde_json::Value> {
         messages
             .iter()
@@ -334,7 +334,12 @@ mod tests {
             })
             .flat_map(|summary| summary.content.iter())
             .filter_map(|block| block.structured_data())
-            .map(|data| serde_json::from_str(data.get()).expect("structured data is JSON"))
+            .filter_map(|data| {
+                serde_json::from_str::<serde_json::Value>(data.get())
+                    .expect("structured data is JSON")
+                    .get("handover")
+                    .cloned()
+            })
             .collect()
     }
 

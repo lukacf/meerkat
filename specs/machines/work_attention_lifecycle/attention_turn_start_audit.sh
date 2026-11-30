@@ -21,15 +21,19 @@
 # stands, for its recorded target and on a stated de-duplication.
 #
 # usage: attention_turn_start_audit.sh <max-steps> [--mutants]
-#          [--part space|witnesses|mutants] [extra tlc args...]
+#          [--part quiet|space|witnesses|mutants] [extra tlc args...]
 #
-# With no --part it makes the two space runs (every audit property one
-# machine step past the bound inside the quiet world, then the whole space
-# at the bound), then the witness runs and, with --mutants, the seeded
-# defects, in that order. --part space makes only the two space runs,
-# --part witnesses only the witness runs and --part mutants only the seeded
-# defects, so the three can be made side by side; every run is made by
-# exactly one of the three parts.
+# With no --part it makes the quiet-world run (every audit property one
+# machine step past the bound inside the quiet world), then the whole-space
+# run at the bound, then the witness runs and, with --mutants, the seeded
+# defects, in that order. --part quiet makes only the quiet-world run,
+# --part space only the whole-space run, --part witnesses only the witness
+# runs and --part mutants only the seeded defects, so the four can be made
+# side by side; every run is made by exactly one of the four parts. The
+# quiet-world run takes seconds; the whole-space run does not fit the
+# canonical lane's per-run cap and is a run made by hand. The runner counts
+# the runs it makes: the quiet and the space part each make exactly one,
+# and the last line says the count of every invocation.
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's step
@@ -73,7 +77,7 @@
 # closed as TLC INCOMPLETE (exit 3).
 set -euo pipefail
 
-usage="usage: attention_turn_start_audit.sh <max-steps> [--mutants] [--part space|witnesses|mutants] [extra tlc args...]"
+usage="usage: attention_turn_start_audit.sh <max-steps> [--mutants] [--part quiet|space|witnesses|mutants] [extra tlc args...]"
 max_steps="${1:?${usage}}"
 shift
 run_mutants=false
@@ -85,10 +89,10 @@ part=""
 if [[ "${1:-}" == "--part" ]]; then
   part="${2:-}"
   case "${part}" in
-    space|witnesses) ;;
+    quiet|space|witnesses) ;;
     mutants) run_mutants=true ;;
     *)
-      echo "error: --part needs space, witnesses or mutants, got '${part}'" >&2
+      echo "error: --part needs quiet, space, witnesses or mutants, got '${part}'" >&2
       exit 2
       ;;
   esac
@@ -364,10 +368,12 @@ cp "${spec_dir}/model.tla" "${spec_dir}/attention_turn_start_audit.tla" "${model
 
 # usage: run_tlc <name> <cfg> <dir> <workers> [extra tlc args...]; leaves
 # the log at ${work_dir}/<name>.log
+runs_made=0
 run_tlc() {
   local name="$1" cfg="$2" dir="$3" workers="$4"
   shift 4
   tlc_status=0
+  runs_made=$(( runs_made + 1 ))
   # Witness and mutant runs end in a violation by design: -noGenerateSpecTE
   # keeps TLC from writing trace-exploration files next to the specs.
   tlc_run_capped attention_turn_start_audit "${name}" "${work_dir}/${name}.log" \
@@ -408,7 +414,7 @@ expect_violation() {
   fi
 }
 
-if [[ -z "${part}" || "${part}" == "space" ]]; then
+if [[ -z "${part}" || "${part}" == "quiet" ]]; then
 # First, because it is quick: every audit property and invariant one machine
 # step past the bound, in the quiet world. The completion that keeps
 # another's mark and the withdrawal under the marker off Active are first
@@ -426,6 +432,9 @@ if [[ "${tlc_status}" != "0" ]] \
   echo "error: attention turn start audit failed in the quiet world (tlc exit ${tlc_status}, bound ${deep_steps})" >&2
   exit 1
 fi
+fi
+
+if [[ -z "${part}" || "${part}" == "space" ]]; then
 safety_cfg="${work_dir}/safety.cfg"
 write_cfg "${safety_cfg}" ""
 run_tlc safety "${safety_cfg}" "${model_dir}" "${safety_workers}" \
@@ -1626,4 +1635,14 @@ replace_arm_line(
 PY
   unset mutant_steps
 fi
-echo "attention turn start audit${part:+ (part ${part})} passed at model_step_count <= ${max_steps}"
+# The runner's own check of its parts: the quiet and the space part make
+# exactly one run each, and no part makes none.
+if [[ "${part}" == "quiet" || "${part}" == "space" ]] && (( runs_made != 1 )); then
+  echo "error: part ${part} made ${runs_made} runs, expected exactly 1" >&2
+  exit 1
+fi
+if (( runs_made == 0 )); then
+  echo "error: no run was made" >&2
+  exit 1
+fi
+echo "attention turn start audit${part:+ (part ${part})} passed at model_step_count <= ${max_steps}: ${runs_made} run(s)"

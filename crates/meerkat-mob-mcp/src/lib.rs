@@ -23,6 +23,9 @@ pub(crate) mod detached_completion_sink;
 pub(crate) mod detached_completion_sink;
 pub mod detached_delivery;
 pub mod fork_relink;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod fork_relink_test_door_rows;
 mod hosted_set;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod identity_entry_doors_tests;

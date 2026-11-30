@@ -242,8 +242,9 @@ Events may carry typed `item_ready`, `lease_expired`, and
 with the mutation that proved it. WorkGraph is a ledger, not a timer: Schedule
 owns recurring readiness and lease-expiry sweeps.
 
-An event also names its `actor`: the caller whose call wrote it, as the host
-knows it. For a tool call this is the member whose session made the call, or
+The store also records, beside each event, its `actor`: the caller whose call
+wrote it, as the host knows it. `workgraph_events` answers it with the event.
+For a tool call this is the member whose session made the call, or
 the session's own key when the session is no member's. It is never taken from
 the call's arguments. An event that WorkGraph derives while it serves a call
 names that caller too: a parent that a failed or cancelled child ends when a
@@ -261,25 +262,31 @@ call with no runtime identity, every event an earlier release wrote) has no
 
 - `exclude_own` leaves out the events the caller itself wrote and keeps the
   ones with no actor. A surface with no caller bound by the host refuses it.
-  So does a host whose WorkGraph store is a custom one that does not name
-  the actor on the events it builds itself (a claim, a readiness
-  observation, a parent's end): such a store records no actor there, so the
-  read is refused and never answered with the caller's own events left in.
 - `labels` keeps the events of items that carried every listed label before
   the event or after it. The update that takes a label off an item is still
-  in that label's feed (the event records the labels from before the change
-  as `previous_labels`), so a follower of the label sees the item leave it
+  in that label's feed (the store records the labels from before the change
+  beside the event, as `previous_labels`), so a follower of the label sees the item leave it
   and follows the item by its id from there: the item's later events, its
   close included, are in its new labels' feeds only. An item that still
   carries the label when it closes has its close in that label's feed. An
   event with no item is in no label's feed.
 
-Both are kept by WorkGraph itself, on every store: it reads on until a page
-is full, so a page that says `truncated: true` is full, `next_after_seq`
-continues it, and a filtered read is never answered with an event outside
-its filters. The two filters are arguments of the `workgraph_events` tool
-(in Rust, `WorkGraphFeedFilter` with `WorkGraphService::events_page_in_feed`);
-the `workgraph/events` method of the host surfaces reads the whole feed.
+Both are kept by WorkGraph itself: it reads on until a page is full, so a
+page that says `truncated: true` is full, `next_after_seq` continues it, and
+a filtered read is never answered with an event outside its filters. The two
+filters are arguments of the `workgraph_events` tool (in Rust,
+`WorkGraphFeedFilter` with `WorkGraphService::events_page_in_feed`, which
+answers each event as a `WorkGraphEventRecord`: the event, its `actor` and
+its `previous_labels`). The `workgraph/events` method of the host surfaces
+reads the whole feed and answers the events alone.
+
+Who wrote an event and the labels before it are recorded by the store, in
+the write that appends the event. The memory and SQLite stores record both.
+A custom store records them when it has an attributed face
+(`WorkGraphStore::attributed`, a `WorkGraphAttributedStore`); on one that
+has none, every event is nobody's own and a `workgraph_events` call with
+`exclude_own` or `labels` is refused with the store's unsupported-operation
+error. It is never answered in part.
 
 The host is asked who the caller is only for a call whose answer depends on
 it: a write, and an event read with `exclude_own`. If the host cannot answer,

@@ -7,7 +7,9 @@ use meerkat_core::SessionId;
 use meerkat_core::service::WorkGraphNamespaceGrant;
 use serde_json::json;
 
-use crate::feed::{WorkGraphFeedFilter, event_passes_feed};
+use crate::feed::{
+    WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage, event_passes_feed,
+};
 use crate::machine::{WorkAttentionMachine, WorkGraphMachine, completion_policy_name};
 use crate::machines::work_item_admission as admission_dsl;
 use crate::machines::workgraph_lifecycle as wg_dsl;
@@ -156,10 +158,12 @@ pub struct WorkGraphService {
     default_namespace: WorkNamespace,
     namespace_grant: WorkGraphNamespaceGrant,
     attention_realm_resolver: Option<Arc<dyn AttentionTargetRealmResolver>>,
-    /// The host's key of the caller this copy of the service acts for: the
-    /// actor of every event it writes. `None` on a service value no caller
-    /// is bound to (a host's own value). Set only by [`Self::for_caller`];
-    /// never read from a request.
+    /// The host's key of the caller this copy of the service acts for. A
+    /// bound copy writes through the store's view for that caller
+    /// ([`crate::WorkGraphAttributedStore::for_actor`]), so the store records
+    /// the caller with every event the copy's writes append. `None` on a
+    /// service value no caller is bound to (a host's own value). Set only by
+    /// [`Self::for_caller`]; never read from a request.
     caller: Option<WorkOwnerKey>,
 }
 
@@ -241,10 +245,17 @@ impl WorkGraphService {
     }
 
     /// A copy of this service bound to `caller`, the host's key of the
-    /// session or person a call is made for. Every event the copy writes
-    /// names `caller` as its actor.
+    /// session or person a call is made for. On a store with an attributed
+    /// face ([`WorkGraphStore::attributed`]) the copy writes through the
+    /// store's view for `caller`, so every event its writes append, the ones
+    /// the store builds itself included, is recorded with `caller` as its
+    /// actor in the same mutation. On a store without that face the copy
+    /// writes as before and its events are nobody's own.
     pub async fn for_caller(&self, caller: WorkOwnerKey) -> Result<Self, WorkGraphError> {
         let mut bound = self.clone();
+        if let Some(attributed) = self.store.attributed() {
+            bound.store = attributed.for_actor(caller.clone());
+        }
         bound.caller = Some(caller);
         Ok(bound)
     }
@@ -271,29 +282,16 @@ impl WorkGraphService {
         self.for_caller(caller).await
     }
 
-    /// `event` as this service value writes it: named for its bound caller.
-    fn written(&self, event: WorkGraphEvent) -> WorkGraphEvent {
-        event.written_by(self.caller.as_ref())
-    }
-
     /// The actor a feed read leaves out: the bound caller when the filter
     /// asks for the feed without the caller's own events, nobody otherwise.
-    /// The request is refused, never answered with those events left in,
-    /// where it cannot be kept: on a store that does not name the actor on
-    /// the events it builds itself (the store's typed refusal), and for a
-    /// service value with no caller, which cannot say whose events are its
-    /// own.
+    /// A service value with no caller cannot say whose events are its own
+    /// and refuses the request.
     fn excluded_actor(
         &self,
         feed: &WorkGraphFeedFilter,
     ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
         if !feed.exclude_own {
             return Ok(None);
-        }
-        if !self.store.records_event_actors() {
-            return Err(WorkGraphError::UnsupportedBackend(
-                self.store.kind().to_string(),
-            ));
         }
         self.caller.clone().map(Some).ok_or_else(|| {
             WorkGraphError::InvalidInput(
@@ -372,7 +370,7 @@ impl WorkGraphService {
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
         let (item, event) = WorkGraphMachine::create_item(request, realm_id, namespace, now)?;
-        self.store.insert_item(item, self.written(event)).await
+        self.store.insert_item(item, event).await
     }
 
     /// Create a work item exactly once under `admission_key`.
@@ -484,12 +482,12 @@ impl WorkGraphService {
         let inserted = match fence {
             Some(fence) => {
                 self.store
-                    .insert_item_admitted_with_fence(item, self.written(event), admission, fence)
+                    .insert_item_admitted_with_fence(item, event, admission, fence)
                     .await?
             }
             None => {
                 self.store
-                    .insert_item_admitted(item, self.written(event), admission)
+                    .insert_item_admitted(item, event, admission)
                     .await?
             }
         };
@@ -592,12 +590,7 @@ impl WorkGraphService {
         );
         let (item, attention) = self
             .store
-            .insert_goal(
-                item,
-                self.written(item_event),
-                attention,
-                self.written(attention_event),
-            )
+            .insert_goal(item, item_event, attention, attention_event)
             .await?;
         Ok(GoalCreateResult { item, attention })
     }
@@ -646,11 +639,7 @@ impl WorkGraphService {
         );
         let attention = self
             .store
-            .insert_attention_for_existing_item(
-                attention,
-                request.expected_item_revision,
-                self.written(event),
-            )
+            .insert_attention_for_existing_item(attention, request.expected_item_revision, event)
             .await?;
         Ok(GoalCreateResult { item, attention })
     }
@@ -772,7 +761,7 @@ impl WorkGraphService {
         let event = attention_updated_event(&paused, now);
         let attention = self
             .store
-            .update_attention_cas(paused, expected_previous_revision, self.written(event))
+            .update_attention_cas(paused, expected_previous_revision, event)
             .await?;
         Ok(AttentionBindingResult { attention })
     }
@@ -808,7 +797,7 @@ impl WorkGraphService {
         let event = attention_updated_event(&resumed, now);
         let attention = self
             .store
-            .update_attention_cas(resumed, expected_previous_revision, self.written(event))
+            .update_attention_cas(resumed, expected_previous_revision, event)
             .await?;
         Ok(AttentionBindingResult { attention })
     }
@@ -973,9 +962,9 @@ impl WorkGraphService {
             .reassign_attention_cas(
                 previous,
                 expected_previous_revision,
-                self.written(previous_event),
+                previous_event,
                 replacement,
-                self.written(replacement_event),
+                replacement_event,
             )
             .await?;
         Ok(AttentionReassignResult {
@@ -1470,7 +1459,7 @@ impl WorkGraphService {
         let expected_revision = request.expected_revision;
         if let Some(claimed) = self
             .store
-            .claim_item_atomically_by(&realm_id, &namespace, request, now, self.caller.clone())
+            .claim_item_atomically(&realm_id, &namespace, request, now)
             .await?
         {
             return Ok(claimed);
@@ -1501,7 +1490,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::release_item(item, request, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, self.written(event))
+            .update_item_cas(item, expected_previous_revision, event)
             .await
     }
 
@@ -1557,7 +1546,7 @@ impl WorkGraphService {
             ..event
         };
         self.store
-            .update_item_cas(item, expected_previous_revision, self.written(event))
+            .update_item_cas(item, expected_previous_revision, event)
             .await
     }
 
@@ -1576,9 +1565,7 @@ impl WorkGraphService {
             .ok_or_else(|| WorkGraphError::not_found(realm_id, namespace, request.id.clone()))?;
         let expected = item.revision;
         let (item, event) = WorkGraphMachine::observe_lease_expiry(item, request)?;
-        self.store
-            .update_item_cas(item, expected, self.written(event))
-            .await
+        self.store.update_item_cas(item, expected, event).await
     }
 
     /// Trusted host seam for a Schedule-owned readiness sweep. The caller
@@ -1595,7 +1582,7 @@ impl WorkGraphService {
         let observed_at = request.observed_at;
         if let Some(observed) = self
             .store
-            .observe_readiness_atomically_by(&realm_id, &namespace, request, self.caller.clone())
+            .observe_readiness_atomically(&realm_id, &namespace, request)
             .await?
         {
             return Ok(observed);
@@ -1646,7 +1633,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::update_item(item, request, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, self.written(event))
+            .update_item_cas(item, expected_previous_revision, event)
             .await
     }
 
@@ -1688,7 +1675,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::escalate_policy(item, request, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, self.written(event))
+            .update_item_cas(item, expected_previous_revision, event)
             .await
     }
 
@@ -1704,7 +1691,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::block_item(item, expected_revision, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, self.written(event))
+            .update_item_cas(item, expected_previous_revision, event)
             .await
     }
 
@@ -1725,7 +1712,7 @@ impl WorkGraphService {
             .update_item_and_attention_cas(
                 item,
                 expected_previous_revision,
-                self.written(event),
+                event,
                 attention_updates,
             )
             .await?;
@@ -1761,7 +1748,7 @@ impl WorkGraphService {
             .map(|binding| {
                 let expected_previous_revision = binding.machine_state.revision;
                 let stopped = WorkAttentionMachine::stop(binding, expected_previous_revision, now)?;
-                let event = self.written(attention_updated_event(&stopped, now));
+                let event = attention_updated_event(&stopped, now);
                 Ok((stopped, expected_previous_revision, event))
             })
             .collect()
@@ -1786,10 +1773,7 @@ impl WorkGraphService {
             now,
             json!({ "edge": edge }),
         );
-        let inserted = self
-            .store
-            .insert_edge_validated(edge, self.written(event))
-            .await?;
+        let inserted = self.store.insert_edge_validated(edge, event).await?;
         // Link insertion is the complete canonical write. Readiness and child
         // joins are reconciled by a later atomic item observation, so this API
         // cannot return a plain error after the edge already committed.
@@ -1976,7 +1960,7 @@ impl WorkGraphService {
         );
         let binding = self
             .store
-            .insert_execution_binding(commit, expected_item_revision, self.written(event))
+            .insert_execution_binding(commit, expected_item_revision, event)
             .await?;
         Ok(WorkExecutionTransition { binding, effect })
     }
@@ -2013,7 +1997,7 @@ impl WorkGraphService {
         );
         let binding = self
             .store
-            .update_execution_binding_cas(commit, expected_revision, self.written(event))
+            .update_execution_binding_cas(commit, expected_revision, event)
             .await?;
         Ok(WorkExecutionTransition { binding, effect })
     }
@@ -2143,7 +2127,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::add_evidence(item, request, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, self.written(event))
+            .update_item_cas(item, expected_previous_revision, event)
             .await
     }
 
@@ -2187,52 +2171,76 @@ impl WorkGraphService {
         })
     }
 
-    /// [`Self::events_page`] narrowed by the feed filters: the events of
+    /// One page of the event feed: the events of [`Self::events_page`],
+    /// each as its store recorded it (with who wrote it and the labels its
+    /// item carried before it), narrowed by the feed filters: the events of
     /// items under the asked labels, without the caller's own events when
     /// that is asked.
     ///
-    /// The service keeps both filters itself, on every store: it reads the
-    /// store's public events in sequence order and goes on reading until it
-    /// holds one event past the page or the store has no more. A page that
-    /// says `truncated` is therefore full, its `next_after_seq` is its last
-    /// event, and nothing between two kept events is lost, whatever the
-    /// store's own read does. A feed that asks nothing is one store read,
-    /// as [`Self::events_page`] is.
+    /// The service keeps both filters itself: it reads the store's recorded
+    /// public events in sequence order and goes on reading until it holds
+    /// one event past the page or the store has no more. A page that says
+    /// `truncated` is therefore full, its `next_after_seq` is its last
+    /// event, and nothing between two kept events is lost. A feed that asks
+    /// nothing is one store read, as [`Self::events_page`] is.
     ///
-    /// `exclude_own` is refused where it cannot be kept: by a service value
-    /// with no bound caller, and on a store that does not name the actor on
-    /// the events it builds itself.
+    /// Both filters read what a store records beside an event. On a store
+    /// with no attributed face ([`WorkGraphStore::attributed`]) a feed that
+    /// asks nothing is answered with the store's events as nobody's own, and
+    /// a feed that asks for a label or for the feed without the caller's own
+    /// events is refused with [`WorkGraphError::UnsupportedBackend`]: it is
+    /// never answered in part. `exclude_own` is also refused by a service
+    /// value with no bound caller.
     pub async fn events_page_in_feed(
         &self,
         filter: WorkGraphEventFilter,
         feed: &WorkGraphFeedFilter,
-    ) -> Result<WorkGraphEventsResponse, WorkGraphError> {
+    ) -> Result<WorkGraphFeedPage, WorkGraphError> {
+        let Some(attributed) = self.store.attributed() else {
+            if feed.asks_anything() {
+                return Err(WorkGraphError::UnsupportedBackend(
+                    self.store.kind().to_string(),
+                ));
+            }
+            let page = self.events_page(filter).await?;
+            return Ok(WorkGraphFeedPage::new(
+                page.events
+                    .into_iter()
+                    .map(WorkGraphEventRecord::new)
+                    .collect(),
+                page.truncated.unwrap_or(false),
+                page.next_after_seq,
+                page.event_high_water_mark,
+            ));
+        };
         let excluded = self.excluded_actor(feed)?;
-        if feed.labels.is_empty() && excluded.is_none() {
-            return self.events_page(filter).await;
-        }
         let filter = self.normalize_event_filter(filter)?;
         let (realm_id, namespace) =
             self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
         let limit = filter.limit.unwrap_or(DEFAULT_COLLECTION_LIMIT);
         let wanted = limit.saturating_add(1);
-        let batch = wanted.max(FEED_READ_BATCH);
-        let mut kept: Vec<WorkGraphEvent> = Vec::new();
+        // A feed that asks nothing keeps every event it reads, so one read
+        // of the page and one event past it is the whole page.
+        let batch = if feed.asks_anything() {
+            wanted.max(FEED_READ_BATCH)
+        } else {
+            wanted
+        };
+        let mut kept: Vec<WorkGraphEventRecord> = Vec::new();
         let mut after_seq = filter.after_seq;
         loop {
-            let read = self
-                .store
-                .list_public_events(WorkGraphEventFilter {
+            let read = attributed
+                .list_public_event_records(WorkGraphEventFilter {
                     after_seq,
                     limit: Some(batch),
                     ..filter.clone()
                 })
                 .await?;
             let exhausted = read.len() < batch;
-            let last_seq = read.last().and_then(|event| event.seq);
-            for event in read {
-                if event_passes_feed(&event, &feed.labels, excluded.as_ref()) {
-                    kept.push(event);
+            let last_seq = read.last().and_then(|record| record.event.seq);
+            for record in read {
+                if event_passes_feed(&record, &feed.labels, excluded.as_ref()) {
+                    kept.push(record);
                     if kept.len() == wanted {
                         break;
                     }
@@ -2252,17 +2260,17 @@ impl WorkGraphService {
         let truncated = kept.len() > limit;
         kept.truncate(limit);
         let next_after_seq = if truncated {
-            kept.last().and_then(|event| event.seq)
+            kept.last().and_then(|record| record.event.seq)
         } else {
             None
         };
         let event_high_water_mark = self.ledger_high_water_mark(&realm_id, &namespace).await?;
-        Ok(WorkGraphEventsResponse {
-            events: kept,
-            truncated: Some(truncated),
+        Ok(WorkGraphFeedPage::new(
+            kept,
+            truncated,
             next_after_seq,
             event_high_water_mark,
-        })
+        ))
     }
 
     /// The event ledger's highest sequence in one realm and namespace,
@@ -2374,14 +2382,7 @@ impl WorkGraphService {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         self.store
-            .reconcile_child_join_atomically_by(
-                realm_id,
-                namespace,
-                parent_id,
-                expected_revision,
-                now,
-                self.caller.clone(),
-            )
+            .reconcile_child_join_atomically(realm_id, namespace, parent_id, expected_revision, now)
             .await
     }
 }

@@ -227427,17 +227427,6 @@
     "$defs": {
       "WorkGraphEvent": {
         "properties": {
-          "actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/WorkOwnerKey"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The host's key of the caller whose call wrote this event: a mob\nmember's key for a member's session, a session key for a session that\nis no member's. It comes from the caller the host bound to the\nwriting service, never from a request. Absent on an event written\nwith no caller bound and on every event an earlier release wrote:\nsuch an event is nobody's own."
-          },
           "at": {
             "format": "date-time",
             "type": "string"
@@ -227462,17 +227451,6 @@
             "type": "string"
           },
           "payload": true,
-          "previous_labels": {
-            "description": "The labels the item carried before this event, on an event that\nchanged them; the labels after it are those of the item in the\npayload. Absent on an event that changed no label and on every event\nan earlier release wrote. A label feed keeps an event whose item\ncarried the asked labels before it or after it, so the event that\ntakes a label off an item is still in that label's feed.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ],
-            "uniqueItems": true
-          },
           "realm_id": {
             "type": "string"
           },

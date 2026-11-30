@@ -4213,14 +4213,12 @@ export interface WorkEvidenceRef {
 }
 
 export interface WorkGraphEvent {
-  actor?: WorkOwnerKey | null;
   at: string;
   facts?: unknown[];
   item_id?: string | null;
   kind: WorkGraphEventKind;
   namespace: string;
   payload?: unknown;
-  previous_labels?: string[] | null;
   realm_id: string;
   seq?: number | null;
 }
@@ -8745,14 +8743,12 @@ export function parseWorkEdge(value: unknown): WorkEdge {
 export function parseWorkGraphEvent(value: unknown): WorkGraphEvent {
   const data = expectWireObject(value, "WorkGraphEvent");
   return {
-    ...(data["actor"] === undefined || data["actor"] === null ? {} : { actor: parseWorkOwnerKey(data["actor"]) }),
     at: expectWireString(requireWireField(data, "at", "WorkGraphEvent"), "WorkGraphEvent.at"),
     ...(data["facts"] === undefined || data["facts"] === null ? {} : { facts: expectWireArray(data["facts"], "WorkGraphEvent.facts") }),
     ...(data["item_id"] === undefined || data["item_id"] === null ? {} : { item_id: expectWireString(data["item_id"], "WorkGraphEvent.item_id") }),
     kind: parseWorkGraphEventKind(requireWireField(data, "kind", "WorkGraphEvent")),
     namespace: expectWireString(requireWireField(data, "namespace", "WorkGraphEvent"), "WorkGraphEvent.namespace"),
     ...(data["payload"] === undefined || data["payload"] === null ? {} : { payload: data["payload"] }),
-    ...(data["previous_labels"] === undefined || data["previous_labels"] === null ? {} : { previous_labels: expectWireArray(data["previous_labels"], "WorkGraphEvent.previous_labels").map((entry) => expectWireString(entry, "WorkGraphEvent.previous_labels[]")) }),
     realm_id: expectWireString(requireWireField(data, "realm_id", "WorkGraphEvent"), "WorkGraphEvent.realm_id"),
     ...(data["seq"] === undefined || data["seq"] === null ? {} : { seq: expectWireInteger(data["seq"], "WorkGraphEvent.seq") }),
   };
@@ -8926,15 +8922,6 @@ export function parseWorkEdgeKind(value: unknown): WorkEdgeKind {
   return expectWireEnum(value, ["blocks", "parent", "related", "supersedes", "derived_from"], "WorkEdgeKind") as WorkEdgeKind;
 }
 
-/** Fail-closed wire parser for WorkOwnerKey (K21): throws MeerkatError(INVALID_RESPONSE). */
-export function parseWorkOwnerKey(value: unknown): WorkOwnerKey {
-  const data = expectWireObject(value, "WorkOwnerKey");
-  return {
-    id: expectWireString(requireWireField(data, "id", "WorkOwnerKey"), "WorkOwnerKey.id"),
-    kind: parseWorkOwnerKind(requireWireField(data, "kind", "WorkOwnerKey")),
-  };
-}
-
 /** Fail-closed wire parser for WorkGraphEventKind (K21): throws MeerkatError(INVALID_RESPONSE). */
 export function parseWorkGraphEventKind(value: unknown): WorkGraphEventKind {
   return expectWireEnum(value, ["created", "updated", "readiness_observed", "claimed", "released", "blocked", "closed", "linked", "evidence_added", "attention_created", "attention_updated", "execution_bound", "execution_transitioned"], "WorkGraphEventKind") as WorkGraphEventKind;
@@ -8957,14 +8944,18 @@ export function parseWorkAttentionBinding(value: unknown): WorkAttentionBinding 
   };
 }
 
+/** Fail-closed wire parser for WorkOwnerKey (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkOwnerKey(value: unknown): WorkOwnerKey {
+  const data = expectWireObject(value, "WorkOwnerKey");
+  return {
+    id: expectWireString(requireWireField(data, "id", "WorkOwnerKey"), "WorkOwnerKey.id"),
+    kind: parseWorkOwnerKind(requireWireField(data, "kind", "WorkOwnerKey")),
+  };
+}
+
 /** Fail-closed wire parser for WorkEvidenceKind (K21): throws MeerkatError(INVALID_RESPONSE). */
 export function parseWorkEvidenceKind(value: unknown): WorkEvidenceKind {
   return expectWireEnum(value, ["host_confirmation", "principal_confirmation", "supervisor_confirmation", "reviewer_confirmation", "self_attest"], "WorkEvidenceKind") as WorkEvidenceKind;
-}
-
-/** Fail-closed wire parser for WorkOwnerKind (K21): throws MeerkatError(INVALID_RESPONSE). */
-export function parseWorkOwnerKind(value: unknown): WorkOwnerKind {
-  return expectWireEnum(value, ["principal", "agent", "session", "mob", "label"], "WorkOwnerKind") as WorkOwnerKind;
 }
 
 /** Fail-closed wire parser for AttentionDelegatedAuthority (K21): throws MeerkatError(INVALID_RESPONSE). */
@@ -9041,4 +9032,9 @@ export function parseWorkItemRef(value: unknown): WorkItemRef {
     namespace: expectWireString(requireWireField(data, "namespace", "WorkItemRef"), "WorkItemRef.namespace"),
     realm_id: expectWireString(requireWireField(data, "realm_id", "WorkItemRef"), "WorkItemRef.realm_id"),
   };
+}
+
+/** Fail-closed wire parser for WorkOwnerKind (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkOwnerKind(value: unknown): WorkOwnerKind {
+  return expectWireEnum(value, ["principal", "agent", "session", "mob", "label"], "WorkOwnerKind") as WorkOwnerKind;
 }

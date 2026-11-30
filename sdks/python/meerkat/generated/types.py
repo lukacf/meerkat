@@ -5730,11 +5730,9 @@ class WorkGraphEvent:
     kind: WorkGraphEventKind
     namespace: str
     realm_id: str
-    actor: Optional[WorkOwnerKey] = None
     facts: Optional[list[Any]] = None
     item_id: Optional[str] = None
     payload: Optional[Any] = None
-    previous_labels: Optional[list[str]] = None
     seq: Optional[int] = None
 
     @classmethod
@@ -5744,14 +5742,12 @@ class WorkGraphEvent:
         """
         data = _expect_wire_object(value, 'WorkGraphEvent')
         return cls(
-            actor=(WorkOwnerKey.from_wire(data['actor']) if data.get('actor') is not None else None),
             at=_expect_wire_str(_require_wire_field(data, 'at', 'WorkGraphEvent'), 'WorkGraphEvent.at'),
             facts=(list(_expect_wire_list(data['facts'], 'WorkGraphEvent.facts')) if data.get('facts') is not None else None),
             item_id=(_expect_wire_str(data['item_id'], 'WorkGraphEvent.item_id') if data.get('item_id') is not None else None),
             kind=parse_work_graph_event_kind(_require_wire_field(data, 'kind', 'WorkGraphEvent')),
             namespace=_expect_wire_str(_require_wire_field(data, 'namespace', 'WorkGraphEvent'), 'WorkGraphEvent.namespace'),
             payload=data.get('payload'),
-            previous_labels=([_expect_wire_str(_item, 'WorkGraphEvent.previous_labels[]') for _item in _expect_wire_list(data['previous_labels'], 'WorkGraphEvent.previous_labels')] if data.get('previous_labels') is not None else None),
             realm_id=_expect_wire_str(_require_wire_field(data, 'realm_id', 'WorkGraphEvent'), 'WorkGraphEvent.realm_id'),
             seq=(_expect_wire_int(data['seq'], 'WorkGraphEvent.seq') if data.get('seq') is not None else None),
         )
@@ -11093,11 +11089,6 @@ def parse_work_evidence_kind(value: Any) -> "WorkEvidenceKind":
     return _expect_wire_enum(value, ('host_confirmation', 'principal_confirmation', 'supervisor_confirmation', 'reviewer_confirmation', 'self_attest',), 'WorkEvidenceKind')
 
 
-def parse_work_owner_kind(value: Any) -> "WorkOwnerKind":
-    """Fail-closed wire parser for WorkOwnerKind (K21)."""
-    return _expect_wire_enum(value, ('principal', 'agent', 'session', 'mob', 'label',), 'WorkOwnerKind')
-
-
 def parse_attention_delegated_authority(value: Any) -> "AttentionDelegatedAuthority":
     """Fail-closed wire parser for AttentionDelegatedAuthority (K21)."""
     return _expect_wire_enum(value, ('add_evidence', 'close_own_review_item', 'request_closure', 'close_if_policy_allows',), 'AttentionDelegatedAuthority')
@@ -11142,3 +11133,8 @@ def parse_work_attention_target(value: Any) -> "WorkAttentionTarget":
         parsed_lowered_owner['owner_key'] = WorkOwnerKey.from_wire(_require_wire_field(data, 'owner_key', 'WorkAttentionTarget'))
         return parsed_lowered_owner
     raise _wire_parse_error('WorkAttentionTarget', f"unknown `kind` value `{tag}`")
+
+
+def parse_work_owner_kind(value: Any) -> "WorkOwnerKind":
+    """Fail-closed wire parser for WorkOwnerKind (K21)."""
+    return _expect_wire_enum(value, ('principal', 'agent', 'session', 'mob', 'label',), 'WorkOwnerKind')

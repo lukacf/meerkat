@@ -21,9 +21,9 @@ use crate::types::{
 };
 use crate::{
     AttentionTargetRealmResolver, CreateWorkItemRequest, MemoryWorkGraphStore,
-    SqliteWorkGraphStore, WorkGraphError, WorkGraphEventFilter, WorkGraphFeedFilter,
-    WorkGraphNamespaceRead, WorkGraphService, WorkGraphStore, WorkGraphStoreKind,
-    WorkGraphToolSurface,
+    SqliteWorkGraphStore, WorkGraphError, WorkGraphEventFilter, WorkGraphEventRecord,
+    WorkGraphFeedFilter, WorkGraphNamespaceRead, WorkGraphService, WorkGraphStore,
+    WorkGraphStoreKind, WorkGraphToolSurface,
 };
 
 const MOB: &str = "feed-mob";
@@ -1045,105 +1045,79 @@ impl WorkGraphStore for ReleasedStyleStore {
     }
 }
 
-/// A label read is never answered with an event outside the label, also on
-/// a store whose own event read knows no feed filter: the service keeps the
-/// rule and reads on until the page is full, so there too a page that says
-/// more follow is full and its continuation walks the whole feed.
+/// A store written for the released methods records nothing beside its
+/// events, so a read that needs what is recorded there is refused on it,
+/// never answered in part: a label read (it would miss the event that took
+/// the label off an item) and a read without the caller's own events. The
+/// read that asks neither is answered, with every event as nobody's own.
 #[tokio::test]
-async fn a_label_read_holds_no_event_outside_the_label_on_a_store_that_applies_no_filter() {
+async fn a_feed_filter_is_refused_on_a_store_that_records_nothing_beside_its_events() {
     let store = Arc::new(ReleasedStyleStore::new());
-    let service = WorkGraphService::new(store.clone());
+    let members = Members(BTreeMap::from([(SESSION_A.to_string(), member("a"))]));
+    let service =
+        WorkGraphService::new(store.clone()).with_attention_realm_resolver(Arc::new(members));
     let surface = WorkGraphToolSurface::new(service.clone());
-    let mut labelled = Vec::new();
-    for index in 0..6 {
-        let labels = if index % 3 == 0 {
-            json!(["x"])
-        } else {
-            json!(["y"])
-        };
-        let created = call(
+    for index in 0..3 {
+        call(
             &surface,
             Some(SESSION_A),
             "workgraph_create",
-            json!({ "title": format!("item {index}"), "labels": labels }),
+            json!({ "title": format!("item {index}"), "labels": ["x"] }),
         )
         .await;
-        if index % 3 == 0 {
-            labelled.push(item_id(&created));
-        }
     }
 
-    let whole = events_of(
-        &call(
-            &surface,
-            Some(SESSION_B),
-            "workgraph_events",
-            json!({ "labels": ["x"] }),
+    for asked in [
+        json!({ "labels": ["x"] }),
+        json!({ "exclude_own": true }),
+        json!({ "labels": ["x"], "exclude_own": true }),
+    ] {
+        let refusal = try_call(&surface, Some(SESSION_A), "workgraph_events", asked.clone())
+            .await
+            .expect_err("a feed filter is refused on a store that records nothing");
+        assert!(
+            refusal.contains("does not support this operation"),
+            "{asked}: the refusal is the store's typed one: {refusal}"
+        );
+    }
+    let bound = service
+        .for_caller(member("a"))
+        .await
+        .expect("a service value bound to a");
+    for feed in [
+        WorkGraphFeedFilter::default().with_labels(BTreeSet::from(["x".to_string()])),
+        WorkGraphFeedFilter::default().excluding_own(true),
+    ] {
+        let typed = bound
+            .events_page_in_feed(WorkGraphEventFilter::default(), &feed)
+            .await;
+        assert!(
+            matches!(typed, Err(WorkGraphError::UnsupportedBackend(_))),
+            "{feed:?}: the service's refusal is the unsupported-operation error: {typed:?}"
+        );
+    }
+
+    let plain = call(&surface, Some(SESSION_A), "workgraph_events", json!({})).await;
+    let events = events_of(&plain);
+    assert_eq!(events.len(), 3, "the unfiltered read is answered: {plain}");
+    assert!(
+        events.iter().all(|event| event.get("actor").is_none()),
+        "on this store every event is nobody's own: {plain}"
+    );
+    let page = bound
+        .events_page_in_feed(
+            WorkGraphEventFilter::default(),
+            &WorkGraphFeedFilter::default(),
         )
-        .await,
-    );
-    assert_eq!(
-        whole.iter().map(|event| told(event).0).collect::<Vec<_>>(),
-        labelled,
-        "the x feed holds the events of the items under x and no other: {:?}",
-        whole.iter().map(told).collect::<Vec<_>>()
-    );
-
-    // The same feed, one event a page: every page that says more follow
-    // holds its one event, whatever lies between two events of the label.
-    let mut paged = Vec::new();
-    let mut after_seq: Option<i64> = None;
-    let mut pages = 0;
-    loop {
-        let mut args = json!({ "labels": ["x"], "limit": 1 });
-        if let Some(after_seq) = after_seq {
-            args["after_seq"] = json!(after_seq);
-        }
-        let page = call(&surface, Some(SESSION_B), "workgraph_events", args).await;
-        pages += 1;
-        assert!(pages <= 12, "the walk ends: {page}");
-        let events = events_of(&page);
-        assert!(
-            events.iter().all(|event| labelled.contains(&told(event).0)),
-            "no page holds an event outside the label: {page}"
-        );
-        let more = page["truncated"] == json!(true);
-        if more {
-            assert_eq!(
-                events.len(),
-                1,
-                "a page that says more follow is full: {page}"
-            );
-            assert_eq!(
-                page["next_after_seq"], events[0]["seq"],
-                "the continuation is the last event returned: {page}"
-            );
-        }
-        paged.extend(events);
-        if !more {
-            break;
-        }
-        let next = page["next_after_seq"]
-            .as_i64()
-            .unwrap_or_else(|| panic!("a page that says more follow continues: {page}"));
-        assert!(
-            after_seq.is_none_or(|seen| next > seen),
-            "the continuation advances: {page}"
-        );
-        after_seq = Some(next);
-    }
-    assert_eq!(
-        paged
+        .await
+        .expect("the unfiltered feed page");
+    assert_eq!(page.events.len(), 3);
+    assert!(
+        page.events
             .iter()
-            .map(|event| event["seq"].clone())
-            .collect::<Vec<_>>(),
-        whole
-            .iter()
-            .map(|event| event["seq"].clone())
-            .collect::<Vec<_>>(),
-        "the paged walk reads the same events as the whole read"
+            .all(|record| record.actor.is_none() && record.previous_labels.is_none()),
+        "the typed page records nothing beside the events: {page:?}"
     );
-    assert_eq!(pages, 2, "two events under the label, two pages");
 }
 
 /// A label feed is whole across a long stretch of other work: two events
@@ -1244,10 +1218,10 @@ async fn a_label_feed_is_whole_across_a_long_stretch_of_other_events() {
 
 /// A store written against the released methods compiles as it stands and
 /// still serves: a claim, a parent's end and a readiness observation made
-/// through the service reach its own overrides. Such a store names no actor
-/// on the events those three build (an event the service builds still names
-/// its writer), it says so, and a feed without the caller's own events is
-/// refused on it: it is never answered with those events left in.
+/// through the service reach its own overrides. Such a store has no
+/// attributed face: it names no actor on any event, and a feed without the
+/// caller's own events is refused on it, never answered with those events
+/// left in.
 #[tokio::test]
 async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_its_events() {
     let store = Arc::new(ReleasedStyleStore::new());
@@ -1261,8 +1235,8 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
     let a = key_json(&member("a"));
     let b = key_json(&member("b"));
     assert!(
-        !store.records_event_actors(),
-        "a store that overrides none of the newer methods says it names no actor"
+        store.attributed().is_none(),
+        "a store that overrides none of the newer methods has no attributed face"
     );
 
     // A claim reaches the store's own override.
@@ -1394,8 +1368,8 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
         "the observation reached the store's own override"
     );
 
-    // The events the service builds name their writer; the ones this store
-    // builds name nobody.
+    // No event of this store names a writer: neither the ones the service
+    // builds nor the ones the store builds.
     let events = events_of(&call(&surface, None, "workgraph_events", json!({})).await);
     let told_all = || events.iter().map(told).collect::<Vec<_>>();
     let of_kind = |kind: &str| {
@@ -1405,8 +1379,8 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
             .collect::<Vec<_>>()
     };
     assert!(
-        of_kind("created").iter().any(|event| event["actor"] == a),
-        "a create the service built names its writer: {:?}",
+        events.iter().all(|event| event.get("actor").is_none()),
+        "no event of this store names a writer: {:?}",
         told_all()
     );
     for kind in ["claimed", "readiness_observed"] {
@@ -1461,6 +1435,56 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
         plain.is_ok(),
         "the same read without exclude_own is answered: {plain:?}"
     );
+}
+
+/// What a store records beside an event does not change the event: on both
+/// bundled stores the released event read serves exactly the events the
+/// feed's records hold, and the JSON of a recorded event reads as the event
+/// for a reader that knows the event alone, and as the record again.
+#[tokio::test]
+async fn the_released_event_read_serves_the_events_of_the_records() {
+    for sqlite in [false, true] {
+        let scene = scene(sqlite).await;
+        let records = scene
+            .service
+            .events_page_in_feed(
+                WorkGraphEventFilter::default(),
+                &WorkGraphFeedFilter::default(),
+            )
+            .await
+            .expect("the feed page")
+            .events;
+        let events = scene
+            .service
+            .events_page(WorkGraphEventFilter::default())
+            .await
+            .expect("the event page")
+            .events;
+        assert!(
+            records.iter().any(|record| record.actor.is_some())
+                && records
+                    .iter()
+                    .any(|record| record.previous_labels.is_some()),
+            "sqlite={sqlite}: the scene holds events with a writer and with earlier labels"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.event.clone())
+                .collect::<Vec<_>>(),
+            events,
+            "sqlite={sqlite}: the released read serves the records' events"
+        );
+        for record in &records {
+            let stored = serde_json::to_value(record).expect("record json");
+            let event: WorkGraphEvent =
+                serde_json::from_value(stored.clone()).expect("the event alone");
+            assert_eq!(event, record.event, "sqlite={sqlite}: {stored}");
+            let again: WorkGraphEventRecord =
+                serde_json::from_value(stored.clone()).expect("the record again");
+            assert_eq!(&again, record, "sqlite={sqlite}: {stored}");
+        }
+    }
 }
 
 /// The event is the struct the last release published: code that builds one

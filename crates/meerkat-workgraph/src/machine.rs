@@ -932,14 +932,8 @@ impl WorkGraphMachine {
         if let Some(priority) = request.priority {
             item.priority = priority;
         }
-        // The labels before the change, kept on the event when it changes
-        // them: the feed of a label taken off still holds this event.
-        let mut previous_labels = None;
         if let Some(labels) = request.labels {
-            let labels = normalize_labels(labels)?;
-            if labels != item.labels {
-                previous_labels = Some(std::mem::replace(&mut item.labels, labels));
-            }
+            item.labels = normalize_labels(labels)?;
         }
         item.machine_state = dsl_state;
         sync_item_from_machine_state(&mut item)?;
@@ -947,8 +941,7 @@ impl WorkGraphMachine {
             item.external_refs = request.external_refs;
         }
         item.updated_at = now;
-        let mut event = item_event(&item, WorkGraphEventKind::Updated, now)?;
-        event.previous_labels = previous_labels;
+        let event = item_event(&item, WorkGraphEventKind::Updated, now)?;
         Ok((item, event))
     }
 

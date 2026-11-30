@@ -1669,22 +1669,6 @@ pub struct WorkGraphEvent {
     /// a read-only query or by an observability projection after commit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<WorkGraphFact>,
-    /// The host's key of the caller whose call wrote this event: a mob
-    /// member's key for a member's session, a session key for a session that
-    /// is no member's. It comes from the caller the host bound to the
-    /// writing service, never from a request. Absent on an event written
-    /// with no caller bound and on every event an earlier release wrote:
-    /// such an event is nobody's own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<WorkOwnerKey>,
-    /// The labels the item carried before this event, on an event that
-    /// changed them; the labels after it are those of the item in the
-    /// payload. Absent on an event that changed no label and on every event
-    /// an earlier release wrote. A label feed keeps an event whose item
-    /// carried the asked labels before it or after it, so the event that
-    /// takes a label off an item is still in that label's feed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_labels: Option<BTreeSet<String>>,
 }
 
 impl WorkGraphEvent {
@@ -1705,8 +1689,6 @@ impl WorkGraphEvent {
             at,
             payload,
             facts: Vec::new(),
-            actor: None,
-            previous_labels: None,
         }
     }
 
@@ -1726,17 +1708,7 @@ impl WorkGraphEvent {
             at,
             payload,
             facts: Vec::new(),
-            actor: None,
-            previous_labels: None,
         }
-    }
-
-    /// This event as written for `actor`, the caller the host bound to the
-    /// service that writes it. `None` leaves the event nobody's own.
-    #[must_use]
-    pub fn written_by(mut self, actor: Option<&WorkOwnerKey>) -> Self {
-        self.actor = actor.cloned();
-        self
     }
 }
 

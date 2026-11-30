@@ -368,9 +368,27 @@ impl MobMcpState {
                 // below ends at once on every pass. One poll that does not
                 // wait makes it current here, before the snapshot is read.
                 // That is this pass's subscription: a state published from
-                // here on, during the scan included, still ends the wait. A
-                // receiver that closed in between is left out as above.
-                if matches!(changes.changed().now_or_never(), Some(Err(_))) {
+                // here on, during the scan included, still ends the wait.
+                //
+                // The poll is made outside the task's cooperative budget. A
+                // host serves any number of mobs, and a watch polled after
+                // the budget of one turn of the task is spent answers "not
+                // ready" although a state is unseen: the receivers past the
+                // budget would stay behind, and with them every pass would
+                // end its wait at once again. The poll never waits, so it
+                // holds the task no longer than the loop over the handles
+                // does. (On wasm32 tasks are not polled by tokio's runtime,
+                // and only that sets a budget.)
+                //
+                // A receiver that closed since the check above and is
+                // current is left out as there. One that is behind when it
+                // closes answers this poll with its last state and then
+                // ends the wait below once; the next pass leaves it out.
+                #[cfg(not(target_arch = "wasm32"))]
+                let caught_up = tokio::task::coop::unconstrained(changes.changed()).now_or_never();
+                #[cfg(target_arch = "wasm32")]
+                let caught_up = changes.changed().now_or_never();
+                if matches!(caught_up, Some(Err(_))) {
                     continue;
                 }
                 #[cfg(not(target_arch = "wasm32"))]

@@ -432,15 +432,44 @@ impl JsonFileSessionStore {
     }
 }
 
+/// Whether the owner of an aged lock is alive.
+///
+/// The lock is evicted only on the answer "not alive". Of a process id, only
+/// the kernel's positive "there is no such process" gives it: a process this
+/// one may not signal (another user's) is alive, and a probe that fails for
+/// any other reason leaves the question open, so both count as alive. A
+/// recorded owner that is no process id (0, or a number beyond the kernel's
+/// id type) is not asked about and counts as not alive.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_process_alive(pid: u32) -> bool {
+    // 0 and a number beyond the kernel's process id type name no process.
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return false;
+    };
+    // Signal 0: the kernel checks that the process exists and may be
+    // signalled by this one, and sends nothing.
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(errno) => errno != rustix::io::Errno::SRCH,
+    }
+}
+
+/// Whether the owner of an aged lock is alive, where the kernel is not asked
+/// directly: by the exit status of `kill -0`, which cannot tell a process
+/// that is gone from one this process may not signal.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let status = Command::new("kill")
+    let status = std::process::Command::new("kill")
         .arg("-0")
         .arg(pid.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
     match status {
         Ok(exit_status) => exit_status.success(),

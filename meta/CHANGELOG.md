@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Mob announcements, delivery handling: an item whose input was abandoned with the reason `resumed_run_failed` is held under `redeliver` and under `hold`, also when the run's failure receipt is present. The runtime stores that reason for an input bound by a run that resumed from its committed rounds after a restart, when the resumed run then fails in one of these ways (its dispatch refused before the session's turn started, an ordinary apply failure the executor answered, a request refused with nothing applied, or a turn the runtime could not prepare); the input's receipt is the failed run's own (`abandoned_with_error`, with the run's failure), and the public status of the input reads `abandoned` and carries neither the reason nor the failure. `handling.cause` is the receipt's completion type and does not name the reason; should the input have no receipt, it is `resumed_run_failed`. The reason does not say that the turn did not run: the run had committed at least one round with the input before it failed. Under `report` the item is recorded and counted only. A cancelled resumed run does not get this reason, nor does one whose failure the session service answers with a stop or whose failure requires the runtime's teardown (the last two read from the source, not run); what the runtime does here is stated from its own tests and source and has not been run end to end through a gateway. An input abandoned for a reason this Meta does not know, or ended with an outcome type it does not know, reads `unknown` whatever its receipt says of how the turn ended (completed or failed), and without a receipt: nothing of it is redelivered or held, and it never counts as handled. While its receipt waits on a callback, it reads `pending`. A receipt that says the outcome is unknown holds the item, whatever reason or outcome type stands beside it.
 - The decision verbs (`meta/decisions/list`, `get`, `rendering`, `present`,
   `decide` and `withdraw` on the stdio gateway, and the Console's
   `meta/decisions/list`, `get`, `rendering` and `withdraw`): the message of
@@ -123,6 +124,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   decision that was approved and carried out is such a change. The RPC
   reference states these limits under "Requests, operations and retries".
 
+- `JsonFileSessionStore` no longer evicts an aged write lock whose owner
+  is alive under another user. Stale lock recovery asked `kill -0 <owner>`
+  and read every non-zero exit of it as "the owner is gone", so "operation
+  not permitted", the answer for a live process the caller may not signal,
+  counted as a dead owner and the lock was removed. On Linux and macOS the
+  store now asks the kernel itself and counts an owner as gone only on "no
+  such process": a process it may not signal, and any other failure of the
+  probe, counts as alive, and the writer is answered `LockHeld`. On those
+  systems the probe no longer starts the `kill` program. Other systems
+  keep the `kill` probe's behaviour.
+
+  The lock records its owner's process id and nothing else of the owner,
+  so "alive" means that a process with that id exists. For a deployment:
+
+  - An aged lock held by a live process of another user now stays until
+    that process exits.
+  - An aged lock whose owner has exited, and whose process id a live
+    process of another user has since been given, now stays as well, until
+    that process exits. It was recovered before, because that process read
+    as gone. After a restart of the host the low ids go to system
+    processes, so this can meet a store that does not run as root, also
+    one that shares its sessions file with nobody. A process of the
+    store's own user that was given the id already kept the lock held,
+    and still does.
+  - A lock whose owner's id belongs to no process is recovered as before.
+
+  A lock that stays although its owner is gone is cleared by deleting the
+  lock file (the data file's path with the extension `lock`, or the
+  `with_lock_path` path) while no writer is running.
+
 - The stdio gateway (`rpc_gateway`) answers Meerkat's question about the
   form a build records a named auth binding in. A build records a binding
   stamped with the realm that declares it, so a member whose realm inherits
@@ -140,6 +171,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+- Identity calls (`meta/identity/*`, and an agent's identity tools) no
+  longer treat the members of a mob the host loaded a moment ago as private
+  to a person until the host has read who they are private to. The host
+  reads that just after it loads the mob, and a call that arrived before
+  the read finished took every member this process had not built itself
+  for one private to a person. By the source, and not run on the release
+  without the fix: a peer named in a create or an update was then answered
+  as a name no agent holds (`peer_unknown`), and an agent's list, get or
+  directory did not show it the agents of a mob not yet read. An agent's
+  identity call, and anyone's change or plan that names peers, now waits
+  for the read, at most 2 seconds, as a control request for the mob already
+  does, and is answered from what the read found. A read that has not
+  finished by then is answered as before. The wait is the control request's
+  own, so it also lasts while the host's first reading of any of its mobs
+  (at its start, or of another mob it has just loaded) is on its first
+  attempt: such a call for another mob can wait for that too, within the
+  same 2 seconds. While a mob's read keeps failing, each such call waits
+  its own 2 seconds and is then answered as before, as each control request
+  does. Calls that do not depend on who is private (a host's or a
+  person's reads, and their changes that name no peer) do not wait.
+
+- Console: a key typed into the composer while a reply streams no longer
+  reads the document's selection, in a browser that announces a text
+  field's selection change at the field itself (Chromium does). A typed
+  key moves the caret, and three listeners of the transcript (the scroll
+  position, the window of mounted turns and the quote button) read the
+  selection for every such change; just after a streamed token had changed
+  the page, that read made the browser lay the page out at once, inside
+  the key's own event. They now leave a text field's own selection change
+  unread, unless they hold something it could release (a pinned selection,
+  a shown quote button). A selection made in the transcript is read as
+  before, and so is every change in a browser that announces all of them
+  at the document. What differs is seen only in a browser that keeps the
+  page's selection while a text field has focus: there a typed key no
+  longer puts the transcript back into reading mode, no longer brings back
+  a quote button that was dismissed, and no longer picks up a selection
+  kept from before a listener started (windowing turned on, the quote
+  action enabled again), which now waits for the next change of the
+  document's selection. The browser typing bench
+  (`npm run perf:typing:browser`) prints what it judged: the number of
+  layouts that ran inside script, the tokens streamed and their quotient
+  with four decimals, where it printed the quotient with two and said that
+  a streamed token read geometry.
 
 ### Security
 

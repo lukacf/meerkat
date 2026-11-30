@@ -511,6 +511,33 @@ impl PromptInput {
         prompt
     }
 
+    /// Tell the sender of a plain peer message that its addressee accepted
+    /// the message and that it then ended there as `outcome`, before a run
+    /// finished with it.
+    ///
+    /// The receiver's runtime answers such a message once, and the sender's
+    /// machine admits the answer only from the peer the message was sent to
+    /// (`PeerMessageEndAnswerArrived`). This is the sender's own runtime
+    /// telling its model, in the words of that outcome
+    /// ([`meerkat_core::PeerInputEndOutcome::message_sender_notice`]): a
+    /// durable system notice that names the addressee and no interaction
+    /// id, delivered like a detached job's completion record (an idle
+    /// sender runs one turn that sees it; a running one takes it as a
+    /// steer). `idempotency_key` names the answered send.
+    pub(crate) fn peer_message_ended(
+        idempotency_key: impl Into<String>,
+        addressee: &str,
+        outcome: meerkat_core::PeerInputEndOutcome,
+    ) -> Self {
+        Self::detached_job_completed(
+            idempotency_key,
+            meerkat_core::types::SystemNoticeMessage::new(
+                meerkat_core::types::SystemNoticeKind::Generic,
+                outcome.message_sender_notice(addressee),
+            ),
+        )
+    }
+
     /// An original-task continuation admitted to its owner: a durable,
     /// system-originated content input under an exact admission key, with an
     /// explicit input id so a crash between admission and the delivery

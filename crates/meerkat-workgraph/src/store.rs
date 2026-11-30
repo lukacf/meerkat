@@ -348,6 +348,15 @@ pub trait WorkGraphStore: Send + Sync {
     /// asked for: that is decided then, from the binding, the item and the
     /// record as they stand.
     ///
+    /// A stated limit. A stored attention binding that cannot be read at
+    /// all (it has no weighing record, and what is stored for it does not
+    /// say which item it belongs to) never refuses the write of an item:
+    /// it is passed over for that write and said in the log. If it was in
+    /// fact the writer's own Pursue binding of the item, the write is
+    /// marked for the item's other pursuers, and another pursuer may weigh
+    /// once more. No owed mark is lost by it. Only a damaged stored row
+    /// reads so; a store takes no such row as input.
+    ///
     /// The remaining item-moving method, `reconcile_child_join_atomically`,
     /// has no such sibling: its transaction stops every attention binding
     /// of the item it closes, and a stopped binding takes no mark.

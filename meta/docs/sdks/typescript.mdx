@@ -427,8 +427,11 @@ under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
 `decisionIngresses` declares the ingresses as `runtime_options.decisions`.
 `MetaRuntime.onDecisionNotice(handler)` receives each `meta/decisions/notice`.
 With the released **Meta 0.9.19** gateway and SDK, register the handler before
-calling `decisionsList`. The gateway writes notices for open decisions as it
-serves the list; registering the handler alone does not report new questions.
+calling `decisionsList`. As it serves the list, the gateway writes one notice
+for each open decision of the page this connection has not noticed yet;
+registering the handler alone does not report new questions. Register the
+handler before the first list on a connection: a notice that arrives while no
+handler is set is not sent again on that connection.
 
 In the **development version**, the gateway writes a notice when a decision opens, once when the connection
 starts for a decision already open, and before a list answers; a handler may

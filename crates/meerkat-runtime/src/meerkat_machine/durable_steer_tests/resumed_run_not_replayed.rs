@@ -2258,3 +2258,83 @@ async fn a_resumed_run_of_a_terminal_peer_response_that_a_steer_joined_reaches_t
         "the resumed run ends, and the response and the steer are consumed with it"
     );
 }
+
+/// The resumed run of a terminal peer response that then fails is settled
+/// as any failed resumed run is: the response ends with the run under the
+/// reason `resumed_run_failed`, which says neither that it ran nor that it
+/// did not, keeps the failed run's receipt, and is never dispatched again.
+/// That it now reaches the executor does not make it replayable: a second
+/// dispatch would be a content turn and would append the response's notice
+/// beside the one the run's committed rounds hold.
+#[tokio::test]
+async fn a_resumed_run_of_a_terminal_peer_response_that_fails_is_not_dispatched_again() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let crashed = DurableSteerRig::persistent(Arc::clone(&store)).await;
+    let session_id = crashed.session_id.clone();
+    let response = terminal_peer_response();
+    let batch = response.id().clone();
+    crashed.admit(response).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crashed.script.apply_started.notified(),
+    )
+    .await
+    .expect("the response's own run starts");
+    let crashed_run = crashed
+        .script
+        .active_run
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("active run");
+    super::next_request_recovery::observed_today::stand_continuable_run_tail(
+        &store,
+        &session_id,
+        &crashed_run,
+        std::slice::from_ref(&batch),
+    )
+    .await;
+    // The first runtime is never driven again, as when its process dies with
+    // the run open.
+    std::mem::forget(crashed);
+
+    let rig = DurableSteerRig::with_adapter_for_session(
+        Arc::new(
+            MeerkatMachine::persistent_without_blobs(Arc::clone(&store))
+                .expect("persistent machine"),
+        ),
+        session_id,
+    )
+    .await;
+    wait_for_the_resumed_dispatch(&rig, &batch).await;
+
+    rig.script.step(RunnerStep::FailKeepingImage);
+    assert!(
+        tail_closed(&store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    assert_eq!(
+        settled_row(&store, &rig.session_id, &batch).await,
+        ended_with_the_run_row(),
+        "the response ends with the run, under the reason that claims no outcome"
+    );
+    assert_eq!(
+        final_completion_type(&rig, &batch).await,
+        serde_json::json!("abandoned_with_error"),
+        "the response keeps the failed run's receipt"
+    );
+    let later_id = a_later_input_runs(&rig).await;
+    assert_eq!(
+        kinds_and_inputs(&scripted_dispatches(&rig)),
+        vec![
+            (Some(RuntimeExecutionKind::ResumeRun), vec![batch.clone()]),
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![later_id.clone()]
+            ),
+        ],
+        "counted once a later input has ended: the response was dispatched once after the \
+         restart, as the resumed run, and never again as a content turn"
+    );
+}

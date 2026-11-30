@@ -219,8 +219,17 @@ async fn a_run_a_terminal_peer_response_started_continues_from_its_tail_after_a_
             "tool results".to_string(),
             "assistant answer after the restart".to_string(),
         ],
-        "the run completes once, its notice and its tool round kept once, with no \
-         interrupted-run notice"
+        "the run completes once, with no interrupted-run notice. The response's content is not \
+         applied a second time: its notice stands once, and the committed tool round once"
+    );
+    assert_eq!(
+        (
+            client.tool_runs.load(Ordering::SeqCst),
+            resumed_client.tool_runs.load(Ordering::SeqCst),
+        ),
+        (1, 0),
+        "no effect of the committed round is made again: its tool ran once, before the cut, \
+         and the resumed run ran no tool"
     );
     assert_eq!(
         tail_run(&second, &id).await,
@@ -386,7 +395,17 @@ async fn a_run_a_terminal_peer_response_started_and_a_peers_steer_joined_continu
             "assistant answer after the restart".to_string(),
         ],
         "the run completes once: the response's notice, the first tool round, the steer's \
-         notice, the steer's tool round, then the answer, with no interrupted-run notice"
+         notice, the steer's tool round, then the answer, with no interrupted-run notice. \
+         Neither input's content is applied a second time"
+    );
+    assert_eq!(
+        (
+            client.tool_runs.load(Ordering::SeqCst),
+            resumed_client.tool_runs.load(Ordering::SeqCst),
+        ),
+        (2, 0),
+        "no effect of a committed round is made again: the two rounds' tools ran once each, \
+         before the cut, and the resumed run ran no tool"
     );
     assert_eq!(
         tail_run(&second, &id).await,

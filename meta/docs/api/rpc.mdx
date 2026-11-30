@@ -716,7 +716,8 @@ none.
 | `standing` | Where the mob stands, see below. |
 | `reason` | Present with `finished` (`completed` or `destroyed`) and with `closed` (why admission closed: `idle_close`, `last_owner_released`, `stand_down`, `shutdown`, `durability_fail_stop`, `actor_lost`, `dispatch_failed`). |
 | `causes` | Present with `unknown`, and never empty there: one word for each piece of evidence the read did not have. |
-| `counts` | Present when the mob's actor answered: roster changes in flight, member turns and flow runs in flight or accepted (`runs`), commands parked before their admission, and foreground owners. Diagnostics: all four at zero is not by itself idle. |
+| `counts` | Present when the mob's actor answered: roster changes in flight, member turns and flow runs in flight or accepted (`runs`), commands parked before their admission, and foreground owners. Diagnostics: all four at zero is not by itself idle. They are the asked mob's own, also in a composed answer. |
+| `composed` | Present when the host composed `standing` over the mobs the mob's members own (see `owned_mob_members_unread` below): `{own_standing, own_causes}`, what the mob said by itself. Absent when the answer is the mob's own. |
 
 `standing` is one of:
 
@@ -734,10 +735,42 @@ The causes are those of Meerkat's own read; the guide linked above lists
 each. Three on a gateway:
 
 - `owned_mob_members_unread`: a member of this mob created or owns another
-  mob that has members. The read of this mob does not read those members,
-  so this mob does not read `idle` while that mob has a member. A mob one
-  of the host's agents created is a mob of the host and has a standing of
-  its own here.
+  mob that has members. The mob's own read does not read those members, so
+  by itself this mob does not read `idle` while that mob has a member. The
+  host serves that mob too and reads the mobs together. When it could read
+  every such mob that is loaded, and each stands `idle`, `busy` or
+  `unknown` with this one cause, the answer is composed: `busy` when one of
+  them is working, `idle` when none is and nothing moved while they were
+  read. A composed answer has no `causes`, keeps the asked mob's own
+  `counts` (a composed `busy` has all four at zero: the work is in a mob
+  below) and carries `composed`:
+
+  ```json
+  {
+    "mob_id": "support-desk",
+    "standing": "idle",
+    "counts": {
+      "roster_transitions": 0,
+      "runs": 0,
+      "parked_admission": 0,
+      "foreground_owners": 0
+    },
+    "composed": {
+      "own_standing": "unknown",
+      "own_causes": ["owned_mob_members_unread"]
+    }
+  }
+  ```
+
+  `composed.own_causes` are what the mob said by itself, not causes of the
+  answer: read the causes of an answer from its own `causes`. In every
+  other case the answer stays the mob's own `unknown` with this cause, and
+  is never `idle` or `busy`: a mob below that is not loaded, or stands
+  stopped, closed, finished or `unknown` for another reason, or a member's
+  operation that no such mob accounts for. A host unloads a mob that is
+  idle, and the read loads nothing: once a mob below is unloaded the answer
+  is the mob's own `unknown` again. A mob one of the host's agents created
+  is a mob of the host and has a standing of its own here.
 - `observation_timed_out`: the mob's actor did not answer within five
   seconds.
 - `members_not_visible`: the Console's answer to a caller it does not show
@@ -746,14 +779,19 @@ each. Three on a gateway:
   [A mob's standing on the Console](#a-mobs-standing-on-the-console)). The
   stdio gateway never answers it.
 
-`idle` speaks for the mob's own admission and nothing outside it: a schedule
-that is due and a delivery another owner holds for a member are not part of
-the answer, and the mob may be busy again when the caller next acts.
+`idle` speaks for the mob's own admission, in a composed answer also for
+the mobs its members own, and for nothing outside them: a schedule that is
+due and a delivery another owner holds for a member are not part of the
+answer, and the mob may be busy again when the caller next acts.
 
 The method loads nothing. A mob that is not loaded is answered from the
 host's records: `stopped` when the records keep its stop, `dormant`
-otherwise. A loaded mob's actor is asked once per request, on the mob's own
-loop, and the wait for its answer is bounded at five seconds. An id the host
+otherwise. A loaded mob's actor is asked on the mob's own loop: once per
+request for a mob whose members own no mob with members. For a mob whose
+members do, the mob and each loaded mob below it are asked once, and once
+more when every one of them read quiet. The wait for one answer, over every
+mob read for it, is bounded at five seconds; past it the answer is
+`unknown` with `observation_timed_out` and no counts. An id the host
 does not have is refused as on `meta/mobs/get`; the method never answers
 `absent` for it.
 
@@ -1017,11 +1055,16 @@ long such an entry stands, and so how long no caller of the Console reads
 that mob's verdict. `meta/list_members`
 does not list the entry, and a member method called with its id is refused:
 with `stale_identity_runtime_binding` for the first two kinds, with the
-read's own error for the third.
+read's own error for the third. The gateway's own surfaces seat no such
+entry: its creation of a member and an agent's own mob tools refuse a
+member id of these shapes. A host that seats one through the mob's own
+handle ends it through that handle, and the Console answers `unknown` with
+`members_not_visible` for that mob until then.
 
-- A caller who is shown every member of the mob reads Meerkat's verdict as
-  the host reads it, with its `reason`, `causes` and `counts`. A mob with no
-  member is such a mob.
+- A caller who is shown every member of the mob reads the mob's own
+  verdict, with its `reason`, `causes` and `counts`. A mob with no member is
+  such a mob. Who reads the verdict the host composes over the mobs the
+  mob's members own is said under Limits.
 - A caller who is not shown every member reads `unknown` with the one cause
   `members_not_visible`, no `reason` and no `counts`:
 
@@ -1045,13 +1088,19 @@ every member, and in the first two cases under Limits.
 
 Limits:
 
-- The verdict's cause `owned_mob_members_unread` is read from the members of
-  a mob that a member of this mob created or owns. The Console does not
-  judge those members for the caller. A verdict that names the cause is
-  handed on to an administrator of the access configuration; any other
-  caller, also one who is shown every member of both mobs, reads the
-  `members_not_visible` answer in its place. A Console whose access
-  configuration names no administrator hands that verdict on to nobody.
+- The mobs a member of this mob created or owns. The Console does not judge
+  their members for the caller. So only an administrator of the access
+  configuration reads what the host reads of them: the composed answer
+  (`idle` or `busy` with `composed`), and the mob's own `unknown` that
+  names `owned_mob_members_unread`. For any other caller, also one who is
+  shown every member of both mobs, the Console reads the asked mob's own
+  answer and asks no mob below it; where that answer names
+  `owned_mob_members_unread`, the caller reads the `members_not_visible`
+  answer in its place. That caller's answer is the same, byte for byte,
+  whether the mobs below are quiet, busy, stopped or late to answer. A
+  Console whose access configuration names no administrator, and a Console
+  that does not enforce access rules, hand the composed answer on to
+  nobody: the host on the stdio gateway reads it.
 - A mob one of the host's agents created has no member list on the Console.
   While it is loaded, an administrator reads its verdict and any other
   caller who may address it reads the `members_not_visible` answer.
@@ -1067,15 +1116,12 @@ Limits:
 
 What the tests of this release do not show:
 
-- The Console withholding a verdict that names `owned_mob_members_unread`,
-  and an administrator reading one, from end to end. The decision is tested
-  on a verdict the test builds: no test brings the cause about on a
-  Console.
-- A roster that holds an entry the member list skips. The count is tested
-  by itself.
 - The decisions for a mob one of the host's agents created are tested with
   the Console's answers set by the test, and on a Console with a sign-in
   for an administrator and for one caller who is none.
+- A roster entry the member list leaves out is tested for a member seated
+  through the mob's own handle under a generated id, not for a member an
+  earlier release seated.
 
 The stdio gateway answers its host, which is shown every member: the host
 reads Meerkat's verdict always and never `members_not_visible`.

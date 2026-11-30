@@ -23,8 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `dormant`), `reason` with `finished` and `closed`, `causes` with `unknown`
   (never empty there), and the four `counts` when the mob's actor answered.
   Only `idle` means idle. A mob whose member created or owns another mob with
-  members reads `unknown` with `owned_mob_members_unread`: the read of a mob
-  does not read the members of a mob its members own. The method is one of
+  members says `unknown` with `owned_mob_members_unread` by itself: its own
+  read does not read the members of a mob its members own. The host serves
+  those mobs too and reads them together: when it could read every one, the
+  answer is composed, `idle` when all are quiet and `busy` when one of them
+  is working, and carries `composed` (`own_standing`, `own_causes`) with
+  what the mob said by itself, no `causes`, and the asked mob's own
+  `counts`. When it could not (a mob below that is not loaded, stopped,
+  closed, finished or unknown for another reason), the answer stays the
+  mob's own `unknown` with that cause. The method is one of
   the hosting family (`meta/mobs/*`): it is served where the family is, on
   the stdio gateway and on `/console/rpc`, it loads no mob, and an id the
   host does not have is refused as on `get`. A gateway that serves it lists
@@ -45,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `members_not_visible` answer for that mob, an administrator too (a mob
   one of the host's agents created has no member list there: see the limits
   below). A caller who is shown
-  every member reads Meerkat's verdict as the host reads it. A caller who is not
+  every member reads the mob's own verdict. A caller who is not
   reads `unknown` with the one cause `members_not_visible`, no reason and no
   counts: the mob is not asked, the answer is the same whatever the members
   the caller is not shown are doing, and it names none of them.
@@ -54,22 +61,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   caller without `runtime.admin`, who is listed no other method of the
   family and not `hosted_mobs`.
 
-  Limits on the Console. A verdict that names `owned_mob_members_unread`,
-  and the verdict of a loaded mob one of the host's agents created, are
-  handed on to an administrator of the access configuration only: the
-  Console does not judge the members of such a mob for a caller, so every
-  other caller reads the `members_not_visible` answer, also on a Console
-  whose configuration names no administrator. For a mob that is not
+  Limits on the Console. What the host reads of the mobs a mob's members
+  own (the composed answer, and the mob's own `unknown` that names
+  `owned_mob_members_unread`) and the verdict of a loaded mob one of the
+  host's agents created are handed on to an administrator of the access
+  configuration only: the Console does not judge the members of such a mob
+  for a caller. For every other caller the Console reads the asked mob's
+  own answer and asks no mob below it, and where that answer names
+  `owned_mob_members_unread` the caller reads the `members_not_visible`
+  answer, the same whether the mobs below are quiet, busy, stopped or late
+  to answer. A Console whose configuration names no administrator, and a
+  Console that does not enforce access rules, hand the composed answer on
+  to nobody. For a mob that is not
   loaded, a mob an agent created too, the word of the host's records
   (`dormant`, `stopped` and the others) goes to a caller whose
   `meta/mobs/get` of the mob the Console's access check lets through
   (`runtime.admin` where access is enforced, every caller where it is not),
   and every other caller reads the `members_not_visible` answer.
 
-  Not shown by a test from end to end on a Console: the withholding of a
-  verdict that names `owned_mob_members_unread` and an administrator's read
-  of one (the decision is tested on a verdict the test builds), and a roster
-  with an entry the member list skips (the count is tested by itself). The
+  Not shown by a test: a roster entry the member list leaves out is tested
+  for a member seated through the mob's own handle under a generated id,
+  not for a member an earlier release seated. The
   decisions for a mob an agent created are tested with the Console's
   answers set by the test, and on a Console with a sign-in for an
   administrator and for one caller who is none. Python:

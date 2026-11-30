@@ -1064,8 +1064,8 @@ carries the revision. A `quarantined` or `held` mob has none.
 
 **Is a mob idle.** `mobs.standing(mob_id)` returns Meerkat's own standing of
 the mob as a `MobStanding`: `mob_id`, `standing`, `reason`, `causes` (a
-tuple) and `counts` (`MobStandingCounts`, or `None` for a mob that has no
-actor to ask).
+tuple), `counts` (`MobStandingCounts`, or `None` for a mob that has no
+actor to ask) and `composed` (`MobStandingComposed`, or `None`).
 
 ```python
 stood = await runtime.mobs.standing("research")
@@ -1080,19 +1080,29 @@ in the mob and every piece of evidence of that was read. `busy` is a mob with
 work in flight or owed (`counts.runs` counts member turns and flow runs).
 `unknown` is a mob with nothing counted in flight whose evidence was not all
 read: `causes` names each missing piece and is never empty for it. A mob
-whose member created or owns another mob with members reads `unknown` with
-`owned_mob_members_unread`: the read of a mob does not read the members of a
-mob its members own. A mob that is not
+whose member created or owns another mob with members says `unknown` with
+`owned_mob_members_unread` by itself: its own read does not read the members
+of a mob its members own. The host serves those mobs too and reads them
+together: when it could read them all, it answers `idle` when all are quiet
+or `busy` when one of them is working, and the answer carries `composed`
+with what the mob said by itself (`own_standing`, `own_causes`); `counts`
+stay the asked mob's own. An answer without `composed` is the mob's own.
+Read the causes of an answer from `causes` alone: `composed.own_causes` are
+not causes of the answer. A mob that is not
 loaded reads `dormant`, or `stopped` when the host's records keep its stop,
 without counts, and nothing is loaded for the call. `standing`, `reason` and
 `causes` are open lists (`MOB_STANDINGS`, `MOB_STANDING_REASONS`,
 `MOB_UNKNOWN_CAUSES`): a word newer than this SDK is kept as its text,
 `known_standing` is false for such a standing, and it never reads as idle.
-The call asks a loaded mob's actor once, and the gateway bounds the wait
+The call asks a loaded mob's actor once (a mob whose members own mobs is
+read together with the loaded mobs they own, each asked once or twice), and
+the gateway bounds the wait for one answer
 at five seconds. The stdio gateway answers its host Meerkat's verdict; a
 Console answers a caller it does not show every member of the mob
 `unknown` with the one cause `members_not_visible` and no counts, whatever
-those members are doing. The call needs the gateway's `mob_standing` feature capability
+those members are doing, and hands a composed answer on to an administrator
+of the access configuration only: every other caller reads the
+`members_not_visible` answer in its place. The call needs the gateway's `mob_standing` feature capability
 (`supports_mob_standing`) beside `hosted_mobs`; a gateway before 0.9.20 has
 neither the capability nor the method, and the call raises
 `CapabilityUnavailableError` without sending anything.
@@ -2440,7 +2450,7 @@ from meerkat_meta import (
     # More than one mob on a gateway
     MobsHandle, HostedMob, HOSTED_MOB_STATES,
     MobLifecycleResult, MobRedefineResult, MobRedefineReceipt, MobDestroyResult,
-    MobStanding, MobStandingCounts,
+    MobStanding, MobStandingCounts, MobStandingComposed,
     MOB_STANDINGS, MOB_STANDING_REASONS, MOB_UNKNOWN_CAUSES,
     MOB_ADDRESSING, supports_mob_addressing, HOSTED_MOBS, supports_hosted_mobs,
     MOB_STANDING, supports_mob_standing,

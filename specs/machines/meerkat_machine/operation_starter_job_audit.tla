@@ -21,8 +21,12 @@
 \* stays through a collect and goes with the eviction of the operation's
 \* completion-feed entry.
 \*
-\* Two classifiers answer from the fact, each as two arms with complementary
-\* guards, so the answer is which arm is enabled:
+\* A declaration also names the starter's work (op_starter_work: Unbound,
+\* or Retained when the starter's authority is kept for the job's end); that
+\* entry is written and removed with the fact.
+\*
+\* Three classifiers answer from the fact, each as two arms with
+\* complementary guards, so the answer is which arm is enabled:
 \*   ClassifyOperationStarterContinuation (Continues, Declines): the end
 \*     continues its starter exactly when the operation holds the fact and
 \*     its stored end is completed, failed or cancelled;
@@ -30,7 +34,11 @@
 \*     owed its end's turn exactly when the operation holds the fact and has
 \*     not ended, or has ended so with a feed sequence that neither the
 \*     runtime's wake nor the agent's own boundary has taken (both cursors
-\*     are below it).
+\*     are below it);
+\*   ClassifyOperationStarterResume (Admissible, Refused): the end may
+\*     resume the starter's retained work exactly when the operation holds
+\*     the fact with Retained work, its stored end is completed, failed or
+\*     cancelled, and the agent's own boundary has not taken it.
 \*
 \* This audit keeps the generated MeerkatMachine model unchanged and drives,
 \* in Idle (the phase an operations registry's own instance stays in; every
@@ -58,10 +66,18 @@
 \*   AuditOutstandingAnswersExactly (invariant): Owed is enabled exactly for
 \*     the fact of an operation that has not ended, or has ended so with a
 \*     feed sequence above both cursors, and Settled exactly otherwise;
+\*   AuditWorkFollowsTheFact (invariant): the starter's work is held for
+\*     exactly the operations that hold the fact;
+\*   AuditResumeAnswersExactly (invariant): Admissible is enabled exactly
+\*     for the fact with Retained work and a completed, failed or cancelled
+\*     stored end whose feed sequence is above the agent's boundary cursor,
+\*     and Refused exactly otherwise; so a resume is never admissible for a
+\*     fact that was withdrawn or for a recovered record, which hold none;
 \*   AuditDeclareOnlyForLiveBackgroundToolOperation (action property): a
 \*     declaration is taken only for a registered background tool operation
 \*     that has not ended (Provisioning or Running) and holds no feed entry,
-\*     and for a named job, and records that job for that operation alone;
+\*     and for a named job, and records that job and the declared work for
+\*     that operation alone;
 \*   AuditOnlyADeclarationWritesAFact (action property): no other step adds
 \*     a fact or changes the job one names: not a recovery, a registration
 \*     or an end;
@@ -94,17 +110,36 @@
 \* the runner also checks that seeded defects are refused, each by the
 \* property it breaks; the runner lists them. Both kinds of run search a
 \* narrow space (AuditPathSpec: one operation id), every step of which is a
-\* step of the whole space (AuditSpec). A refusal also shows its
+\* step of the whole space (AuditSpec). The whole-space run compares states
+\* by the machine's variables alone (AuditMachineView): the audit's own
+\* variables only name the last step, are written by every step and are
+\* read primed, so two states that differ in them alone have the same
+\* steps, and TLC still checks every step it generates. The runner refuses
+\* the view when an audit variable is read unprimed. A refusal also shows its
 \* state reached, so there is no witness for: a settlement after the end,
 \* a rollback, a registration and a recovered record of an operation that
 \* holds a fact, and a held fact beside an end the registry made itself.
 \*
-\* Not covered here:
+\* What the session machine does not say, so this audit cannot:
+\*   - that a job's end was handed over, or that its turn was started: the
+\*     resume classifier's arms change nothing, and the reservation of the
+\*     turn names no operation (the chain audit holds that there is never a
+\*     ninth job-end turn in a row). The classifier says whether a starter
+\*     is permitted (asked at the wake and again at the drain); that one
+\*     ended job is one turn is the delivery inbox's fact: one key per
+\*     owner session and job id, claimed once (one admission index entry,
+\*     reserved and then applied, hand-written rows; one input under that
+\*     admission key), and the delivery row's applied or refused status is
+\*     the generated runtime-delivery machine's. That the committed row's
+\*     owner and digest confirm the end is checked outside the session
+\*     machine too. These are held by rows, not by this audit;
 \*   - the walk over the operations that hold the fact, which asks the
 \*     outstanding classifier for each and hands the empty-resume verdict
 \*     one boolean: it is shell code (the empty-resume residency audit
 \*     covers the verdict that takes the boolean), as is the shell's choice
-\*     of when to declare, and the end kind and the applier it states.
+\*     of when to declare, the work kind it declares, the end kind and the
+\*     applier it states, and what it does with the resume classifier's
+\*     answer.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* operation_starter_job_audit.sh.
@@ -113,10 +148,14 @@ EXTENDS model
 CONSTANT AuditMaxSteps
 
 VARIABLES
-    audit_step,     \* the kind of the last audit step
-    audit_step_op   \* the operation of the last audit step
+    audit_step,       \* the kind of the last audit step
+    audit_step_op,    \* the operation of the last audit step
+    audit_step_work   \* the work the last declaration named
 
-auditVars == <<audit_step, audit_step_op>>
+auditVars == <<audit_step, audit_step_op, audit_step_work>>
+
+\* The states of the whole-space run, without the audit's own variables.
+AuditMachineView == vars
 
 AuditOps == {"operation_1", "operation_2"}
 AuditJob == "job_1"
@@ -171,6 +210,12 @@ AuditWithdrawSteps ==
 
 \* The two answers, written out as the classifiers' guards read them.
 AuditContinues(op) == op \in DOMAIN op_starter_jobs /\ AuditObservedEnd(op)
+AuditResumeAdmissible(op) ==
+    /\ AuditContinues(op)
+    /\ op \in DOMAIN op_starter_work
+    /\ op_starter_work[op] = "Retained"
+    /\ op \in DOMAIN completion_feed_sequences
+    /\ completion_feed_sequences[op] > completion_agent_applied_cursor
 AuditOwed(op) ==
     /\ op \in DOMAIN op_starter_jobs
     /\ (AuditNotEnded(op) \/ (AuditObservedEnd(op) /\ AuditEndNotTaken(op)))
@@ -203,7 +248,8 @@ AuditTake ==
     \/ AdvanceRuntimeInjectedCompletionCursorIdle(1)
     \/ AdvanceAgentCompletionCursorIdle(1)
 
-AuditStepIs(kind, op) == audit_step' = kind /\ audit_step_op' = op
+AuditStepIs(kind, op) ==
+    audit_step' = kind /\ audit_step_op' = op /\ audit_step_work' = "none"
 
 \* The audit's steps over a set of operation ids.
 AuditStepsOver(ops) ==
@@ -215,8 +261,11 @@ AuditStepsOver(ops) ==
         \/ (StartOpIdle(op) \/ RetireRequestedOpIdle(op)) /\ AuditStepIs("lifecycle", op)
         \/ RollbackUnreturnedOpIdle(op) /\ AuditStepIs("rollback", op)
         \/ AuditEnd(op) /\ AuditStepIs("end", op)
-        \/ /\ \E job \in AuditJobs : DeclareOperationStarterJobIdle(op, job)
-           /\ AuditStepIs("declare", op)
+        \/ \E job \in AuditJobs, work \in StarterWorkKindValues :
+            /\ DeclareOperationStarterJobIdle(op, job, work)
+            /\ audit_step' = "declare"
+            /\ audit_step_op' = op
+            /\ audit_step_work' = work
         \/ /\ \E pair \in AuditWithdrawSteps :
                 SettleOperationStarterJobWithdrawsIdle(op, pair[1], pair[2])
            /\ AuditStepIs("withdraw", op)
@@ -229,6 +278,7 @@ AuditInit ==
     /\ Init
     /\ audit_step = "init"
     /\ audit_step_op = "none"
+    /\ audit_step_work = "none"
 
 \* The whole space: both operation ids.
 AuditNext == AuditStepsOver(AuditOps)
@@ -271,6 +321,20 @@ AuditOutstandingAnswersExactly ==
             /\ (ENABLED ClassifyOperationStarterOutstandingOwedIdle(op)) = AuditOwed(op)
             /\ (ENABLED ClassifyOperationStarterOutstandingSettledIdle(op)) = ~AuditOwed(op)
 
+\* The starter's work is held for exactly the operations that hold the fact.
+AuditWorkFollowsTheFact == DOMAIN op_starter_work = DOMAIN op_starter_jobs
+
+\* The resume classifier: exactly one arm answers, and Admissible exactly for
+\* the fact with Retained work and an end its attempt applied that the
+\* agent's own boundary has not taken.
+AuditResumeAnswersExactly ==
+    phase = "Idle" =>
+        \A op \in AuditOps :
+            /\ (ENABLED ClassifyOperationStarterResumeAdmissibleIdle(op)) =
+                 AuditResumeAdmissible(op)
+            /\ (ENABLED ClassifyOperationStarterResumeRefusedIdle(op)) =
+                 ~AuditResumeAdmissible(op)
+
 \* A declaration is taken only for a registered background tool operation
 \* that has not ended and holds no feed entry, and for a named job; it
 \* records that job for that operation and leaves every other fact as it was.
@@ -284,6 +348,8 @@ AuditDeclareOnlyForLiveBackgroundToolOperation ==
          /\ op \notin DOMAIN completion_feed_sequences
          /\ op \in DOMAIN op_starter_jobs'
          /\ op_starter_jobs'[op] = AuditJob
+         /\ op \in DOMAIN op_starter_work'
+         /\ op_starter_work'[op] = audit_step_work'
          /\ \A other \in AuditOps \ {op} :
               /\ (other \in DOMAIN op_starter_jobs') = (other \in DOMAIN op_starter_jobs)
               /\ (other \in DOMAIN op_starter_jobs => op_starter_jobs'[other] = op_starter_jobs[other])
@@ -408,6 +474,9 @@ AuditWitnessSettledOnceTheWakeTookTheEnd ==
         /\ completion_feed_sequences[op] <= completion_runtime_injected_cursor
         /\ completion_feed_sequences[op] > completion_agent_applied_cursor
         /\ ENABLED ClassifyOperationStarterOutstandingSettledIdle(op)
+\* The end of a declared operation with Retained work may resume it.
+AuditWitnessResumeAdmissibleForRetainedWork ==
+    \E op \in AuditOps : ENABLED ClassifyOperationStarterResumeAdmissibleIdle(op)
 \* It is settled once the agent's own boundary has taken the end.
 AuditWitnessSettledOnceTheBoundaryTookTheEnd ==
     \E op \in AuditOps :
@@ -427,4 +496,5 @@ NotAuditWitnessOwedBeforeTheEnd == ~AuditWitnessOwedBeforeTheEnd
 NotAuditWitnessOwedUntilTheEndIsTaken == ~AuditWitnessOwedUntilTheEndIsTaken
 NotAuditWitnessSettledOnceTheWakeTookTheEnd == ~AuditWitnessSettledOnceTheWakeTookTheEnd
 NotAuditWitnessSettledOnceTheBoundaryTookTheEnd == ~AuditWitnessSettledOnceTheBoundaryTookTheEnd
+NotAuditWitnessResumeAdmissibleForRetainedWork == ~AuditWitnessResumeAdmissibleForRetainedWork
 ====

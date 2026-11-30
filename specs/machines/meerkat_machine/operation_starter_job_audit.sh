@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Bounded TLC audit of the starter fact of a background job (op_starter_jobs)
-# and of the two classifiers that answer from it.
+# Bounded TLC audit of the starter fact of a background job (op_starter_jobs,
+# op_starter_work) and of the three classifiers that answer from it.
 #
 # usage: operation_starter_job_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
-# generated constant and invariant, unchanged), then adds the audit's six
+# generated constant and invariant, unchanged), then adds the audit's eight
 # invariants, its six action properties and its step bound, and checks them
-# over the whole bounded space (AuditSpec, two operation ids). It then runs
+# over the whole bounded space (AuditSpec, two operation ids), comparing
+# states by the machine's variables alone (VIEW AuditMachineView; refused
+# when the module reads one of its own variables unprimed). It then runs
 # the audit's narrow space (AuditPathSpec, one operation id, whose steps are
 # steps of the whole space) once per reachability witness, with that
 # witness's negation as an extra action property (a step goal) or invariant
 # (a state goal), and requires TLC to report exactly that violation, so the
-# properties are not vacuous. With --mutants it then seeds twenty-two
+# properties are not vacuous. With --mutants it then seeds twenty-six
 # defects into a copy of the generated model:
 # a declaration without its kind guard, without its status guard or
 # without its job guard; a settlement that withdraws after the end, one
@@ -25,6 +27,9 @@
 # yes without the fact and one that answers yes for any stored end; an
 # outstanding classifier that answers yes without the fact, and one each
 # that still answers yes after the wake or the boundary took the end; a
+# declaration that records no work and a rollback that keeps it; a resume
+# classifier that answers yes for Unbound work and one that still answers
+# yes after the boundary took the end; a
 # recovered feed entry that keeps the fact and a declaration over a feed
 # entry. It checks each with the one audit property it breaks (and every
 # generated invariant), in the narrow space but for the last two, which
@@ -58,7 +63,22 @@ AuditSettleAnswersExactly
 AuditOnlyTheWithdrawArmRemoves
 AuditContinuationAnswersExactly
 AuditContinuesOnlyForAnEndedOperation
-AuditOutstandingAnswersExactly"
+AuditOutstandingAnswersExactly
+AuditWorkFollowsTheFact
+AuditResumeAnswersExactly"
+
+# The whole-space run compares states by the machine's variables alone
+# (AuditMachineView). That is sound only while the audit's own variables are
+# read primed (they name the step a state was reached by): refuse the view
+# when the module reads one unprimed outside its declaration and AuditInit.
+unprimed_reads="$(sed -e 's/\\\*.*$//' "${spec_dir}/operation_starter_job_audit.tla" \
+  | grep -nE "audit_step(_op|_work)?([^'_a-z]|\$)" \
+  | grep -vE "^[0-9]+:(    audit_step[_a-z]*,? *\$|auditVars == |    /\\\\ audit_step[_a-z]* = \"(init|none)\"\$)" || true)"
+if [[ -n "${unprimed_reads}" ]]; then
+  echo "error: the audit reads one of its own variables unprimed, so its whole-space view is not sound:" >&2
+  printf '%s\n' "${unprimed_reads}" >&2
+  exit 1
+fi
 audit_properties="AuditDeclareOnlyForLiveBackgroundToolOperation
 AuditOnlyADeclarationWritesAFact
 AuditFactGoesOnlyWithItsOperation
@@ -88,10 +108,10 @@ indented_lines() {
   return 0
 }
 
-# usage: write_cfg <file> <AuditSpec|AuditPathSpec> <property names> <invariant names>
+# usage: write_cfg <file> <AuditSpec|AuditPathSpec> <property names> <invariant names> [view]
 # (names one per line)
 write_cfg() {
-  local cfg="$1" spec="$2" properties="$3" invariants="$4"
+  local cfg="$1" spec="$2" properties="$3" invariants="$4" view="${5:-}"
   cp "${ci_cfg}" "${cfg}"
   replace_exact_line "SPECIFICATION Spec" "SPECIFICATION ${spec}" "${cfg}"
   replace_exact_line "CONSTANTS" "CONSTANTS
@@ -100,6 +120,9 @@ write_cfg() {
 INVARIANTS$(indented_lines "${invariants}")" "${cfg}"
   replace_exact_line "  CiStateConstraint" "  AuditStateConstraint" "${cfg}"
   printf 'CHECK_DEADLOCK FALSE\n' >> "${cfg}"
+  if [[ -n "${view}" ]]; then
+    printf 'VIEW %s\n' "${view}" >> "${cfg}"
+  fi
 }
 
 # The generated model's initial predicate needs a deep JVM stack on both the
@@ -131,7 +154,7 @@ run_tlc() {
 }
 
 safety_cfg="${work_dir}/safety.cfg"
-write_cfg "${safety_cfg}" AuditSpec "${audit_properties}" "${audit_invariants}"
+write_cfg "${safety_cfg}" AuditSpec "${audit_properties}" "${audit_invariants}" AuditMachineView
 safety_status=0
 run_tlc safety "${safety_cfg}" "$@" || safety_status=$?
 cat "${work_dir}/safety.log"
@@ -170,7 +193,8 @@ for name in FactDeclared FactWithdrawn FactEvicted FactKeptThroughCollect; do
   witness "Action property" "${name}" "$@"
 done
 for name in ContinuesForADeclaredEnd OwedBeforeTheEnd OwedUntilTheEndIsTaken \
-  SettledOnceTheWakeTookTheEnd SettledOnceTheBoundaryTookTheEnd; do
+  SettledOnceTheWakeTookTheEnd SettledOnceTheBoundaryTookTheEnd \
+  ResumeAdmissibleForRetainedWork; do
   witness "Invariant" "${name}" "$@"
 done
 
@@ -188,6 +212,7 @@ WITHDRAWS = "SettleOperationStarterJobWithdrawsIdle"
 AFTER_END = "SettleOperationStarterJobAfterEndIdle"
 CONTINUES = "ClassifyOperationStarterContinuationContinuesIdle"
 OWED = "ClassifyOperationStarterOutstandingOwedIdle"
+RESUME = "ClassifyOperationStarterResumeAdmissibleIdle"
 HOLDS_FACT = "(operation_id \\in DOMAIN op_starter_jobs)"
 
 def _replace_body(arm, edit):
@@ -376,6 +401,22 @@ PY
   # The same for the agent's own boundary.
   mutate owed_after_the_boundary_took_the_end "Invariant" AuditOutstandingAnswersExactly \
     'replace_in_guard(OWED, "completion_agent_applied_cursor", "> completion_agent_applied_cursor", "> 0")' "$@"
+  # A declaration that records no work: a fact whose starter's work the
+  # machine does not know.
+  mutate declare_records_no_work "Invariant" AuditWorkFollowsTheFact \
+    'keep_var(DECLARE, "op_starter_work")' "$@"
+  # A rollback that keeps the work: work held for an operation that holds
+  # no fact.
+  mutate rollback_keeps_the_work "Invariant" AuditWorkFollowsTheFact \
+    'keep_var("RollbackUnreturnedOpIdle", "op_starter_work")' "$@"
+  # A resume classifier without its work guard: an end would resume work
+  # the starter did not keep.
+  mutate resume_for_unbound_work "Invariant" AuditResumeAnswersExactly \
+    'drop_guard(RESUME, "Some(\"Retained\")")' "$@"
+  # A resume classifier that ignores the boundary's cursor: an end the
+  # agent's own boundary has taken would resume the work once more.
+  mutate resume_after_the_boundary_took_the_end "Invariant" AuditResumeAnswersExactly \
+    'replace_in_guard(RESUME, "completion_agent_applied_cursor", "> completion_agent_applied_cursor", "> 0")' "$@"
   # The next two defects need a completion sequence that another operation
   # raised, so they are checked in the whole space.
   mutant_spec=AuditSpec

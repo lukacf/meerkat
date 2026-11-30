@@ -284,6 +284,58 @@ pub enum CancelJobDisposition {
     Cancelled,
 }
 
+/// When a model-call boundary next reads a session's jobs to find one its
+/// host lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryRecovery {
+    /// The next boundary reads.
+    Owed,
+    /// The first boundary after this time (Unix milliseconds) reads: the
+    /// earliest lease end among the jobs that were running at the last read.
+    AfterLeaseEnd(u64),
+    /// No job was running at the last read: no boundary reads again.
+    Nothing,
+}
+
+/// Marks a model-call boundary's recovery pass for as long as it lives, so
+/// the mark is taken down when the pass ends, fails or is dropped.
+struct BoundaryPassMark<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> BoundaryPassMark<'a> {
+    fn set(mark: &'a std::sync::atomic::AtomicBool) -> Self {
+        mark.store(true, std::sync::atomic::Ordering::Release);
+        Self(mark)
+    }
+}
+
+impl Drop for BoundaryPassMark<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether the recovery pass has anything to do for `job`: it has not ended
+/// and is not running under a lease that still stands at `now`.
+fn owes_recovery(job: &meerkat_jobs::StoredJob, now: u64) -> bool {
+    job.terminal_result.is_none()
+        && !(job.machine_state.lifecycle_phase == JobPhase::Running
+            && job
+                .machine_state
+                .lease_expires_at_ms
+                .is_none_or(|lease_expires_at_ms| now <= lease_expires_at_ms))
+}
+
+/// When the next boundary reads, given the session's `jobs` as just read.
+fn next_boundary_recovery(jobs: &[meerkat_jobs::StoredJob]) -> BoundaryRecovery {
+    jobs.iter()
+        .filter(|job| {
+            job.terminal_result.is_none() && job.machine_state.lifecycle_phase == JobPhase::Running
+        })
+        .filter_map(|job| job.machine_state.lease_expires_at_ms)
+        .min()
+        .map_or(BoundaryRecovery::Nothing, BoundaryRecovery::AfterLeaseEnd)
+}
+
 /// Mechanical shell runner. It never derives lifecycle transitions.
 pub struct JobManager {
     config: ShellConfig,
@@ -298,6 +350,15 @@ pub struct JobManager {
     /// A manager nobody told otherwise runs recorded monitors again.
     monitor_tool_enabled: bool,
     recovery_lock: Mutex<()>,
+    /// When a model-call boundary next reads this session's jobs. A pure
+    /// cache of what the store said at this manager's last boundary read: it
+    /// decides when a boundary READS, never what is true of a job. A restart
+    /// forgets it: a new manager owes the first read again.
+    boundary_recovery: std::sync::Mutex<BoundaryRecovery>,
+    /// Set while a model-call boundary runs the recovery pass, under
+    /// `recovery_lock`. A boundary asks no monitor admission; see
+    /// `monitor_rerun_answer`.
+    boundary_pass: std::sync::atomic::AtomicBool,
     projections: Arc<Mutex<HashMap<JobId, JobProjection>>>,
     active_attempts: Arc<Mutex<HashMap<JobId, ActiveAttempt>>>,
     canonical_job_ops: Arc<std::sync::Mutex<HashMap<JobId, OperationId>>>,
@@ -336,6 +397,8 @@ impl JobManager {
             durable: None,
             monitor_tool_enabled: true,
             recovery_lock: Mutex::new(()),
+            boundary_recovery: std::sync::Mutex::new(BoundaryRecovery::Owed),
+            boundary_pass: std::sync::atomic::AtomicBool::new(false),
             projections: Arc::new(Mutex::new(HashMap::new())),
             active_attempts: Arc::new(Mutex::new(HashMap::new())),
             canonical_job_ops: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -432,6 +495,16 @@ impl JobManager {
     /// Whether the origin session may start a monitor at this moment, which
     /// is what running a recorded one again amounts to.
     async fn monitor_rerun_answer(&self, durable: &DurableShellJobRuntime) -> MonitorRerunAnswer {
+        // A model-call boundary asks nothing. Its poll runs before the
+        // boundary applies a staged tool filter, so an admission read there
+        // could admit a monitor that filter refuses. The recorded monitors
+        // are left as they are for the session's next shell job call.
+        if self
+            .boundary_pass
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return MonitorRerunAnswer::NotKnown;
+        }
         if !self.monitor_tool_enabled {
             return MonitorRerunAnswer::Refused;
         }
@@ -456,6 +529,87 @@ impl JobManager {
                  process-local background execution is not available",
             )
         })
+    }
+
+    /// The recovery owed where the session's dispatcher is polled for
+    /// external updates: at each model-call boundary, and in an agent's
+    /// build where the build waits for its MCP servers. With it a session
+    /// that calls no shell job tool still learns of a job its host lost: the
+    /// pass ends the job and puts its end on the completion feed, which the
+    /// boundary reads next.
+    ///
+    /// A new manager owes one read of its session's jobs at its first poll.
+    /// Where one of them has not ended and is not running under a lease that
+    /// still stands, the recovery pass runs as a shell job call runs it,
+    /// except that it asks no monitor admission, so it runs no recorded
+    /// monitor again and ends none. After that the next read is owed only at
+    /// the first poll after the earliest lease end among the jobs still
+    /// running, and with none running no poll reads again.
+    ///
+    /// The poll does not wait for a pass another caller is running and does
+    /// not fail by a store error: either leaves the read owed at the next
+    /// poll, with nothing remembered.
+    pub(crate) async fn recover_at_model_call_boundary(&self) {
+        let Some(durable) = &self.durable else {
+            return;
+        };
+        let now = unix_time_ms();
+        let due = match *self
+            .boundary_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            BoundaryRecovery::Owed => true,
+            BoundaryRecovery::AfterLeaseEnd(lease_end_ms) => now > lease_end_ms,
+            BoundaryRecovery::Nothing => false,
+        };
+        if !due {
+            return;
+        }
+        let Ok(_guard) = self.recovery_lock.try_lock() else {
+            return;
+        };
+        match self.recover_what_a_boundary_owes(durable, now).await {
+            Ok(next) => {
+                *self
+                    .boundary_recovery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+            }
+            Err(error) => warn!(
+                session_id = %durable.origin_session_id,
+                %error,
+                "the recovery of the session's shell jobs at a model-call boundary failed; \
+                 the next boundary tries again"
+            ),
+        }
+    }
+
+    /// One boundary's read, the pass where a job owes it, and when the next
+    /// boundary reads. The caller holds `recovery_lock`.
+    async fn recover_what_a_boundary_owes(
+        &self,
+        durable: &DurableShellJobRuntime,
+        now: u64,
+    ) -> Result<BoundaryRecovery, ShellError> {
+        let jobs = durable
+            .job_store
+            .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
+            .await
+            .map_err(shell_job_error)?;
+        if !jobs.iter().any(|job| owes_recovery(job, now)) {
+            return Ok(next_boundary_recovery(&jobs));
+        }
+        {
+            let _no_admission_asked = BoundaryPassMark::set(&self.boundary_pass);
+            self.reconcile_recovered_jobs().await?;
+        }
+        let jobs = durable
+            .job_store
+            .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
+            .await
+            .map_err(shell_job_error)?;
+        Ok(next_boundary_recovery(&jobs))
     }
 
     async fn ensure_recovered(&self) -> Result<(), ShellError> {
@@ -5117,13 +5271,14 @@ mod durable_tests {
                 "{case}: the monitor's script did not run"
             );
 
-            // The session's next shell job call asks and decides.
+            // The session's next shell job call asks and decides: this is
+            // the recovery every such call runs first.
             dispatcher
                 .shell_job_manager()
                 .expect("the dispatcher's job manager")
-                .list_jobs()
+                .ensure_recovered()
                 .await
-                .expect("list");
+                .expect("the shell job call's recovery");
             let terminal = terminal_of(&service, &monitor, Duration::from_secs(15)).await;
             if may_start {
                 assert!(

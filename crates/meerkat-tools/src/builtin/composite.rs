@@ -1385,6 +1385,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // A job this session's host lost is found here, so that a run
+            // that calls no shell job tool is told of it: its end goes on
+            // the completion feed, which this boundary reads next.
+            mgr.recover_at_model_call_boundary().await;
             // Cleanup marker only. Agent-visible completion publication comes
             // from the canonical completion feed, not external update polling.
             let _ = mgr.drain_completed().await;

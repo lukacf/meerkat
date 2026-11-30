@@ -1044,6 +1044,14 @@ the whole item as `workgraph_get` returns it. A call that names none gets the
 receipt from an agent's own tool call and the whole item from a host's direct
 call through the MCP server. See
 [Mutation receipts](/reference/workgraph-reference#mutation-receipts).
+
+`workgraph_list` and `workgraph_ready` take `answer` too: `summary` answers
+one short row for each item as `rows` (id, title, status, priority, owner,
+revision, due time, labels, evidence count and the two times), `full` the
+whole items as `items`. A call that names none gets the rows from an agent's
+own tool call and the whole items from a host's direct call through the MCP
+server. `workgraph_snapshot` answers whole items as before. See
+[Summary rows](/reference/workgraph-reference#summary-rows).
 </Accordion>
 
 ## Task tools

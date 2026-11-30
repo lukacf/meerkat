@@ -1919,6 +1919,250 @@ mod tests {
         assert_eq!(publishing["ready"], true, "{publishing}");
     }
 
+    /// The members a summary row may carry, and no other.
+    const ROW_MEMBERS: [&str; 12] = [
+        "created_at",
+        "due_at",
+        "evidence_count",
+        "id",
+        "labels",
+        "labels_total",
+        "owner",
+        "priority",
+        "revision",
+        "status",
+        "title",
+        "updated_at",
+    ];
+
+    /// A LIST ANSWERS SHORT ROWS, NOT THE ITEMS. Through the tool surface an
+    /// agent calls, `workgraph_list` and `workgraph_ready` answer one short
+    /// row for each item, as `rows`, and no `items`: the item's id, title,
+    /// status, priority, owner, revision, due time, labels (the first
+    /// eight), evidence count and its two times. A row never carries the
+    /// description or a reference, so a page of items with long
+    /// descriptions and many references stays small. The page's own members
+    /// (the total, the cut, the cursor) are what they were. Asked with
+    /// `answer: "full"` the read answers the whole items, as it did.
+    #[tokio::test]
+    async fn workgraph_list_and_ready_answer_short_rows_and_not_the_items() {
+        /// The most bytes one row takes in these pages.
+        const ROW_BYTES: usize = 600;
+
+        let surface =
+            WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
+        let description = "a long description of the work. ".repeat(120);
+        let many_labels = (0..12).map(|n| format!("label-{n:02}")).collect::<Vec<_>>();
+        let mut ids = Vec::new();
+        for (title, labels) in [
+            ("held by a worker", json!(["notes", "release"])),
+            ("with five references", json!(["release"])),
+            ("with twelve labels", json!(many_labels)),
+        ] {
+            let (created, _) = surface_call(
+                &surface,
+                "workgraph_create",
+                json!({ "title": title, "description": description, "labels": labels, "priority": "high" }),
+            )
+            .await;
+            ids.push(written(&created).0);
+        }
+        let (held, evidenced, labelled) = (&ids[0], &ids[1], &ids[2]);
+        let revision = revision_of(&surface, held).await;
+        surface_call(
+            &surface,
+            "workgraph_claim",
+            json!({
+                "id": held,
+                "expected_revision": revision,
+                "owner": { "key": { "kind": "agent", "id": "notes-writer" }, "display_name": "Notes writer" },
+            }),
+        )
+        .await;
+        for n in 0..5 {
+            let revision = revision_of(&surface, evidenced).await;
+            surface_call(
+                &surface,
+                "workgraph_add_evidence",
+                json!({
+                    "id": evidenced,
+                    "expected_revision": revision,
+                    "evidence": { "kind": "finding", "id": format!("e{n}"), "summary": "what was found. ".repeat(20) },
+                }),
+            )
+            .await;
+        }
+
+        let (whole, whole_bytes) =
+            surface_call(&surface, "workgraph_list", json!({ "answer": "full" })).await;
+        assert!(
+            whole.get("rows").is_none(),
+            "asked whole: the items, as before"
+        );
+        let items = whole["items"].as_array().expect("the whole items");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["description"], description);
+
+        for (name, listed) in [("workgraph_list", 3), ("workgraph_ready", 2)] {
+            let (answer, bytes) = surface_call(&surface, name, json!({})).await;
+            assert!(
+                answer.get("items").is_none(),
+                "{name} answers the items, not rows: {bytes} bytes"
+            );
+            let rows = answer["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} answers no rows: {answer}"));
+            assert_eq!(rows.len(), listed, "{name}: {answer}");
+            assert_eq!(
+                answer["total_items"], listed,
+                "{name}: the page's own members stay"
+            );
+            assert_eq!(answer["truncated"], false, "{name}: {answer}");
+            assert!(
+                bytes <= rows.len() * ROW_BYTES,
+                "{name}: {bytes} bytes for {} rows",
+                rows.len()
+            );
+            let text = answer.to_string();
+            assert!(
+                !text.contains("a long description") && !text.contains("what was found"),
+                "{name}: a row repeats the item's text"
+            );
+            for row in rows {
+                let members = row.as_object().expect("a row is an object");
+                for member in members.keys() {
+                    assert!(
+                        ROW_MEMBERS.contains(&member.as_str()),
+                        "{name}: a row carries {member}: {row}"
+                    );
+                }
+                // A row's short facts are the item's own.
+                let item = items
+                    .iter()
+                    .find(|item| item["id"] == row["id"])
+                    .unwrap_or_else(|| panic!("{name}: the row's item: {row}"));
+                for same in [
+                    "title",
+                    "status",
+                    "priority",
+                    "revision",
+                    "created_at",
+                    "updated_at",
+                ] {
+                    assert_eq!(row[same], item[same], "{name}: a row's {same}");
+                }
+                assert_eq!(
+                    row["evidence_count"].as_u64(),
+                    Some(item["evidence_refs"].as_array().map_or(0, Vec::len) as u64),
+                    "{name}: a row's evidence count"
+                );
+            }
+        }
+
+        let (answer, bytes) = surface_call(&surface, "workgraph_list", json!({})).await;
+        assert!(
+            whole_bytes > 10 * bytes,
+            "the whole items are large ({whole_bytes} bytes), the rows are not ({bytes})"
+        );
+        let row = |id: &str| {
+            answer["rows"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap_or_else(|| panic!("the row of {id}: {answer}"))
+        };
+        let held_row = row(held);
+        assert_eq!(held_row["status"], "in_progress");
+        assert_eq!(held_row["owner"]["kind"], "agent");
+        assert_eq!(held_row["owner"]["id"], "notes-writer");
+        assert_eq!(held_row["owner"]["display_name"], "Notes writer");
+        assert_eq!(held_row["labels"], json!(["notes", "release"]));
+        assert!(held_row.get("labels_total").is_none(), "{held_row}");
+        let evidenced_row = row(evidenced);
+        assert_eq!(evidenced_row["evidence_count"], 5);
+        assert!(evidenced_row.get("owner").is_none(), "{evidenced_row}");
+        let labelled_row = row(labelled);
+        assert_eq!(
+            labelled_row["labels"],
+            json!(many_labels[..8]),
+            "a row carries the first eight labels"
+        );
+        assert_eq!(labelled_row["labels_total"], 12);
+
+        // Another word for the answer is refused.
+        let raw =
+            serde_json::value::RawValue::from_string(json!({ "answer": "receipt" }).to_string())
+                .unwrap();
+        let refusal = surface
+            .dispatch(ToolCallView {
+                id: "call-list-answer",
+                name: "workgraph_list",
+                args: &raw,
+            })
+            .await
+            .expect_err("a list answers rows or whole items, nothing else");
+        assert!(
+            format!("{refusal:?}").contains("invalid_arguments"),
+            "{refusal:?}"
+        );
+    }
+
+    /// THE UNSCOPED LIST A HOST SERVES ANSWERS THE ITEMS UNLESS IT ASKS FOR
+    /// THE ROWS. `handle_unscoped_workgraph_tools_call` is the call behind
+    /// the MCP server's WorkGraph tools. `workgraph_list` and
+    /// `workgraph_ready` answer there what they always answered when the
+    /// call names no answer: the whole items. With `answer: "summary"` they
+    /// answer the rows an agent's own call gets.
+    #[tokio::test]
+    async fn an_unscoped_workgraph_list_answers_the_items_unless_it_asks_for_the_rows() {
+        let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+        for title in ["first", "second"] {
+            crate::handle_unscoped_workgraph_tools_call(
+                &service,
+                "workgraph_create",
+                &json!({ "title": title, "description": "the item's own text" }),
+            )
+            .await
+            .expect("create");
+        }
+        for name in ["workgraph_list", "workgraph_ready"] {
+            let plain = crate::handle_unscoped_workgraph_tools_call(&service, name, &json!({}))
+                .await
+                .expect("a call that names no answer");
+            let full = crate::handle_unscoped_workgraph_tools_call(
+                &service,
+                name,
+                &json!({ "answer": "full" }),
+            )
+            .await
+            .expect("a call that asks for the whole items");
+            assert_eq!(
+                plain.to_string(),
+                full.to_string(),
+                "{name}: no answer named, the whole items, as released"
+            );
+            assert!(plain.get("rows").is_none(), "{name}: {plain}");
+            assert_eq!(plain["items"].as_array().map(Vec::len), Some(2), "{name}");
+            assert_eq!(plain["items"][0]["description"], "the item's own text");
+
+            let rows = crate::handle_unscoped_workgraph_tools_call(
+                &service,
+                name,
+                &json!({ "answer": "summary" }),
+            )
+            .await
+            .expect("a call that asks for the rows");
+            assert!(rows.get("items").is_none(), "{name}: {rows}");
+            assert_eq!(rows["rows"].as_array().map(Vec::len), Some(2), "{name}");
+            assert!(
+                rows["rows"][0].get("description").is_none(),
+                "{name}: {rows}"
+            );
+            assert_eq!(rows["total_items"], plain["total_items"], "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn default_workgraph_tool_surface_denies_attention_only_operations_without_projection() {
         let surface =

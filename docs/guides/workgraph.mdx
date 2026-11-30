@@ -161,6 +161,12 @@ unresolved blocker that is due or eligible, or an `in_progress` item whose lease
 has expired. Zero edges or a past date do not by themselves make an item ready;
 ask `workgraph_ready`.
 
+To an agent, `workgraph_ready` and `workgraph_list` answer one short row for
+each item (`rows`): its id, title, status, priority, owner, revision, due
+time, labels and evidence count. Claim with the row's `revision`; read the
+item with `workgraph_get` when you need its description or evidence, or pass
+`"answer": "full"` for the whole items.
+
 ## Claim Before Shared Work
 
 Use `workgraph_claim` before doing durable work. Include the current

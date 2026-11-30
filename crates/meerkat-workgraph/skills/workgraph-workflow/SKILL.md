@@ -91,6 +91,13 @@ scratch space and not semantic memory.
   pass its `next_cursor` back as `cursor` to read the next page rather than
   raising `limit`. `workgraph_events` pages forward with `after_seq` set to
   the previous page's `next_after_seq`.
+- `workgraph_list` and `workgraph_ready` answer one short row for each item,
+  as `rows`: its `id`, `title`, `status`, `priority`, `owner`, `revision`,
+  `due_at`, labels, `evidence_count` and its two times. That is enough to
+  choose an item and to claim it with the row's `revision`. Read the item
+  with `workgraph_get` for its description and evidence (`include_links:
+  true` adds what it is part of and what blocks it); pass `answer: "full"`
+  on a list only when you need every item whole.
 - Use `workgraph_events` for audit history and `workgraph_snapshot` for a
   graph-wide view. Do not reconstruct either from peer chat or task lists.
 - `workgraph_policy_escalate` and `workgraph_attention_reassign` are available

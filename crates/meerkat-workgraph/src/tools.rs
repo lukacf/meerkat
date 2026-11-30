@@ -14,6 +14,7 @@ use crate::{CreateWorkItemRequest, WorkGraphError, WorkGraphService};
 mod evidence_page;
 mod links;
 mod receipt;
+mod summary;
 
 pub(crate) use receipt::{Change, MutationAnswer, mutation_answer};
 
@@ -138,10 +139,10 @@ impl WorkGraphToolContract {
                 "Read one WorkGraph item in full. An explicit evidence_limit instead returns a page of its newest evidence, or with evidence_order \"oldest_first\" a page from its first evidence on; pass evidence_page.next_cursor as evidence_cursor with evidence_limit (and the same evidence_order) to continue. include_links: true adds the item's links with each linked item's status, owner, due time, evidence count and readiness (for a parent, its checklist)."
             }
             Self::List => {
-                "List WorkGraph items, most recently updated first. A result that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`."
+                "List WorkGraph items, most recently updated first. A result that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`. Answers one short row for each item, as `rows` (id, title, status, priority, owner, revision, due_at, labels, evidence_count, created_at, updated_at) or, with answer: \"full\", the whole items as `items`. A call that names no answer gets the rows from an agent's tool call and the whole items from a host's direct call. Read one item whole with workgraph_get."
             }
             Self::Ready => {
-                "List ready, claimable WorkGraph items by priority (highest first), then age (oldest first). A result that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`."
+                "List ready, claimable WorkGraph items by priority (highest first), then age (oldest first). A result that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`. Answers one short row for each item, as `rows` (id, title, status, priority, owner, revision, due_at, labels, evidence_count, created_at, updated_at) or, with answer: \"full\", the whole items as `items`. A call that names no answer gets the rows from an agent's tool call and the whole items from a host's direct call. Read one item whole with workgraph_get."
             }
             Self::Snapshot => {
                 "Read a WorkGraph observability snapshot, most recently updated items first. A snapshot that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`."
@@ -367,14 +368,16 @@ pub(crate) async fn run_workgraph_tools_call(
             Ok(answer)
         }
         WorkGraphToolContract::List => {
+            let answer = summary::ListAnswer::of(arguments, unnamed)?;
             let filter: WorkItemFilter = parse(arguments)?;
             let page = service.list_page(filter).await.map_err(map_error)?;
-            page_value(&page)
+            summary::answer(answer, &page)
         }
         WorkGraphToolContract::Ready => {
+            let answer = summary::ListAnswer::of(arguments, unnamed)?;
             let filter: ReadyWorkFilter = parse(arguments)?;
             let page = service.ready_page(filter).await.map_err(map_error)?;
-            page_value(&page)
+            summary::answer(answer, &page)
         }
         WorkGraphToolContract::Snapshot => {
             let filter: WorkGraphSnapshotFilter = parse(arguments)?;
@@ -799,7 +802,26 @@ fn create_schema() -> Value {
     object(properties, &["title"])
 }
 
+/// What a list answers: the option's schema.
+fn list_answer_property() -> (String, Value) {
+    (
+        "answer".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["summary", "full"],
+            "description": "What the list answers. `summary`: one short row for each item, as `rows` (id, title, status, priority, owner, revision, due_at, the first eight labels, evidence_count, created_at, updated_at), without descriptions or references. `full`: the whole items, as `items`. A call that names none gets `summary` from an agent's tool call and `full` from a host's direct call (the MCP server)."
+        }),
+    )
+}
+
 fn list_schema() -> Value {
+    let mut properties = list_properties();
+    properties.extend([list_answer_property()]);
+    object(properties, &[])
+}
+
+/// The filters of a list read, which a snapshot takes too.
+fn list_properties() -> serde_json::Map<String, Value> {
     let mut properties = base_properties();
     properties.extend([
         ("all_namespaces".to_string(), json!({ "type": "boolean" })),
@@ -818,7 +840,7 @@ fn list_schema() -> Value {
         ),
         ("cursor".to_string(), json!({ "type": "string" })),
     ]);
-    object(properties, &[])
+    properties
 }
 
 fn ready_schema() -> Value {
@@ -833,12 +855,13 @@ fn ready_schema() -> Value {
             json!({ "type": "integer", "minimum": 1 }),
         ),
         ("cursor".to_string(), json!({ "type": "string" })),
+        list_answer_property(),
     ]);
     object(properties, &[])
 }
 
 fn snapshot_schema() -> Value {
-    list_schema()
+    object(list_properties(), &[])
 }
 
 fn events_schema() -> Value {

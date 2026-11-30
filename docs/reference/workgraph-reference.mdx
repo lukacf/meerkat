@@ -427,6 +427,25 @@ for text of one byte a character.
 Read the whole item with `workgraph_get`. `workgraph_link` and
 `workgraph_attention_reassign` answer as before and take no `answer`.
 
+### Summary rows
+
+`workgraph_list` and `workgraph_ready` answer one of two things, and their
+`answer` argument names which: `summary`, one short row for each item as
+`rows`, or `full`, the whole items as `items`. A call that names no `answer`
+gets the answer of its surface: an agent's own tool call gets the rows, and a
+host's direct call through the MCP server gets the whole items, as before. Any
+other `answer` is refused. `workgraph_snapshot` is unchanged: it answers whole
+items and takes no `answer`.
+
+A row carries the item's `id`, `title` (its first 120 characters), `status`,
+`priority`, `owner` (key and display name, absent when nobody holds it),
+`revision`, `due_at` when set, `labels` (the first eight; `labels_total` says
+how many the item has when more exist), `evidence_count` (withdrawn
+references included), `created_at` and `updated_at`. It never carries the
+description, the references, the policies or the machine state. The page's
+own members (`total_items`, `truncated`, `next_cursor`, the anchor) are the
+same in both answers, and a cursor continues either.
+
 ## RPC
 
 | Method | Purpose |

@@ -18658,6 +18658,20 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         assert_eq!(evidenced["receipt"]["changed"]["evidence_id"], "n1");
         let read = call("workgraph_get", json!({ "id": id })).await;
         assert_eq!(evidenced["receipt"]["revision"], read["item"]["revision"]);
+        // The lists: whole items unless the call asks for the rows.
+        let listed = call("workgraph_list", json!({})).await;
+        assert!(
+            listed.get("rows").is_none(),
+            "a list that names no answer answers the whole items: {listed}"
+        );
+        assert_eq!(listed["items"][0], read["item"]);
+        let rows = call("workgraph_ready", json!({ "answer": "summary" })).await;
+        assert!(
+            rows.get("items").is_none(),
+            "asked for the rows, the list answers no items: {rows}"
+        );
+        assert_eq!(rows["rows"][0]["id"], id);
+        assert_eq!(rows["rows"][0]["evidence_count"], 1);
 
         // Schedule.
         let created = call(

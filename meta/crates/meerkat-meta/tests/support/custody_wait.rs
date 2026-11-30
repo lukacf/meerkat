@@ -52,7 +52,7 @@ const CUSTODY_POLL: Duration = Duration::from_millis(10);
 /// makes. One read of the table can skip a held entry (the kernel hands it
 /// out a page at a time), so one reading without a holder is not yet a free
 /// lock.
-const FREE_READINGS: usize = 3;
+pub const FREE_READINGS: usize = 3;
 
 /// Wait, at most [`CUSTODY_WAIT`], until nothing holds the execution custody
 /// of the runtime store in `state_dir`. Call it after the predecessor's
@@ -84,12 +84,26 @@ pub enum CustodyWait {
 /// [`predecessor_custody_released`], returning what the wait's own readings
 /// saw.
 pub async fn predecessor_custody_wait(state_dir: &Path) -> CustodyWait {
+    predecessor_custody_wait_counted(state_dir).await.0
+}
+
+/// [`predecessor_custody_wait`], with the number of readings the wait made.
+/// The wait pauses only after a reading that names a holder, so a wait that
+/// made [`FREE_READINGS`] readings and no more returned without a pause,
+/// however long the host took over each reading.
+pub async fn predecessor_custody_wait_counted(state_dir: &Path) -> (CustodyWait, usize) {
     let mut custody = state_dir
         .join(meerkat_meta::storage_layout::RUNTIME_DB_FILE_NAME)
         .into_os_string();
     custody.push(EXECUTION_CUSTODY_SUFFIX);
     let custody = Path::new(&custody);
-    wait_for_release(CUSTODY_WAIT, || custody_holder_named(custody)).await
+    let mut readings = 0;
+    let outcome = wait_for_release(CUSTODY_WAIT, || {
+        readings += 1;
+        custody_holder_named(custody)
+    })
+    .await;
+    (outcome, readings)
 }
 
 /// The wait itself, for at most `bound`, over `reading`: `Some(true)` when a

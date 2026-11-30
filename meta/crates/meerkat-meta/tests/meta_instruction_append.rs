@@ -760,11 +760,15 @@ fn child_root_released(outcome: &meerkat_meta::ChildMobStandDownOutcome) -> bool
 /// What the row asserts is chosen by what the wait's own readings saw, which
 /// the wait reports, and by nothing else. A wait that read the holder and
 /// then three free readings in a row must have lasted the whole hold, by the
-/// row's own clock against the 400 ms it holds the lock, and must have ended
-/// soon after. That is the proof that the wait lasts until the release, and
-/// it fails when the wait reports a release the row has not made. A wait
-/// that read no holder must have returned at once. That outcome, and a wait
-/// that could not make a reading, prove nothing of the release: where the
+/// row's own clock against the 400 ms it holds the lock. That is the proof
+/// that the wait lasts until the release, and it fails when the wait reports
+/// a release the row has not made. That such a wait ends once the lock is
+/// free is its own report: it ended on its free readings, and a wait that
+/// still names a holder at its bound says so and fails the row. A wait that
+/// read no holder must have returned at once: it made the three free readings
+/// and no other, and the wait pauses only after a reading that names a
+/// holder. That outcome, and a wait that could not make a reading, prove
+/// nothing of the release: where the
 /// kernel's lock table cannot name the file (btrfs subvolumes, overlayfs)
 /// nothing can be read, and one reading can skip a held entry (the kernel
 /// hands the table out a page at a time and resumes by position). Such a run
@@ -773,10 +777,14 @@ fn child_root_released(outcome: &meerkat_meta::ChildMobStandDownOutcome) -> bool
 /// The three readings made before the wait are printed and decide nothing:
 /// beside a wait that read no holder they tell whether a reading could name
 /// the holder here.
+///
+/// No assertion is an upper bound on elapsed time: "at once" is the count of
+/// the wait's readings, which a host that is slow over the lock table does
+/// not change. The times are printed.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reopen_waits_until_the_execution_custody_is_released() {
-    use custody_wait::CustodyWait;
+    use custody_wait::{CustodyWait, FREE_READINGS};
 
     const HELD_FOR: Duration = Duration::from_millis(400);
     /// The readings of the lock table printed before the wait, as many as
@@ -816,28 +824,26 @@ async fn a_reopen_waits_until_the_execution_custody_is_released() {
         std::thread::sleep(HELD_FOR);
         drop(held);
     });
-    let outcome = custody_wait::predecessor_custody_wait(temp.path()).await;
+    let (outcome, wait_readings) =
+        custody_wait::predecessor_custody_wait_counted(temp.path()).await;
     let waited = started.elapsed();
     eprintln!(
-        "the wait's own outcome: {outcome:?} ({}) after {waited:?}",
+        "the wait's own outcome: {outcome:?} ({}) after {waited:?} and {wait_readings} readings",
         outcome_words(outcome)
     );
     match outcome {
-        CustodyWait::HeldThenReleased => {
-            assert!(
-                waited >= HELD_FOR,
-                "the wait ended after {waited:?}, before the holder released"
-            );
-            assert!(
-                waited < Duration::from_secs(5),
-                "the wait went on for {waited:?} after the holder released"
-            );
-        }
+        // The wait ended on its free readings, not at its bound: that is
+        // what this outcome says, and a host's speed does not change it.
+        CustodyWait::HeldThenReleased => assert!(
+            waited >= HELD_FOR,
+            "the wait ended after {waited:?}, before the holder released"
+        ),
         CustodyWait::NeverSeen => {
-            assert!(
-                waited < HELD_FOR,
-                "a wait that read no holder ended {waited:?} after the row's clock started, \
-                 not at once"
+            assert_eq!(
+                wait_readings, FREE_READINGS,
+                "a wait that read no holder made {wait_readings} readings, not the \
+                 {FREE_READINGS} free ones of a wait that returns at once ({waited:?} after \
+                 the row's clock started)"
             );
             eprintln!("{}", release_not_observed_line(outcome, waited, &before));
         }
@@ -852,15 +858,24 @@ async fn a_reopen_waits_until_the_execution_custody_is_released() {
     release.join().expect("the holder's thread");
 
     let started = std::time::Instant::now();
-    let outcome = custody_wait::predecessor_custody_wait(temp.path()).await;
+    let (outcome, wait_readings) =
+        custody_wait::predecessor_custody_wait_counted(temp.path()).await;
     let waited = started.elapsed();
+    eprintln!(
+        "with no holder the wait's own outcome: {outcome:?} ({}) after {waited:?} and \
+         {wait_readings} readings",
+        outcome_words(outcome)
+    );
     assert!(
         matches!(outcome, CustodyWait::NeverSeen | CustodyWait::Unavailable),
         "with no holder the wait reported {outcome:?}"
     );
+    // At once: the free readings and no other (fewer when one could not be
+    // made), so no pause, whatever each reading took.
     assert!(
-        waited < Duration::from_secs(1),
-        "with no holder the wait took {waited:?}"
+        wait_readings <= FREE_READINGS,
+        "with no holder the wait made {wait_readings} readings in {waited:?}, more than the \
+         {FREE_READINGS} free ones of a wait that returns at once"
     );
 }
 

@@ -2926,8 +2926,16 @@ async fn identity_first_reconcile_publishes_nonterminal_status_before_provider_w
 /// reaches roster discovery while the old warm's build is still blocked in
 /// the host, and nothing the old warm does once that build ends completes
 /// the new pass's barrier.
+///
+/// The row lets the old build end and waits until Core has finished the wake
+/// it belonged to (the member's lifecycle has settled) before it reads the
+/// status and before roster discovery resumes. So the new pass declares the
+/// identity with no wake in flight, on a fast host and on a loaded one. Its
+/// bounds only catch a hang.
 #[tokio::test]
 async fn identity_first_superseded_warm_task_cannot_complete_new_reconcile_barrier() {
+    /// Long enough for a loaded host; a step that takes this long hangs.
+    const BOUND: Duration = Duration::from_mins(1);
     let tmp = tempfile::tempdir().unwrap();
     let roster_permits = Arc::new(tokio::sync::Semaphore::new(1));
     let roster = Arc::new(GatedRosterProvider {
@@ -2963,7 +2971,7 @@ async fn identity_first_superseded_warm_task_cannot_complete_new_reconcile_barri
         .expect("initial lazy bootstrap should start background warming"),
     );
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(BOUND, async {
         while customizer.entered.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -2978,7 +2986,7 @@ async fn identity_first_superseded_warm_task_cannot_complete_new_reconcile_barri
     // The new pass abandons the warm: it reaches roster discovery while the
     // old warm's build, inside Core's wake, is still blocked in the host.
     let identity_runtime = runtime.identity_runtime().unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(BOUND, async {
         while roster.entered.load(Ordering::SeqCst) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2995,9 +3003,24 @@ async fn identity_first_superseded_warm_task_cannot_complete_new_reconcile_barri
 
     // The old warm's build ends while the new pass is still in flight; the
     // wake it belonged to is Core's to finish, and nothing of the abandoned
-    // warm writes the new pass's status.
+    // warm writes the new pass's status. The row waits for that wake's end
+    // itself, the member's settled lifecycle, not for a length of time.
     build_permits.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let member = meerkat_meta::member_comms_id::mob_member_id("agent:alpha");
+    let settlement = runtime
+        .mob_handle()
+        .wait_member_lifecycle_settled(&member, BOUND)
+        .await
+        .expect("Core answers for the abandoned wake's lifecycle");
+    assert!(
+        matches!(
+            settlement,
+            meerkat_mob::MemberLifecycleSettlement::Settled
+                | meerkat_mob::MemberLifecycleSettlement::NothingInFlight
+        ),
+        "the abandoned warm's wake did not finish within {BOUND:?} of its build's end: \
+         {settlement:?}"
+    );
     let still = identity_runtime.identity_bootstrap_status();
     assert!(!still.complete, "{still:?}");
     assert!(

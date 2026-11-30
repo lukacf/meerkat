@@ -45,6 +45,10 @@ struct Counts {
     /// decided on them.
     #[cfg(any(test, feature = "test-support"))]
     open_labels: std::sync::Mutex<Vec<&'static str>>,
+    /// The site label of every guard ever taken, in the order taken. Kept
+    /// for tests only: nothing is decided on them.
+    #[cfg(any(test, feature = "test-support"))]
+    taken_labels: std::sync::Mutex<Vec<&'static str>>,
 }
 
 impl Counts {
@@ -58,6 +62,10 @@ impl Counts {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if open {
                 labels.push(label);
+                self.taken_labels
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(label);
             } else if let Some(at) = labels.iter().position(|held| *held == label) {
                 labels.swap_remove(at);
             }
@@ -146,6 +154,17 @@ impl WorkGuardCounter {
             .clone();
         labels.sort_unstable();
         labels
+    }
+
+    /// The site label of every guard ever taken, in the order taken. For
+    /// tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn taken_labels(&self) -> Vec<&'static str> {
+        self.counts
+            .taken_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Guards taken and not yet ended.

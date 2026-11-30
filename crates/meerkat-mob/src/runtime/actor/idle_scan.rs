@@ -952,6 +952,8 @@ impl MobActor {
             ScanAsk::Local { comms } => Some(comms),
             _ => None,
         });
+        #[cfg(test)]
+        test_seam::run_before_marks(&self.definition.id, attempt).await;
         for mark in self.idle_marks.inbox_handovers() {
             let object = mark.comms.as_ref().and_then(std::sync::Weak::upgrade);
             let inbox = match object.as_ref() {
@@ -1517,6 +1519,48 @@ pub(in crate::runtime) mod test_seam {
 
     pub(super) async fn run_between_passes(mob_id: &MobId, attempt: usize) {
         let hook = hooks()
+            .iter()
+            .find(|(hooked, _)| hooked == mob_id)
+            .map(|(_, hook)| Arc::clone(hook));
+        if let Some(hook) = hook {
+            hook(attempt).await;
+        }
+    }
+
+    static BEFORE_MARKS: Mutex<Vec<(MobId, BetweenPasses)>> = Mutex::new(Vec::new());
+
+    fn before_marks_hooks() -> std::sync::MutexGuard<'static, Vec<(MobId, BetweenPasses)>> {
+        BEFORE_MARKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A row's hook before `mob_id`'s scans read the marks, until dropped.
+    pub(in crate::runtime) struct BeforeMarksHook {
+        mob_id: MobId,
+    }
+
+    /// Run `hook` in every attempt of `mob_id`'s scans after the
+    /// accounting's second reading and the store reads (steps 4 and 5) and
+    /// before the marks are read (step 6), while the returned value lives.
+    pub(in crate::runtime) fn before_marks<F>(mob_id: &MobId, hook: F) -> BeforeMarksHook
+    where
+        F: Fn(usize) -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
+    {
+        before_marks_hooks().push((mob_id.clone(), Arc::new(hook)));
+        BeforeMarksHook {
+            mob_id: mob_id.clone(),
+        }
+    }
+
+    impl Drop for BeforeMarksHook {
+        fn drop(&mut self) {
+            before_marks_hooks().retain(|(mob_id, _)| mob_id != &self.mob_id);
+        }
+    }
+
+    pub(super) async fn run_before_marks(mob_id: &MobId, attempt: usize) {
+        let hook = before_marks_hooks()
             .iter()
             .find(|(hooked, _)| hooked == mob_id)
             .map(|(_, hook)| Arc::clone(hook));

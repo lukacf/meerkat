@@ -1656,6 +1656,97 @@ async fn an_item_in_a_marked_object_is_busy_and_a_gone_object_is_unknown() {
     );
 }
 
+/// A HAND-OVER RAISED BESIDE THE SCAN'S READ OF ITS MARKS. Work that is not
+/// the actor's own step (a delegation that seats and wires a helper, for
+/// one) takes a work guard, marks the object it is about to hand an item
+/// to, and then sends. Here that happens after the scan's last reading of
+/// the guards and before it reads the marks: the row takes a guard, marks
+/// an object that is not the second member's current one, and the scan
+/// reads that object empty, the item not yet sent. The guard is the mob's
+/// work, so that observation stands busy, and the mark stands: its item is
+/// still to come. The item is then put into the object and the guard
+/// settled: the next observation reads the marked object and stands busy
+/// by the second member's work. An empty read beside a guard must end no
+/// mark, or the item would sit in an object that no mark names and no
+/// member read reads.
+#[tokio::test]
+async fn a_hand_over_raised_beside_the_scans_read_of_its_marks_keeps_its_mark() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("beside").await;
+    scene.observed_idle().await;
+    let marks = Arc::clone(&scene.handle.idle_marks);
+    let mob_id = scene.handle.mob_id().clone();
+
+    // An object that is not the one the provisioner hands out for the
+    // second member, and that no session drains.
+    let raw = Arc::new(
+        meerkat_comms::CommsRuntime::inproc_only("scan-raised-beside-the-read")
+            .expect("create a comms runtime"),
+    );
+    let object: Arc<dyn CoreCommsRuntime> = raw.clone();
+    let held: Arc<std::sync::Mutex<Option<crate::runtime::work_guard::WorkGuard>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let hook = {
+        let guards = scene.handle.work_guards.clone();
+        let marks = Arc::clone(&marks);
+        let object = Arc::clone(&object);
+        let session = scene.second_session.clone();
+        let held = Arc::clone(&held);
+        test_seam::before_marks(&mob_id, move |attempt| {
+            if attempt == 1 {
+                // The guard first, then the mark, as every such site does;
+                // the item is sent only after the observation has answered.
+                *held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(guards.take("row_hand_over"));
+                marks.note_inbox_handover(&session, &object, None, HandoverSite::Row);
+            }
+            Box::pin(async {})
+        })
+    };
+    let beside = scene.handle.observe_idle().await.expect("observe");
+    drop(hook);
+    eprintln!("ROW a guard and a mark taken beside the read of the marks: {beside:?}");
+    assert_eq!(
+        beside.standing(),
+        MobStanding::Busy,
+        "a guard taken beside the read is the mob's work: {beside:?}"
+    );
+    assert!(
+        marks
+            .inbox_handovers()
+            .iter()
+            .any(|mark| mark.session_id == scene.second_session),
+        "the mark stands: the empty read came before its item"
+    );
+
+    // The item is sent, and the work ends.
+    let injector = raw.event_injector();
+    let _ = meerkat_core::EventInjector::inject(
+        injector.as_ref(),
+        ContentInput::Text("the item the mark was raised for".to_string()),
+        meerkat_core::config::PlainEventSource::Rpc,
+        HandlingMode::Queue,
+        None,
+    );
+    let guard = held
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("the hook took the guard");
+    guard.settle();
+
+    let after = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW the item sits in the marked object: {after:?}");
+    assert_eq!(
+        after.standing(),
+        MobStanding::Busy,
+        "the item in the marked object is the second member's work: {after:?}"
+    );
+    assert_eq!(after.accounted.member_work, 1, "{after:?}");
+}
+
 /// A CANCELLED FLOW RUN NAMES THE MEMBERS IT DROVE. Two members; a flow run
 /// dispatches a turn to one of them (the other's role is not the step's)
 /// and the turn is held, so the run's cancel passes its grace and the actor

@@ -1184,6 +1184,71 @@ async fn a_returned_delegation_asks_its_helpers_retirement_no_second_time() {
     );
 }
 
+/// A DELEGATION RUN IN ITS CALLER'S FUTURE HOLDS A WORK GUARD WHILE IT SEATS
+/// AND WIRES ITS HELPER. The wiring marks the inboxes it sends its notices
+/// to, and the idle scan trusts a mark's empty read only when no work guard
+/// was taken beside it; so the two forms that run in the caller's own
+/// future (`execute` and `start`) each take one guard of their own, and it
+/// is released when the seating and wiring are done, on a start that
+/// succeeds and on one that is refused alike.
+#[tokio::test]
+async fn a_delegation_in_its_callers_future_holds_a_work_guard_while_it_seats_and_wires() {
+    const SEATING: &str = "delegation_seating";
+    let (handle, _service) = delegation_mob("helper-trust-guarded").await;
+    let caller_name = "caller/lead/guarded";
+    let caller = caller_runtime(caller_name);
+    let caller_dyn: Arc<dyn CoreCommsRuntime> = caller.clone();
+    let delegation_service = DelegationExecutionService::new(handle.clone());
+    let seatings = |handle: &MobHandle| {
+        handle
+            .work_guards
+            .taken_labels()
+            .into_iter()
+            .filter(|label| *label == SEATING)
+            .count()
+    };
+    let seating_open = |handle: &MobHandle| handle.work_guards.open_labels().contains(&SEATING);
+
+    // The one-call form.
+    let helper = AgentIdentity::from("helper-guarded");
+    delegation_service
+        .execute(delegation_from(&helper, caller_name, &caller_dyn))
+        .await
+        .expect("the delegation succeeds");
+    eprintln!(
+        "ROW the guards a one-call delegation took: {:?}",
+        handle.work_guards.taken_labels()
+    );
+    assert_eq!(seatings(&handle), 1, "the one-call form took its guard");
+    assert!(!seating_open(&handle), "and released it");
+
+    // The started form.
+    let started = AgentIdentity::from("helper-guarded-started");
+    let execution = delegation_service
+        .start(delegation_from(&started, caller_name, &caller_dyn))
+        .await
+        .expect("the delegation starts");
+    assert_eq!(seatings(&handle), 2, "the started form took its guard");
+    assert!(
+        !seating_open(&handle),
+        "released when the start has returned"
+    );
+
+    // A start that is refused: the helper's name is a member already.
+    let refused = delegation_service
+        .start(delegation_from(&started, caller_name, &caller_dyn))
+        .await;
+    assert!(refused.is_err(), "a second helper under a seated name");
+    assert_eq!(seatings(&handle), 3, "the refused start took its guard too");
+    assert!(!seating_open(&handle), "and released it on its way out");
+
+    let terminal = execution.await_terminal().await;
+    delegation_service
+        .retire_terminalized(&terminal)
+        .await
+        .expect("the started helper is retired by its own delegation");
+}
+
 /// A WIRED DELEGATE HELPER'S INBOX IS MARKED FOR THE IDLE SCAN. The notice a
 /// helper's wiring sends to the helper is addressed by the helper's comms
 /// name: the wiring's site marks the helper's object (the one it read, and

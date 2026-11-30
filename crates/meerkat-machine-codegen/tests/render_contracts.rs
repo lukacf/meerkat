@@ -1332,28 +1332,34 @@ fn meerkat_defer_sweep_staged_rollback_arms_follow_every_published_variant() {
 /// MeerkatMachine's replay of a live channel's close appends and moves
 /// nothing published. Its two inputs and two effects are declared last in
 /// their lists: `AbandonQueuedInput` and `QueuedInputAbandonResolved`, the
-/// last input and effect 0.9.19 published, keep their indexes (427 and 266)
-/// and the replay's members directly follow them, in `Input`, `InputKind`,
-/// `Effect` and `EffectKind` alike. Its fifteen arms are on the late tail:
-/// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
-/// `TransitionId` variant 0.9.19 published, keeps index 2890, the defer
-/// sweep's five arms follow it, and the replay's arms directly follow
-/// those. An input or effect declared beside its siblings mid-list, or an
-/// arm left off the late tail, moves one of these pins.
+/// last input and effect 0.9.19 published, keep their indexes (427 and 266),
+/// and the replay's members directly follow the last member that landed
+/// before them (`PeerMarkedInputSessionEnded` and
+/// `InboundPeerIdClaimResolved`, of the peer input outcome), in `Input`,
+/// `InputKind`, `Effect` and `EffectKind` alike. Its fifteen arms are on the
+/// late tail: `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`,
+/// the last `TransitionId` variant 0.9.19 published, keeps index 2890, the
+/// defer sweep's five arms follow it, and the replay's arms directly follow
+/// the last arm that landed before them
+/// (`PeerInputEndedSettledMessageStopped`). An input or effect declared
+/// beside its siblings mid-list, or an arm left off the late tail, moves
+/// one of these pins.
 #[test]
 fn meerkat_live_close_replay_members_follow_every_published_variant() {
     let rendered = render_machine_kernel_module(&meerkat_machine());
     let input = (
         "AbandonQueuedInput",
         427,
+        "PeerMarkedInputSessionEnded",
         ["BeginLiveCloseReplay", "EndLiveCloseReplay"],
     );
     let effect = (
         "QueuedInputAbandonResolved",
         266,
+        "InboundPeerIdClaimResolved",
         ["LiveCloseReplayBegun", "LiveCloseReplayEnded"],
     );
-    for (name, (published_last, published_index, appended)) in [
+    for (name, (published_last, published_index, landed_last, appended)) in [
         ("Input", input),
         ("InputKind", input),
         ("Effect", effect),
@@ -1367,10 +1373,18 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
             Some(published_index),
             "`{name}::{published_last}`, the last variant 0.9.19 published, keeps its index"
         );
+        let landed_index = variants
+            .iter()
+            .position(|variant| variant == landed_last)
+            .expect("the last member that landed before the replay's is a rendered variant");
+        assert!(
+            landed_index > published_index,
+            "`{name}::{landed_last}` landed after the last variant 0.9.19 published"
+        );
         assert_eq!(
-            variants[published_index + 1..published_index + 1 + appended.len()].to_vec(),
+            variants[landed_index + 1..landed_index + 1 + appended.len()].to_vec(),
             appended.map(str::to_owned).to_vec(),
-            "the replay's members directly follow the last `{name}` variant 0.9.19 published"
+            "the replay's members directly follow the last `{name}` member that landed before them"
         );
     }
 
@@ -1380,12 +1394,22 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
         .position(|variant| variant == "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning")
         .expect("the named variant is a rendered TransitionId variant");
     assert_eq!(published_last, 2890);
-    // The last arm that landed before the replay's: the defer sweep's.
-    let landed_last = variants
+    // The defer sweep's five arms directly follow the last published one.
+    let sweep_last = variants
         .iter()
         .position(|variant| variant == "DeferInputBehindBacklogEndedByStagedRollbackStopped")
         .expect("the named variant is a rendered TransitionId variant");
-    assert_eq!(landed_last, published_last + 5);
+    assert_eq!(sweep_last, published_last + 5);
+    // The last arm that landed before the replay's: the peer input
+    // outcome's.
+    let landed_last = variants
+        .iter()
+        .position(|variant| variant == "PeerInputEndedSettledMessageStopped")
+        .expect("the named variant is a rendered TransitionId variant");
+    assert!(
+        landed_last > sweep_last,
+        "the peer input outcome's arms follow the defer sweep's"
+    );
     let arms = [
         "BeginLiveCloseReplayIdle",
         "BeginLiveCloseReplayAttached",

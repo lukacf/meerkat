@@ -1337,22 +1337,20 @@ mod tests {
         for round in 0..3 {
             let answered = composed_words(&state, &launch).await;
             println!("ROW the helper mob not loaded ({round}): {answered}");
-            assert_eq!(answered["standing"], json!("unknown"), "{answered}");
-            assert_eq!(
-                answered["causes"],
-                json!(["owned_mob_members_unread"]),
-                "{answered}"
-            );
-            assert!(answered.get("composed").is_none(), "{answered}");
             assert_eq!(
                 answered,
-                json!(
-                    state
-                        .mob_own_standing(&launch)
-                        .await
-                        .expect("the mob's own standing")
-                ),
-                "the answer is the mob's own word"
+                json!({
+                    "mob_id": launch.as_str(),
+                    "standing": "unknown",
+                    "causes": ["owned_mob_members_unread"],
+                    "counts": {
+                        "foreground_owners": 0,
+                        "parked_admission": 0,
+                        "roster_transitions": 0,
+                        "runs": 0,
+                    },
+                }),
+                "the answer is the mob's own word, whole and without a mark"
             );
         }
         let inventory = state.mob_inventory().await.expect("the inventory");
@@ -1492,17 +1490,21 @@ mod tests {
         assert_eq!(own_reading(&after), OwnReading::Idle, "{after:?}");
         assert!(after.unread.is_none(), "{after:?}");
 
+        // The mob's own word after the load, whole: `idle`, its own counts,
+        // no cause and no mark.
+        let own_idle = json!({
+            "mob_id": launch.as_str(),
+            "standing": "idle",
+            "counts": {
+                "foreground_owners": 0,
+                "parked_admission": 0,
+                "roster_transitions": 0,
+                "runs": 0,
+            },
+        });
         let answered = composed_words(&state, &launch).await;
-        let own_words = json!(
-            state
-                .mob_own_standing(&launch)
-                .await
-                .expect("the mob's own standing")
-        );
         println!("ROW after the load, mob/standing: {answered}");
-        assert_eq!(answered["standing"], json!("idle"), "{answered}");
-        assert!(answered.get("composed").is_none(), "{answered}");
-        assert_eq!(answered, own_words, "the answer is the mob's own word");
+        assert_eq!(answered, own_idle, "the answer is the mob's own word");
 
         // The helper mob busy (an owner lease): the answer for the launch
         // is still the mob's own word, without a mark.
@@ -1512,17 +1514,7 @@ mod tests {
         println!("ROW after the load, the helper mob leased: helper {helper_words}");
         println!("ROW after the load, the helper mob leased: launch {beside_busy}");
         assert_eq!(helper_words["standing"], json!("busy"), "{helper_words}");
-        assert!(beside_busy.get("composed").is_none(), "{beside_busy}");
-        assert_eq!(
-            beside_busy,
-            json!(
-                state
-                    .mob_own_standing(&launch)
-                    .await
-                    .expect("the mob's own standing")
-            ),
-            "the answer is the mob's own word"
-        );
+        assert_eq!(beside_busy, own_idle, "the answer is the mob's own word");
         drop(lease);
         drop(launch_handle);
         drop(helper_handle);

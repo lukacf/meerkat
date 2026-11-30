@@ -257,7 +257,9 @@ pub enum InboundIdClaim {
 /// entry point above, and keeps the session for the successor. Where the
 /// session commits each round, that unregister keeps the eligible queued
 /// inputs queued for the successor's first wake; every other input ends
-/// stopped.
+/// stopped. A seat session that no build created has no registration, and
+/// a mob without a runtime adapter unregisters none: nothing is ended or
+/// sent then.
 ///
 /// Not ends of the session. The session lives on and that input's record
 /// stands, with nothing owed for it:
@@ -310,9 +312,9 @@ pub enum InboundIdClaim {
 ///   no input and runs no pass.
 /// - A destroy whose step fails after its durable commit (the session's
 ///   own transition is not applied, or the publication of the inputs it
-///   ended cannot be prepared or fails) runs no pass: what is owed then
-///   stays owed, unsent, unless a later end of the same registration runs
-///   its pass.
+///   ended cannot be prepared or fails), or whose task ends before it
+///   answers, runs no pass: what is owed then stays owed, unsent, unless a
+///   later end of the same registration runs its pass.
 /// - A destroy or a sweep of a retired runtime whose calling future is
 ///   dropped before the pass leaves what it ended committed and runs no
 ///   pass: what is owed then stays owed, unsent, unless a later end of the

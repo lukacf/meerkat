@@ -745,7 +745,9 @@ the member's current run, which is no end, then releases the old
 incarnation's registration by an unregister (the last entry above) and keeps
 the session for the successor. Where the session commits each round, that
 unregister keeps the eligible queued inputs queued for the successor's first
-wake; every other input ends stopped.
+wake; every other input ends stopped. A seat session that no build created
+has no registration, and a mob without a runtime adapter unregisters none:
+nothing is ended or sent then.
 
 These are not ends, and the session's record of such an input stands: a
 reset, the recall of one queued input (which ends that input and no other), a
@@ -779,8 +781,9 @@ learned nothing about its input.
   pass.
 - A destroy whose step fails after its durable commit (the session's own
   transition is not applied, or the publication of the inputs it ended cannot
-  be prepared or fails) runs no pass: what is owed then stays owed, unsent,
-  unless a later end of the same registration runs its pass.
+  be prepared or fails), or whose task ends before it answers, runs no pass:
+  what is owed then stays owed, unsent, unless a later end of the same
+  registration runs its pass.
 - A destroy or a sweep of a retired runtime whose calling future is dropped
   before the pass leaves what it ended committed and runs no pass: what is
   owed then stays owed, unsent, unless a later end of the same registration

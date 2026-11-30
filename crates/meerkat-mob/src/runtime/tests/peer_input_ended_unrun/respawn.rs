@@ -20,7 +20,9 @@
 //! session is kept for the successor (`retirement_release_kept_session`).
 //! Where the session commits each round, that unregister keeps the
 //! eligible queued inputs queued for the successor's first wake; every
-//! other input ends stopped.
+//! other input ends stopped. A seat session that no build created has no
+//! registration, and a mob without a runtime adapter unregisters none:
+//! nothing is ended or sent then.
 
 use super::*;
 

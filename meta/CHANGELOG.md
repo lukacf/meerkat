@@ -141,6 +141,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
 
+- Console: a key typed into the composer while a reply streams no longer
+  reads the document's selection. A typed key moves the caret, and three
+  listeners of the transcript (the scroll position, the window of mounted
+  turns and the quote button) read the selection for every such change;
+  just after a streamed token had changed the page, that read made the
+  browser lay the page out at once, inside the key's own event. They now
+  leave a text field's own selection change unread, unless they hold
+  something it could release (a pinned selection, a shown quote button).
+  A selection made in the transcript is read as before. The browser typing
+  bench (`npm run perf:typing:browser`) prints the number of forced
+  layouts with the tokens streamed and four decimals, and its failure line
+  says that script read layout while it was dirty, where it said that a
+  streamed token did.
+
 ### Upgrade notes
 
 - A host that speaks JSON-RPC to the stdio gateway itself, never calls `meta/decisions/list`, and treats a notification it does not expect as an error now receives a `meta/decisions/notice` for each durable decision the runtime opens and for each one already open when it connects: ignore the notification, or read it. The sentence "a host that never lists decisions receives no notices" no longer holds. Hosts on the SDKs see no change unless they registered a notice handler.

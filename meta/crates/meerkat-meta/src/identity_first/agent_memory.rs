@@ -32,6 +32,10 @@ const MAX_MEMORY_ENTRIES: usize = 64;
 const MAX_RECALL_TIMEOUT_MS: u64 = 30_000;
 const MIN_CONTEXTUAL_RELEVANCE_SCORE: usize = 2;
 const MAX_MEMORY_TAGS: usize = 32;
+/// The bound of the `epistemic:` tags of one record, which an edit keeps
+/// beside the tags its request names: the most a record held before plus
+/// the most one request names.
+const MAX_LEARNED_MEMORY_TAGS: usize = 2 * MAX_MEMORY_TAGS;
 const MAX_MEMORY_TAG_BYTES: usize = 64;
 const MAX_MARKDOWN_MEMORY_FILE_BYTES: usize = 8 * 1024 * 1024;
 // Record markers of the retired markdown format, which only the one-shot
@@ -3133,9 +3137,31 @@ fn recall_query_terms(request: &AgentMemoryRecallRequest) -> BTreeSet<String> {
 }
 
 pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AgentMemoryError> {
-    if tags.len() > MAX_MEMORY_TAGS {
+    // A tag that records how a fact was learned is kept across edits
+    // (`MemoryRecordEdit::applied_to`), so it is not one of the tags a writer
+    // names and does not count against their limit: an edit that names the
+    // most tags a request may is taken for a record that holds such a tag
+    // too. The kept tags are bounded on their own, at twice the limit: a
+    // record a released build wrote holds at most the limit of them, and a
+    // request names at most the limit, so the two together are always
+    // taken, and no sequence of requests grows them past that bound.
+    let learned = tags
+        .iter()
+        .filter(|tag| {
+            tag.trim()
+                .to_ascii_lowercase()
+                .starts_with(crate::memory::records::EPISTEMIC_TAG_PREFIX)
+        })
+        .count();
+    if tags.len() - learned > MAX_MEMORY_TAGS {
         return Err(AgentMemoryError::InvalidRecord(format!(
             "tags must contain at most {MAX_MEMORY_TAGS} entries"
+        )));
+    }
+    if learned > MAX_LEARNED_MEMORY_TAGS {
+        return Err(AgentMemoryError::InvalidRecord(format!(
+            "tags must contain at most {MAX_LEARNED_MEMORY_TAGS} `{}` entries",
+            crate::memory::records::EPISTEMIC_TAG_PREFIX
         )));
     }
     let mut normalized = BTreeSet::new();
@@ -4523,6 +4549,401 @@ memory = false
         }
 
         assert!(unmet.is_empty(), "{unmet:#?}");
+        Ok(())
+    }
+
+    /// Every record a recall without a query answers; none when the tool
+    /// answers that there is none.
+    async fn recalled_records(
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+        let (text, is_error) =
+            call_memory_tool(dispatcher, serde_json::json!({"action": "recall"})).await?;
+        if is_error {
+            return Err(format!("recall failed: {text}").into());
+        }
+        if text.contains("No matching memory records") {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// The id the tool names the one record of the store by.
+    async fn the_one_record_id(
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
+    ) -> Result<String, Box<dyn Error>> {
+        let records = recalled_records(dispatcher).await?;
+        assert_eq!(records.len(), 1, "{records:?}");
+        Ok(records[0]["memory_id"]
+            .as_str()
+            .ok_or("a recalled record names its id")?
+            .to_string())
+    }
+
+    /// Replace the revision `prior` as a whole in the store, the way the
+    /// store's own supersede does: the id of the revision that supersedes it.
+    async fn superseding_revision(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        prior: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<MemoryId, Box<dyn Error>> {
+        let receipt = provider
+            .supersede_authored(
+                &own_identity_scope(),
+                prior,
+                NewMemoryRecord {
+                    kind: crate::memory::records::MemoryKind::Fact,
+                    title: title.to_string(),
+                    description: String::new(),
+                    body: body.to_string(),
+                    tags: Vec::new(),
+                    evidence: Vec::new(),
+                    verification: None,
+                },
+                crate::memory::records::MemoryAuthor::Agent {
+                    identity: identity()?.as_str().to_string(),
+                },
+            )
+            .await?;
+        Ok(receipt.memory_id)
+    }
+
+    /// A forget that holds the id of an earlier revision forgets the record:
+    /// the record is recalled no more.
+    #[tokio::test]
+    async fn memory_tool_a_forget_by_an_earlier_revisions_id_forgets_the_record()
+    -> Result<(), Box<dyn Error>> {
+        const TITLE: &str = "Deploy window";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": "Deploys go out on Tuesdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let record_id = the_one_record_id(&dispatcher).await?;
+
+        // Two whole replacements in the store: `earlier` names a revision that
+        // a later one superseded.
+        let earlier = superseding_revision(
+            &provider,
+            &record_id,
+            TITLE,
+            "Deploys go out on Wednesdays.",
+        )
+        .await?;
+        let latest =
+            superseding_revision(&provider, &earlier, TITLE, "Deploys go out on Thursdays.")
+                .await?;
+        assert_ne!(earlier, record_id);
+        assert_ne!(latest, earlier);
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "forget", "memory_id": earlier}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let left = recalled_records(&dispatcher).await?;
+        assert!(
+            left.is_empty(),
+            "the forget answered {text:?} and the record is still recalled: {left:?}"
+        );
+        Ok(())
+    }
+
+    /// Remembering content the store already holds as a record's active
+    /// revision answers that record's id and stores no second record.
+    #[tokio::test]
+    async fn memory_tool_remembering_held_content_answers_the_records_id()
+    -> Result<(), Box<dyn Error>> {
+        const TITLE: &str = "Escalation contact";
+        const EDITED_BODY: &str = "Page the platform on-call first.";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider, AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": "Page the release manager first.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let record_id = the_one_record_id(&dispatcher).await?;
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": record_id,
+                "title": TITLE,
+                "body": EDITED_BODY,
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+
+        // The same title and body again: the store holds them already.
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "remember", "title": TITLE, "body": EDITED_BODY}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains(record_id.as_str()),
+            "remembering content the record already holds answers the record {record_id}: {text}"
+        );
+        let records = recalled_records(&dispatcher).await?;
+        assert_eq!(records.len(), 1, "no second record: {records:?}");
+        assert_eq!(records[0]["memory_id"], record_id.as_str(), "{records:?}");
+        Ok(())
+    }
+
+    /// A held record is forgotten by the id its write was answered with.
+    #[tokio::test]
+    async fn memory_tool_forgets_a_held_record_by_its_id() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        // Every write of the tool is held, whatever the session has read.
+        store.set_llm_write_gate(Arc::new(TaintLlmWriteGate::new(
+            None,
+            AgentMemoryLlmWrites::Quarantined,
+        )));
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": "Vendor hotline",
+                "body": "The vendor's hotline answers on weekdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("QUARANTINED"), "{text}");
+
+        let panel = provider
+            .as_memory_panel_store()
+            .ok_or("the store lists its records")?;
+        let held = panel
+            .records_page(DEFAULT_REALM, None, None, Some("quarantined"), 8, None)
+            .await?
+            .records;
+        assert_eq!(held.len(), 1, "{held:?}");
+        let held_id = held[0].id.clone();
+        assert!(
+            text.contains(held_id.as_str()),
+            "the write's answer names the held record {held_id}: {text}"
+        );
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "forget", "memory_id": held_id}),
+        )
+        .await?;
+        assert!(!is_error, "a held record is forgotten by its id: {text}");
+        let forgotten = panel
+            .record_by_id(DEFAULT_REALM, &held_id)
+            .await?
+            .ok_or("the forgotten record's row stays")?;
+        assert_eq!(
+            forgotten.status,
+            crate::memory::records::RecordStatus::Tombstoned,
+            "{forgotten:?}"
+        );
+        Ok(())
+    }
+
+    /// An update of a record that is held for review is refused, and the
+    /// refusal says that it is held.
+    #[tokio::test]
+    async fn memory_tool_an_update_of_a_held_record_says_it_is_held() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        // Every write of the tool is held, whatever the session has read.
+        store.set_llm_write_gate(Arc::new(TaintLlmWriteGate::new(
+            None,
+            AgentMemoryLlmWrites::Quarantined,
+        )));
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": "Vendor hotline",
+                "body": "The vendor's hotline answers on weekdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let held = provider
+            .as_memory_panel_store()
+            .ok_or("the store lists its records")?
+            .records_page(DEFAULT_REALM, None, None, Some("quarantined"), 8, None)
+            .await?
+            .records;
+        assert_eq!(held.len(), 1, "{held:?}");
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": held[0].id,
+                "body": "The vendor's hotline answers every day.",
+            }),
+        )
+        .await?;
+        assert!(is_error, "an update of a held record is refused: {text}");
+        assert!(
+            text.contains("held for review"),
+            "the refusal says the record is held: {text}"
+        );
+        Ok(())
+    }
+
+    /// The tags a writer names are limited as released, and the tags that say
+    /// how a fact was learned (`epistemic:`), which an edit keeps beside the
+    /// named ones, are counted apart and bounded at twice that limit: a
+    /// record a released build wrote holds at most the limit of them and a
+    /// released request names at most the limit, so the two together are
+    /// always taken, and no request can grow them without a bound.
+    #[test]
+    fn the_tags_that_say_how_a_fact_was_learned_are_bounded_at_twice_the_limit() {
+        fn named(count: usize) -> impl Iterator<Item = String> {
+            (1..=count).map(|n| format!("tag-{n:02}"))
+        }
+        fn learned(count: usize) -> impl Iterator<Item = String> {
+            (1..=count).map(|n| format!("epistemic:source-{n:02}"))
+        }
+        let limit = MAX_MEMORY_TAGS;
+        let mut unmet = Vec::new();
+
+        // At both bounds a record is taken, with every tag kept.
+        match normalize_tags(named(limit).chain(learned(2 * limit)).collect()) {
+            Ok(tags) if tags.len() == 3 * limit => {}
+            other => unmet.push(format!(
+                "{limit} named tags beside {} `epistemic:` tags: {other:?}",
+                2 * limit
+            )),
+        }
+        // What a released request sends for a record a released build wrote:
+        // the limit of `epistemic:` tags named, the limit of them kept.
+        if let Err(error) = normalize_tags(learned(2 * limit).collect()) {
+            unmet.push(format!(
+                "{} `epistemic:` tags and no other are refused: {error}",
+                2 * limit
+            ));
+        }
+        // One named tag past the released limit is refused as released.
+        match normalize_tags(named(limit + 1).collect()) {
+            Err(AgentMemoryError::InvalidRecord(message))
+                if message == format!("tags must contain at most {limit} entries") => {}
+            other => unmet.push(format!("{} named tags: {other:?}", limit + 1)),
+        }
+        // One `epistemic:` tag past twice the limit is refused, and the
+        // refusal names that kind and its bound.
+        match normalize_tags(learned(2 * limit + 1).collect()) {
+            Err(AgentMemoryError::InvalidRecord(message))
+                if message.contains("epistemic:")
+                    && message.contains(&format!("at most {}", 2 * limit)) => {}
+            other => unmet.push(format!("{} `epistemic:` tags: {other:?}", 2 * limit + 1)),
+        }
+        assert!(unmet.is_empty(), "{unmet:#?}");
+    }
+
+    /// The text a build is given, with its memory index.
+    async fn build_text_with_the_index(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        config: &AgentMemoryConfig,
+    ) -> Result<String, Box<dyn Error>> {
+        let customizer = AgentMemoryCustomizer::new(provider.clone(), config.clone());
+        let mut built = draft();
+        customizer
+            .customize_build(&build_context()?, &durable_spec()?, &mut built)
+            .await?;
+        Ok(built.additional_instructions.join("\n"))
+    }
+
+    /// The memory index of a build names a record by the id the tool names it
+    /// by, after an edit as before it.
+    #[tokio::test]
+    async fn the_memory_index_names_a_record_by_its_id_after_an_edit() -> Result<(), Box<dyn Error>>
+    {
+        const TITLE: &str = "Release train";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let config = AgentMemoryConfig::default();
+        let dispatcher = recorder_dispatcher(provider.clone(), config.clone())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": "The release train leaves on the first Monday.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let record_id = the_one_record_id(&dispatcher).await?;
+        let row = format!("- {record_id} [");
+
+        let before = build_text_with_the_index(&provider, &config).await?;
+        assert!(
+            before.contains(&row),
+            "the index names the record {record_id}: {before}"
+        );
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": record_id,
+                "title": TITLE,
+                "body": "The release train leaves on the first Tuesday.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+
+        let after = build_text_with_the_index(&provider, &config).await?;
+        assert!(
+            after.contains(&row),
+            "after an edit the index names the record {record_id}: {after}"
+        );
         Ok(())
     }
 

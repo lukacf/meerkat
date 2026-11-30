@@ -6,8 +6,9 @@
 //! the machine's shell claims it to send it, before the transport is tried:
 //! at the input's own end by its completion bridge, or at the next retire,
 //! destroy, stop, retired sweep or unregister of the same registration, if
-//! one comes. Nothing else sends it and nothing persists it, so these paths
-//! lose it or leave it, and each is stated here as it is:
+//! one comes. Nothing else sends it and nothing persists it. On the paths
+//! below no answer is ever owed, or the send of a claimed answer is cut, or
+//! an answer stays owed and unsent; each is stated here as it is:
 //!
 //! - a degraded registration is discarded and reloaded from its store with
 //!   no stop, retire or unregister: nothing is sent, and its successor holds
@@ -45,16 +46,36 @@
 //!   if one comes;
 //! - an unregister that fails after it has stopped the session's comms
 //!   drain has no runtime left to send through, also at its retry;
-//! - a sweep of a retired runtime whose durable step fails, or whose
-//!   publication cannot be prepared, runs no pass;
+//! - a sweep of a retired runtime whose durable step fails or ends before
+//!   it answers, or whose publication cannot be prepared, runs no pass, and
+//!   one refused before it starts (the runtime is not retired, its
+//!   registration is gone, or the session is degraded) ends no input and
+//!   runs no pass;
+//! - a destroy whose step fails after its durable commit (the session's
+//!   own transition is not applied, or the publication of the inputs it
+//!   ended cannot be prepared or fails) returns before its pass: what is
+//!   owed then stays owed, unsent, unless a later end of the same
+//!   registration runs its pass;
+//! - the pass of a destroy and of the sweep of a retired runtime runs in
+//!   the future that called it, once the publication of the inputs it
+//!   ended has returned: a caller dropped before the pass leaves what was
+//!   ended committed and no pass run. The pass of a retire, of a stop and
+//!   of an unregister runs in work the runtime owns;
+//! - a claimed answer's send is tried once, and no timer sends what stays
+//!   owed (the bounded-pass row shows that a claimed answer is not sent
+//!   again and that the next end sends what stayed owed, not that nothing
+//!   else would);
 //! - an archive that retires a registration it loaded from the store
 //!   removes it before the pass, which then sends nothing;
 //! - the replacement of the runtime's executor is no end: the row in
 //!   `session_ends` runs that replacement's sweep through the driver, with
 //!   its reason, and no replacement;
-//! - a respawn that keeps the member's session starts the same retirement
-//!   as one that seats the successor on a new session: the mob crate's rows
-//!   run the second form only;
+//! - a respawn that keeps the member's session retires and destroys no
+//!   session: it cancels the member's current run, then unregisters the old
+//!   incarnation's registration and keeps the session for the successor,
+//!   with the eligible queued inputs kept queued where the session commits
+//!   each round and every other input stopped. The mob crate's rows run the
+//!   other form only, a successor seated on a new session;
 //! - whether a send that the pass's bound cuts reached the peer.
 
 use super::*;

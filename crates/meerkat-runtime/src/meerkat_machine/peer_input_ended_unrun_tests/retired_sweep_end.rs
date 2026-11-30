@@ -13,8 +13,11 @@
 //! The sweep's pass runs only once its durable step has succeeded and its
 //! publication has been prepared; from there it runs whatever that
 //! publication answers. A sweep that fails earlier returns before the pass
-//! and sends nothing: that is stated from the source alone, and the
-//! `unanswered_ends` module lists it.
+//! and sends nothing. A sweep that is refused before it starts (the runtime
+//! is not retired, its registration is gone, or the session is degraded)
+//! ends no input. The pass runs in the future that called the sweep, so a
+//! caller dropped before it runs none. All of that is stated from the
+//! source alone, and the `unanswered_ends` module lists it.
 
 use super::session_ends::record_left;
 use super::*;

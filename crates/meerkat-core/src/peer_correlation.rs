@@ -238,16 +238,26 @@ pub enum InboundIdClaim {
 /// - a retire of the runtime, also one whose later step fails;
 /// - the sweep of a retired runtime's pending inputs, once its durable step
 ///   has succeeded and its publication has been prepared;
-/// - a destroy of the runtime;
+/// - a destroy of the runtime, once every step of it has succeeded;
 /// - a stop of the runtime that leaves its registration standing;
 /// - an unregister of the registration, whose teardown stops the runtime.
 ///
-/// A mob's retirement of a member, and the retirement a respawn starts, end
-/// the member's session through these entry points. Where a respawn seats
-/// the successor on a new session, a sender reads at the respawn what it
-/// reads at a retirement, and the successor holds none of the retired
-/// incarnation's records. A respawn that keeps the member's session starts
-/// the same retirement of the old incarnation.
+/// The pass of a retire, of a stop and of an unregister runs in work the
+/// runtime owns. The pass of a destroy and of the sweep runs in the future
+/// that called it, once the publication of the inputs it ended has
+/// returned.
+///
+/// A mob's retirement of a member ends the member's session through these
+/// entry points, and so does a respawn that seats the successor on a new
+/// session: a sender reads at such a respawn what it reads at a
+/// retirement, and the successor holds none of the retired incarnation's
+/// records. A respawn that keeps the member's session retires and destroys
+/// no session. It cancels the member's current run, which is no end, then
+/// releases the old incarnation's registration by an unregister, the last
+/// entry point above, and keeps the session for the successor. Where the
+/// session commits each round, that unregister keeps the eligible queued
+/// inputs queued for the successor's first wake; every other input ends
+/// stopped.
 ///
 /// Not ends of the session. The session lives on and that input's record
 /// stands, with nothing owed for it:
@@ -277,8 +287,8 @@ pub enum InboundIdClaim {
 /// An owed answer is held in memory. It stops being owed when the runtime
 /// claims it to send it, before the transport is tried: when the input's
 /// own end is observed, or in the pass an end of the session runs. Nothing
-/// else sends it: there is no retry, no timer and no store for it, and its
-/// delivery is not promised.
+/// else sends it: a claimed answer's send is tried once, no timer sends
+/// what stays owed, and no store holds it. Its delivery is not promised.
 ///
 /// - The pass is bounded. An answer whose send is in flight when the bound
 ///   is reached is already claimed: it is not owed any more and its send is
@@ -292,9 +302,21 @@ pub enum InboundIdClaim {
 ///   sent at a retry of the stop or at the registration's next end, if one
 ///   comes. An unregister that fails after it has stopped the session's
 ///   comms drain has no runtime left to send through, also at its retry.
-/// - A sweep of a retired runtime whose durable step fails, or whose
-///   publication cannot be prepared, runs no pass: what is owed then is
-///   sent at the registration's next end, if one comes.
+/// - A sweep of a retired runtime whose durable step fails or ends before
+///   it answers, or whose publication cannot be prepared, runs no pass:
+///   what is owed then is sent at the registration's next end, if one
+///   comes. A sweep that is refused before it starts (the runtime is not
+///   retired, its registration is gone, or the session is degraded) ends
+///   no input and runs no pass.
+/// - A destroy whose step fails after its durable commit (the session's
+///   own transition is not applied, or the publication of the inputs it
+///   ended cannot be prepared or fails) runs no pass: what is owed then
+///   stays owed, unsent, unless a later end of the same registration runs
+///   its pass.
+/// - A destroy or a sweep of a retired runtime whose calling future is
+///   dropped before the pass leaves what it ended committed and runs no
+///   pass: what is owed then stays owed, unsent, unless a later end of the
+///   same registration runs its pass.
 ///
 /// A sender that reads nothing has learned nothing about its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

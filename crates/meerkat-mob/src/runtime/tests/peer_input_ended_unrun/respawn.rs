@@ -1,21 +1,26 @@
-//! What a sender reads at a respawn of the member that had accepted its
-//! input: what it reads at a retirement of that member.
+//! What a sender reads at a respawn of a worker member that had accepted
+//! its input: what it reads at a retirement of that member.
 //!
-//! A respawn starts the member's own retirement and seats a successor when
-//! it settles (`start_respawn_retirement`; a same-session successor of an
-//! identity entry's member goes the same way, `start_member_respawn`). The
-//! retiring incarnation's runtime ends its inputs as at any retirement, so
-//! each accepted input it ended is answered once, with its outcome, over the
-//! wire the two shared. The successor has a runtime of its own, which holds
-//! none of the retired incarnation's records: it answers nothing for them,
-//! its model is shown nothing of them, and a send to it is a new send.
+//! A respawn of a worker member starts the member's own retirement and
+//! seats a successor on a new session when it settles
+//! (`start_respawn_retirement`). The retiring incarnation's runtime ends
+//! its inputs as at any retirement, so each accepted input it ended is
+//! answered once, with its outcome, over the wire the two shared. The
+//! successor has a runtime of its own, which holds none of the retired
+//! incarnation's records: it answers nothing for them, its model is shown
+//! nothing of them, and a send to it is a new send.
 //!
-//! The rows run one form of respawn: that of a worker member, whose
-//! successor is seated on a new session. The other form, a successor that
-//! keeps the member's session (an identity entry's member), is not run
-//! here. That it starts the same retirement of the old incarnation rests
-//! on the source alone (`start_member_respawn` calls the same
-//! `start_retirement` as `start_respawn_retirement`).
+//! The rows run that form only. The other form, a successor that keeps the
+//! member's session (an identity entry's member, `start_member_respawn`),
+//! is not run here, and what follows of it rests on the source alone. It
+//! goes through the same `start_retirement`, whose kept-session branch
+//! retires and destroys no session: the member's run starts are held and
+//! its current run is cancelled (`retirement_runtime_quiesce`), then the
+//! old incarnation's registration is released by an unregister and the
+//! session is kept for the successor (`retirement_release_kept_session`).
+//! Where the session commits each round, that unregister keeps the
+//! eligible queued inputs queued for the successor's first wake; every
+//! other input ends stopped.
 
 use super::*;
 

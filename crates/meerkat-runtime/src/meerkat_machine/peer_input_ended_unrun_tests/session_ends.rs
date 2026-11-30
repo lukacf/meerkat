@@ -31,11 +31,19 @@
 //! - the registration's unregister, whose teardown stops the runtime:
 //!   [`an_interrupted_input_is_answered_once_when_its_registration_is_unregistered`].
 //!
+//! A destroy whose step fails after its durable commit, and a destroy or a
+//! sweep of a retired runtime whose caller is dropped before its pass, make
+//! the answer owed and do not send it. No row reaches them; the
+//! `unanswered_ends` module lists them from the source.
+//!
 //! A mob reaches a member's session through these places. Its retirement of
 //! a member is named in the mob crate's rows
-//! (`runtime::tests::peer_input_ended_unrun`), and the retirement a respawn
-//! starts in that module's `respawn` rows, which run the respawn of a member
-//! onto a new session.
+//! (`runtime::tests::peer_input_ended_unrun`), and its respawn of a member
+//! onto a new session, which retires the old one, in that module's
+//! `respawn` rows. A respawn that keeps the member's session retires no
+//! session: it cancels the member's current run and unregisters the old
+//! incarnation's registration, the last place above. No row runs that
+//! form; the `unanswered_ends` module lists it.
 //!
 //! Not ends (the session lives on, the marked record and its mark stand, and
 //! nothing is owed or sent for that record):

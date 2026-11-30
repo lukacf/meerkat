@@ -243,9 +243,11 @@ pub enum InboundIdClaim {
 /// - an unregister of the registration, whose teardown stops the runtime.
 ///
 /// A mob's retirement of a member, and the retirement a respawn starts, end
-/// the member's session through these entry points. A sender reads at a
-/// respawn what it reads at a retirement, and the member's successor holds
-/// none of the retired incarnation's records.
+/// the member's session through these entry points. Where a respawn seats
+/// the successor on a new session, a sender reads at the respawn what it
+/// reads at a retirement, and the successor holds none of the retired
+/// incarnation's records. A respawn that keeps the member's session starts
+/// the same retirement of the old incarnation.
 ///
 /// Not ends of the session. The session lives on and that input's record
 /// stands, with nothing owed for it:

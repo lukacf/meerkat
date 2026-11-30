@@ -9,6 +9,13 @@
 //! wire the two shared. The successor has a runtime of its own, which holds
 //! none of the retired incarnation's records: it answers nothing for them,
 //! its model is shown nothing of them, and a send to it is a new send.
+//!
+//! The rows run one form of respawn: that of a worker member, whose
+//! successor is seated on a new session. The other form, a successor that
+//! keeps the member's session (an identity entry's member), is not run
+//! here. That it starts the same retirement of the old incarnation rests
+//! on the source alone (`start_member_respawn` calls the same
+//! `start_retirement` as `start_respawn_retirement`).
 
 use super::*;
 

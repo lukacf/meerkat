@@ -732,9 +732,11 @@ ends at:
 - an unregister of its registration, whose teardown stops the runtime.
 
 A mob's retirement of a member, and the retirement a respawn starts, end the
-member's session through these. A sender reads at a respawn what it reads at
-a retirement; the member's successor holds none of the retired incarnation's
-records and answers nothing for them.
+member's session through these. Where a respawn seats the successor on a new
+session, a sender reads at the respawn what it reads at a retirement, and the
+successor holds none of the retired incarnation's records and answers nothing
+for them. A respawn that keeps the member's session starts the same
+retirement of the old incarnation.
 
 These are not ends, and the session's record of such an input stands: a
 reset, the recall of one queued input (which ends that input and no other), a

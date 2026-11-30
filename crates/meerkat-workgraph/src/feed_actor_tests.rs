@@ -458,6 +458,41 @@ async fn the_label_feed_reads_the_labels_an_item_carried_at_the_event() {
             ],
             "sqlite={sqlite}: a's x feed without its own events"
         );
+
+        // An item that still carries a label when it closes: its close is
+        // in that label's feed.
+        let both_now = call(
+            &scene.surface,
+            Some(SESSION_B),
+            "workgraph_get",
+            json!({ "id": both }),
+        )
+        .await;
+        call(
+            &scene.surface,
+            Some(SESSION_B),
+            "workgraph_close",
+            json!({
+                "id": both,
+                "expected_revision": revision(&both_now),
+                "status": "cancelled",
+            }),
+        )
+        .await;
+        assert_eq!(
+            feed(SESSION_B, json!({ "labels": ["x", "z"] })).await,
+            vec![item_event(&both, "created"), item_event(&both, "closed")],
+            "sqlite={sqlite}: the close of an item that still carries its labels is in their \
+             feed"
+        );
+        assert_eq!(
+            feed(SESSION_B, json!({ "labels": ["x"] }))
+                .await
+                .last()
+                .cloned(),
+            Some(item_event(&both, "closed")),
+            "sqlite={sqlite}: and it is the last event of the x feed, after a's item left it"
+        );
     }
 }
 

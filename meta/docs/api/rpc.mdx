@@ -6663,16 +6663,27 @@ plain announcement, it is `on_unhandled` in
 - `report` is the default for plain announcements, as in 0.9.4. It only
   records and counts the outcome.
 
-An input bound by a resumed run that failed reads abandoned with the reason
-`resumed_run_failed`, and carries the run's actual failure. An item whose
-input carries that reason is held under `redeliver` and under `hold`, also
-when the run's failure receipt is present: `cause` is then the receipt's
-completion type, and `resumed_run_failed` when there is no receipt. The
-reason does not say that the turn did not run: what it started may already
-have happened. Under `report` the item is recorded and counted only. An
-input abandoned for a reason this Meta does not know reads `unknown`, with
-or without a failure receipt: nothing of it is redelivered or held, and it
-never counts as handled.
+An input bound by a resumed run whose resumed dispatch the runtime refused
+before the session's turn started is stored abandoned with the reason
+`resumed_run_failed`, and its receipt is the failed run's own
+(`abandoned_with_error`, with the run's failure). The public status of such
+an input reads `abandoned` and carries neither the reason nor the failure:
+Meta reads the stored reason and the receipt inside its own process. A
+cancelled resumed run, and one the session service stopped, do not get this
+reason. An item whose input carries the reason is held under `redeliver`
+and under `hold`, also with the receipt present. `cause` is then the
+receipt's completion type (`abandoned_with_error`), and `handling` does not
+name the reason; should the input have no receipt, `cause` is
+`resumed_run_failed`. The reason does not say that the turn did not run:
+the run had committed at least one round with the input before it failed,
+and what those rounds did is in the session's history. Under `report` the
+item is recorded and counted only.
+
+An input abandoned for a reason this Meta does not know reads `unknown`,
+whatever its receipt says and without one: nothing of it is redelivered or
+held, and it never counts as handled. While its receipt waits on a
+callback, it reads `pending`. An item whose receipt says the outcome is
+unknown is held, as it is for every reason.
 
 An operator has two remedies for what a batch holds:
 

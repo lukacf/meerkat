@@ -165,11 +165,11 @@ pub enum HandlingRead {
     Unknown,
 }
 
-/// The abandon reason of an input whose run failed when it was resumed.
-/// The runtime ends every own input of such a run with it, in the commit
-/// of the run's failure terminal, and leaves the run's failure receipt as
-/// it is: the turn may have run before it failed, so a replay could
-/// mislead.
+/// The abandon reason of an input bound by a resumed run whose resumed
+/// dispatch the runtime refused before the session's turn started. The
+/// runtime stores the reason on the input and leaves the run's failure
+/// receipt as it is. The run had committed at least one round with the
+/// input before it failed, so a replay could mislead.
 const RESUMED_RUN_FAILED: &str = "resumed_run_failed";
 
 /// Every abandon reason this Meta knows, by the name each serializes
@@ -216,9 +216,13 @@ pub(crate) enum Classified {
 /// A receipt that says the turn ended before completing still names the
 /// cause, and the item is held for an operator whatever the receipt would
 /// have decided alone. A receipt that says the turn completed contradicts
-/// that reason, and the reading is unknown. And a failure receipt beside an
-/// abandon reason this Meta does not know is unknown too, as that reason is
-/// without a receipt.
+/// that reason, and the reading is unknown.
+///
+/// An abandon reason this Meta does not know is a typed fact it does not
+/// have, so no receipt that says how the turn ended is read beside it: the
+/// reading is unknown, as that reason is without a receipt. A receipt that
+/// says the run's outcome is unknown holds the item for every reason, that
+/// one included, and a receipt that waits on a callback is read again.
 pub(crate) fn classify(reading: &Value) -> Classified {
     if reading.get("unavailable").is_some() {
         return Classified::Unreadable;
@@ -228,18 +232,26 @@ pub(crate) fn classify(reading: &Value) -> Classified {
     match reading.get("completion") {
         Some(Value::String(completion)) => {
             return match completion.as_str() {
+                "completed"
+                | "completed_without_result"
+                | "abandoned_with_error"
+                | "abandoned"
+                | "cancelled"
+                | "runtime_terminated"
+                | "completed_with_finalization_failure"
+                    if abandon == Abandoned::ForAReasonNotKnown =>
+                {
+                    Classified::Unknown
+                }
                 "completed" | "completed_without_result" if failed_on_resume => Classified::Unknown,
                 "completed" | "completed_without_result" => Classified::Handled,
                 "abandoned_with_error"
                 | "abandoned"
                 | "cancelled"
                 | "runtime_terminated"
-                | "completed_with_finalization_failure" => match abandon {
-                    Abandoned::ForAReasonNotKnown => Classified::Unknown,
-                    Abandoned::Not | Abandoned::For(_) => Classified::Unhandled {
-                        cause: completion.clone(),
-                        held: failed_on_resume,
-                    },
+                | "completed_with_finalization_failure" => Classified::Unhandled {
+                    cause: completion.clone(),
+                    held: failed_on_resume,
                 },
                 // `outcome_unknown`: a recovery committed the boundary that
                 // consumed the input without a receipt, so what its run did
@@ -627,6 +639,13 @@ mod tests {
                 held: true
             }
         );
+    }
+
+    /// The notice of an operator's redelivery names a turn that ended for
+    /// this cause in words of its own, not as a cause this Meta does not
+    /// know.
+    #[test]
+    fn a_failed_resumed_run_has_notice_words_of_its_own() {
         assert_ne!(
             ended("resumed_run_failed"),
             ended("a cause this Meta does not know")
@@ -676,6 +695,96 @@ mod tests {
             )),
             Classified::Unknown
         );
+    }
+
+    /// A reason this Meta does not know is a typed fact it does not have,
+    /// so the reading is unknown beside a receipt that says the turn
+    /// completed, as it is beside one that says the turn failed. A receipt
+    /// that still waits on a callback is not final, and is read again.
+    #[test]
+    fn an_abandon_reason_this_meta_does_not_know_beside_a_completed_receipt_is_unknown() {
+        for receipt in ["completed", "completed_without_result"] {
+            assert_eq!(
+                classify(&reading(
+                    "abandoned",
+                    abandoned("a_reason_of_a_later_runtime"),
+                    json!(receipt)
+                )),
+                Classified::Unknown,
+                "{receipt}"
+            );
+        }
+        for receipt in ["callback_pending", "callback_batch_pending"] {
+            assert_eq!(
+                classify(&reading(
+                    "abandoned",
+                    abandoned("a_reason_of_a_later_runtime"),
+                    json!(receipt)
+                )),
+                Classified::Pending,
+                "{receipt}"
+            );
+        }
+    }
+
+    /// A receipt that says the run's outcome is unknown holds its item
+    /// whatever the abandon reason beside it, a reason this Meta does not
+    /// know included: the hold comes from the receipt's own fact.
+    #[test]
+    fn an_unknown_outcome_is_held_beside_an_abandon_reason_this_meta_does_not_know() {
+        assert_eq!(
+            classify(&reading(
+                "abandoned",
+                abandoned("a_reason_of_a_later_runtime"),
+                json!("outcome_unknown")
+            )),
+            Classified::Unhandled {
+                cause: "outcome_unknown".into(),
+                held: true
+            }
+        );
+    }
+
+    /// The control beside it: every abandon reason the runtime's enum has
+    /// today reads by its receipt as it always did, beside a receipt that
+    /// says the turn completed and beside one whose outcome a recovery
+    /// could not confirm.
+    #[test]
+    fn a_final_receipt_beside_a_known_abandon_reason_reads_as_before() {
+        let known_reasons = [
+            json!("retired"),
+            json!("reset"),
+            json!("stopped"),
+            json!("destroyed"),
+            json!("cancelled"),
+            json!({ "max_attempts_exhausted": { "attempts": 3 } }),
+            json!("never_executed"),
+            json!("tool_process_interrupted"),
+            json!("requeue_expired"),
+            json!("resume_refused"),
+        ];
+        for reason in &known_reasons {
+            let outcome = json!({ "outcome_type": "abandoned", "reason": reason });
+            for receipt in ["completed", "completed_without_result"] {
+                assert_eq!(
+                    classify(&reading("abandoned", outcome.clone(), json!(receipt))),
+                    Classified::Handled,
+                    "{reason}, {receipt}"
+                );
+            }
+            assert_eq!(
+                classify(&reading(
+                    "abandoned",
+                    outcome.clone(),
+                    json!("outcome_unknown")
+                )),
+                Classified::Unhandled {
+                    cause: "outcome_unknown".into(),
+                    held: true
+                },
+                "{reason}, outcome_unknown"
+            );
+        }
     }
 
     /// Only a pending handling moves, and a final read settles it.

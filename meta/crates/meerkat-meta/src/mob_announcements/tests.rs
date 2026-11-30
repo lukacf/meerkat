@@ -17964,6 +17964,44 @@ async fn a_failed_resumed_run_without_a_receipt_holds_its_item_under_the_default
     );
 }
 
+/// A receipt that says the run's outcome is unknown holds its item for an
+/// operator whatever the abandon reason beside it, a reason this Meta does
+/// not know included: the hold comes from the receipt, the item escalates
+/// and it is not redelivered.
+#[tokio::test]
+async fn an_unknown_outcome_holds_its_item_beside_an_abandon_reason_this_meta_does_not_know() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(
+        &harness,
+        abandoned_with_receipt("a_reason_of_a_later_runtime", "outcome_unknown"),
+    )
+    .await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unhandled"),
+        "{handling}"
+    );
+    assert_eq!(
+        handling["cause"],
+        serde_json::json!("outcome_unknown"),
+        "{handling}"
+    );
+    assert_eq!(handling["held"], serde_json::json!(1), "{handling}");
+    assert_eq!(handling["redelivered"], serde_json::json!(0), "{handling}");
+    let unhandled = open_escalations_of(service, "unhandled").await;
+    assert_eq!(unhandled.len(), 1, "{unhandled:?}");
+    for _ in 0..3 {
+        harness.round_after_pause().await;
+    }
+    assert_eq!(
+        batches_of_a(service).await.len(),
+        1,
+        "held, not redelivered"
+    );
+}
+
 /// Automatic redeliveries stop at their bound: an item whose turn ends
 /// unhandled a third time is held for an operator.
 #[tokio::test]

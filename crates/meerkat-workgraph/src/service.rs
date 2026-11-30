@@ -1583,7 +1583,7 @@ impl WorkGraphService {
         let observed_at = request.observed_at;
         if let Some(observed) = self
             .store
-            .observe_readiness_atomically(&realm_id, &namespace, request)
+            .observe_readiness_atomically(&realm_id, &namespace, request, self.caller.clone())
             .await?
         {
             return Ok(observed);
@@ -2288,7 +2288,14 @@ impl WorkGraphService {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         self.store
-            .reconcile_child_join_atomically(realm_id, namespace, parent_id, expected_revision, now)
+            .reconcile_child_join_atomically(
+                realm_id,
+                namespace,
+                parent_id,
+                expected_revision,
+                now,
+                self.caller.clone(),
+            )
             .await
     }
 }
@@ -2992,9 +2999,10 @@ mod tests {
             realm_id: &str,
             namespace: &WorkNamespace,
             request: ObserveReadinessRequest,
+            actor: Option<WorkOwnerKey>,
         ) -> Result<Option<WorkItem>, crate::WorkGraphError> {
             self.inner
-                .observe_readiness_atomically(realm_id, namespace, request)
+                .observe_readiness_atomically(realm_id, namespace, request, actor)
                 .await
         }
 
@@ -3005,6 +3013,7 @@ mod tests {
             parent_id: &WorkItemId,
             expected_revision: u64,
             observed_at: DateTime<Utc>,
+            actor: Option<WorkOwnerKey>,
         ) -> Result<Option<WorkItem>, crate::WorkGraphError> {
             self.inner
                 .reconcile_child_join_atomically(
@@ -3013,6 +3022,7 @@ mod tests {
                     parent_id,
                     expected_revision,
                     observed_at,
+                    actor,
                 )
                 .await
         }

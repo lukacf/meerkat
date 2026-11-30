@@ -181,11 +181,14 @@ pub trait WorkGraphStore: Send + Sync {
 
     /// Atomically evaluate the current blocker/child graph and record the
     /// Schedule-owned readiness observation. WorkGraph owns no clock or loop.
+    /// `_actor` is the caller the host bound to the observing service, if
+    /// any, named on the events this observation builds.
     async fn observe_readiness_atomically(
         &self,
         _realm_id: &str,
         _namespace: &WorkNamespace,
         _request: ObserveReadinessRequest,
+        _actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         Err(unsupported(self.kind()))
     }
@@ -193,6 +196,8 @@ pub trait WorkGraphStore: Send + Sync {
     /// Atomically reconcile one parent's failed/cancelled child policy against
     /// the current graph. A terminal transition and attention shutdown commit
     /// together; `None` means no propagation is currently authorized.
+    /// `_actor` is the caller the host bound to the reconciling service, if
+    /// any, named on the events this reconciliation builds.
     async fn reconcile_child_join_atomically(
         &self,
         _realm_id: &str,
@@ -200,6 +205,7 @@ pub trait WorkGraphStore: Send + Sync {
         _parent_id: &WorkItemId,
         _expected_revision: u64,
         _observed_at: DateTime<Utc>,
+        _actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         Err(unsupported(self.kind()))
     }
@@ -1078,6 +1084,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
         mut request: ObserveReadinessRequest,
+        actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         let mut guard = self.inner.write().await;
         let key = item_key(realm_id, namespace, &request.id);
@@ -1144,9 +1151,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         )?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(refresh_event);
+            guard.append_event(refresh_event.written_by(actor.as_ref()));
         }
-        guard.append_event(event);
+        guard.append_event(event.written_by(actor.as_ref()));
         Ok(Some(item))
     }
 
@@ -1157,6 +1164,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         parent_id: &WorkItemId,
         expected_revision: u64,
         observed_at: DateTime<Utc>,
+        actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         let mut guard = self.inner.write().await;
         let key = item_key(realm_id, namespace, parent_id);
@@ -1233,7 +1241,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             stopped_attention.push((stopped, event));
         }
         guard.items.insert(key, terminal.clone());
-        guard.append_event(item_event);
+        guard.append_event(item_event.written_by(actor.as_ref()));
         for (binding, event) in stopped_attention {
             let key = attention_key(
                 &binding.work_ref.realm_id,
@@ -1241,7 +1249,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 &binding.binding_id,
             );
             guard.attention.insert(key, binding);
-            guard.append_event(event);
+            guard.append_event(event.written_by(actor.as_ref()));
         }
         Ok(Some(terminal))
     }
@@ -3165,6 +3173,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
         mut request: ObserveReadinessRequest,
+        actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         self.with_connection(|conn| {
             let tx = conn
@@ -3245,9 +3254,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_tx(&tx, &refresh_event)?;
+                insert_event_tx(&tx, &refresh_event.written_by(actor.as_ref()))?;
             }
-            insert_event_tx(&tx, &event)?;
+            insert_event_tx(&tx, &event.written_by(actor.as_ref()))?;
             tx.commit()
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
             Ok(Some(item))
@@ -3261,6 +3270,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         parent_id: &WorkItemId,
         expected_revision: u64,
         observed_at: DateTime<Utc>,
+        actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         self.with_connection(|conn| {
             let tx = conn
@@ -3335,7 +3345,8 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             }) {
                 let expected_revision = binding.machine_state.revision;
                 let stopped = WorkAttentionMachine::stop(binding, expected_revision, observed_at)?;
-                let event = attention_transition_event(&stopped, observed_at);
+                let event =
+                    attention_transition_event(&stopped, observed_at).written_by(actor.as_ref());
                 stopped_attention.push((stopped, expected_revision, event));
             }
             let changed = update_item_tx(&tx, &terminal, previous.revision)?;
@@ -3347,7 +3358,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                         .unwrap_or(previous.revision),
                 });
             }
-            insert_event_tx(&tx, &item_event)?;
+            insert_event_tx(&tx, &item_event.written_by(actor.as_ref()))?;
             for (binding, expected_revision, event) in &stopped_attention {
                 let changed = update_attention_tx(&tx, binding, *expected_revision)?;
                 if changed == 0 {

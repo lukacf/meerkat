@@ -1511,6 +1511,7 @@ mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-ve
 #     crates/xtask/tests/ci_gate_requires_rmat.rs and
 #     crates/xtask/tests/buildbuddy_static_lanes.rs, each against a list
 #     of its own, and nothing compares audit_shards with them.
+
 # shard_form_names: every name of a shard's form, one per line, in the
 # order the probe takes them.
 shard_form_names() {
@@ -1520,9 +1521,10 @@ shard_form_names() {
   done
 }
 # lane_arm_shard_names <lane script>: the audit shards the lane names in the
-# one arm of its audit_shard function, one per line, in the arm's order.
+# one arm of its audit_shard function (a line of names joined by "|" that
+# ends ") return 0 ;;", at any indent), one per line, in the arm's order.
 lane_arm_shard_names() {
-  sed -n 's/^    \(audits-[a-z|-]*\)) return 0 ;;$/\1/p' "$1" | tr '|' '\n'
+  sed -n 's/^[[:space:]]*\(audits-[^)]*\)) return 0 ;;$/\1/p' "$1" | tr '|' '\n'
 }
 # lane_census_run <work dir> <lane script> <tree files>: run every part of
 # <lane script> against a stand-in workspace holding the shell files
@@ -1693,6 +1695,9 @@ fi
 # up: it would judge the lane's own state, and is listed apart.
 census_case_failures=""
 census_cases_not_set_up=""
+# A case that computes a shard name and could read none is not set up
+# either, and says so in its own words.
+census_cases_no_name=""
 census_case() {
   local name="$1" expected="$2" work="$3"
   local finding missing=""
@@ -1744,9 +1749,9 @@ census_lane_case shard-without-an-audit \
 # there. The name is read from the lane, not written here: the first name
 # of a shard's form that neither the lane nor this script's list has, put
 # into the lane's own arm of shard names after its last one, whatever
-# shards the lane has. The first finding is the accepted name's, which only
-# the edit of the lane's arm can cause; the second is the audit's, which
-# only the gate's edit can cause.
+# shards the arm has (one name or many). The first finding is the accepted
+# name's, which only the edit of the lane's arm can cause; the second is
+# the audit's, which only the gate's edit can cause.
 lane_last_shard="$(lane_arm_shard_names "$lane_script" | tail -n 1)"
 lane_free_shard=""
 while IFS= read -r shard_name; do
@@ -1755,12 +1760,12 @@ while IFS= read -r shard_name; do
   break
 done < <(shard_form_names)
 if [ -z "$lane_last_shard" ] || [ -z "$lane_free_shard" ]; then
-  census_cases_not_set_up+=" shard-missing-from-the-list"
+  census_cases_no_name+=" shard-missing-from-the-list"
 else
   census_lane_case shard-missing-from-the-list \
     "the lane accepts part $lane_free_shard, which this script's list of shards lacks
 $ack_run is run by the whole lane and by no shard" \
-    "s/|$lane_last_shard) return 0 ;;\$/|$lane_last_shard|$lane_free_shard) return 0 ;;/;$(ack_gate "if run_part $lane_free_shard; then")"
+    "s/$lane_last_shard) return 0 ;;\$/$lane_last_shard|$lane_free_shard) return 0 ;;/;$(ack_gate "if run_part $lane_free_shard; then")"
 fi
 # The audit runs under no "running " line.
 census_lane_case run-without-its-line \
@@ -1785,7 +1790,7 @@ while IFS= read -r shard_name; do
   break
 done < <(shard_form_names)
 if [ -z "$first_probed_shard" ]; then
-  census_cases_not_set_up+=" lane-fails-before-its-part"
+  census_cases_no_name+=" lane-fails-before-its-part"
 else
   census_lane_case lane-fails-before-its-part \
     "the lane neither refuses as unknown nor completes part $first_probed_shard (rc 1: error: this copy of the lane fails first); the names after it were not probed" \
@@ -1802,10 +1807,10 @@ else
     "part audits-a failed: error: superseded-ack retention audit runner is missing from workspace runfiles: $census_tmp/runner-gone-from-the-tree/src/tree/$ack_runner" \
     "$census_tmp/runner-gone-from-the-tree"
 fi
-if [ -z "$census_case_failures" ] && [ -z "$census_cases_not_set_up" ]; then
+if [ -z "$census_case_failures" ] && [ -z "$census_cases_not_set_up" ] && [ -z "$census_cases_no_name" ]; then
   ok "TLC lane census refuses, each by its own finding: an audit run in two shards, by the machine-verify part or by the whole lane only, a shard without an audit, a shard missing from this script's list, an audit run without its line, lines and runs equal in number only, a lane that fails before its part and a runner gone from the tree"
 else
-  bad "TLC lane census: a refusal case did not get its own finding${census_case_failures:+ (not refused, or refused by another finding:${census_case_failures})}${census_cases_not_set_up:+ (not set up, its own change changed nothing on this lane:${census_cases_not_set_up})}"
+  bad "TLC lane census: a refusal case did not get its own finding${census_case_failures:+ (not refused, or refused by another finding:${census_case_failures})}${census_cases_not_set_up:+ (not set up, its own change changed nothing on this lane:${census_cases_not_set_up})}${census_cases_no_name:+ (not set up, no shard name could be read for it:${census_cases_no_name})}"
 fi
 
 # The durable decision runner's runs reach three shards by its --part names,

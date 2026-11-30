@@ -264,9 +264,10 @@ call with no runtime identity, every event an earlier release wrote) has no
 - `labels` keeps the events of items that carried every listed label before
   the event or after it. The update that takes a label off an item is still
   in that label's feed (the event records the labels from before the change
-  as `previous_labels`), so a follower of the label sees the item leave; the
-  item's later events are in its new labels' feeds only. An event with no
-  item is in no label's feed.
+  as `previous_labels`), so a follower of the label sees the item leave it
+  and follows the item by its id from there: the item's later events, its
+  close included, are in its new labels' feeds only. An event with no item
+  is in no label's feed.
 
 Both are applied inside the read: a page that says `truncated: true` is full,
 and `next_after_seq` continues it.

@@ -21,13 +21,15 @@ function assertScopeCancellation(value) {
   }
   // `held` is the list the scenario took immediately before the switch. A
   // read of the old authority that came to be held after that is in the
-  // proxy's whole list only, and the switch has to cancel it as well: none
-  // of them may still be live. A read the console cancelled itself before
-  // the switch (a start it replaced) has its cancellation recorded too.
+  // proxy's whole list only, and the switch has to cancel it as well: each
+  // of them needs a recorded cancellation. One the proxy released without
+  // it was delivered to the console, not cancelled. A read the console
+  // cancelled itself before the switch (a start it replaced) has its
+  // cancellation recorded too.
   assert(Array.isArray(value.everyHeld), "the proxy's whole held list is recorded");
   for (const read of value.everyHeld) {
     if (read.scope !== value.oldScope) continue;
-    assert(Number.isFinite(read.abortedAt), "no held read of the old authority is live after the switch");
+    assert(Number.isFinite(read.abortedAt), "every held read of the old authority has a recorded cancellation");
   }
   assert(value.replacementFrames.some(frame => JSON.stringify(frame.payload).includes(value.replacementMarker)));
   assert(!value.replacementFrames.some(frame => JSON.stringify(frame.payload).includes(value.oldMarker)));

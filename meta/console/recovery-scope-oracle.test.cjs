@@ -239,5 +239,5 @@ test("an old read that the console cancelled itself before the switch is no leak
 test("an old read held late and left live fails with its own sentence", () => {
   const evidence = validEvidence();
   evidence.everyHeld.push({ scope: "scope-a", status: 200, heldAt: 29, releasedAt: 40 });
-  assert.throws(() => assertScopeCancellation(evidence), /no held read of the old authority is live after the switch/);
+  assert.throws(() => assertScopeCancellation(evidence), /every held read of the old authority has a recorded cancellation/);
 });

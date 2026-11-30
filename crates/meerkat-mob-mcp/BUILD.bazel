@@ -1210,6 +1210,7 @@ rust_test(
     ],
     srcs = [
         "tests/fork_relink.rs",
+        "tests/fork_relink_support/mod.rs",
         "tests/support/commit_gate.rs",
         "tests/support/mod.rs",
     ],

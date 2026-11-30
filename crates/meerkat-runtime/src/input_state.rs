@@ -105,6 +105,26 @@ pub enum InputAbandonReason {
     /// done elsewhere; a governed input is resubmitted with a fresh
     /// authentication of its caller.
     ResumeRefused,
+    /// The input was bound to a run that resumed from its committed rounds
+    /// after a restart, and the resumed run then failed in a way an ordinary
+    /// run's failure replays (its dispatch refused before it ran, an
+    /// ordinary apply failure, a request refused with nothing applied).
+    ///
+    /// The reason is about the input, not the run. The run ended as a failed
+    /// run, and the input's receipt is that run's own, with the run's typed
+    /// failure. The run's committed rounds hold the input's content and may
+    /// have carried out calls, so what the run did for the input is not
+    /// known: this reason says neither that the input ran nor that it did
+    /// not. The input ends with the run, in the commit of the run's
+    /// terminal, and is never queued or run again.
+    ///
+    /// Deliberately distinct from [`Self::NeverExecuted`], which says no
+    /// executor carried the input's run out, and from
+    /// [`Self::ResumeRefused`], whose run was settled without being
+    /// dispatched again. Do not redeliver or resubmit such an input
+    /// automatically: only someone who knows whether its work was done can
+    /// decide that.
+    ResumedRunFailed,
 }
 
 /// Terminal outcome for an input.
@@ -1955,8 +1975,9 @@ pub(crate) fn input_terminal_completion_outcome(
 /// Every other receipt-less terminal is an evidence gap: a migrated 0.8.10
 /// row is repair-blocked, and anything else is corruption, because every
 /// other terminalizing path stages its batch in the same transaction - runs
-/// that consume their inputs, failed and refused runs (`NeverExecuted`), and
-/// runtime termination (`Retired`, `Reset`, `Stopped`, `Destroyed`).
+/// that consume their inputs, failed and refused runs (`NeverExecuted`), a
+/// failed resumed run (`ResumedRunFailed`), and runtime termination
+/// (`Retired`, `Reset`, `Stopped`, `Destroyed`).
 pub(crate) fn receipt_less_terminal(
     target: &StoredInputState,
 ) -> Result<Option<InputTerminalOutcome>, InputTerminalCompletionReadError> {
@@ -1983,7 +2004,8 @@ pub(crate) fn receipt_less_terminal(
             | InputAbandonReason::Reset
             | InputAbandonReason::Stopped
             | InputAbandonReason::Destroyed
-            | InputAbandonReason::NeverExecuted => false,
+            | InputAbandonReason::NeverExecuted
+            | InputAbandonReason::ResumedRunFailed => false,
         },
     };
     if staged_without_receipt {
@@ -4651,6 +4673,47 @@ mod tests {
             released::InputTerminalOutcome::Abandoned {
                 reason: released::InputAbandonReason::Stopped
             }
+        );
+    }
+
+    /// What a released reader does with a row that ended `ResumedRunFailed`.
+    /// The row is written at the baseline version, as a row that ended
+    /// `ResumeRefused` is, so no version gate refuses it: the released
+    /// 0.9.4 enums fail on the abandon reason they do not know, a decode
+    /// failure, and so fail closed. The reason says the input may have been
+    /// carried out, so a reader that cannot read it must not conclude
+    /// anything from the row; it cannot. This row pins the decode failure of
+    /// the released enums; what a whole binary without the reason does at
+    /// registration is a separate run (see the CHANGELOG entry of this
+    /// change, which says what two probes of an earlier build showed).
+    #[test]
+    fn a_released_v0_9_4_reader_fails_closed_on_the_resumed_run_failed_reason() {
+        use released_v0_9_4_terminal_outcome as released;
+
+        let mut ended = StoredInputState::new_accepted(InputId::new());
+        ended.seed.phase = InputLifecycleState::Abandoned;
+        ended.seed.terminal_outcome = Some(InputTerminalOutcome::Abandoned {
+            reason: InputAbandonReason::ResumedRunFailed,
+        });
+        let ended = serde_json::to_value(&ended).unwrap();
+        assert_eq!(
+            ended["terminal_outcome"],
+            serde_json::json!({ "outcome_type": "abandoned", "reason": "resumed_run_failed" })
+        );
+        assert_eq!(
+            ended["stored_input_state_version"],
+            meerkat_core::generated::session_persistence_version_authority::stored_input_state_version_for_row(false),
+            "the row is written at the baseline version"
+        );
+        let error = serde_json::from_value::<released::InputTerminalOutcome>(
+            ended["terminal_outcome"].clone(),
+        )
+        .expect_err("0.9.4 does not know the resumed-run-failed reason");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown variant `resumed_run_failed`"),
+            "{error}"
         );
     }
 

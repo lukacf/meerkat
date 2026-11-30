@@ -99,6 +99,9 @@ const AFTER_KILL_PROMPT: &str = "say ok after the restart";
 /// scene, with a `FACTS.json` beside the copy), for a run of another
 /// build of the server on the same state. Unset, nothing is kept.
 const KEEP_KILLED_STATE_ENV: &str = "RKAT_TEST_KEEP_KILLED_STATE_DIR";
+/// The word the server's log carries when recovery repairs an interrupted
+/// run's tail and commits it: the name of that recovery disposition.
+const REPAIRED_TAIL_LOG_WORD: &str = "RepairAndCommitInterrupted";
 
 fn clip(text: &str) -> String {
     let mut clipped: String = text.chars().take(PRINTED_CHARS).collect();
@@ -1217,6 +1220,15 @@ impl Row {
         );
     }
 
+    /// Whether the server that was started again says, in its own log, that
+    /// it repaired an interrupted run's tail. The killed server's log was
+    /// moved aside, so the file read here is the new server's alone.
+    fn restarted_server_logs_a_repaired_tail(&self) -> bool {
+        std::fs::read_to_string(self.roots.stderr_path())
+            .unwrap_or_default()
+            .contains(REPAIRED_TAIL_LOG_WORD)
+    }
+
     /// The end of what the server wrote to its standard error.
     fn print_stderr_tail(&self) {
         let text = std::fs::read_to_string(self.roots.stderr_path()).unwrap_or_default();
@@ -1723,7 +1735,8 @@ async fn integration_real_rpc_a_client_turn_leaves_the_agents_own_job_end_its_tu
 /// committed nothing: its first model request is unanswered. Started again
 /// on the same directories, the server serves the session: the client's
 /// next turn completes and no run starts by itself. That one wake is lost
-/// with the kill.
+/// with the kill. The new server's log names no repaired tail: there was
+/// none to repair.
 #[tokio::test]
 #[ignore = "lane:e2e-system"]
 async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_before_a_committed_round_serves_the_session_again()
@@ -1734,15 +1747,23 @@ async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_before_a_committ
         .await;
     row.expect_the_session_serves_after_the_kill(&session, &job_id)
         .await;
+    assert!(
+        !row.restarted_server_logs_a_repaired_tail(),
+        "the new server repaired a tail though the killed turn had committed no round"
+    );
     row.host.shutdown().await;
 }
 
 /// The server is killed while the job-end turn is in flight after one
-/// committed tool round: the store then holds the run's tail, whose cursor
-/// names the turn's input, an input recovery does not keep. Started again
-/// on the same directories, the server serves the session: the turn is not
-/// continued, the client's next turn completes and no run starts by
-/// itself.
+/// tool round. That the round was committed is inferred, not read from the
+/// store: the request the kill leaves unanswered is the turn's second, and
+/// it carries the round's tool answer. The store then holds the run's tail,
+/// whose cursor names the turn's input, an input recovery does not keep.
+/// Started again on the same directories, the server serves the session:
+/// the turn is not continued, the client's next turn completes and no run
+/// starts by itself. One fact of the product is read for the tail: the new
+/// server's own log names the repair of an interrupted run's tail, which
+/// it does only where a committed tail stood.
 #[tokio::test]
 #[ignore = "lane:e2e-system"]
 async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_after_a_committed_round_serves_the_session_again()
@@ -1753,5 +1774,9 @@ async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_after_a_committe
         .await;
     row.expect_the_session_serves_after_the_kill(&session, &job_id)
         .await;
+    assert!(
+        row.restarted_server_logs_a_repaired_tail(),
+        "the new server's log names no repaired tail: the killed turn's round was not a committed one"
+    );
     row.host.shutdown().await;
 }

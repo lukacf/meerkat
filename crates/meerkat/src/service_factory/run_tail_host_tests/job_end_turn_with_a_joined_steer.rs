@@ -18,6 +18,11 @@
 //! What the row is for is the durable input. Its content reached the
 //! transcript in a committed round, once; the restart must neither lose it
 //! nor deliver it a second time.
+//!
+//! What stays open, and the row asserts it as it is: the turn that would
+//! have answered the steer is closed with the cut. The steer's row ends
+//! consumed, its text stands in the transcript, and nothing answers it
+//! until another input gives the agent a turn.
 
 use super::*;
 use meerkat_runtime::input::{

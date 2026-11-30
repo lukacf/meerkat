@@ -476,3 +476,165 @@ async fn an_ordinary_run_that_fails_is_still_replayed() {
     rig.wait_for_phase(&restarted.batch, InputLifecycleState::Consumed)
         .await;
 }
+
+// ---------------------------------------------------------------------------
+// The next start after the stop
+// ---------------------------------------------------------------------------
+
+/// The rows of the provisional tail the store holds for the session.
+async fn standing_tail_rows(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+) -> Vec<meerkat_core::types::Message> {
+    let tail = store
+        .load_whole_blob_provisional_tail(&MeerkatMachine::logical_runtime_id(session_id))
+        .await
+        .expect("the provisional tail reads")
+        .expect("the run's tail stands");
+    meerkat_core::Session::decode_whole_blob_document(tail.candidate_bytes())
+        .expect("the tail's document decodes")
+        .session()
+        .messages()
+        .to_vec()
+}
+
+/// The next start after a resumed run's failure stopped the runtime repairs
+/// the run as interrupted, with its content kept. The stop ended the run's
+/// input, so the tail is no continuable run: the durable-tail recovery
+/// commits it with every row the run committed and the interrupted notice,
+/// and the tail leaves the store. A fresh runtime over that store then marks
+/// no run resumable and dispatches nothing: the run's input stays ended and
+/// never runs again.
+async fn the_next_start_repairs_the_stopped_run_as_interrupted(
+    store: Arc<dyn crate::store::RuntimeStore>,
+) {
+    let restarted = restart_with_waiting_steers(Arc::clone(&store), &[], true).await;
+    let session_id = restarted.rig.session_id.clone();
+    let batch = restarted.batch.clone();
+    restarted.rig.script.step(RunnerStep::FailKeepingImage);
+    assert!(
+        executor_stopped_before_a_second_dispatch(&restarted.rig.script.runtime_stopped, || {
+            restarted.rig.script.apply_calls.load(Ordering::SeqCst)
+        })
+        .await,
+        "the failure of a resumed run stops the executor"
+    );
+    assert_eq!(
+        settled_row(&store, &session_id, &batch).await,
+        stopped_row(),
+        "the stop ends the run's input"
+    );
+    let kept_rows = standing_tail_rows(&store, &session_id).await;
+    // The stopped runtime is never driven again, as when its process ends.
+    std::mem::forget(restarted);
+
+    // The next start registers the session first: its registration replaces
+    // the stopped runtime's row, which the recovery reads as not quiescent.
+    let next = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let _bindings = next
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    assert_eq!(
+        next.resumable_run_id(&session_id).await,
+        None,
+        "the next start marks no run resumable"
+    );
+
+    let recovered = match crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
+        .await
+        .expect("the kept tail recovers")
+    {
+        crate::recovery::DurableTailRecoveryOutcome::Committed {
+            disposition,
+            recovered,
+            ..
+        } => {
+            assert_eq!(
+                disposition,
+                crate::meerkat_machine::dsl::DurableTailRecoveryDisposition::RepairAndCommitInterrupted,
+                "the run is repaired as interrupted"
+            );
+            recovered
+        }
+        crate::recovery::DurableTailRecoveryOutcome::AlreadyAligned { .. } => {
+            panic!("the kept tail must be committed, not found aligned")
+        }
+        crate::recovery::DurableTailRecoveryOutcome::Held => {
+            panic!("the kept tail must be committed, not held")
+        }
+        crate::recovery::DurableTailRecoveryOutcome::Refused => {
+            panic!("the kept tail must be committed, not refused")
+        }
+        crate::recovery::DurableTailRecoveryOutcome::Continue { .. } => {
+            panic!("a run whose input the stop ended must not continue")
+        }
+    };
+    let messages = recovered.messages();
+    assert_eq!(
+        &messages[..kept_rows.len()],
+        kept_rows.as_slice(),
+        "every row the run committed is kept"
+    );
+    assert_eq!(
+        messages.len(),
+        kept_rows.len() + 1,
+        "the repair appends one row"
+    );
+    assert!(
+        matches!(
+            messages.last(),
+            Some(meerkat_core::types::Message::SystemNotice(_))
+        ),
+        "the interrupted notice closes the run: {:?}",
+        messages.last()
+    );
+    assert_eq!(
+        standing_tail_run(&store, &session_id).await,
+        None,
+        "the repair consumes the tail"
+    );
+
+    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    next.ensure_session_with_executor(
+        session_id.clone(),
+        Box::new(AnsweringExecutor {
+            answer: ResumedDispatchAnswer::RefusedBeforeItRan,
+            dispatches: Arc::clone(&dispatches),
+            stopped: Arc::new(Notify::new()),
+        }),
+    )
+    .await
+    .expect("install the next start's executor");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        dispatches.lock().unwrap().clone(),
+        Vec::<Dispatch>::new(),
+        "the next start dispatches nothing: the run's input never runs again"
+    );
+    assert_eq!(
+        settled_row(&store, &session_id, &batch).await,
+        stopped_row(),
+        "the run's input stays ended as stopped"
+    );
+}
+
+#[tokio::test]
+async fn the_next_start_after_a_failed_resumed_run_repairs_it_as_interrupted() {
+    the_next_start_repairs_the_stopped_run_as_interrupted(Arc::new(
+        crate::store::InMemoryRuntimeStore::new(),
+    ))
+    .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn sqlite_the_next_start_after_a_failed_resumed_run_repairs_it_as_interrupted() {
+    let directory = tempfile::tempdir().unwrap();
+    the_next_start_repairs_the_stopped_run_as_interrupted(Arc::new(
+        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+    ))
+    .await;
+}

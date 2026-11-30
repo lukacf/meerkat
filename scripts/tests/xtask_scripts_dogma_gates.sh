@@ -1761,31 +1761,43 @@ rm -rf "$shard_outputs"
 
 # Three places list the audit shards in prose: the Makefile's comment at the
 # machine-verify target, the tlc-audits row of docs/reference/build-and-ci.mdx
-# and the tlc-audits entry of CLAUDE.md. This check reads the lane's own list
-# (the arm of audit_shard() in machine_verify_all_tlc_test.sh: shard names
-# joined by "|", at any indentation, as the planner's reader takes it) and
-# requires of each place that the set of `audits-<name>` words in it is
-# exactly the set of the two ends of every run of consecutive shard names,
-# and of the docs row and the CLAUDE.md entry also the fixed phrase "the
-# <count in words> hand-written TLC". It reads no word between two names
-# ("through", ".."), so a place that gave the run ends as single shards
-# would pass: the count phrase closes that for the docs row and CLAUDE.md,
-# and nothing does for the Makefile comment, which gives no count. One shard
-# added to the lane or taken from it moves a run end and the count, and
-# fails this check until the places follow.
-lane_shards="$(sed -nE 's/^[[:space:]]*((audits-[a-z0-9]+\|)*audits-[a-z0-9]+)\) return 0 ;;$/\1/p' crates/xtask/tests/machine_verify_all_tlc_test.sh | tr '|' '\n' || true)"
-lane_shard_count="$(printf '%s\n' "$lane_shards" | grep -c 'audits-' || true)"
+# and the tlc-audits entry of CLAUDE.md. This check reads the lane file
+# (crates/xtask/tests/machine_verify_all_tlc_test.sh) for every line of the
+# form "<names joined by |>) return 0 ;;" whose names each begin with
+# "audits-", at any indentation: today that is the one arm of audit_shard().
+# The read is not tied to that function, so a second line of that form would
+# add its names to the list. It requires of each place that the set of
+# `audits-<name>` words in it is exactly the set of the two ends of every run
+# of consecutive shard names, and of the docs row and the CLAUDE.md entry
+# also the fixed phrase "the <count in words> hand-written TLC".
+#
+# What it catches: a place whose named run ends are not the lane's and, in
+# the docs row and CLAUDE.md, a count that is not the lane's. What it does
+# not: it reads no word between two names ("through", ".."), so it cannot
+# tell a run from its two ends given as single shards; and a change of the
+# lane that leaves every run end where it was (the middle name of a run of
+# exactly three taken away, or the one name between two single shards added)
+# changes only the count, which the docs row and CLAUDE.md then fail and the
+# Makefile comment, which gives no count, does not.
+#
 # A shard name follows another when the two differ only in the last letter,
-# by one step (audits-o, then audits-q, starts a new run).
-lane_shard_range_ends="$(printf '%s\n' "$lane_shards" | awk '
-  function follows(before, name) {
-    return length(before) == length(name) && substr(before, 1, length(before) - 1) == substr(name, 1, length(name) - 1) && index(letters, substr(name, length(name))) == index(letters, substr(before, length(before))) + 1
-  }
-  BEGIN { letters = "abcdefghijklmnopqrstuvwxyz" }
-  NR == 1 { first = $0 }
-  NR > 1 && !follows(before, $0) { print first; if (before != first) print before; first = $0 }
-  { before = $0 }
-  END { if (NR > 0) { print first; if (before != first) print before } }')"
+# by one step (audits-o, then audits-q, starts a new run). A name with a
+# digit has no such step: the check refuses a list that holds one, by name,
+# and guesses nothing.
+lane_shard_names() {
+  sed -nE 's/^[[:space:]]*((audits-[a-z0-9]+\|)*audits-[a-z0-9]+)\) return 0 ;;$/\1/p' "$1" | tr '|' '\n' || true
+}
+lane_shard_run_ends() {
+  awk '
+    function follows(before, name) {
+      return length(before) == length(name) && substr(before, 1, length(before) - 1) == substr(name, 1, length(name) - 1) && index(letters, substr(name, length(name))) == index(letters, substr(before, length(before))) + 1
+    }
+    BEGIN { letters = "abcdefghijklmnopqrstuvwxyz" }
+    NR == 1 { first = $0 }
+    NR > 1 && !follows(before, $0) { print first; if (before != first) print before; first = $0 }
+    { before = $0 }
+    END { if (NR > 0) { print first; if (before != first) print before } }'
+}
 count_in_words() {
   local tens ones
   case "$1" in
@@ -1808,35 +1820,67 @@ count_in_words() {
   esac
   echo "${tens}${ones}"
 }
-lane_shard_word="$(count_in_words "$lane_shard_count")"
-# shard_list_disagreement <place> <its text> <counted: yes|no>: what the
-# place says that the lane's list does not; nothing when they agree.
+# shard_list_disagreement <place> <its text> <counted: yes|no> <run ends>
+# <count in words> <count>: what the place says that the lane's list does
+# not; nothing when they agree.
 shard_list_disagreement() {
-  local place="$1" text="$2" counted="$3" named
+  local place="$1" text="$2" counted="$3" ends="$4" word="$5" count="$6" named
   named="$(printf '%s\n' "$text" | grep -oE 'audits-[a-z0-9]+' | sort -u || true)"
-  if [ "$named" != "$(printf '%s\n' "$lane_shard_range_ends" | sort -u)" ]; then
-    echo " ${place} names the shards$(printf ' %s' ${named:-none}), the lane's runs end at$(printf ' %s' $lane_shard_range_ends);"
+  if [ "$named" != "$(printf '%s\n' "$ends" | sort -u)" ]; then
+    echo "${place} names the shards$(printf ' %s' ${named:-none}), the lane's runs end at$(printf ' %s' $ends);"
   fi
-  if [ "$counted" = yes ] && ! printf '%s\n' "$text" | grep -Fq "the ${lane_shard_word} hand-written TLC"; then
-    echo " ${place} does not say \"the ${lane_shard_word} hand-written TLC\" audit shards, the lane has ${lane_shard_count};"
+  if [ "$counted" = yes ] && ! printf '%s\n' "$text" | grep -Fq "the ${word} hand-written TLC"; then
+    echo "${place} does not say \"the ${word} hand-written TLC\" audit shards, the lane has ${count};"
   fi
 }
-shard_list_disagreements="$(
-  shard_list_disagreement "the Makefile comment at machine-verify" \
-    "$(awk '/MACHINE_VERIFY_PART runs one part of/ { on = 1 } /^machine-verify:/ { on = 0 } on' Makefile)" no
-  shard_list_disagreement "the tlc-audits row of docs/reference/build-and-ci.mdx" \
-    "$(grep -E '^\| `tlc-audits`:' docs/reference/build-and-ci.mdx || true)" yes
-  shard_list_disagreement "the tlc-audits entry of CLAUDE.md" \
-    "$(awk '/^- `tlc-audits`:/ { on = 1; print; next } on && /^- `/ { on = 0 } on' CLAUDE.md)" yes
-)"
-if [ "$lane_shard_count" -eq 0 ]; then
-  bad "TLC lane shard lists: no audit_shard() arm was read from crates/xtask/tests/machine_verify_all_tlc_test.sh (shard names joined by | on one line that ends in ') return 0 ;;')"
-elif [ "$lane_shard_word" = none ]; then
-  bad "TLC lane shard lists: the lane has ${lane_shard_count} audit shards, a number this check has no word for (it knows twenty to forty-nine)"
-elif [ -n "$shard_list_disagreements" ]; then
-  bad "TLC lane shard lists:$(printf '%s' "$shard_list_disagreements" | tr '\n' ' ')"
+# shard_lists_refusal <lane file>: why the lane's list or one of the three
+# places is refused, on one line; nothing when all agree.
+shard_lists_refusal() {
+  local lane_file="$1" shards count digit word ends
+  shards="$(lane_shard_names "$lane_file")"
+  count="$(printf '%s\n' "$shards" | grep -c 'audits-' || true)"
+  if [ "$count" -eq 0 ]; then
+    echo "no line of shard names was read from ${lane_file} (names that begin with audits-, joined by |, on one line that ends in ') return 0 ;;')"
+    return
+  fi
+  digit="$(printf '%s\n' "$shards" | grep '[0-9]' || true)"
+  if [ -n "$digit" ]; then
+    echo "the lane names$(printf ' %s' $digit), with a digit in the name: this check steps a run by the last letter only and has no rule for what follows such a name"
+    return
+  fi
+  word="$(count_in_words "$count")"
+  if [ "$word" = none ]; then
+    echo "the lane has ${count} audit shards, a number this check has no word for (it knows twenty to forty-nine)"
+    return
+  fi
+  ends="$(printf '%s\n' "$shards" | lane_shard_run_ends)"
+  {
+    shard_list_disagreement "the Makefile comment at machine-verify" \
+      "$(awk '/MACHINE_VERIFY_PART runs one part of/ { on = 1 } /^machine-verify:/ { on = 0 } on' Makefile)" no "$ends" "$word" "$count"
+    shard_list_disagreement "the tlc-audits row of docs/reference/build-and-ci.mdx" \
+      "$(grep -E '^\| `tlc-audits`:' docs/reference/build-and-ci.mdx || true)" yes "$ends" "$word" "$count"
+    shard_list_disagreement "the tlc-audits entry of CLAUDE.md" \
+      "$(awk '/^- `tlc-audits`:/ { on = 1; print; next } on && /^- `/ { on = 0 } on' CLAUDE.md)" yes "$ends" "$word" "$count"
+  } | tr '\n' ' '
+}
+tlc_lane_file=crates/xtask/tests/machine_verify_all_tlc_test.sh
+shard_lists_refused="$(shard_lists_refusal "$tlc_lane_file")"
+if [ -z "$shard_lists_refused" ]; then
+  lane_shard_count="$(lane_shard_names "$tlc_lane_file" | grep -c 'audits-' || true)"
+  ok "TLC lane shard lists: the Makefile comment, the build-and-ci table row and CLAUDE.md name the lane's ${lane_shard_count} audit shards (in words $(count_in_words "$lane_shard_count"); runs end at$(printf ' %s' $(lane_shard_names "$tlc_lane_file" | lane_shard_run_ends)))"
 else
-  ok "TLC lane shard lists: the Makefile comment, the build-and-ci table row and CLAUDE.md name the lane's ${lane_shard_count} audit shards (in words ${lane_shard_word}; runs end at$(printf ' %s' $lane_shard_range_ends))"
+  bad "TLC lane shard lists: ${shard_lists_refused}"
+fi
+
+# The refusal of a name with a digit, on a copy of the lane whose line of
+# shard names gains one: the answer is exactly that refusal, with the name.
+digit_lane="$tlc_env_tmp/lane-with-a-digit-name.sh"
+sed -E 's/^([[:space:]]*(audits-[a-z0-9]+\|)*audits-[a-z0-9]+)(\) return 0 ;;)$/\1|audits-a2\3/' "$tlc_lane_file" > "$digit_lane"
+digit_refusal="$(shard_lists_refusal "$digit_lane")"
+if [ "$digit_refusal" = "the lane names audits-a2, with a digit in the name: this check steps a run by the last letter only and has no rule for what follows such a name" ]; then
+  ok "TLC lane shard lists: a shard name with a digit is refused by name"
+else
+  bad "TLC lane shard lists: a lane that names audits-a2 was not refused for that name (answer: ${digit_refusal:-none})"
 fi
 
 # setup-tlc-ci is the one TLC install: the repository's immutable mirror of

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Mob announcements, delivery handling: an input bound by a resumed run that failed reads abandoned with the reason `resumed_run_failed` and carries the run's actual failure. An item whose input carries that reason is held under `redeliver` and under `hold`, also when the run's failure receipt is present: `handling.cause` is the receipt's completion type, or `resumed_run_failed` when there is no receipt. The reason does not say that the turn did not run. Under `report` the item is recorded and counted only. An input abandoned for a reason this Meta does not know reads `unknown`, with or without a failure receipt: nothing of it is redelivered or held, and it never counts as handled.
 - The decision verbs (`meta/decisions/list`, `get`, `rendering`, `present`,
   `decide` and `withdraw` on the stdio gateway, and the Console's
   `meta/decisions/list`, `get`, `rendering` and `withdraw`): the message of

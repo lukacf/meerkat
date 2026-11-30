@@ -53,6 +53,13 @@ calendar. Schedules own time and delivery. They do not own live work state.
 - Pause for temporary suspension, resume to reactivate, update to change future
   behavior, and delete only when the schedule should stop permanently. Delete
   is irreversible, but historical occurrences remain queryable.
+- A write (create, update, pause, resume, delete) answers a short receipt, not
+  the schedule: `schedule_id`, the `phase` and `revision` after the write,
+  what `changed` (an update names the `fields` it set), and
+  `next_occurrence_ordinal`. Keep the `schedule_id`. Read the whole schedule
+  with `meerkat_schedule_get` when you need its trigger, target or policies;
+  pass `answer: "full"` on a write only when you need the whole schedule in
+  that answer.
 
 ## Boundaries
 

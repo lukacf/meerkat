@@ -12,6 +12,7 @@ use crate::types::{
 use crate::{CreateWorkItemRequest, WorkGraphError, WorkGraphService};
 
 mod evidence_page;
+mod links;
 mod receipt;
 
 pub(crate) use receipt::{Change, MutationAnswer, mutation_answer};
@@ -127,14 +128,14 @@ impl WorkGraphToolContract {
             ($what:literal) => {
                 concat!(
                     $what,
-                    " Answers a short receipt: the item's id, its revision, status and owner after the write (pass the revision as the next write's expected_revision), when it was written, what changed, and seq, the sequence of the write's event (workgraph_events after it reads what happened since). The whole item is one workgraph_get away; answer: \"full\" answers it here instead."
+                    " Answers a short receipt (the item's id, its revision, status and owner after the write, when it was written, what changed, and seq, the sequence of the write's event: pass the revision as the next write's expected_revision, and workgraph_events after seq reads what happened since) or, with answer: \"full\", the whole item as workgraph_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole item from a host's direct call."
                 )
             };
         }
         match self {
             Self::Create => with_receipt!("Create a durable WorkGraph item."),
             Self::Get => {
-                "Read one WorkGraph item in full. An explicit evidence_limit instead returns a page of its newest evidence; pass evidence_page.next_cursor as evidence_cursor with evidence_limit to continue to older entries."
+                "Read one WorkGraph item in full. An explicit evidence_limit instead returns a page of its newest evidence, or with evidence_order \"oldest_first\" a page from its first evidence on; pass evidence_page.next_cursor as evidence_cursor with evidence_limit (and the same evidence_order) to continue. include_links: true adds the item's links with each linked item's status, owner, due time, evidence count and readiness (for a parent, its checklist)."
             }
             Self::List => {
                 "List WorkGraph items, most recently updated first. A result that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`."
@@ -313,14 +314,30 @@ pub async fn handle_unscoped_workgraph_tools_call(
     handle_workgraph_tools_call(service, name, arguments).await
 }
 
+/// One WorkGraph tool call as a host serves it directly (the MCP server's
+/// `tools/call`): a write that names no answer answers the whole item, as
+/// it did before a write could answer a receipt.
 pub(crate) async fn handle_workgraph_tools_call(
     service: &WorkGraphService,
     name: &str,
     arguments: &Value,
 ) -> Result<Value, WorkGraphToolError> {
+    run_workgraph_tools_call(service, name, arguments, MutationAnswer::Full).await
+}
+
+/// Run one WorkGraph tool. `unnamed` is the answer a write gives a call
+/// that names none: the surface's own, a receipt on an agent's tool
+/// dispatch and the whole item on a host's direct call. A call's `answer`
+/// argument names the other.
+pub(crate) async fn run_workgraph_tools_call(
+    service: &WorkGraphService,
+    name: &str,
+    arguments: &Value,
+    unnamed: MutationAnswer,
+) -> Result<Value, WorkGraphToolError> {
     match WorkGraphToolContract::parse(name)? {
         WorkGraphToolContract::Create => {
-            let answer = MutationAnswer::of(arguments)?;
+            let answer = MutationAnswer::of(arguments, unnamed)?;
             let request: CreateWorkItemRequest = parse(arguments)?;
             let item = service.create(request).await.map_err(map_error)?;
             let changed = Change::created(&item);
@@ -334,7 +351,20 @@ pub(crate) async fn handle_workgraph_tools_call(
                 .get(request.realm_id, request.namespace, request.id)
                 .await
                 .map_err(map_error)?;
-            evidence_page::project(item, arguments)
+            // The links are asked of the item this read was given, by its
+            // own scope and id, after the read itself.
+            let linked = links::asked(arguments)?.then(|| {
+                (
+                    item.realm_id.clone(),
+                    item.namespace.clone(),
+                    item.id.clone(),
+                )
+            });
+            let mut answer = evidence_page::project(item, arguments)?;
+            if let Some((realm_id, namespace, id)) = linked {
+                links::add_to(service, &realm_id, &namespace, &id, &mut answer).await?;
+            }
+            Ok(answer)
         }
         WorkGraphToolContract::List => {
             let filter: WorkItemFilter = parse(arguments)?;
@@ -355,33 +385,33 @@ pub(crate) async fn handle_workgraph_tools_call(
                 .map_err(map_error)
         }
         WorkGraphToolContract::Claim => {
-            let answer = MutationAnswer::of(arguments)?;
+            let answer = MutationAnswer::of(arguments, unnamed)?;
             let request: ClaimWorkItemRequest = parse(arguments)?;
             let item = service.claim(request).await.map_err(map_error)?;
             let changed = Change::claimed(&item);
             mutation_answer(service, answer, item, changed).await
         }
         WorkGraphToolContract::Release => {
-            let answer = MutationAnswer::of(arguments)?;
+            let answer = MutationAnswer::of(arguments, unnamed)?;
             let request: ReleaseWorkItemRequest = parse(arguments)?;
             let item = service.release(request).await.map_err(map_error)?;
             mutation_answer(service, answer, item, Change::Released).await
         }
         WorkGraphToolContract::Update => {
-            let answer = MutationAnswer::of(arguments)?;
+            let answer = MutationAnswer::of(arguments, unnamed)?;
             let request: UpdateWorkItemRequest = parse(arguments)?;
             let item = service.update(request.clone()).await.map_err(map_error)?;
             let changed = Change::updated(&request, &item);
             mutation_answer(service, answer, item, changed).await
         }
         WorkGraphToolContract::PolicyEscalate => {
-            let answer = MutationAnswer::of(arguments)?;
+            let answer = MutationAnswer::of(arguments, unnamed)?;
             let request: PolicyEscalateRequest = parse(arguments)?;
             let item = service.escalate_policy(request).await.map_err(map_error)?;
             mutation_answer(service, answer, item, Change::PolicyEscalated).await
         }
         WorkGraphToolContract::Block => {
-            let answer = MutationAnswer::of(arguments)?;
+            let answer = MutationAnswer::of(arguments, unnamed)?;
             let request: RevisionIdParams = parse(arguments)?;
             let item = service
                 .block(
@@ -395,7 +425,7 @@ pub(crate) async fn handle_workgraph_tools_call(
             mutation_answer(service, answer, item, Change::Blocked).await
         }
         WorkGraphToolContract::Close => {
-            let answer = MutationAnswer::of(arguments)?;
+            let answer = MutationAnswer::of(arguments, unnamed)?;
             let request: CloseWorkItemRequest = parse(arguments)?;
             let item = service.close(request).await.map_err(map_error)?;
             mutation_answer(service, answer, item, Change::Closed).await
@@ -409,7 +439,7 @@ pub(crate) async fn handle_workgraph_tools_call(
                 .map_err(map_error)
         }
         WorkGraphToolContract::AddEvidence => {
-            let answer = MutationAnswer::of(arguments)?;
+            let answer = MutationAnswer::of(arguments, unnamed)?;
             let request: AddEvidenceRequest = parse(arguments)?;
             let evidence = request.evidence.clone();
             let item = service.add_evidence(request).await.map_err(map_error)?;
@@ -548,7 +578,7 @@ fn mutation_properties() -> serde_json::Map<String, Value> {
         json!({
             "type": "string",
             "enum": ["receipt", "full"],
-            "description": "What the call answers. `receipt` (the default): the item's id, its revision, status and owner after the write, when it was written, what changed, and the sequence of the write's event. `full`: the whole item, as workgraph_get reads it."
+            "description": "What the call answers. `receipt`: the item's id, its revision, status and owner after the write, when it was written, what changed, and the sequence of the write's event. `full`: the whole item, as workgraph_get reads it. A call that names none gets `receipt` from an agent's tool call and `full` from a host's direct call (the MCP server)."
         }),
     );
     properties
@@ -682,10 +712,25 @@ fn get_schema() -> Value {
             }),
         ),
         (
+            "evidence_order".to_string(),
+            json!({
+                "type": "string",
+                "enum": ["newest_first", "oldest_first"],
+                "description": "The order of the evidence page, with evidence_limit. `newest_first` (the default) pages from the newest reference toward the oldest; `oldest_first` pages from the first reference the item was given toward the newest. evidence_page.order says which (`append_position_desc` or `append_position_asc`). Pass the same order with a cursor: a cursor continues the order it was made in."
+            }),
+        ),
+        (
+            "include_links".to_string(),
+            json!({
+                "type": "boolean",
+                "description": "Also answer the item's links: every edge that starts or ends at this item, as `links`, each with its kind, its direction from this item (`outgoing` when the item is the edge's from_id, `incoming` when it is its to_id) and the item at the other end in short: id, title, status, owner, due_at, evidence_count and ready (whether workgraph_ready would list it now). A parent's children are its `parent` links with direction `incoming`, so one read of a parent answers its checklist. At most 100 links are answered; links_total counts them all."
+            }),
+        ),
+        (
             "evidence_cursor".to_string(),
             json!({
                 "type": "string",
-                "description": "Pass back evidence_page.next_cursor with evidence_limit to read older evidence. Access is checked on every page. The cursor belongs to one item, scope and revision; if the item changes, restart without the cursor."
+                "description": "Pass back evidence_page.next_cursor with evidence_limit to read the next page in the same order. Access is checked on every page. The cursor belongs to one item, scope and revision; if the item changes, restart without the cursor."
             }),
         ),
     ]);
@@ -1037,7 +1082,7 @@ mod tests {
         )
         .await
         .expect("create");
-        let id = created["receipt"]["id"].as_str().expect("id").to_string();
+        let id = created["item"]["id"].as_str().expect("id").to_string();
         let ready =
             handle_workgraph_tools_call(&service, "workgraph_ready", &json!({ "labels": ["a"] }))
                 .await
@@ -1161,13 +1206,10 @@ mod tests {
             )
             .await
             .expect("create");
-            // The row reads the claim's lease, which only the whole item
-            // carries with its claim time: it asks for the whole item.
             let mut arguments = json!({
-                "id": created["receipt"]["id"],
-                "expected_revision": created["receipt"]["revision"],
-                "owner": { "key": { "kind": "agent", "id": "review-worker" } },
-                "answer": "full"
+                "id": created["item"]["id"],
+                "expected_revision": created["item"]["revision"],
+                "owner": { "key": { "kind": "agent", "id": "review-worker" } }
             });
             if let Some(seconds) = seconds {
                 arguments["lease_seconds"] = json!(seconds);
@@ -1180,7 +1222,7 @@ mod tests {
                 serde_json::from_value(result["item"].clone()).expect("claimed item");
             assert_eq!(
                 item.revision,
-                created["receipt"]["revision"].as_u64().expect("revision") + 1
+                created["item"]["revision"].as_u64().expect("revision") + 1
             );
             let claim = item.claim.expect("claim");
             assert_eq!(
@@ -1202,12 +1244,10 @@ mod tests {
             "realm",
             WorkNamespace::default(),
         );
-        // Asked for the whole item, a create answers what the read of the
-        // item answers, as it did before it answered receipts.
         let created = handle_unscoped_workgraph_tools_call(
             &service,
             "workgraph_create",
-            &json!({ "title": "legacy absolute lease", "answer": "full" }),
+            &json!({ "title": "legacy absolute lease" }),
         )
         .await
         .expect("create");
@@ -1217,8 +1257,7 @@ mod tests {
             "expected_revision": created["item"]["revision"],
             "owner": { "key": { "kind": "agent", "id": "review-worker" } },
             "lease_seconds": 3600,
-            "lease_expires_at": expiry,
-            "answer": "full"
+            "lease_expires_at": expiry
         });
         let error = handle_unscoped_workgraph_tools_call(&service, "workgraph_claim", &arguments)
             .await
@@ -1451,7 +1490,7 @@ mod tests {
     }
 
     /// An item with one evidence ref, `e1`, created and evidenced through the
-    /// tools: the whole item, which the evidencing call is asked for.
+    /// tools.
     async fn tool_item_with_evidence(service: &WorkGraphService) -> Value {
         let created = handle_workgraph_tools_call(
             service,
@@ -1464,10 +1503,9 @@ mod tests {
             service,
             "workgraph_add_evidence",
             &json!({
-                "id": created["receipt"]["id"],
-                "expected_revision": created["receipt"]["revision"],
-                "evidence": { "kind": "finding", "id": "e1", "summary": "first reading" },
-                "answer": "full"
+                "id": created["item"]["id"],
+                "expected_revision": created["item"]["revision"],
+                "evidence": { "kind": "finding", "id": "e1", "summary": "first reading" }
             }),
         )
         .await
@@ -1494,8 +1532,7 @@ mod tests {
                     "id": "e2",
                     "summary": "corrected reading",
                     "withdraws": ["e1"]
-                },
-                "answer": "full"
+                }
             }),
         )
         .await

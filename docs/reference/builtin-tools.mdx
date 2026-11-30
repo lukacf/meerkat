@@ -76,7 +76,7 @@ may apply explicit presets of their own.
 | `meerkat_schedule_delete` | Schedule | Yes | `schedule` | Delete a schedule |
 | `meerkat_schedule_occurrences` | Schedule | Yes | `schedule` | List a page of occurrence summaries for a schedule (optional exact id, due range, phase, `limit` / `cursor`, full view) |
 | `workgraph_create` | WorkGraph | No | `work_graph` | Create a work item |
-| `workgraph_get` | WorkGraph | No | `work_graph` | Read one item; optionally page recent evidence with `evidence_limit` and `evidence_cursor` |
+| `workgraph_get` | WorkGraph | No | `work_graph` | Read one item; optionally page its evidence with `evidence_limit`, `evidence_order` and `evidence_cursor` |
 | `workgraph_list` | WorkGraph | No | `work_graph` | List items |
 | `workgraph_ready` | WorkGraph | No | `work_graph` | List ready items |
 | `workgraph_snapshot` | WorkGraph | No | `work_graph` | Read an observability snapshot |
@@ -996,6 +996,8 @@ Schedule tools are the agent-facing scheduler surface. They are distinct from th
 | `meerkat_schedule_occurrences` | List a schedule's occurrences one page of summaries at a time (50 by default, at most 200: a larger `limit` returns 200; `cursor` from `page.next_cursor`); `view: "full"` for whole occurrences; optionally one occurrence, whole, with its receipts, a due range or a phase |
 
 These tools are provided by `ScheduleToolDispatcher` in `meerkat-schedule` and are gated by the scheduler capability.
+
+A tool that writes a schedule (create, update, pause, resume, delete) takes `answer`: `receipt` answers a short flat receipt (`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` as the schedule holds them after the write, and `changed`, whose `kind` is `created`, `updated` with the `fields` it set, `paused`, `resumed` or `deleted`), `full` the whole schedule as `meerkat_schedule_get` returns it. A call that names none gets the receipt from an agent's own tool call and the whole schedule from a host's direct call (`schedule/call`, `POST /schedule/call`, the MCP server).
 </Accordion>
 
 ## WorkGraph tools
@@ -1008,7 +1010,7 @@ attention controls.
 | Tool | Purpose |
 |------|---------|
 | `workgraph_create` | Create a durable work item |
-| `workgraph_get` | Read one item in full; opt into recent evidence with `evidence_limit` (1 through 20), then continue with `evidence_cursor` from `evidence_page.next_cursor` |
+| `workgraph_get` | Read one item in full; opt into a page of its evidence with `evidence_limit` (1 through 20), newest first or with `evidence_order: "oldest_first"` from the first reference on, then continue with `evidence_cursor` from `evidence_page.next_cursor`; `include_links: true` adds the item's links with each linked item's status, owner, due time, evidence count and readiness (for a parent, its checklist) |
 | `workgraph_list` | List items with filters |
 | `workgraph_ready` | List machine-derived ready items |
 | `workgraph_snapshot` | Read items, edges, ready ids, timestamp, and event high-water mark |
@@ -1032,6 +1034,16 @@ input schema include these evidence options for every caller. Omitting both
 preserves the full-item answer. Only the returned entry count is bounded;
 any item revision change refuses continuation, so a busy item's caller may
 need to restart or read the whole item. Each page checks access again.
+
+A tool that writes an item (create, claim, release, update, policy_escalate,
+block, close, add_evidence) takes `answer`: `receipt` answers a short receipt
+(`{"receipt": {"id", "revision", "status", "owner", "updated_at", "changed",
+"seq"}}`: `revision` is the next write's `expected_revision`, `changed` says
+what the write did, and `seq` is the sequence of the write's event), `full`
+the whole item as `workgraph_get` returns it. A call that names none gets the
+receipt from an agent's own tool call and the whole item from a host's direct
+call through the MCP server. See
+[Mutation receipts](/reference/workgraph-reference#mutation-receipts).
 </Accordion>
 
 ## Task tools

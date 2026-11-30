@@ -19,7 +19,7 @@ use meerkat_core::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::tools::handle_workgraph_tools_call;
+use crate::tools::{MutationAnswer, run_workgraph_tools_call};
 use crate::{
     AttentionContextProjection, AttentionProjectionRequest, CloseWorkItemRequest,
     GoalRequestCloseRequest, ProjectedAttentionAuthority, WorkEdgeKind, WorkGraphService,
@@ -367,7 +367,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             // answers what every close answers: its receipt, or the whole
             // item when the call asked for it. The option is read before the
             // write, so a call that names another answer writes nothing.
-            let answer = crate::tools::MutationAnswer::of(&args)
+            let answer = MutationAnswer::of(&args, MutationAnswer::Receipt)
                 .map_err(|error| ToolError::invalid_arguments(call.name, error.message))?;
             let closed = self
                 .service
@@ -388,11 +388,14 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             })?;
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
-        let result = handle_workgraph_tools_call(&self.service, call.name, &args)
-            .await
-            .map_err(|error| ToolError::ExecutionFailed {
-                message: format!("{} (code {})", error.message, error.code),
-            })?;
+        // An agent's tool dispatch: a write that names no answer answers its
+        // receipt.
+        let result =
+            run_workgraph_tools_call(&self.service, call.name, &args, MutationAnswer::Receipt)
+                .await
+                .map_err(|error| ToolError::ExecutionFailed {
+                    message: format!("{} (code {})", error.message, error.code),
+                })?;
         Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into())
     }
 }
@@ -1225,6 +1228,695 @@ mod tests {
             read_bytes > 10 * RECEIPT_BYTES,
             "the item itself is large: {read_bytes} bytes"
         );
+    }
+
+    /// The id and revision of the item a write's receipt names.
+    fn written(answer: &Value) -> (String, u64) {
+        let receipt = &answer["receipt"];
+        (
+            receipt["id"]
+                .as_str()
+                .expect("the written item's id")
+                .to_string(),
+            receipt["revision"]
+                .as_u64()
+                .expect("the written item's revision"),
+        )
+    }
+
+    /// An item with `references` evidence references, added oldest first as
+    /// `e0`, `e1`, and so on. Answers the item's id.
+    async fn item_with_references(surface: &WorkGraphToolSurface, references: usize) -> String {
+        let (created, _) =
+            surface_call(surface, "workgraph_create", json!({ "title": "an item" })).await;
+        let (id, mut revision) = written(&created);
+        for n in 0..references {
+            let (added, _) = surface_call(
+                surface,
+                "workgraph_add_evidence",
+                json!({
+                    "id": id,
+                    "expected_revision": revision,
+                    "evidence": { "kind": "finding", "id": format!("e{n}"), "summary": format!("finding {n}") },
+                }),
+            )
+            .await;
+            revision = written(&added).1;
+        }
+        id
+    }
+
+    /// The append positions of one evidence page, in the order it lists them.
+    fn page_positions(answer: &Value) -> Vec<u64> {
+        answer["evidence_page"]["entries"]
+            .as_array()
+            .expect("the page's entries")
+            .iter()
+            .map(|entry| entry["position"].as_u64().expect("an entry's position"))
+            .collect()
+    }
+
+    /// The refusal of one `workgraph_get` through the tool surface.
+    async fn refused_get(surface: &WorkGraphToolSurface, args: Value) -> ToolError {
+        let raw = serde_json::value::RawValue::from_string(args.to_string()).unwrap();
+        surface
+            .dispatch(ToolCallView {
+                id: "call-refused-get",
+                name: "workgraph_get",
+                args: &raw,
+            })
+            .await
+            .expect_err("the read is refused")
+    }
+
+    /// EVIDENCE PAGES FROM THE HEAD WHEN ASKED. `workgraph_get` pages an
+    /// item's references newest first. With `evidence_order` set to
+    /// `oldest_first` the same read pages them from the first reference on:
+    /// the page says so, its positions rise, and its cursor continues toward
+    /// the newest until the last page says nothing follows. Without the
+    /// option the read is what it was, newest first. A cursor continues the
+    /// order it was made in and no other, and the option needs a page to
+    /// order.
+    #[tokio::test]
+    async fn workgraph_get_pages_evidence_from_the_head_when_asked() {
+        let surface =
+            WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
+        let id = item_with_references(&surface, 25).await;
+
+        let mut cursor: Option<Value> = None;
+        let mut first_cursor: Option<Value> = None;
+        let mut walked = Vec::new();
+        for page in 0..3 {
+            let mut args =
+                json!({ "id": id, "evidence_limit": 10, "evidence_order": "oldest_first" });
+            if let Some(cursor) = cursor.take() {
+                args["evidence_cursor"] = cursor;
+            }
+            let (answer, _) = surface_call(&surface, "workgraph_get", args).await;
+            let listed = &answer["evidence_page"];
+            assert_eq!(
+                listed["order"], "append_position_asc",
+                "page {page} is not read from the head: {listed}"
+            );
+            assert_eq!(listed["total"], 25, "page {page}: {listed}");
+            assert!(
+                answer["item"].get("evidence_refs").is_none(),
+                "a page stands in place of the item's whole list"
+            );
+            walked.extend(page_positions(&answer));
+            assert_eq!(listed["truncated"], page < 2, "page {page}: {listed}");
+            cursor = listed
+                .get("next_cursor")
+                .filter(|next| !next.is_null())
+                .cloned();
+            assert_eq!(cursor.is_some(), page < 2, "page {page}: {listed}");
+            if page == 0 {
+                first_cursor = cursor.clone();
+            }
+        }
+        assert_eq!(
+            walked,
+            (0..25).collect::<Vec<u64>>(),
+            "the three pages walk every reference once, oldest first"
+        );
+
+        // Without the option, and with the default named: newest first, as
+        // before.
+        for args in [
+            json!({ "id": id, "evidence_limit": 10 }),
+            json!({ "id": id, "evidence_limit": 10, "evidence_order": "newest_first" }),
+        ] {
+            let (newest, _) = surface_call(&surface, "workgraph_get", args).await;
+            assert_eq!(newest["evidence_page"]["order"], "append_position_desc");
+            assert_eq!(
+                page_positions(&newest),
+                (15..25).rev().collect::<Vec<u64>>()
+            );
+        }
+        let (newest, _) = surface_call(
+            &surface,
+            "workgraph_get",
+            json!({ "id": id, "evidence_limit": 10 }),
+        )
+        .await;
+
+        // A cursor of one order does not continue the other, either way.
+        for (order, crossed) in [
+            (
+                "oldest_first",
+                newest["evidence_page"]["next_cursor"].clone(),
+            ),
+            (
+                "newest_first",
+                first_cursor.clone().expect("the first page's cursor"),
+            ),
+        ] {
+            let refusal = refused_get(
+                &surface,
+                json!({
+                    "id": id,
+                    "evidence_limit": 10,
+                    "evidence_order": order,
+                    "evidence_cursor": crossed,
+                }),
+            )
+            .await;
+            assert!(
+                format!("{refusal:?}").contains("invalid_arguments"),
+                "a cursor of the other order is refused by an {order} read: {refusal:?}"
+            );
+        }
+
+        // The option orders a page: without a page, or with another word, it
+        // is refused, and the whole item is not answered in its place.
+        for args in [
+            json!({ "id": id, "evidence_order": "oldest_first" }),
+            json!({ "id": id, "evidence_limit": 10, "evidence_order": "ascending" }),
+        ] {
+            let refusal = refused_get(&surface, args.clone()).await;
+            assert!(
+                format!("{refusal:?}").contains("invalid_arguments"),
+                "{args} is refused: {refusal:?}"
+            );
+        }
+    }
+
+    /// A store that holds items as the memory store does and cannot say
+    /// which event a write appended: that one read fails.
+    struct EventOfAWriteUnreadableStore {
+        inner: MemoryWorkGraphStore,
+    }
+
+    #[async_trait]
+    impl crate::WorkGraphStore for EventOfAWriteUnreadableStore {
+        fn kind(&self) -> crate::WorkGraphStoreKind {
+            crate::WorkGraphStoreKind::Custom
+        }
+
+        async fn get_store_time_utc(
+            &self,
+        ) -> Result<chrono::DateTime<chrono::Utc>, crate::WorkGraphError> {
+            self.inner.get_store_time_utc().await
+        }
+
+        async fn insert_item(
+            &self,
+            item: crate::WorkItem,
+            event: crate::WorkGraphEvent,
+        ) -> Result<crate::WorkItem, crate::WorkGraphError> {
+            self.inner.insert_item(item, event).await
+        }
+
+        async fn update_item_cas(
+            &self,
+            item: crate::WorkItem,
+            expected_previous_revision: u64,
+            event: crate::WorkGraphEvent,
+        ) -> Result<crate::WorkItem, crate::WorkGraphError> {
+            self.inner
+                .update_item_cas(item, expected_previous_revision, event)
+                .await
+        }
+
+        async fn update_item_and_attention_cas(
+            &self,
+            item: crate::WorkItem,
+            expected_previous_revision: u64,
+            item_event: crate::WorkGraphEvent,
+            attention_updates: Vec<(crate::WorkAttentionBinding, u64, crate::WorkGraphEvent)>,
+        ) -> Result<crate::WorkItem, crate::WorkGraphError> {
+            self.inner
+                .update_item_and_attention_cas(
+                    item,
+                    expected_previous_revision,
+                    item_event,
+                    attention_updates,
+                )
+                .await
+        }
+
+        async fn get_item(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            id: &crate::WorkItemId,
+        ) -> Result<Option<crate::WorkItem>, crate::WorkGraphError> {
+            self.inner.get_item(realm_id, namespace, id).await
+        }
+
+        async fn list_items(
+            &self,
+            filter: crate::WorkItemFilter,
+        ) -> Result<Vec<crate::WorkItem>, crate::WorkGraphError> {
+            self.inner.list_items(filter).await
+        }
+
+        async fn list_attention_matching_bounded(
+            &self,
+            filter: crate::AttentionListRequest,
+            observed_at: chrono::DateTime<chrono::Utc>,
+            limit: usize,
+        ) -> Result<Vec<crate::WorkAttentionBinding>, crate::WorkGraphError> {
+            self.inner
+                .list_attention_matching_bounded(filter, observed_at, limit)
+                .await
+        }
+
+        async fn insert_edge(
+            &self,
+            edge: crate::types::WorkEdge,
+            event: crate::WorkGraphEvent,
+        ) -> Result<crate::types::WorkEdge, crate::WorkGraphError> {
+            self.inner.insert_edge(edge, event).await
+        }
+
+        async fn list_edges(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<Vec<crate::types::WorkEdge>, crate::WorkGraphError> {
+            self.inner.list_edges(realm_id, namespace).await
+        }
+
+        async fn list_events(
+            &self,
+            filter: crate::WorkGraphEventFilter,
+        ) -> Result<Vec<crate::WorkGraphEvent>, crate::WorkGraphError> {
+            self.inner.list_events(filter).await
+        }
+
+        async fn item_revision_event_seq(
+            &self,
+            _realm_id: &str,
+            _namespace: &WorkNamespace,
+            _item_id: &crate::WorkItemId,
+            _revision: u64,
+        ) -> Result<Option<i64>, crate::WorkGraphError> {
+            Err(crate::WorkGraphError::Store(
+                "the event of a write cannot be read".to_string(),
+            ))
+        }
+    }
+
+    /// A COMMITTED WRITE WHOSE EVENT CANNOT BE READ STILL ANSWERS. The write
+    /// is committed before its receipt is made, so a store that cannot say
+    /// which event the write appended does not fail the call (a failed call
+    /// would have its caller repeat a write that happened): the receipt is
+    /// answered without `seq`, with everything else, and the item stands as
+    /// written. On a store that can say, the same write's receipt has it.
+    #[tokio::test]
+    async fn a_receipt_of_a_write_whose_event_cannot_be_read_carries_no_seq() {
+        let unreadable = WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(
+            EventOfAWriteUnreadableStore {
+                inner: MemoryWorkGraphStore::new(),
+            },
+        )));
+        let (answer, _) = surface_call(
+            &unreadable,
+            "workgraph_create",
+            json!({ "title": "written all the same", "priority": "high" }),
+        )
+        .await;
+        let receipt = &answer["receipt"];
+        assert!(
+            receipt.get("seq").is_none(),
+            "no sequence is answered when the store could not name the event: {answer}"
+        );
+        assert_eq!(receipt["status"], "open");
+        assert_eq!(receipt["changed"]["kind"], "created");
+        assert_eq!(receipt["changed"]["title"], "written all the same");
+        let (id, revision) = written(&answer);
+
+        // The write stands: the item is read as written, and the next write
+        // takes the receipt's revision.
+        let (read, _) = surface_call(&unreadable, "workgraph_get", json!({ "id": id })).await;
+        assert_eq!(read["item"]["title"], "written all the same");
+        assert_eq!(read["item"]["revision"], revision);
+        let (blocked, _) = surface_call(
+            &unreadable,
+            "workgraph_block",
+            json!({ "id": id, "expected_revision": revision }),
+        )
+        .await;
+        assert_eq!(blocked["receipt"]["status"], "blocked");
+        assert!(blocked["receipt"].get("seq").is_none(), "{blocked}");
+
+        let readable =
+            WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
+        let (answer, _) = surface_call(
+            &readable,
+            "workgraph_create",
+            json!({ "title": "written all the same", "priority": "high" }),
+        )
+        .await;
+        assert!(
+            answer["receipt"]["seq"].is_i64(),
+            "a store that can name the event answers its sequence: {answer}"
+        );
+    }
+
+    /// THE UNSCOPED CALL A HOST SERVES ANSWERS THE WHOLE ITEM UNLESS IT ASKS
+    /// FOR THE RECEIPT. `handle_unscoped_workgraph_tools_call` is the call
+    /// behind the MCP server's WorkGraph tools. A write that names no answer
+    /// answers there what it always answered, the whole item, byte for byte
+    /// the read's; so does one that names `full`. With `answer: "receipt"`
+    /// it answers the receipt an agent's own call gets.
+    #[tokio::test]
+    async fn an_unscoped_workgraph_call_answers_the_whole_item_unless_it_asks_for_the_receipt() {
+        for asked in [None, Some("full"), Some("receipt")] {
+            let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+            let call = |name: &'static str, mut args: Value| {
+                if let Some(asked) = asked {
+                    args["answer"] = json!(asked);
+                }
+                let service = &service;
+                async move {
+                    crate::handle_unscoped_workgraph_tools_call(service, name, &args)
+                        .await
+                        .unwrap_or_else(|error| panic!("{name} ({asked:?}): {error:?}"))
+                }
+            };
+            let read = |id: Value| {
+                let service = &service;
+                async move {
+                    crate::handle_unscoped_workgraph_tools_call(
+                        service,
+                        "workgraph_get",
+                        &json!({ "id": id }),
+                    )
+                    .await
+                    .expect("the read")
+                }
+            };
+
+            let created = call("workgraph_create", json!({ "title": "an unscoped write" })).await;
+            let body = if asked == Some("receipt") {
+                &created["receipt"]
+            } else {
+                &created["item"]
+            };
+            let (id, revision) = (body["id"].clone(), body["revision"].clone());
+            let mut writes = vec![("workgraph_create", created.clone())];
+            let evidenced = call(
+                "workgraph_add_evidence",
+                json!({
+                    "id": id,
+                    "expected_revision": revision,
+                    "evidence": { "kind": "finding", "id": "e1", "summary": "what was found" },
+                }),
+            )
+            .await;
+            writes.push(("workgraph_add_evidence", evidenced));
+
+            let whole = read(id.clone()).await;
+            for (name, answer) in &writes {
+                if asked == Some("receipt") {
+                    assert!(
+                        answer.get("item").is_none() && answer["receipt"]["id"] == id,
+                        "{name}: asked for the receipt, the unscoped call answers it: {answer}"
+                    );
+                    assert!(answer["receipt"]["seq"].is_i64(), "{name}: {answer}");
+                } else {
+                    assert!(
+                        answer.get("receipt").is_none() && answer["item"]["id"] == id,
+                        "{name} ({asked:?}): the unscoped call answers the whole item: {answer}"
+                    );
+                }
+            }
+            if asked != Some("receipt") {
+                assert_eq!(
+                    writes[1].1.to_string(),
+                    whole.to_string(),
+                    "({asked:?}) the last write's answer is byte for byte the read's"
+                );
+            }
+        }
+    }
+
+    /// The item's revision as the read answers it now.
+    async fn revision_of(surface: &WorkGraphToolSurface, id: &str) -> u64 {
+        let (read, _) = surface_call(surface, "workgraph_get", json!({ "id": id })).await;
+        read["item"]["revision"]
+            .as_u64()
+            .expect("the item's revision")
+    }
+
+    /// One edge through the tool surface.
+    async fn linked(surface: &WorkGraphToolSurface, kind: &str, from: &str, to: &str) {
+        surface_call(
+            surface,
+            "workgraph_link",
+            json!({ "kind": kind, "from_id": from, "to_id": to }),
+        )
+        .await;
+    }
+
+    /// The links of one read, each as (kind, direction, the other item's id,
+    /// the other item's title).
+    fn link_set(answer: &Value) -> BTreeSet<(String, String, String, String)> {
+        answer["links"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the read answers no links: {answer}"))
+            .iter()
+            .map(|link| {
+                let text = |key: &str| {
+                    link[key]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("a link's {key}: {link}"))
+                        .to_string()
+                };
+                assert!(
+                    link["status"].is_string()
+                        && link["evidence_count"].is_u64()
+                        && link["ready"].is_boolean(),
+                    "the other item's status, evidence count and readiness: {link}"
+                );
+                (text("kind"), text("direction"), text("id"), text("title"))
+            })
+            .collect()
+    }
+
+    /// ONE READ ANSWERS AN ITEM WITH ITS LINKS. `workgraph_get` with
+    /// `include_links` answers, beside the item, every edge that starts or
+    /// ends at it, each with its kind, its direction as seen from the item,
+    /// and the other item's id, title, status, evidence count and readiness:
+    /// enough to see what an item is part of, what it blocks and what blocks
+    /// it without a snapshot of the namespace. A closed item answers its
+    /// links the same way. Without the option the answer carries no links.
+    #[tokio::test]
+    async fn workgraph_get_answers_an_item_with_its_links_in_one_read() {
+        let surface =
+            WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
+        let mut ids = Vec::new();
+        for title in [
+            "the parent",
+            "the item",
+            "a follow-up",
+            "a blocker",
+            "unrelated",
+        ] {
+            let (created, _) =
+                surface_call(&surface, "workgraph_create", json!({ "title": title })).await;
+            ids.push(written(&created).0);
+        }
+        let (parent, item, follow_up, blocker) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+        // A `parent` edge runs from the child to its parent.
+        linked(&surface, "parent", item, parent).await;
+        linked(&surface, "blocks", item, follow_up).await;
+        linked(&surface, "blocks", blocker, item).await;
+
+        let (plain, _) = surface_call(&surface, "workgraph_get", json!({ "id": item })).await;
+        assert!(
+            plain.get("links").is_none() && plain.get("links_total").is_none(),
+            "no links unless asked: {plain}"
+        );
+
+        let (answer, _) = surface_call(
+            &surface,
+            "workgraph_get",
+            json!({ "id": item, "include_links": true }),
+        )
+        .await;
+        assert_eq!(answer["item"]["id"], item.as_str());
+        assert_eq!(answer["item"], plain["item"], "the item is the read's own");
+        let expected: BTreeSet<(String, String, String, String)> = [
+            ("parent", "outgoing", parent.as_str(), "the parent"),
+            ("blocks", "outgoing", follow_up.as_str(), "a follow-up"),
+            ("blocks", "incoming", blocker.as_str(), "a blocker"),
+        ]
+        .into_iter()
+        .map(|(kind, direction, id, title)| {
+            (
+                kind.to_string(),
+                direction.to_string(),
+                id.to_string(),
+                title.to_string(),
+            )
+        })
+        .collect();
+        assert_eq!(
+            link_set(&answer),
+            expected,
+            "the item's three links and nothing else"
+        );
+        assert_eq!(answer["links_total"], 3);
+        assert!(answer.get("links_truncated").is_none(), "{answer}");
+
+        // The blocker is closed: the item's read says so on its link, and
+        // the closed item's own read answers what it blocked.
+        let revision = revision_of(&surface, blocker).await;
+        surface_call(
+            &surface,
+            "workgraph_close",
+            json!({ "id": blocker, "expected_revision": revision, "status": "completed" }),
+        )
+        .await;
+        let (after, _) = surface_call(
+            &surface,
+            "workgraph_get",
+            json!({ "id": item, "include_links": true }),
+        )
+        .await;
+        let closed = after["links"]
+            .as_array()
+            .expect("links")
+            .iter()
+            .find(|link| link["id"] == blocker.as_str())
+            .expect("the blocker's link");
+        assert_eq!(closed["status"], "completed");
+        let (of_closed, _) = surface_call(
+            &surface,
+            "workgraph_get",
+            json!({ "id": blocker, "include_links": true }),
+        )
+        .await;
+        assert_eq!(of_closed["item"]["status"], "completed");
+        assert_eq!(
+            link_set(&of_closed),
+            BTreeSet::from([(
+                "blocks".to_string(),
+                "outgoing".to_string(),
+                item.clone(),
+                "the item".to_string()
+            )]),
+            "a closed item answers its links"
+        );
+
+        // The option is a yes or a no.
+        let refusal = refused_get(&surface, json!({ "id": item, "include_links": "yes" })).await;
+        assert!(
+            format!("{refusal:?}").contains("invalid_arguments"),
+            "{refusal:?}"
+        );
+    }
+
+    /// ONE READ ANSWERS A PARENT WITH ITS CHECKLIST. A checklist is a parent
+    /// item with a child item for each entry (a `parent` edge from the child
+    /// to the parent). `workgraph_get` of the parent with `include_links`
+    /// answers every child in that one read with what a checklist shows:
+    /// who holds it, when it is due, how much evidence it has, and whether
+    /// it is ready now.
+    #[tokio::test]
+    async fn workgraph_get_answers_a_parent_with_each_childs_owner_due_time_evidence_and_readiness()
+    {
+        let surface =
+            WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
+        let due = "2026-12-24T09:00:00Z";
+        let (parent, _) = surface_call(
+            &surface,
+            "workgraph_create",
+            json!({ "title": "release checklist" }),
+        )
+        .await;
+        let parent = written(&parent).0;
+        let mut children = Vec::new();
+        // A due time is also a gate: an item is not taken before it.
+        for args in [
+            json!({ "title": "write the notes" }),
+            json!({ "title": "review the notes", "due_at": due }),
+            json!({ "title": "publish" }),
+        ] {
+            let (created, _) = surface_call(&surface, "workgraph_create", args).await;
+            let child = written(&created).0;
+            linked(&surface, "parent", &child, &parent).await;
+            children.push(child);
+        }
+        let (write, review, publish) = (&children[0], &children[1], &children[2]);
+        // The review waits for the writing; the writing is held by a worker;
+        // the publishing has two references.
+        linked(&surface, "blocks", write, review).await;
+        let revision = revision_of(&surface, write).await;
+        surface_call(
+            &surface,
+            "workgraph_claim",
+            json!({
+                "id": write,
+                "expected_revision": revision,
+                "owner": {
+                    "key": { "kind": "agent", "id": "notes-writer" },
+                    "display_name": "Notes writer"
+                },
+            }),
+        )
+        .await;
+        for n in 0..2 {
+            let revision = revision_of(&surface, publish).await;
+            surface_call(
+                &surface,
+                "workgraph_add_evidence",
+                json!({
+                    "id": publish,
+                    "expected_revision": revision,
+                    "evidence": { "kind": "note", "id": format!("n{n}"), "summary": "a note" },
+                }),
+            )
+            .await;
+        }
+
+        let (answer, _) = surface_call(
+            &surface,
+            "workgraph_get",
+            json!({ "id": parent, "include_links": true }),
+        )
+        .await;
+        assert_eq!(answer["item"]["title"], "release checklist");
+        let entries = answer["links"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the read answers no links: {answer}"))
+            .iter()
+            .filter(|link| link["kind"] == "parent" && link["direction"] == "incoming")
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 3, "the parent's three children: {answer}");
+        assert_eq!(answer["links_total"], 3);
+        let entry = |id: &str| {
+            *entries
+                .iter()
+                .find(|link| link["id"] == id)
+                .unwrap_or_else(|| panic!("the child {id}: {answer}"))
+        };
+
+        let writing = entry(write);
+        assert_eq!(writing["title"], "write the notes");
+        assert_eq!(writing["status"], "in_progress");
+        assert_eq!(writing["owner"]["id"], "notes-writer");
+        assert_eq!(writing["owner"]["display_name"], "Notes writer");
+        assert!(writing.get("due_at").is_none(), "{writing}");
+        assert_eq!(writing["evidence_count"], 0);
+        assert_eq!(writing["ready"], false, "held work is not ready: {writing}");
+
+        let reviewing = entry(review);
+        assert_eq!(reviewing["status"], "open");
+        assert!(reviewing.get("owner").is_none(), "{reviewing}");
+        assert_eq!(reviewing["due_at"], due);
+        assert_eq!(
+            reviewing["ready"], false,
+            "an entry that waits for another, and for its due time, is not ready: {reviewing}"
+        );
+
+        let publishing = entry(publish);
+        assert_eq!(publishing["status"], "open");
+        assert_eq!(publishing["evidence_count"], 2);
+        assert_eq!(publishing["ready"], true, "{publishing}");
     }
 
     #[tokio::test]

@@ -39,9 +39,14 @@ scratch space and not semantic memory.
 - If a write fails with a stale revision, reload the item with `workgraph_get`
   or `workgraph_snapshot`, reconsider the current state, then retry only if the
   work still makes sense.
-- Every successful mutation advances the item revision. Use the returned item,
-  not an older cached revision, for the next claim, update, evidence, release,
-  block, or close operation.
+- Every successful mutation advances the item revision. A write (create,
+  claim, release, update, block, close, add evidence) answers a short receipt,
+  not the item: the item's `id`, its `revision`, `status` and `owner` after the
+  write, what `changed`, and `seq`, the write's place in the event history.
+  Use the receipt's `revision`, not an older cached one, as the next write's
+  `expected_revision`. Read the item with `workgraph_get` when you need its
+  description, labels or evidence; pass `answer: "full"` on a write only when
+  you need the whole item in that answer.
 - Use `workgraph_link` for real dependencies and relationships. Edges are
   permanent; there is no unlink. Use `blocks` (`from_id` blocker, `to_id`
   blocked) only when the target must not be ready until the source is

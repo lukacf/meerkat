@@ -185,6 +185,14 @@ updated = await client.patch_config(
 - `await client.list_schedule_tools()`
 - `await client.call_schedule_tool({"name": "...", "arguments": {...}})`
 
+`call_schedule_tool` answers a write tool (`meerkat_schedule_create`, `_update`,
+`_pause`, `_resume`, `_delete`) with the whole schedule, as before. Pass
+`"answer": "receipt"` in `arguments` for a short receipt of the write instead:
+`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` and `changed`.
+An agent's own call of these tools, and of the WorkGraph tools that write, is
+answered the receipt by default: a program that reads an agent's tool result
+events finds the receipt there, not the whole schedule or `item`.
+
 ### WorkGraph
 
 WorkGraph is exposed as read-only observability from the SDK. Agents mutate

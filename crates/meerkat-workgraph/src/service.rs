@@ -2120,6 +2120,11 @@ impl WorkGraphService {
     /// The sequence of the event that the write which left `item` at its
     /// revision appended, as the store holds it: `None` when the ledger
     /// holds no event for that write.
+    ///
+    /// Only for the item a write of this service just returned. It is a
+    /// store read by key that passes no judgment of what the caller may
+    /// read: handed an id and a revision a caller named, it would answer
+    /// for an item that caller is not given.
     pub async fn item_write_event_seq(
         &self,
         item: &WorkItem,

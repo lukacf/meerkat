@@ -6,7 +6,7 @@ use meerkat_core::error::ToolError;
 use meerkat_core::types::{ToolCallView, ToolDef, ToolProvenance, ToolResult, ToolSourceKind};
 use serde_json::Value;
 
-use crate::tools::{refuse_write_out_of_reach, run_schedule_tools_call};
+use crate::tools::{MutationAnswer, refuse_write_out_of_reach, run_schedule_tools_call};
 use crate::{ScheduleService, schedule_tools_list};
 
 /// Reusable tool dispatcher that exposes the built-in schedule tool surface.
@@ -64,18 +64,21 @@ impl AgentToolDispatcher for ScheduleToolSurface {
             )
         })?;
         refuse_write_out_of_reach(&self.service, call.name, &args, context).await?;
-        let result = run_schedule_tools_call(&self.service, call.name, &args)
-            .await
-            .map_err(|failure| {
-                failure
-                    .unavailable_tool_error(call.name)
-                    .unwrap_or_else(|| {
-                        let error = failure.into_wire_error();
-                        ToolError::ExecutionFailed {
-                            message: format!("{} (code {})", error.message, error.code),
-                        }
-                    })
-            })?;
+        // An agent's tool dispatch: a write that names no answer answers its
+        // receipt.
+        let result =
+            run_schedule_tools_call(&self.service, call.name, &args, MutationAnswer::Receipt)
+                .await
+                .map_err(|failure| {
+                    failure
+                        .unavailable_tool_error(call.name)
+                        .unwrap_or_else(|| {
+                            let error = failure.into_wire_error();
+                            ToolError::ExecutionFailed {
+                                message: format!("{} (code {})", error.message, error.code),
+                            }
+                        })
+                })?;
         Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into())
     }
 }
@@ -154,7 +157,7 @@ mod tests {
             serde_json::to_string(&schedule_request()).unwrap(),
         )
         .await;
-        let schedule_id = created["receipt"]["schedule_id"]
+        let schedule_id = created["schedule_id"]
             .as_str()
             .expect("create should return schedule_id");
 

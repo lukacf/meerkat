@@ -1,12 +1,14 @@
 //! Tool-only receipts of a WorkGraph write.
 //!
-//! A mutation tool answers a receipt: enough to go on (the item's id, its
+//! A mutation tool can answer a receipt: enough to go on (the item's id, its
 //! revision, status and owner after the write, when it was written, what
 //! the write changed, and the sequence of the event the write appended) and
 //! to move a card that shows the item, and never the item itself. The whole
-//! item is one `workgraph_get` away, and a caller that needs the old answer
-//! passes `answer: "full"`. No domain request or stored object gains the
-//! option.
+//! item is one `workgraph_get` away. The `answer` argument names which a
+//! write answers, `receipt` or `full`; a call that names none gets the
+//! surface's own, a receipt on an agent's tool dispatch and the whole item
+//! on the unscoped call a host serves. No domain request or stored object
+//! gains the option.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -28,28 +30,28 @@ use super::{WorkGraphToolError, WorkGraphToolErrorCode};
 const HEAD_CHARS: usize = 120;
 
 /// The first `HEAD_CHARS` characters of `text`.
-fn head(text: &str) -> String {
+pub(super) fn head(text: &str) -> String {
     text.chars().take(HEAD_CHARS).collect()
 }
 
 /// What a mutation tool answers with: the `answer` argument.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MutationAnswer {
     /// The receipt of the write.
-    #[default]
     Receipt,
-    /// The whole item as the write left it: the answer mutation tools gave
-    /// before they answered receipts.
+    /// The whole item as the write left it, as `workgraph_get` reads it.
     Full,
 }
 
 impl MutationAnswer {
     /// Read the `answer` argument of a mutation call. A call that names
-    /// none is answered a receipt.
-    pub(crate) fn of(arguments: &Value) -> Result<Self, WorkGraphToolError> {
+    /// none is answered `unnamed`, the surface's own answer: a receipt on
+    /// an agent's tool dispatch, the whole item on the unscoped call a
+    /// host serves.
+    pub(crate) fn of(arguments: &Value, unnamed: Self) -> Result<Self, WorkGraphToolError> {
         match arguments.get("answer") {
-            None => Ok(Self::Receipt),
+            None => Ok(unnamed),
             Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
                 WorkGraphToolError::new(
                     WorkGraphToolErrorCode::InvalidArguments,
@@ -71,7 +73,7 @@ pub(crate) struct OwnerHead {
 }
 
 impl OwnerHead {
-    fn of(owner: &WorkOwner) -> Self {
+    pub(super) fn of(owner: &WorkOwner) -> Self {
         Self {
             kind: owner.key.kind,
             id: head(&owner.key.id),

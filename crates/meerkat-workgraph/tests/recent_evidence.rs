@@ -32,8 +32,6 @@ async fn create(service: &WorkGraphService, evidence: Value) -> Value {
             "description": "The complete description remains unchanged.",
             "labels": ["review"],
             "evidence_refs": evidence,
-            // These rows compare whole items: the write is asked for one.
-            "answer": "full",
         }),
     )
     .await
@@ -49,7 +47,6 @@ async fn append(service: &WorkGraphService, item: &Value, evidence: Value) -> Va
             "id": item["id"],
             "expected_revision": item["revision"],
             "evidence": evidence,
-            "answer": "full",
         }),
     )
     .await
@@ -117,6 +114,15 @@ fn get_recent_evidence_schema_requires_explicit_opt_in() {
             .is_none()
     );
     assert_eq!(schema["properties"]["evidence_cursor"]["type"], "string");
+    assert_eq!(
+        schema["properties"]["evidence_order"]["enum"],
+        json!(["newest_first", "oldest_first"])
+    );
+    assert!(
+        schema["properties"]["evidence_order"]
+            .get("default")
+            .is_none()
+    );
     assert!(schema["properties"].get("cursor").is_none());
     assert!(
         tools

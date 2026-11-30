@@ -298,7 +298,7 @@ launched under an older binding digest.
 | Tool | Purpose |
 |------|---------|
 | `workgraph_create` | Create a work item |
-| `workgraph_get` | Read one item in full, or opt into recent evidence with `evidence_limit` (1 through 20) and continue with `evidence_cursor` |
+| `workgraph_get` | Read one item in full, or opt into a page of its evidence with `evidence_limit` (1 through 20), newest first or with `evidence_order: "oldest_first"` from the first reference on, and continue with `evidence_cursor`; `include_links: true` adds the item's links (for a parent, its checklist) |
 | `workgraph_list` | List items |
 | `workgraph_ready` | List machine-derived ready items |
 | `workgraph_snapshot` | Read items, edges, ready ids, scope, timestamp, and event high-water mark |
@@ -328,6 +328,32 @@ with an explicit `evidence_limit` to continue; a final page has a null cursor.
 Only returned entry count is bounded, not text, bytes, tokens, storage reads or
 encoding; the full stored item is still loaded.
 
+`evidence_order` chooses where the pages begin. `newest_first` is the default
+and the order described above. `oldest_first` pages from the first reference
+the item was given toward the newest: `order` is `append_position_asc`,
+`entries` rise by `position`, and `truncated` means newer positions remain.
+Pass the same `evidence_order` with a cursor: a cursor continues the order it
+was made in, and a cursor of the other order is refused as invalid arguments.
+`evidence_order` without `evidence_limit` is refused; it orders a page.
+
+`include_links: true` adds the item's links to the answer: every edge that
+starts or ends at the item, as `links`. Each link carries the edge's `kind`,
+its `direction` from the item (`outgoing` when the item is the edge's
+`from_id`, `incoming` when it is its `to_id`) and the item at the other end in
+short: `id`, `title` (its first 120 characters), `status`, `owner` (key and
+display name, absent when nobody holds it), `due_at` when set,
+`evidence_count` (withdrawn references included) and `ready`, whether
+`workgraph_ready` would list that item now. `links_total` counts the item's
+links; at most 100 are answered, and `links_truncated: true` says more exist.
+A closed item answers its links the same way, and the option combines with
+the evidence options.
+
+A checklist is a parent item with one child item for each entry: a `parent`
+edge runs from the child to the parent, so the parent's children are its
+`parent` links with direction `incoming`. One `workgraph_get` of the parent
+with `include_links` answers each entry's owner, due time, evidence count and
+readiness.
+
 Access is checked on every page before the paging options are read. The opaque
 cursor is validated, not authenticated, and binds an item, its realm and
 namespace, revision and append position. A continuation is refused after any
@@ -339,6 +365,67 @@ The public MCP server serves this same tool definition and handler. The tool's
 description and input schema change for every caller; the full-item default
 answer remains unchanged. These options do not change the stored item, RPC,
 REST, generated schema files or SDKs.
+
+### Mutation receipts
+
+A tool that writes an item (`workgraph_create`, `workgraph_claim`,
+`workgraph_release`, `workgraph_update`, `workgraph_policy_escalate`,
+`workgraph_block`, `workgraph_close` and `workgraph_add_evidence`) answers one
+of two things, and its `answer` argument names which: `receipt`, a receipt of
+the write, or `full`, the whole item as `workgraph_get` returns it
+(`{"item": ...}`). A call that names no `answer` gets the answer of its
+surface: an agent's own tool call gets the receipt, and a host's direct call
+through the MCP server gets the whole item, as before. Any other `answer` is
+refused and nothing is written. The receipt:
+
+```json
+{
+  "receipt": {
+    "id": "0190f3c2-7d1e-7c55-9d2b-5a1f0c3e9a10",
+    "revision": 4,
+    "status": "in_progress",
+    "owner": { "kind": "agent", "id": "review-worker", "display_name": "Review worker" },
+    "updated_at": "2026-11-30T10:00:04Z",
+    "changed": {
+      "kind": "evidence_added",
+      "evidence_id": "e1",
+      "evidence_kind": "finding",
+      "evidence_count": 1
+    },
+    "seq": 44
+  }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `id` | The item's id |
+| `revision` | The item's revision after the write: pass it as the next write's `expected_revision` |
+| `status` | The item's status after the write |
+| `owner` | Who holds the item after the write, by key (`kind`, `id`) and `display_name`. Absent when nobody holds it: a release, a block and a close leave the item without an owner |
+| `updated_at` | When the write happened. For a create it is the item's `created_at` |
+| `changed` | What the write changed, tagged by `kind` (below) |
+| `seq` | The sequence of the event the write appended. `workgraph_events` with `after_seq` set to it reads what happened since. Absent when the store could not be asked which event the committed write appended |
+
+| `changed.kind` | Written by | Also carries |
+|----------------|------------|--------------|
+| `created` | `workgraph_create` | `title`, `priority`, `due_at` when set |
+| `claimed` | `workgraph_claim` | `lease_expires_at` when the claim has a lease |
+| `released` | `workgraph_release` | |
+| `updated` | `workgraph_update` | `fields`, the names of the arguments the update set, and `title`, `priority` and `due_at` when the update set them |
+| `policy_escalated` | `workgraph_policy_escalate` | |
+| `blocked` | `workgraph_block` | |
+| `closed` | `workgraph_close` | |
+| `evidence_added` | `workgraph_add_evidence` | `evidence_id`, `evidence_kind`, and `evidence_count`, the item's references after the write, withdrawn ones included |
+
+A receipt never carries the description, the labels or the reference list.
+Every string in it (a title, an owner id or display name, an evidence id or
+kind) is cut to its first 120 characters, so its size has a ceiling whatever
+the item holds: a few hundred bytes for an ordinary write, under a kibibyte
+for text of one byte a character.
+
+Read the whole item with `workgraph_get`. `workgraph_link` and
+`workgraph_attention_reassign` answer as before and take no `answer`.
 
 ## RPC
 

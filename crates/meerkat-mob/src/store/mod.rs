@@ -619,13 +619,19 @@ pub enum MobStoreError {
     /// engine's typed result codes, after the engine's own wait) or when
     /// another holder has the store's maintenance fence: at the open of
     /// every operation, a write's included (nothing was read or written);
-    /// at the fence claims of a definition update and of a verified resume;
+    /// at the fence claims of a definition update and of a verified resume
+    /// (the update's also when this process's own operations in flight, or
+    /// a connection it keeps open, did not release the store within the
+    /// claim's wait);
     /// in the reads through its read-only door (the event log's among them;
     /// an identity read at its first statement); and in the reads of a
     /// store with no running mob. A read that fails otherwise, stored data
     /// that does not decode included, is [`Self::ReadFailed`] or
-    /// [`Self::Serialization`], and a write that fails after its open
-    /// answers as it did. A lasting fault (a file that is not a store, a
+    /// [`Self::Serialization`]. An operation that opens the store for
+    /// writing, a read that takes that door included, is typed at its open
+    /// only: a statement of it that fails later answers as it did, and so
+    /// does a later statement of an identity read. A
+    /// lasting fault (a file that is not a store, a
     /// store of another schema) answers its own failure once the store can
     /// be read; while the fence or the whole database is held, the store has
     /// read nothing of the file and answers this.

@@ -20050,6 +20050,14 @@ mod passing_failure_tests {
 
     /// The wait the doors of these rows hand the engine: the engine's own
     /// wait for a held database, a minute in a release, kept short.
+    ///
+    /// A row shortens the wait only around the answers it expects to be
+    /// Unavailable, where the holder is still there and the wait can only
+    /// run out. An answer a row expects to pass, or to be a lasting
+    /// failure, is asked with the product's own wait, which is then a
+    /// bound for failure only: a short wait there would turn a moment's
+    /// contention on a loaded host (this process's own operations draining,
+    /// a last connection's checkpoint) into the answer the row refuses.
     const DOOR_WAIT: Duration = Duration::from_millis(50);
 
     /// A mob store at a path of its own, opened and kept.
@@ -20150,7 +20158,7 @@ mod passing_failure_tests {
         let (_dir, path, stores) = a_store();
         let instance = stores.identity_store_instance_id.clone();
         let mob_id = MobId::from("held");
-        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
+        let wait = door_busy_wait::shorten(&path, DOOR_WAIT);
         let holder = holds_the_database(&path);
 
         assert_eq!(
@@ -20219,6 +20227,8 @@ mod passing_failure_tests {
             "the read of a store with no running mob"
         );
 
+        // What follows is expected to pass: the product's own wait.
+        drop(wait);
         drop(holder);
         assert_eq!(open_as_a_load(&path), Ok(()), "the holder let go");
         assert_eq!(
@@ -20252,7 +20262,7 @@ mod passing_failure_tests {
     fn a_store_another_connection_writes_answers_unavailable_at_its_open_and_still_reads() {
         let (_dir, path, stores) = a_store();
         drop(stores);
-        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
+        let wait = door_busy_wait::shorten(&path, DOOR_WAIT);
         let holder = holds_the_write_lock(&path);
 
         assert_eq!(
@@ -20260,6 +20270,8 @@ mod passing_failure_tests {
             Err((true, MobQuarantineClass::StoreUnavailable)),
             "the store's open, as a load makes it"
         );
+        // What follows is expected to pass: the product's own wait.
+        drop(wait);
         assert_eq!(
             latest_event_cursor_sync(&path).expect("a writer does not hold the readers"),
             0
@@ -20288,8 +20300,8 @@ mod passing_failure_tests {
         let instance = stores.identity_store_instance_id.clone();
         let mob_id = MobId::from("fenced");
         // The claims wait for the fence; the rows' wait stands in for
-        // their thirty seconds.
-        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
+        // their thirty seconds while another holder has it.
+        let wait = door_busy_wait::shorten(&path, DOOR_WAIT);
         let fence = another_holder_fences(&path);
 
         assert_eq!(
@@ -20325,6 +20337,11 @@ mod passing_failure_tests {
             identity_write.as_ref().is_err_and(is_unavailable),
             "the identity store's door for a write: {identity_write:?}"
         );
+        // What follows is expected to pass: the product's own waits. The
+        // update's claim below drains this process's own operations and
+        // kept connections within its wait, so a short one would bound a
+        // success.
+        drop(wait);
         assert_eq!(
             stores
                 .event_store()
@@ -20366,7 +20383,6 @@ mod passing_failure_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mob.db");
         std::fs::write(&path, b"this is not a mob store").expect("a file that is no database");
-        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
 
         assert_eq!(
             open_as_a_load(&path),
@@ -20403,7 +20419,6 @@ mod passing_failure_tests {
                 .expect("move the ledger past this build");
             assert!(moved > 0, "the store has a schema ledger");
         }
-        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
 
         assert_eq!(
             open_as_a_load(&path),

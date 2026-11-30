@@ -2445,6 +2445,14 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 &["UnknownRequest", "Requester", "NotRequester"],
             ),
             NamedTypeBinding::string_enum(
+                "PeerInputEndOutcome",
+                &["EndedWithoutRun", "EndedUnfinished"],
+            ),
+            NamedTypeBinding::string_enum(
+                "InboundPeerIdClaimVerdict",
+                &["Unclaimed", "ClaimedBySender", "ClaimedByAnother"],
+            ),
+            NamedTypeBinding::string_enum(
                 "PeerResponseSenderVerdict",
                 &["UnknownRequest", "Addressee", "NotAddressee"],
             ),
@@ -3631,6 +3639,19 @@ runtime_internal_inputs!(
         // (`abandon_queued_input`, and `MeerkatMachine::recall_queued_input`
         // through it), which reads the machine's answer.
         AbandonQueuedInput,
+        // The outcome of an accepted peer input that ended unfinished.
+        // The session's peer interaction handle applies the sender's record
+        // of a plain message, the answer's arrival, the receiver's record
+        // of a message's sender, the claim of an owed answer and a
+        // message's settlement; the session's driver reports the end where
+        // it abandons the input. No caller can ask for any.
+        PeerMessageSent,
+        PeerMessageEndAnswerArrived,
+        PeerMessageReceived,
+        PeerInputEnded,
+        PeerEndAnswerClaimed,
+        PeerMessageInputSettled,
+        PeerMarkedInputSessionEnded,
     ]
 );
 

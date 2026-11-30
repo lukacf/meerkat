@@ -467,6 +467,15 @@ pub(crate) enum QueuedInputAbandon {
     Untracked,
 }
 
+/// What a queued peer request or plain peer message is to the machine's
+/// peer records: the interaction id it was sent under, the canonical id of
+/// the peer it came from, and whether it is a request.
+struct PeerInputInteraction {
+    corr_id: mm_dsl::PeerCorrelationId,
+    sender: mm_dsl::PeerId,
+    is_request: bool,
+}
+
 /// The driver's handle on the session's shared authority, together with the
 /// session entry's quiescence counter. The two travel as one value so a
 /// recycled driver, which keeps this value, keeps the same counter.
@@ -3626,6 +3635,18 @@ impl EphemeralRuntimeDriver {
             reason: Some(reason.into()),
         });
         state.updated_at = now;
+        // The terminal phases this driver realizes for an input it had
+        // queued pass here, in the critical section of the end itself: the
+        // end of a peer request's or a plain peer message's input is
+        // reported to the machine, which holds what the end was. An abandon
+        // may owe the peer an answer. A message whose input ended in any
+        // other way (a run finished with it, a later input superseded it,
+        // an aggregate absorbed it) owes nothing and its sender's record
+        // ends. Two things do not pass here. A run that failed and whose
+        // input went back to its lane is no end. An input consumed at its
+        // accept ends there: no completion is made for it, and the comms
+        // drain ends its sender's record itself.
+        self.report_peer_input_end(input_id);
         Ok(())
     }
 
@@ -5769,6 +5790,9 @@ impl EphemeralRuntimeDriver {
     }
 
     pub(crate) fn finalize_retire(&mut self) -> RetireReport {
+        // A retire that sweeps nothing still ends the session for the
+        // records the machine holds marked.
+        self.report_session_end_for_marked_peer_inputs(&InputAbandonReason::Retired);
         let inputs_pending_drain = self
             .ledger
             .iter()
@@ -7247,7 +7271,110 @@ impl EphemeralRuntimeDriver {
                     },
                 )));
         }
+        // Every sweep of the runtime's inputs (a retire's, a destroy's, a
+        // stop's, a reset's) ends here, whether or not it found an input.
+        self.report_session_end_for_marked_peer_inputs(reason);
         Ok(count)
+    }
+
+    /// The peer interaction a peer request's or plain peer message's input
+    /// answers for: the id its sender's envelope carries, which the comms
+    /// bridge stamps on the input's header and under which the machine
+    /// records the request's requester or the message's sender; the
+    /// canonical id of the peer the input came from, as the bridge stamped
+    /// it on the input's origin; and whether the input is a request.
+    /// `None` for every other input, a peer response or lifecycle notice
+    /// included, and for a peer input whose origin names no peer.
+    fn peer_input_interaction(&self, input_id: &InputId) -> Option<PeerInputInteraction> {
+        let Input::Peer(peer) = self.ledger.get(input_id)?.persisted_input.as_ref()? else {
+            return None;
+        };
+        let is_request = match peer.convention.as_ref() {
+            None | Some(crate::input::PeerConvention::Message) => false,
+            Some(crate::input::PeerConvention::Request { .. }) => true,
+            Some(_) => return None,
+        };
+        let crate::input::InputOrigin::Peer { peer_id, .. } = &peer.header.source else {
+            return None;
+        };
+        let correlation = peer.header.correlation_id.as_ref()?;
+        Some(PeerInputInteraction {
+            corr_id: mm_dsl::PeerCorrelationId::from(correlation.0),
+            sender: mm_dsl::PeerId(peer_id.clone()),
+            is_request,
+        })
+    }
+
+    /// Tell the machine that the input of a peer request or plain peer
+    /// message ended (it was abandoned, consumed, superseded or coalesced),
+    /// in the same critical section as that end: which input, the peer it
+    /// came from and its kind. The driver names
+    /// the input and decides nothing, and it hands the machine no phase,
+    /// attempt count or reason: the machine holds all three for the input
+    /// (the abandoning transition recorded the phase it abandoned from) and
+    /// decides from them whether an answer is owed, to whom and for which
+    /// of the two ends, or whether the record stands marked because the
+    /// session can still act on the input (`PeerInputEnded`). An owed answer
+    /// is held (`peer_end_answers_owed`) until the comms drain claims and
+    /// sends it.
+    ///
+    /// The end itself never fails for this. A report that enables no arm
+    /// changes nothing and owes no answer: the machine holds no record of
+    /// that peer and kind under the id (a request already replied to, a
+    /// request whose input a run finished with, a message recorded by no
+    /// one, an input another peer sent under an id that is not its own).
+    fn report_peer_input_end(&mut self, input_id: &InputId) {
+        let Some(PeerInputInteraction {
+            corr_id,
+            sender,
+            is_request,
+        }) = self.peer_input_interaction(input_id)
+        else {
+            return;
+        };
+        if let Err(error) = self.dsl_apply(
+            mm_dsl::MeerkatMachineInput::PeerInputEnded {
+                corr_id,
+                sender,
+                is_request,
+                input_id: Self::dsl_key(input_id),
+            },
+            "PeerInputEnded",
+        ) {
+            tracing::debug!(
+                %input_id,
+                %error,
+                "the machine recorded nothing for the end of a peer input; its sender is owed no answer"
+            );
+        }
+    }
+
+    /// Tell the machine, for every record it holds marked (an input
+    /// abandoned with its effect in the session's history while the session
+    /// lived on), that the runtime has now swept its inputs or retired for
+    /// `reason`. The driver lists the marks and passes the reason of its own
+    /// sweep; the machine decides (`PeerMarkedInputSessionEnded`): under a
+    /// reason by which the session cannot act any more the marked record
+    /// becomes the owed unfinished answer, under any other the mark stands.
+    /// A report that enables no arm changes nothing.
+    fn report_session_end_for_marked_peer_inputs(&mut self, reason: &InputAbandonReason) {
+        let marked: Vec<mm_dsl::PeerCorrelationId> = self
+            .with_dsl_state(|state| state.peer_inputs_ended_in_history.iter().cloned().collect());
+        for corr_id in marked {
+            if let Err(error) = self.dsl_apply(
+                mm_dsl::MeerkatMachineInput::PeerMarkedInputSessionEnded {
+                    corr_id,
+                    reason: mm_dsl::InputAbandonReason::from(reason),
+                },
+                "PeerMarkedInputSessionEnded",
+            ) {
+                tracing::debug!(
+                    ?reason,
+                    %error,
+                    "the machine kept a marked peer record at a sweep; nothing is owed for it yet"
+                );
+            }
+        }
     }
 
     pub(crate) fn abandon_staged_inputs(

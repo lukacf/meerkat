@@ -2803,7 +2803,7 @@ not read to the end are told apart:
 
 | `MobStanding` | Meaning |
 |---------------|---------|
-| `Busy` | Work is in flight or owed: one of the idle close's four counts, or a fact the mob's machine holds (`machine_held`: a member retiring, a flow run open, boot work owed and others), or work the observation accounted for itself (`accounted`: work the actor handed to a task and has not taken back, a member's unfinished run or non-empty inbox, a removed session actor still exiting, durable work of a member whose session is not registered here, commands queued behind the observation), or the mob is still being created |
+| `Busy` | Work is in flight or owed: one of the idle close's four counts, or a fact the mob's machine holds (`machine_held`: a member retiring, a flow run open, boot work owed and others), or work the observation accounted for itself (`accounted`: work the actor handed to a task and has not taken back, a delegation that is seating and wiring its helper, a member's unfinished run or non-empty inbox, a removed session actor still exiting, durable work of a member whose session is not registered here, commands queued behind the observation), or the mob is still being created |
 | `Idle` | A running mob with admission open in which nothing is in flight, and every piece of evidence the observation reads was read complete, found nothing, and held still while it was read |
 | `Finished(Completed)` / `Finished(Destroyed)` | The mob has finished and takes no more work |
 | `Closed(reason)` | Admission is closed and this actor takes no more work. Closed is not finished |
@@ -2847,8 +2847,8 @@ between the observation and idle. There is always at least one, and
 `machine_held` whose documentation says so are provisional: they serve
 observation only and may change in a later release.
 
-Two of the causes can stand for good, not as conditions that pass by
-themselves:
+Some causes do not pass by themselves: they stand for good, or for as long
+as what they name stays.
 
 - `live_channel_unread` passes by itself in the ordinary case: once a
   member's live channel has closed and the rows its close left have been
@@ -2870,6 +2870,32 @@ themselves:
   cannot answer it either, so a mob there never stands idle. One removed
   session actor that never exits keeps every mob over that service at
   `unknown` for the life of the process.
+- `detached_work_lost` stands for the rest of the life of the mob's actor
+  once one task the mob owned ended without settling its work: nothing the
+  observation reads later can show that what that task had started is
+  done. A mob that is loaded anew starts without the cause.
+- `owned_mob_members_unread` stands in the mob's own observation for as
+  long as a session of this mob holds a seated member of another mob:
+  from that member's seating by a member of this mob until the member
+  ends or until the session that seated it is registered anew (the mob
+  unloaded and loaded again, a restart), whichever comes first. By its
+  own observation, a mob whose members create or own members in other
+  mobs does not stand idle while one of its sessions holds one of those;
+  after such a new registration it can stand idle while the member is
+  still seated in its own mob. `mob/standing` and the `standing` of
+  `mob_list_members` can answer `idle` or `busy` in the cause's place
+  when the host that serves the mob read those mobs too: see the
+  composed answer below.
+- `aborted_task_left_work` stands until the session the aborted task
+  concerned is no longer registered with the runtime: for a member that
+  stays, as long as it stays registered.
+- A mark for a session that no member read of the observation covers (its
+  member has left the roster, or is not read from here) ends only on the
+  runtime's own answer about that session, and the runtime is asked
+  through a member hosted in this process. While the mob hosts no member
+  here, such a mark stands: `aborted_task_left_work`,
+  `previous_attachment_cleanup`, `inputs_owed_to_no_registration`, and
+  `peer_delivery_unconfirmed` once the marked inbox is gone.
 
 The same answer is on the wire as `mob/standing` (`mob_standing` in the Python
 SDK, `mobStanding` in the TypeScript SDK), which needs the console owner and
@@ -2892,11 +2918,14 @@ error. An actor that refuses the read or cannot be asked reads `unknown`
 with the cause `observation_failed`, on `mob/standing` and in the `standing`
 of `mob_list_members` alike. `mob/standing` answers an error only for the
 read's own refusals: a caller without the list scope, or a host that is
-standing down. A host surface that shows a caller only the members they
-may view answers `unknown` with the one cause `members_not_visible`, and
-no counts, to a caller who may not view every member the answer would be
-read from (the mob's own, or those of a mob its members own): where the
-whole mob stands would tell them about the members they cannot see.
+standing down. A host surface that tells its callers apart answers
+`unknown` with the one cause `members_not_visible`, and no counts, to a
+caller who is not entitled to every member the answer would be read from
+(the mob's own, or those of a mob its members own): where the whole mob
+stands would tell them about members they are not entitled to. Such a
+surface may give that answer to a whole class of callers, whatever the
+mob holds (Meta's Console gives it to every caller who is no
+administrator of its access configuration, for a loaded mob).
 Core's own surfaces never answer it. The three vocabularies of the answer (`standing`, `reason`, `causes`)
 may grow: keep a word you do not know and treat it as unknown, never as
 idle. An agent with manage scope over a mob reads the same answer as
@@ -2936,12 +2965,22 @@ answer is the mob's own. For a mob whose only cause is
 that cause and the mob's own counts, in each of these cases: a mob below
 that is stopped, closed, finished or `unknown` for another reason; an
 operation no such mob accounts for, which is also how a member of a mob
-that is not loaded here, or that another host serves, is read (the
-composition reads the mobs of this host only); a change while the mobs
-were read. A mob whose own answer names a second cause beside this one is
-not composed either, and its answer carries both causes. The five seconds
-cover every read of one answer: a composed answer that is late is
-`unknown` with `observation_timed_out` and no counts, like any other.
+that is not loaded here while this mob is, or that another host serves,
+is read (the composition reads the mobs this host serves at that moment
+and loads none); a change while the mobs were read. A mob whose own
+answer names a second cause beside this one is not composed either, and
+its answer carries both causes. The five seconds cover every read of one
+answer: a composed answer that is late is `unknown` with
+`observation_timed_out` and no counts, like any other.
+
+The composition starts from the cause, so it reaches no further than the
+cause does. After a mob was unloaded and loaded again, or the host
+restarted, its sessions no longer hold the members they seated in other
+mobs: the mob's own observation can then read `idle` while those members
+are still seated, and the answer of `mob/standing` is the mob's own,
+without `composed`. Such an `idle` speaks for that mob alone. It says
+nothing of the mobs its members created, also while one of them is busy:
+ask those mobs themselves.
 
 `MobHandle::observe_idle()` and the observation's `standing()` are
 unchanged: they give the mob's own answer. `mob_list_members` gives the

@@ -148340,7 +148340,7 @@
           },
           {
             "const": "members_not_visible",
-            "description": "The caller may not view every member this answer would be read\nfrom (the mob's own members, or those of a mob its members\nown), so the surface does not tell them where the mob stands.\nAnswered only by a surface that filters members by the\ncaller's access, as the one cause and without counts, whatever\nthe members the caller cannot view are doing. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
+            "description": "The surface does not tell this caller where the mob stands:\nthe caller is not entitled to every member a mob's standing\nis read from (the mob's own members, or those of a mob its\nmembers own). Answered only by a host surface that tells its\ncallers apart, as the one cause and without counts, whatever\nthose members are doing. Such a surface may give it to a\nwhole class of callers, whatever the mob holds. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
             "type": "string"
           },
           {
@@ -208638,7 +208638,7 @@
           },
           {
             "const": "members_not_visible",
-            "description": "The caller may not view every member this answer would be read\nfrom (the mob's own members, or those of a mob its members\nown), so the surface does not tell them where the mob stands.\nAnswered only by a surface that filters members by the\ncaller's access, as the one cause and without counts, whatever\nthe members the caller cannot view are doing. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
+            "description": "The surface does not tell this caller where the mob stands:\nthe caller is not entitled to every member a mob's standing\nis read from (the mob's own members, or those of a mob its\nmembers own). Answered only by a host surface that tells its\ncallers apart, as the one cause and without counts, whatever\nthose members are doing. Such a surface may give it to a\nwhole class of callers, whatever the mob holds. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
             "type": "string"
           },
           {
@@ -209083,7 +209083,7 @@
       },
       {
         "const": "members_not_visible",
-        "description": "The caller may not view every member this answer would be read\nfrom (the mob's own members, or those of a mob its members\nown), so the surface does not tell them where the mob stands.\nAnswered only by a surface that filters members by the\ncaller's access, as the one cause and without counts, whatever\nthe members the caller cannot view are doing. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
+        "description": "The surface does not tell this caller where the mob stands:\nthe caller is not entitled to every member a mob's standing\nis read from (the mob's own members, or those of a mob its\nmembers own). Answered only by a host surface that tells its\ncallers apart, as the one cause and without counts, whatever\nthose members are doing. Such a surface may give it to a\nwhole class of callers, whatever the mob holds. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
         "type": "string"
       },
       {

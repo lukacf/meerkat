@@ -323,7 +323,10 @@ working) in its place, with `composed` holding
 the mob's own answer and `counts` still the mob's own; a composed answer has
 no `causes` of its own. It composes only when it read every mob below and
 their members account for exactly what the mob did not match; otherwise the
-answer stays the mob's own.
+answer stays the mob's own. After the mob was unloaded and loaded again, or
+the host restarted, its own observation no longer names those members and
+can read `idle` while they are seated: that answer is the mob's own, without
+`composed`, and says nothing of the mobs below.
 `MobMcpState::mob_inventory` reads the managed, held and quarantined
 mobs in one read (each id in exactly one), and `quarantined_mobs` and
 `held_child_mobs` fail rather than answer empty when the restore fails. A

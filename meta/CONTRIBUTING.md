@@ -135,7 +135,8 @@ dispatch the workflow on a branch for a full run without one.
 Meta CI has the root CI's time limit: on a pull request the lanes' execution
 path (each job's run time plus the jobs it waits for, the classification
 included; runner queue excluded) may take 1080 seconds and the
-push-to-terminal time without runner queue 1200; a push or a dispatch only
+push-to-terminal time without runner queue, and without the wait before the
+attempt's first job was created, 1200; a push or a dispatch only
 reports them. The `Meta gate` runs the root CI's own budget step. Every job
 compiles Meta's crates only: Core's come from the root CI's sccache objects,
 which its main push rows and Meta CI's `warm-cache` job (on a push that

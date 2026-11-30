@@ -240,6 +240,52 @@ async fn a_poll_inside_a_write_hold_of_the_session_map_asks_again() {
     assert!(read.is_quiet(), "{read:#?}");
 }
 
+/// The same for the operations registry, whose lock a terminal transition
+/// holds for writing across its persist: the read answers the typed busy,
+/// and the rows' polling helper asks again until the hold is gone.
+#[tokio::test]
+async fn a_poll_inside_a_write_hold_of_the_operations_registry_asks_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    let parts = entry_parts(&machine, &session_id).await;
+    let held = Arc::new(AtomicBool::new(false));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // Another thread holds the registry's lock until the row lets it go.
+    let hold = {
+        let ops = Arc::clone(&parts.ops);
+        let held = Arc::clone(&held);
+        tokio::task::spawn_blocking(move || {
+            ops.with_write_lock_held_for_test(|| {
+                held.store(true, Ordering::SeqCst);
+                let _ = release_rx.recv();
+            });
+        })
+    };
+    tokio::time::timeout(ROW_BOUND, async {
+        while !held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the registry's lock is write-held");
+    assert_eq!(
+        machine.session_quiescence(&session_id, &comms),
+        SessionQuiescenceRead::Unavailable(SessionQuiescenceUnavailable::OperationsRegistryBusy),
+        "the registry is write-held while the row polls"
+    );
+    // The helper's first read falls inside the hold; the hold ends later.
+    let poll = registered_when_readable(&machine, &session_id, &comms);
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = release_tx.send(());
+    };
+    let (read, ()) = tokio::join!(poll, release);
+    hold.await.expect("the hold has ended");
+    assert!(read.is_quiet(), "{read:#?}");
+}
+
 #[tokio::test]
 async fn session_quiescence_is_unavailable_while_the_operations_registry_is_write_held() {
     let machine = Arc::new(MeerkatMachine::ephemeral());

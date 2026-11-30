@@ -56,7 +56,17 @@
 //! this state serves are found that way. A mob that is not loaded, or is
 //! served by another host, is not read: if one of its members is seated
 //! under a session of the mob that is asked about, that operation is
-//! accounted for by nothing and the answer stays `unknown`.
+//! accounted for by nothing and the answer stays `unknown`. The read loads
+//! no mob.
+//!
+//! WHERE THE COMPOSITION ENDS. It starts from the cause, and the cause is a
+//! fact of the seating: the owning member's session holds the member of
+//! the other mob from its seating until that member ends or until the
+//! session is registered anew (the mob unloaded and loaded again, a
+//! restart). After that the mob's own observation can read `idle` while
+//! the member is still seated in its own mob. Nothing is composed then:
+//! the answer is the mob's own word, without the mark, and it says nothing
+//! of the mobs the mob's members own.
 //!
 //! EXACT ACCOUNTING, BY IDENTITY. The observation carries the number of
 //! member operations it did not match. The surface reads the member
@@ -76,12 +86,16 @@
 //! moves forward in each of its member sessions is taken down (the
 //! counters of the session's inbox, its registration in the runtime, the
 //! runtime's quiescence generation and the member operations standing
-//! under it), with a mark on the mob machine's published state. In the
-//! second round every mob is observed again and the same facts are taken
-//! again. The answer is `idle` only if, for every mob, the same actor
+//! under it), with a mark on the mob machine's published state and the
+//! mark of the mob's guarded work (the number of work guards its actor ever
+//! handed out, which only grows, taken only while none of them is open). In
+//! the second round every mob is observed again and the same facts are
+//! taken again. The answer is `idle` only if, for every mob, the same actor
 //! answered both rounds and still serves the mob, both observations are
-//! equal, every forward-only fact is equal, and the mob machine published
-//! no state in between. Each mob then held still from its first set of
+//! equal, every forward-only fact is equal, the mob machine published no
+//! state in between, and no work guard was open at either reading or taken
+//! between them (the comparison the mob's own scan makes between its two
+//! passes). Each mob then held still from its first set of
 //! facts to its second, and all those intervals contain the instant
 //! between the two rounds. `busy` needs one witness over a covered tree: a
 //! mob below that reads busy in either round. The tree is covered by the
@@ -352,9 +366,9 @@ struct TreeRead {
     mob_id: MobId,
     mob: TreeMob,
     /// What the second round compares: the actor that answered the first
-    /// round, the mark on the machine's published state, and the member
-    /// sessions with their forward-only facts. `None` when the first round
-    /// could not take them.
+    /// round, the mark on the machine's published state, the mark of the
+    /// mob's guarded work, and the member sessions with their forward-only
+    /// facts. `None` when the first round could not take them.
     held: Option<FirstRound>,
 }
 
@@ -374,6 +388,9 @@ enum MembersRead {
 struct FirstRound {
     actor: MobActorTaskWatch,
     changes: MobMachineStateChanges,
+    /// [`MobHandle::guarded_work_quiet_mark`] at the first round: `None`
+    /// while a work guard of the mob was open.
+    guards: Option<u64>,
     sessions: Vec<SessionId>,
     witness: Vec<SessionWitness>,
 }
@@ -603,12 +620,25 @@ impl MobMcpState {
                 .all(|(again, before)| again.as_ref() == Some(before));
             // `None`: the mob machine published no state since the mark.
             let silent = held.changes.changed().now_or_never().is_none();
-            let same_actor = {
+            // One read of the set: the actor that answered each round still
+            // serves the mob, and the mark of the mob's guarded work as its
+            // handle reads it now.
+            let (same_actor, guards_again) = {
                 let hosted = self.hosted.read().await;
-                hosted.serves_actor(&read.mob_id, &held.actor)
-                    && hosted.serves_actor(&read.mob_id, &actor)
+                let same_actor = hosted.serves_actor(&read.mob_id, &held.actor)
+                    && hosted.serves_actor(&read.mob_id, &actor);
+                let guards_again = match hosted.hosted(&read.mob_id) {
+                    hosted_set::Hosted::Managed(store) => {
+                        store.handle().and_then(MobHandle::guarded_work_quiet_mark)
+                    }
+                    _ => None,
+                };
+                (same_actor, guards_again)
             };
-            read.mob.held_still = unchanged && silent && same_actor;
+            // No work guard was open at either reading and none was taken
+            // between them: both marks are there and equal.
+            let guards_still = held.guards.is_some() && guards_again == held.guards;
+            read.mob.held_still = unchanged && silent && same_actor && guards_still;
         }
         Ok(tree.into_iter().map(|read| read.mob).collect())
     }
@@ -672,6 +702,9 @@ impl MobMcpState {
             // The actor is gone.
             return Vec::new();
         }
+        // The mob's guarded work, before the roster too: a guard taken
+        // from here on moves the mark the second round takes.
+        let guards = handle.guarded_work_quiet_mark();
         let members = handle.list_all_members().await;
         drop(handle);
         let Some(sessions) = members
@@ -713,6 +746,7 @@ impl MobMcpState {
         read.held = Some(FirstRound {
             actor,
             changes,
+            guards,
             sessions,
             witness,
         });
@@ -836,6 +870,20 @@ mod tests {
     /// at once. Members seated on it have an inbox and a runtime
     /// registration a read can witness.
     fn runtime_backed_state(root: &std::path::Path) -> Arc<MobMcpState> {
+        runtime_backed(root).into_shared()
+    }
+
+    /// [`runtime_backed_state`] on a host that unloads idle mobs: the mobs'
+    /// stores under `root` and the on-demand restore policy.
+    fn on_demand_state(root: &std::path::Path) -> Arc<MobMcpState> {
+        runtime_backed(root)
+            .with_persistent_storage_root(Some(root.join("mob-stores")))
+            .with_mob_restore_policy(crate::MobRestorePolicy::OnDemand)
+            .into_shared()
+    }
+
+    /// The state of [`runtime_backed_state`], before it is shared.
+    fn runtime_backed(root: &std::path::Path) -> MobMcpState {
         let project_root = root.join("project-root");
         let context_root = root.join("context-root");
         for dir in [&project_root, &context_root] {
@@ -873,7 +921,6 @@ mod tests {
             meerkat_mob::MobControlPrincipal::Owner,
         )
         .expect("mob state")
-        .into_shared()
     }
 
     /// The composed words of `mob_id`, with no bound on the read.
@@ -1063,6 +1110,422 @@ mod tests {
             "{again}"
         );
         assert!(again["counts"].is_object(), "{again}");
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
+    }
+
+    /// GUARDED WORK THAT BEGINS AND ENDS BETWEEN THE TWO ROUNDS. A mob's
+    /// actor hands out a work guard for work that has left its caller and
+    /// that no member session carries. One read is parked after its first
+    /// round; a guard of one mob of the tree is taken and settled; the read
+    /// goes on. Both rounds observed every mob quiet with equal
+    /// observations, no member session moved and no machine published a
+    /// state: only the mark of that mob's guarded work says that it did
+    /// not hold still. The read answers the mob's own `unknown` with the
+    /// cause and no mark, never `idle`, for a guard of the helper mob and
+    /// for a guard of the mob that was asked about; the next read, with
+    /// nothing moving, composes `idle`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guarded_work_that_passes_through_a_mob_between_the_rounds_keeps_the_mob_unknown() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = runtime_backed_state(root.path());
+        let (launch, helper) =
+            planner_owning_a_quiet_helper(&state, "composed-guard", "composed-guard-helper").await;
+
+        for (moved, which) in [(&helper, "the helper mob"), (&launch, "the asked mob")] {
+            let hold = Arc::new(crate::InsertHold::default());
+            let arrived = test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
+            let parked = tokio::spawn({
+                let state = Arc::clone(&state);
+                let launch = launch.clone();
+                async move { composed_words(&state, &launch).await }
+            });
+            tokio::time::timeout(Duration::from_mins(1), arrived.notified())
+                .await
+                .expect("the read reaches the gap between its rounds");
+
+            // Guarded work of one mob, begun and ended in the gap.
+            state
+                .handle_for(moved)
+                .await
+                .expect("the mob's handle")
+                .take_and_settle_work_guard_for_test("row_guard_between_the_rounds");
+
+            hold.release.notify_one();
+            let moved_words = parked.await.expect("the parked read ends");
+            println!(
+                "ROW a work guard of {which} taken and settled between the rounds: {moved_words}"
+            );
+            assert_eq!(
+                moved_words["standing"],
+                json!("unknown"),
+                "{which}: {moved_words}"
+            );
+            assert_eq!(
+                moved_words["causes"],
+                json!(["owned_mob_members_unread"]),
+                "{which}: {moved_words}"
+            );
+            assert!(
+                moved_words.get("composed").is_none(),
+                "{which}: {moved_words}"
+            );
+
+            composed_idle(&state, &launch, "the read after it, nothing moving").await;
+        }
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
+    }
+
+    /// A WIRING IN A MOB BELOW BETWEEN THE TWO ROUNDS. Two members of the
+    /// helper mob are wired to each other while a read is parked after its
+    /// first round, and the helper mob stands idle again by its own
+    /// observation before the read goes on. Both rounds observed every mob
+    /// quiet, with equal observations. The wiring is a state the helper
+    /// mob's machine published, and it moved forward-only facts of member
+    /// sessions in both mobs: either says that the tree did not hold still.
+    /// The read answers the mob's own `unknown` with the cause and no mark,
+    /// never `idle`; the next read, with nothing moving, composes `idle`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wiring_in_a_mob_below_between_the_rounds_keeps_the_mob_unknown() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = runtime_backed_state(root.path());
+        let (launch, helper) =
+            planner_owning_a_quiet_helper(&state, "composed-wire", "composed-wire-helper").await;
+        // A second member of the helper mob, seated by the host: the
+        // helper mob has two members to wire.
+        state
+            .mob_spawn(
+                &helper,
+                ProfileName::from("worker"),
+                AgentIdentity::from("helper-two"),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                Some(meerkat_mob::MobBackendKind::Session),
+                None,
+            )
+            .await
+            .expect("the host seats a second member in the helper mob");
+        composed_idle(&state, &launch, "two members in the helper mob").await;
+
+        let hold = Arc::new(crate::InsertHold::default());
+        let arrived = test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
+        let parked = tokio::spawn({
+            let state = Arc::clone(&state);
+            let launch = launch.clone();
+            async move { composed_words(&state, &launch).await }
+        });
+        tokio::time::timeout(Duration::from_mins(1), arrived.notified())
+            .await
+            .expect("the read reaches the gap between its rounds");
+
+        state
+            .mob_wire(
+                &helper,
+                AgentIdentity::from("helper-one"),
+                meerkat_mob::PeerTarget::Local(AgentIdentity::from("helper-two")),
+            )
+            .await
+            .expect("wire the helper mob's two members");
+        let helper_handle = state
+            .handle_for(&helper)
+            .await
+            .expect("the helper's handle");
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let observed = helper_handle
+                    .observe_idle()
+                    .await
+                    .expect("the helper observes");
+                if observed.standing() == MobStanding::Idle {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the helper mob stands idle again after the wiring");
+        drop(helper_handle);
+
+        hold.release.notify_one();
+        let wired = parked.await.expect("the parked read ends");
+        println!("ROW two members of the helper mob wired between the rounds: {wired}");
+        assert_eq!(wired["standing"], json!("unknown"), "{wired}");
+        assert_eq!(
+            wired["causes"],
+            json!(["owned_mob_members_unread"]),
+            "{wired}"
+        );
+        assert!(wired.get("composed").is_none(), "{wired}");
+
+        composed_idle(&state, &launch, "the read after it, nothing moving").await;
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
+    }
+
+    /// A MOB BELOW THAT IS NOT LOADED, ON A HOST THAT UNLOADS IDLE MOBS. The
+    /// idle unload takes the helper mob alone: an owner lease keeps the
+    /// launch's mob loaded through the pass. The planner's session still
+    /// holds the helper mob's member, so the mob's own observation still
+    /// answers `unknown` with the cause. The read composes only over the
+    /// mobs this host serves now: no served mob accounts for that member,
+    /// so the answer is the mob's own `unknown`, without a mark, and the
+    /// read does not load the helper mob. Once the helper mob is loaded
+    /// again the answer is composed again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mob_below_that_is_not_loaded_keeps_the_mob_unknown_and_is_not_loaded() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = on_demand_state(root.path());
+        let launch = state
+            .mob_create_definition(definition("composed-kept"))
+            .await
+            .expect("create the launch's mob");
+        let helper =
+            seat_a_planner_owning_a_quiet_helper(&state, &launch, "composed-kept-helper").await;
+
+        let lease = state
+            .handle_for(&launch)
+            .await
+            .expect("the launch's handle")
+            .acquire_owner()
+            .expect("an owner lease on the launch's mob");
+        let unloaded =
+            tokio::time::timeout(Duration::from_mins(1), state.unload_idle_mobs_for_tests())
+                .await
+                .expect("the unload pass finishes");
+        drop(lease);
+        println!("ROW the idle unload pass under the launch's lease unloaded: {unloaded:?}");
+        assert_eq!(
+            unloaded,
+            std::slice::from_ref(&helper),
+            "the pass takes the helper mob alone"
+        );
+
+        // The lease is gone: the mob's own observation names the helper
+        // mob's member again.
+        let launch_handle = state
+            .handle_for(&launch)
+            .await
+            .expect("the launch's handle");
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let observed = launch_handle
+                    .observe_idle()
+                    .await
+                    .expect("the launch observes");
+                if own_reading(&observed) == OwnReading::OwnedMembersUnread(1) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the launch's own observation names the helper mob's member");
+        drop(launch_handle);
+
+        for round in 0..3 {
+            let answered = composed_words(&state, &launch).await;
+            println!("ROW the helper mob not loaded ({round}): {answered}");
+            assert_eq!(answered["standing"], json!("unknown"), "{answered}");
+            assert_eq!(
+                answered["causes"],
+                json!(["owned_mob_members_unread"]),
+                "{answered}"
+            );
+            assert!(answered.get("composed").is_none(), "{answered}");
+            assert_eq!(
+                answered,
+                json!(
+                    state
+                        .mob_own_standing(&launch)
+                        .await
+                        .expect("the mob's own standing")
+                ),
+                "the answer is the mob's own word"
+            );
+        }
+        let inventory = state.mob_inventory().await.expect("the inventory");
+        assert!(
+            inventory.dormant.contains(&helper)
+                && !inventory
+                    .managed
+                    .iter()
+                    .any(|(mob_id, _)| *mob_id == helper),
+            "the reads loaded nothing: the helper mob is still known and not loaded"
+        );
+
+        let helper_handle = state
+            .handle_for(&helper)
+            .await
+            .expect("the helper mob loads again");
+        drop(helper_handle);
+        composed_idle(&state, &launch, "the helper mob loaded again").await;
+        let again = composed_words(&state, &launch).await;
+        println!("ROW the helper mob loaded again: {again}");
+        assert_eq!(again["standing"], json!("idle"), "{again}");
+        assert!(again["composed"].is_object(), "{again}");
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
+    }
+
+    /// HOW LONG THE CAUSE LASTS, ON A HOST THAT UNLOADS IDLE MOBS. A mob's
+    /// own observation answers `unknown` with `owned_mob_members_unread`
+    /// while a member operation that is no member of the mob stands under
+    /// one of its sessions: here the helper mob's member, which the planner
+    /// seated. That operation is a fact of the seating. It lasts until the
+    /// member ends or until the planner's session is registered anew, and
+    /// nothing restores it after that.
+    ///
+    /// - Before: the mob's own observation names the one member, and the
+    ///   host composes `idle` with the mark.
+    /// - The idle unload takes both mobs (the idle close is decided on the
+    ///   released read, which does not know what was not read); while they
+    ///   are not loaded the read answers `dormant` and loads nothing.
+    /// - Both loaded again: the helper mob's member is still seated in its
+    ///   own mob, and the mob's own observation is `idle` with nothing
+    ///   unread. The host has nothing to refine: the answer is the mob's
+    ///   own word, byte for byte, WITHOUT a mark. It says that this mob is
+    ///   idle and nothing of the mobs its members own, also while the
+    ///   helper mob is busy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_an_unload_and_load_the_mob_answers_for_itself_without_a_mark() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = on_demand_state(root.path());
+        let launch = state
+            .mob_create_definition(definition("composed-reload"))
+            .await
+            .expect("create the launch's mob");
+        let helper =
+            seat_a_planner_owning_a_quiet_helper(&state, &launch, "composed-reload-helper").await;
+
+        let before = state
+            .handle_for(&launch)
+            .await
+            .expect("the launch's handle")
+            .observe_idle()
+            .await
+            .expect("the launch's own observation");
+        assert_eq!(
+            own_reading(&before),
+            OwnReading::OwnedMembersUnread(1),
+            "before the unload: {before:?}"
+        );
+        let composed = composed_words(&state, &launch).await;
+        println!("ROW before the unload: {composed}");
+        assert_eq!(composed["standing"], json!("idle"), "{composed}");
+        assert!(composed["composed"].is_object(), "{composed}");
+
+        let unloaded =
+            tokio::time::timeout(Duration::from_mins(1), state.unload_idle_mobs_for_tests())
+                .await
+                .expect("the unload pass finishes");
+        println!("ROW the idle unload pass unloaded: {unloaded:?}");
+        assert!(
+            unloaded.contains(&launch) && unloaded.contains(&helper),
+            "the pass takes both mobs: {unloaded:?}"
+        );
+        let not_loaded = composed_words(&state, &launch).await;
+        println!("ROW while the mob is not loaded: {not_loaded}");
+        assert_eq!(
+            not_loaded,
+            json!({ "mob_id": launch.as_str(), "standing": "dormant" })
+        );
+
+        let launch_handle = state
+            .handle_for(&launch)
+            .await
+            .expect("the launch's mob loads again");
+        let helper_handle = state
+            .handle_for(&helper)
+            .await
+            .expect("the helper mob loads again");
+        let seated: Vec<String> = helper_handle
+            .list_all_members()
+            .await
+            .iter()
+            .map(|member| member.agent_identity.to_string())
+            .collect();
+        assert_eq!(
+            seated,
+            ["helper-one"],
+            "the helper mob's member is still seated"
+        );
+        // Each mob settles after its load.
+        for (handle, which) in [(&launch_handle, "launch"), (&helper_handle, "helper")] {
+            tokio::time::timeout(Duration::from_mins(1), async {
+                loop {
+                    let observed = handle.observe_idle().await.expect("the mob observes");
+                    if observed.standing() == MobStanding::Idle {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the {which}'s mob stands idle by itself after its load"));
+        }
+        let after = launch_handle
+            .observe_idle()
+            .await
+            .expect("the launch's own observation after the load");
+        println!(
+            "ROW after the load, the mob's own observation: standing {} \
+             owned_mob_members_unread {}",
+            after.standing().as_str(),
+            after.unread.owned_mob_members_unread
+        );
+        assert_eq!(own_reading(&after), OwnReading::Idle, "{after:?}");
+        assert!(after.unread.is_none(), "{after:?}");
+
+        let answered = composed_words(&state, &launch).await;
+        let own_words = json!(
+            state
+                .mob_own_standing(&launch)
+                .await
+                .expect("the mob's own standing")
+        );
+        println!("ROW after the load, mob/standing: {answered}");
+        assert_eq!(answered["standing"], json!("idle"), "{answered}");
+        assert!(answered.get("composed").is_none(), "{answered}");
+        assert_eq!(answered, own_words, "the answer is the mob's own word");
+
+        // The helper mob busy (an owner lease): the answer for the launch
+        // is still the mob's own word, without a mark.
+        let lease = helper_handle.acquire_owner().expect("an owner lease");
+        let helper_words = composed_words(&state, &helper).await;
+        let beside_busy = composed_words(&state, &launch).await;
+        println!("ROW after the load, the helper mob leased: helper {helper_words}");
+        println!("ROW after the load, the helper mob leased: launch {beside_busy}");
+        assert_eq!(helper_words["standing"], json!("busy"), "{helper_words}");
+        assert!(beside_busy.get("composed").is_none(), "{beside_busy}");
+        assert_eq!(
+            beside_busy,
+            json!(
+                state
+                    .mob_own_standing(&launch)
+                    .await
+                    .expect("the mob's own standing")
+            ),
+            "the answer is the mob's own word"
+        );
+        drop(lease);
+        drop(launch_handle);
+        drop(helper_handle);
 
         for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
             if state.mob_destroy(&mob_id).await.is_err() {
@@ -1296,6 +1759,14 @@ mod tests {
         state: &Arc<MobMcpState>,
         mobs: &[&MobId],
     ) -> Arc<dyn AgentToolDispatcher> {
+        Arc::new(surface_managing(state, mobs).await)
+    }
+
+    /// [`tools_managing`], as the surface itself.
+    async fn surface_managing(
+        state: &Arc<MobMcpState>,
+        mobs: &[&MobId],
+    ) -> crate::AgentMobToolSurface {
         let mut authority =
             meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
                 .expect("generated authority");
@@ -1312,7 +1783,7 @@ mod tests {
             )
             .expect("grant manage scope");
         }
-        Arc::new(crate::AgentMobToolSurface::new(
+        crate::AgentMobToolSurface::new(
             Arc::clone(state),
             None,
             authority,
@@ -1321,7 +1792,90 @@ mod tests {
             None,
             None,
             None,
-        ))
+        )
+    }
+
+    /// THE CALLER'S ADMISSION ASKS THE MOB'S ACTOR NOTHING. Whether the
+    /// tool's caller may view a mob is decided from the caller's own
+    /// authority, by MobMachine's stateless classification, before the mob
+    /// is observed. A caller that manages a mob is admitted to it and a
+    /// caller that does not is refused; both answers are the same, and are
+    /// given at once, after the mob's actor has ended, when there is no
+    /// actor left to ask. The tool's answer for the mob above then carries
+    /// no mark: the mob below cannot be observed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_callers_admission_is_decided_without_asking_the_mobs_actor() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = runtime_backed_state(root.path());
+        let (launch, helper) =
+            planner_owning_a_quiet_helper(&state, "composed-admit", "composed-admit-helper").await;
+        let manages_both = surface_managing(&state, &[&launch, &helper]).await;
+        let manages_the_launch = surface_managing(&state, &[&launch]).await;
+        let helper_handle = state
+            .handle_for(&helper)
+            .await
+            .expect("the helper's handle");
+
+        assert!(
+            manages_both
+                .may_view_for_standing(&helper, &helper_handle)
+                .await,
+            "a caller that manages the helper mob may view it"
+        );
+        assert!(
+            !manages_the_launch
+                .may_view_for_standing(&helper, &helper_handle)
+                .await,
+            "a caller that does not manage the helper mob may not"
+        );
+
+        // The helper mob's actor ends. The set still holds the mob's handle.
+        helper_handle
+            .shutdown()
+            .await
+            .expect("the helper mob's actor shuts down");
+        let asked_at = std::time::Instant::now();
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(5),
+            manages_both.may_view_for_standing(&helper, &helper_handle),
+        )
+        .await
+        .expect("the admission does not wait for an actor");
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            manages_the_launch.may_view_for_standing(&helper, &helper_handle),
+        )
+        .await
+        .expect("the refusal does not wait for an actor");
+        println!(
+            "ROW the helper mob's actor has ended: the caller that manages it admitted {admitted}, \
+             the caller that does not admitted {refused}, both after {:?}",
+            asked_at.elapsed()
+        );
+        assert!(admitted, "the verdict asked the ended actor");
+        assert!(!refused);
+
+        // The tool, for the caller that manages both: the mob below has no
+        // actor to observe, so nothing is composed over it; the answer is
+        // the mob's own and carries no mark.
+        let tools: Arc<dyn AgentToolDispatcher> =
+            Arc::new(surface_managing(&state, &[&launch, &helper]).await);
+        let listed = call_json(
+            &tools,
+            "mob_list_members",
+            json!({ "mob_id": launch.as_str(), "include_standing": true }),
+        )
+        .await;
+        let standing = &listed["standing"];
+        println!("ROW the tool, the helper mob's actor ended: {standing}");
+        assert!(standing["standing"].is_string(), "{standing}");
+        assert!(standing.get("composed").is_none(), "{standing}");
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
     }
 
     /// A LATE COMPOSED ANSWER IS UNKNOWN WITH THE TIMED-OUT CAUSE AND NO

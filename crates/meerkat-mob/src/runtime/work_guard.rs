@@ -17,7 +17,12 @@
 //!   around the task's whole body). A guard of this kind that is dropped
 //!   unsettled (the task panicked, was aborted, or its runtime went away)
 //!   lowers the open count and raises `lost`, which never falls: work of the
-//!   mob ended without anyone seeing how.
+//!   mob ended without anyone seeing how. The idle scan reads a `lost` that
+//!   is not zero as the cause `detached_work_lost`, so ONE lost guard keeps
+//!   that cause on every later observation of this actor, for the rest of
+//!   its life. That is intended: nothing the observation reads later can
+//!   show that what the lost work had started is done. The counter is the
+//!   actor's: a mob built anew counts from zero.
 //! - A future answered to a CALLER holds a [`CallerHeldWorkGuard`]. The
 //!   caller going away is a proper end of it: dropping the guard settles it
 //!   as cancelled by the caller and raises nothing.
@@ -45,6 +50,10 @@ struct Counts {
     /// decided on them.
     #[cfg(any(test, feature = "test-support"))]
     open_labels: std::sync::Mutex<Vec<&'static str>>,
+    /// The site label of every guard ever taken, in the order taken. Kept
+    /// for tests only: nothing is decided on them.
+    #[cfg(any(test, feature = "test-support"))]
+    taken_labels: std::sync::Mutex<Vec<&'static str>>,
 }
 
 impl Counts {
@@ -58,6 +67,10 @@ impl Counts {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if open {
                 labels.push(label);
+                self.taken_labels
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(label);
             } else if let Some(at) = labels.iter().position(|held| *held == label) {
                 labels.swap_remove(at);
             }
@@ -146,6 +159,17 @@ impl WorkGuardCounter {
             .clone();
         labels.sort_unstable();
         labels
+    }
+
+    /// The site label of every guard ever taken, in the order taken. For
+    /// tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn taken_labels(&self) -> Vec<&'static str> {
+        self.counts
+            .taken_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Guards taken and not yet ended.

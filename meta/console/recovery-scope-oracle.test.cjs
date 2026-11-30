@@ -1,7 +1,8 @@
 "use strict";
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { assertScopeCancellation, heldReadsOfLastStart } = require("./recovery-scope-oracle.cjs");
+const { eventually } = require("./acceptance-runtime.cjs");
+const { assertScopeCancellation, heldReadsBeforeSwitch, heldReadsOfLastStart } = require("./recovery-scope-oracle.cjs");
 
 function validEvidence() {
   return {
@@ -163,4 +164,51 @@ test("a held read that a newer unscoped read of the scope followed is of a start
   const held = [second, third];
   assert.deepEqual(heldReadsOfLastStart({ observations: [...evidence.observations, second, third, memberRead], held, scope: "scope-a" }), [third]);
   assert.deepEqual(heldReadsOfLastStart({ observations: [...evidence.observations, second], held: [second], scope: "scope-a" }), [second]);
+});
+
+// The scope proxy's held items as the scenario reads them, and its bounded
+// poll with a bound short enough for a row that has to run into it.
+const heldItem = (startedAt, heldAt, extra = {}) => ({
+  observation: { scope: "scope-a", path: "/console/rpc", method: "POST", status: 200, startedAt, heldAt, ...extra },
+});
+const wait = (probe, label) => eventually(probe, label, 200);
+
+test("the reads the switch must cancel are the ones live once the page has settled", async () => {
+  // The proxy's times of a hosted run. The second start's read was the newest
+  // held one when the initial action ended; while the scenario settled the
+  // page the console's third start cancelled it and its own read was held.
+  const first = heldItem(22364.4, 22381.6, { abortedAt: 22484.3 }), second = heldItem(22446.8, 22463.3), third = heldItem(22514.6, 22526.5);
+  const held = [first, second];
+  const reads = await heldReadsBeforeSwitch({ held, phase: "seed", wait, settle: async () => {
+    second.observation.abortedAt = 22525.3;
+    held.push(third);
+  } });
+  assert.deepEqual(reads, [third]);
+});
+
+test("between a replaced start's cancellation and its successor's hold the reads are waited for", async () => {
+  const second = heldItem(22446.8, 22463.3), third = heldItem(22514.6, 22526.5);
+  const held = [second];
+  const reads = await heldReadsBeforeSwitch({ held, phase: "seed", wait, settle: async () => {
+    second.observation.abortedAt = 22525.3;
+    setTimeout(() => held.push(third), 20);
+  } });
+  assert.deepEqual(reads, [third]);
+});
+
+test("a held read that no later start replaced is the one the switch must cancel", async () => {
+  const only = heldItem(7, 8);
+  for (const phase of ["seed", "repair"]) {
+    assert.deepEqual(await heldReadsBeforeSwitch({ held: [only], phase, wait, settle: async () => {} }), [only]);
+  }
+});
+
+test("a console that cancels its held read and holds no other fails before the switch", async () => {
+  const second = heldItem(7, 8);
+  await assert.rejects(
+    heldReadsBeforeSwitch({ held: [second], phase: "seed", wait, settle: async () => { second.observation.abortedAt = 9; } }),
+    /the held old request is still live immediately before the switch/);
+  await assert.rejects(
+    heldReadsBeforeSwitch({ held: [], phase: "repair", wait, settle: async () => {} }),
+    /real repair response held before authority switch/);
 });

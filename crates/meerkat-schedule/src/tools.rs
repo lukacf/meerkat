@@ -188,6 +188,7 @@ pub fn schedule_tools_list() -> Vec<Value> {
                 "Use this for reminders, recurring automation, follow-ups, monitors, ",
                 "and wakeups. For authoring guidance, load the schedule-workflow ",
                 "companion skill when available.",
+                " Answers a short receipt: schedule_id, the phase and revision after the write, what changed, and next_occurrence_ordinal. The whole schedule is one meerkat_schedule_get away; answer: \"full\" answers it here instead.",
             ),
             create_schedule_schema(),
         ),
@@ -217,23 +218,23 @@ pub fn schedule_tools_list() -> Vec<Value> {
         ),
         tool_descriptor(
             "meerkat_schedule_update",
-            "Update a live schedule by schedule_id. Only the fields you provide are changed; omitted fields keep their current values. The trigger and target must use the same JSON shapes as meerkat_schedule_create. Updating the trigger replans future occurrences. The schedule revision increments on each successful update.",
+            "Update a live schedule by schedule_id. Only the fields you provide are changed; omitted fields keep their current values. The trigger and target must use the same JSON shapes as meerkat_schedule_create. Updating the trigger replans future occurrences. The schedule revision increments on each successful update. Answers a short receipt: schedule_id, the phase and revision after the write, what changed, and next_occurrence_ordinal. The whole schedule is one meerkat_schedule_get away; answer: \"full\" answers it here instead.",
             update_schedule_schema(),
         ),
         tool_descriptor(
             "meerkat_schedule_pause",
-            "Pause an active schedule. While paused, no new occurrences will fire. Already in-flight occurrences continue to completion. Use meerkat_schedule_resume to re-activate. Returns the updated schedule with phase=paused.",
-            schedule_id_schema("The schedule_id to pause."),
+            "Pause an active schedule. While paused, no new occurrences will fire. Already in-flight occurrences continue to completion. Use meerkat_schedule_resume to re-activate. Answers a short receipt: schedule_id, the phase and revision after the write, what changed, and next_occurrence_ordinal. The whole schedule is one meerkat_schedule_get away; answer: \"full\" answers it here instead.",
+            schedule_mutation_id_schema("The schedule_id to pause."),
         ),
         tool_descriptor(
             "meerkat_schedule_resume",
-            "Resume a paused schedule, returning it to active phase. Future occurrences will be planned and fired according to the trigger. Returns the updated schedule with phase=active.",
-            schedule_id_schema("The schedule_id to resume."),
+            "Resume a paused schedule, returning it to active phase. Future occurrences will be planned and fired according to the trigger. Answers a short receipt: schedule_id, the phase and revision after the write, what changed, and next_occurrence_ordinal. The whole schedule is one meerkat_schedule_get away; answer: \"full\" answers it here instead.",
+            schedule_mutation_id_schema("The schedule_id to resume."),
         ),
         tool_descriptor(
             "meerkat_schedule_delete",
-            "Permanently delete a schedule. The schedule transitions to phase=deleted and no further occurrences will fire. Historical occurrence records are preserved and can still be queried with meerkat_schedule_occurrences. This is irreversible -- a deleted schedule cannot be resumed.",
-            schedule_id_schema("The schedule_id to delete."),
+            "Permanently delete a schedule. The schedule transitions to phase=deleted and no further occurrences will fire. Historical occurrence records are preserved and can still be queried with meerkat_schedule_occurrences. This is irreversible -- a deleted schedule cannot be resumed. Answers a short receipt: schedule_id, the phase and revision after the write, what changed, and next_occurrence_ordinal. The whole schedule is one meerkat_schedule_get away; answer: \"full\" answers it here instead.",
+            schedule_mutation_id_schema("The schedule_id to delete."),
         ),
         tool_descriptor(
             "meerkat_schedule_occurrences",
@@ -1197,9 +1198,10 @@ pub(crate) async fn run_schedule_tools_call(
 ) -> Result<Value, ScheduleToolFailure> {
     match name {
         "meerkat_schedule_create" => {
+            let answer = MutationAnswer::of(name, arguments)?;
             let request: CreateScheduleRequest = parse_args(name, arguments)?;
             let schedule = service.create(request).await?;
-            Ok(encode(name, ScheduleDetail::of(&schedule))?)
+            mutation_answer(name, answer, &schedule, ScheduleChange::Created)
         }
         "meerkat_schedule_get" => {
             let args: ScheduleIdArgs = parse_args(name, arguments)?;
@@ -1212,28 +1214,33 @@ pub(crate) async fn run_schedule_tools_call(
             list_schedule_summaries(service, &args, &|_| true).await
         }
         "meerkat_schedule_update" => {
+            let answer = MutationAnswer::of(name, arguments)?;
             let args: UpdateScheduleArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
+            let changed = ScheduleChange::updated(&args.update);
             let schedule = service.update(&schedule_id, args.update).await?;
-            Ok(encode(name, ScheduleDetail::of(&schedule))?)
+            mutation_answer(name, answer, &schedule, changed)
         }
         "meerkat_schedule_pause" => {
+            let answer = MutationAnswer::of(name, arguments)?;
             let args: ScheduleIdArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
             let schedule = service.pause(&schedule_id).await?;
-            Ok(encode(name, ScheduleDetail::of(&schedule))?)
+            mutation_answer(name, answer, &schedule, ScheduleChange::Paused)
         }
         "meerkat_schedule_resume" => {
+            let answer = MutationAnswer::of(name, arguments)?;
             let args: ScheduleIdArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
             let schedule = service.resume(&schedule_id).await?;
-            Ok(encode(name, ScheduleDetail::of(&schedule))?)
+            mutation_answer(name, answer, &schedule, ScheduleChange::Resumed)
         }
         "meerkat_schedule_delete" => {
+            let answer = MutationAnswer::of(name, arguments)?;
             let args: ScheduleIdArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
             let schedule = service.delete(&schedule_id).await?;
-            Ok(encode(name, ScheduleDetail::of(&schedule))?)
+            mutation_answer(name, answer, &schedule, ScheduleChange::Deleted)
         }
         "meerkat_schedule_occurrences" => {
             let args: OccurrencesArgs = parse_args(name, arguments)?;
@@ -1353,6 +1360,133 @@ impl<'a> ScheduleDetail<'a> {
             config: &schedule.config,
         }
     }
+}
+
+/// What a tool that writes a schedule answers with: its `answer` argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MutationAnswer {
+    /// The receipt of the write.
+    #[default]
+    Receipt,
+    /// The whole schedule as the write left it, in the shape of
+    /// `meerkat_schedule_get`: the answer these tools gave before they
+    /// answered receipts.
+    Full,
+}
+
+impl MutationAnswer {
+    /// Read the `answer` argument of a mutation call. A call that names
+    /// none is answered a receipt.
+    fn of(name: &str, arguments: &Value) -> Result<Self, ScheduleToolError> {
+        match arguments.get("answer") {
+            None => Ok(Self::Receipt),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                ScheduleToolError::invalid_arguments(format!(
+                    "invalid arguments for {name}: answer must be \"receipt\" or \"full\""
+                ))
+            }),
+        }
+    }
+}
+
+/// What a write changed.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ScheduleChange {
+    Created,
+    Updated {
+        /// The fields the update set, by their argument names.
+        fields: Vec<&'static str>,
+    },
+    Paused,
+    Resumed,
+    Deleted,
+}
+
+impl ScheduleChange {
+    /// The fields `request` set.
+    fn updated(request: &UpdateScheduleRequest) -> Self {
+        let UpdateScheduleRequest {
+            expected_revision: _,
+            name,
+            description,
+            trigger,
+            target,
+            misfire_policy,
+            overlap_policy,
+            missing_target_policy,
+            planning_horizon_days,
+            planning_horizon_occurrences,
+            labels,
+        } = request;
+        let set = [
+            ("name", name.is_some()),
+            ("description", description.is_some()),
+            ("trigger", trigger.is_some()),
+            ("target", target.is_some()),
+            ("misfire_policy", misfire_policy.is_some()),
+            ("overlap_policy", overlap_policy.is_some()),
+            ("missing_target_policy", missing_target_policy.is_some()),
+            ("planning_horizon_days", planning_horizon_days.is_some()),
+            (
+                "planning_horizon_occurrences",
+                planning_horizon_occurrences.is_some(),
+            ),
+            ("labels", labels.is_some()),
+        ];
+        Self::Updated {
+            fields: set
+                .into_iter()
+                .filter_map(|(name, is_set)| is_set.then_some(name))
+                .collect(),
+        }
+    }
+}
+
+/// The receipt of a write to a schedule: enough to go on, and never the
+/// schedule. It names the schedule, its phase and revision after the write,
+/// what the write changed, and the ordinal its next planned occurrence gets.
+/// The trigger, the target with its action and the policies are one
+/// `meerkat_schedule_get` away.
+#[derive(Serialize)]
+struct ScheduleReceipt<'a> {
+    schedule_id: &'a ScheduleId,
+    phase: SchedulePhase,
+    revision: ScheduleRevision,
+    changed: ScheduleChange,
+    next_occurrence_ordinal: OccurrenceOrdinal,
+}
+
+/// The envelope a receipt is answered in.
+#[derive(Serialize)]
+struct ScheduleReceiptAnswer<'a> {
+    receipt: ScheduleReceipt<'a>,
+}
+
+/// The answer of a tool whose write left `schedule`: its receipt, or the
+/// whole schedule when the call asked for it.
+fn mutation_answer(
+    name: &str,
+    answer: MutationAnswer,
+    schedule: &Schedule,
+    changed: ScheduleChange,
+) -> Result<Value, ScheduleToolFailure> {
+    Ok(match answer {
+        MutationAnswer::Full => encode(name, ScheduleDetail::of(schedule))?,
+        MutationAnswer::Receipt => encode(
+            name,
+            ScheduleReceiptAnswer {
+                receipt: ScheduleReceipt {
+                    schedule_id: &schedule.schedule_id,
+                    phase: schedule.phase,
+                    revision: schedule.revision,
+                    changed,
+                    next_occurrence_ordinal: schedule.next_occurrence_ordinal,
+                },
+            },
+        )?,
+    })
 }
 
 /// The public shape of one occurrence in a full tool reply: the fields of
@@ -2242,6 +2376,32 @@ fn schedule_id_schema(description: &'static str) -> Value {
     })
 }
 
+/// What a tool that writes a schedule answers: the option's schema.
+fn answer_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["receipt", "full"],
+        "description": "What the call answers. `receipt` (the default): schedule_id, the phase and revision after the write, what changed, and next_occurrence_ordinal. `full`: the whole schedule, as meerkat_schedule_get reads it.",
+    })
+}
+
+/// [`schedule_id_schema`] for a tool that writes the schedule: it also
+/// takes the `answer` option.
+fn schedule_mutation_id_schema(description: &'static str) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "schedule_id": {
+                "type": "string",
+                "description": description,
+            },
+            "answer": answer_schema(),
+        },
+        "required": ["schedule_id"],
+        "additionalProperties": false,
+    })
+}
+
 fn create_schedule_schema() -> Value {
     json!({
         "type": "object",
@@ -2264,7 +2424,8 @@ fn create_schedule_schema() -> Value {
             "planning_horizon_occurrences": {
                 "type": "integer",
                 "minimum": 1
-            }
+            },
+            "answer": answer_schema()
         },
         "required": ["trigger", "target", "misfire_policy", "overlap_policy", "missing_target_policy"],
         "additionalProperties": false,
@@ -2305,7 +2466,8 @@ fn update_schedule_schema() -> Value {
             "planning_horizon_occurrences": {
                 "type": "integer",
                 "minimum": 1
-            }
+            },
+            "answer": answer_schema()
         },
         "required": ["schedule_id"],
         "additionalProperties": false,
@@ -3013,7 +3175,7 @@ mod tests {
         let created = handle_schedule_tools_call(&service, "meerkat_schedule_create", &request)
             .await
             .map_err(|error| format!("{error:?}"))?;
-        let schedule_id = created["schedule_id"]
+        let schedule_id = created["receipt"]["schedule_id"]
             .as_str()
             .ok_or_else(|| "create should return schedule_id".to_string())?;
 
@@ -3040,6 +3202,14 @@ mod tests {
             "planning should persist occurrences"
         );
         Ok(())
+    }
+
+    /// `args` with the option that asks a mutation tool for the whole
+    /// schedule: for a test that reads the schedule out of the answer.
+    fn asking_for_the_whole(args: &Value) -> Value {
+        let mut args = args.clone();
+        args["answer"] = json!("full");
+        args
     }
 
     fn tool_call<'a>(
@@ -3153,7 +3323,8 @@ mod tests {
             let mut request =
                 serde_json::to_value(schedule_request()).map_err(|e| e.to_string())?;
             request["target"] = target.clone();
-            let raw = RawValue::from_string(request.to_string()).map_err(|e| e.to_string())?;
+            let raw = RawValue::from_string(asking_for_the_whole(&request).to_string())
+                .map_err(|e| e.to_string())?;
             let created = dispatcher
                 .dispatch(tool_call(
                     "host-create",
@@ -3170,7 +3341,7 @@ mod tests {
                 .ok_or("missing schedule id")?;
             target["runnable"] = json!("published-updated-report");
             let raw = RawValue::from_string(
-                json!({"schedule_id": schedule_id, "target": target}).to_string(),
+                json!({"schedule_id": schedule_id, "target": target, "answer": "full"}).to_string(),
             )
             .map_err(|e| e.to_string())?;
             let updated = dispatcher
@@ -3280,7 +3451,7 @@ mod tests {
         let created = handle_schedule_tools_call(&service, "meerkat_schedule_create", &request)
             .await
             .expect("another unknown member is taken as before");
-        let schedule_id = created["schedule_id"]
+        let schedule_id = created["receipt"]["schedule_id"]
             .as_str()
             .expect("create returns schedule_id")
             .to_string();
@@ -3405,8 +3576,8 @@ mod tests {
             .map_err(|error| format!("{error:?}"))?;
         let created_value: Value = serde_json::from_str(&outcome.result.text_content())
             .map_err(|error| error.to_string())?;
-        assert_eq!(created_value["name"].as_str(), Some("heartbeat"));
-        assert!(created_value["schedule_id"].as_str().is_some());
+        assert_eq!(created_value["receipt"]["changed"]["kind"], "created");
+        assert!(created_value["receipt"]["schedule_id"].as_str().is_some());
 
         let listed = handle_schedule_tools_call(&service, "meerkat_schedule_list", &json!({}))
             .await
@@ -3459,7 +3630,8 @@ mod tests {
             "missing_target_policy": "mark_misfired",
             "planning_horizon_occurrences": 1
         });
-        let raw = RawValue::from_string(request.to_string()).map_err(|error| error.to_string())?;
+        let raw = RawValue::from_string(asking_for_the_whole(&request).to_string())
+            .map_err(|error| error.to_string())?;
         let outcome = dispatcher
             .dispatch(tool_call(
                 "sched-current-create",
@@ -3568,7 +3740,7 @@ mod tests {
             .map_err(|error| format!("{error:?}"))?;
         let created: Value = serde_json::from_str(&created.result.text_content())
             .map_err(|error| error.to_string())?;
-        let schedule_id = created["schedule_id"]
+        let schedule_id = created["receipt"]["schedule_id"]
             .as_str()
             .ok_or_else(|| "missing schedule_id".to_string())?;
 
@@ -3583,8 +3755,8 @@ mod tests {
                 }
             }
         });
-        let update_raw =
-            RawValue::from_string(update.to_string()).map_err(|error| error.to_string())?;
+        let update_raw = RawValue::from_string(asking_for_the_whole(&update).to_string())
+            .map_err(|error| error.to_string())?;
         let updated = dispatcher
             .dispatch(tool_call(
                 "sched-current-update",
@@ -3637,7 +3809,8 @@ mod tests {
             "missing_target_policy": "mark_misfired",
             "planning_horizon_occurrences": 1
         });
-        let raw = RawValue::from_string(request.to_string()).map_err(|error| error.to_string())?;
+        let raw = RawValue::from_string(asking_for_the_whole(&request).to_string())
+            .map_err(|error| error.to_string())?;
         let outcome = dispatcher
             .dispatch(tool_call(
                 "sched-current-identity-create",
@@ -4105,7 +4278,8 @@ mod tests {
         .with_mob_tools_held(true);
 
         let request = spawn_helper_create_args(None);
-        let raw = RawValue::from_string(request.to_string()).expect("raw args");
+        let raw =
+            RawValue::from_string(asking_for_the_whole(&request).to_string()).expect("raw args");
         let outcome = dispatcher
             .dispatch(tool_call(
                 "sched-gated-create",
@@ -5768,63 +5942,58 @@ mod tests {
         Ok(())
     }
 
-    /// Every schedule tool that returns one schedule returns it in the
-    /// public shape of `schedule/get`: the full target with its prompt once,
-    /// and no machine state, which repeated the target and the trigger as
-    /// escaped keys.
+    /// `meerkat_schedule_get`, and every tool that writes a schedule when it
+    /// is asked for the whole schedule with `answer: "full"`, answers the
+    /// schedule in the public shape of `schedule/get`: the full target with
+    /// its prompt once, and no machine state, which repeated the target and
+    /// the trigger as escaped keys. That is what the writing tools answered
+    /// before they answered receipts: each of their whole answers is, byte
+    /// for byte, what the read answers right after the write. An `answer`
+    /// that is neither word is refused and nothing is written.
     #[tokio::test]
-    async fn schedule_get_and_mutations_return_detail_without_machine_state() -> Result<(), String>
-    {
+    async fn schedule_get_and_mutations_asked_for_the_whole_return_detail_without_machine_state()
+    -> Result<(), String> {
         let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
         let first_prompt = "first detail prompt ".repeat(30);
         let second_prompt = "second detail prompt ".repeat(30);
-        let request = serde_json::to_value(prompt_schedule_request(&first_prompt))
-            .map_err(|error| error.to_string())?;
+        let request = asking_for_the_whole(
+            &serde_json::to_value(prompt_schedule_request(&first_prompt))
+                .map_err(|error| error.to_string())?,
+        );
         let created = call_tool(&service, "meerkat_schedule_create", request).await?;
         let schedule_id = created["schedule_id"]
             .as_str()
             .ok_or("create returns schedule_id")?
             .to_string();
         let by_id = json!({ "schedule_id": schedule_id });
+        let whole_by_id = asking_for_the_whole(&by_id);
         let mut update = serde_json::to_value(UpdateScheduleRequest {
             target: Some(prompt_target(&second_prompt)),
             ..UpdateScheduleRequest::default()
         })
         .map_err(|error| error.to_string())?;
         update["schedule_id"] = json!(schedule_id);
+        let update = asking_for_the_whole(&update);
 
-        let replies = [
-            ("create", first_prompt.as_str(), created),
-            (
-                "get",
-                first_prompt.as_str(),
-                call_tool(&service, "meerkat_schedule_get", by_id.clone()).await?,
-            ),
-            (
-                "update",
-                second_prompt.as_str(),
-                call_tool(&service, "meerkat_schedule_update", update).await?,
-            ),
-            (
-                "pause",
-                second_prompt.as_str(),
-                call_tool(&service, "meerkat_schedule_pause", by_id.clone()).await?,
-            ),
-            (
-                "resume",
-                second_prompt.as_str(),
-                call_tool(&service, "meerkat_schedule_resume", by_id.clone()).await?,
-            ),
-            (
-                "delete",
-                second_prompt.as_str(),
-                call_tool(&service, "meerkat_schedule_delete", by_id).await?,
-            ),
-        ];
-        for (tool, prompt, reply) in &replies {
+        let read = || call_tool(&service, "meerkat_schedule_get", by_id.clone());
+        let mut replies = vec![("create", first_prompt.as_str(), created, read().await?)];
+        for (tool, name, arguments) in [
+            ("update", "meerkat_schedule_update", &update),
+            ("pause", "meerkat_schedule_pause", &whole_by_id),
+            ("resume", "meerkat_schedule_resume", &whole_by_id),
+            ("delete", "meerkat_schedule_delete", &whole_by_id),
+        ] {
+            let reply = call_tool(&service, name, arguments.clone()).await?;
+            replies.push((tool, second_prompt.as_str(), reply, read().await?));
+        }
+        for (tool, prompt, reply, read_after) in &replies {
             assert!(
                 reply.get("machine_state").is_none(),
                 "the {tool} reply carries machine state: {reply}"
+            );
+            assert!(
+                reply.get("receipt").is_none(),
+                "{tool}: the whole schedule stands alone: {reply}"
             );
             assert_eq!(reply["schedule_id"], json!(schedule_id), "{tool}");
             assert_eq!(
@@ -5842,10 +6011,177 @@ mod tests {
                 reply["planning_horizon_days"].is_u64(),
                 "{tool}: the flattened configuration: {reply}"
             );
+            assert_eq!(
+                reply.to_string(),
+                read_after.to_string(),
+                "{tool}: the whole answer is byte for byte the read's"
+            );
         }
-        assert_eq!(replies[3].2["phase"], "paused");
-        assert_eq!(replies[4].2["phase"], "active");
-        assert_eq!(replies[5].2["phase"], "deleted");
+        assert_eq!(replies[2].2["phase"], "paused");
+        assert_eq!(replies[3].2["phase"], "active");
+        assert_eq!(replies[4].2["phase"], "deleted");
+
+        // Another word for the answer is refused before anything is written.
+        let other = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let mut unknown = serde_json::to_value(prompt_schedule_request(&first_prompt))
+            .map_err(|error| error.to_string())?;
+        unknown["answer"] = json!("brief");
+        let refused = call_tool(&other, "meerkat_schedule_create", unknown)
+            .await
+            .err()
+            .ok_or("an unknown answer is refused")?;
+        assert!(refused.contains("answer must be"), "{refused}");
+        assert!(
+            other
+                .list()
+                .await
+                .map_err(|error| error.to_string())?
+                .is_empty(),
+            "a refused answer writes nothing"
+        );
+        Ok(())
+    }
+
+    /// One call through the schedule tool dispatcher an agent calls: the
+    /// answer as JSON and its size in bytes as the model receives it.
+    async fn dispatched(
+        dispatcher: &ScheduleToolDispatcher,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<(Value, usize), String> {
+        let raw =
+            RawValue::from_string(arguments.to_string()).map_err(|error| error.to_string())?;
+        let outcome = dispatcher
+            .dispatch(tool_call("receipt-call", name, raw.as_ref()))
+            .await
+            .map_err(|error| format!("{name}: {error:?}"))?;
+        let text = outcome.result.text_content();
+        let value = serde_json::from_str(&text).map_err(|error| format!("{name}: {error}"))?;
+        Ok((value, text.len()))
+    }
+
+    /// A SCHEDULE MUTATION ANSWERS A SHORT RECEIPT, NOT THE SCHEDULE.
+    /// Through the dispatcher an agent calls, a schedule with a
+    /// 4,000-character prompt is created, given another prompt as long,
+    /// paused, resumed and deleted. Every one of those calls answers a
+    /// receipt: the schedule's id, its phase and revision after the write,
+    /// what the write changed, and the ordinal its next occurrence gets. It
+    /// never answers the schedule: no trigger, no target, no prompt, and the
+    /// answer stays under a fixed size however long the action is. The whole
+    /// schedule is one `meerkat_schedule_get` away.
+    #[tokio::test]
+    async fn a_schedule_mutation_answers_a_short_receipt_and_not_the_schedule() -> Result<(), String>
+    {
+        /// The most bytes a receipt's answer takes.
+        const RECEIPT_BYTES: usize = 512;
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let dispatcher = ScheduleToolDispatcher::new(service);
+        let first_prompt = "first receipt prompt ".repeat(200);
+        let second_prompt = "second receipt prompt ".repeat(200);
+        let create = serde_json::to_value(prompt_schedule_request(&first_prompt))
+            .map_err(|error| error.to_string())?;
+        let mut update = serde_json::to_value(UpdateScheduleRequest {
+            target: Some(prompt_target(&second_prompt)),
+            ..UpdateScheduleRequest::default()
+        })
+        .map_err(|error| error.to_string())?;
+
+        let mut schedule_id: Option<String> = None;
+        let mut last_revision = 0;
+        let calls = [
+            ("meerkat_schedule_create", "created", "active"),
+            ("meerkat_schedule_update", "updated", "active"),
+            ("meerkat_schedule_pause", "paused", "paused"),
+            ("meerkat_schedule_resume", "resumed", "active"),
+            ("meerkat_schedule_delete", "deleted", "deleted"),
+        ];
+        for (name, kind, phase) in calls {
+            let arguments = match (name, &schedule_id) {
+                ("meerkat_schedule_create", _) => create.clone(),
+                ("meerkat_schedule_update", Some(id)) => {
+                    update["schedule_id"] = json!(id);
+                    update.clone()
+                }
+                (_, Some(id)) => json!({ "schedule_id": id }),
+                (_, None) => return Err(format!("{name}: no schedule yet")),
+            };
+            let (answer, bytes) = dispatched(&dispatcher, name, &arguments).await?;
+            for whole in [
+                "trigger",
+                "target",
+                "misfire_policy",
+                "planning_horizon_days",
+            ] {
+                assert!(
+                    answer.get(whole).is_none() && answer["receipt"].get(whole).is_none(),
+                    "{name} answers the schedule's {whole}, not a receipt: {bytes} bytes"
+                );
+            }
+            let receipt = &answer["receipt"];
+            assert!(receipt.is_object(), "{name} answers no receipt: {answer}");
+            assert!(
+                bytes <= RECEIPT_BYTES,
+                "{name}: the receipt takes {bytes} bytes, more than {RECEIPT_BYTES}: {answer}"
+            );
+            assert!(
+                !answer.to_string().contains("receipt prompt"),
+                "{name}: the receipt repeats the action's text: {answer}"
+            );
+            let id = receipt["schedule_id"]
+                .as_str()
+                .ok_or_else(|| format!("{name}: the receipt's schedule_id: {answer}"))?
+                .to_string();
+            assert_eq!(schedule_id.get_or_insert_with(|| id.clone()), &id, "{name}");
+            let revision = receipt["revision"]
+                .as_u64()
+                .ok_or_else(|| format!("{name}: the receipt's revision: {answer}"))?;
+            // An update moves the revision; this test asks of the other writes
+            // only that it never goes back, and reads it against the
+            // schedule at the end.
+            assert!(
+                if kind == "updated" {
+                    revision > last_revision
+                } else {
+                    revision >= last_revision
+                },
+                "{name}: the revision after the write: {answer}"
+            );
+            last_revision = revision;
+            assert_eq!(receipt["phase"], phase, "{name}: {answer}");
+            assert_eq!(
+                receipt["changed"]["kind"], kind,
+                "{name}: what the write changed: {answer}"
+            );
+            if kind == "updated" {
+                assert_eq!(
+                    receipt["changed"]["fields"],
+                    json!(["target"]),
+                    "an update names the fields it changed: {answer}"
+                );
+            }
+            assert!(
+                receipt["next_occurrence_ordinal"].is_u64(),
+                "{name}: the ordinal the next occurrence gets: {answer}"
+            );
+        }
+
+        // The whole schedule is one read away, as it was.
+        let id = schedule_id.ok_or("the schedule's id")?;
+        let (read, read_bytes) = dispatched(
+            &dispatcher,
+            "meerkat_schedule_get",
+            &json!({ "schedule_id": id }),
+        )
+        .await?;
+        assert_eq!(read["schedule_id"], json!(id));
+        assert_eq!(read["revision"], json!(last_revision));
+        assert_eq!(read["phase"], "deleted");
+        assert_eq!(read["target"]["action"]["prompt"], json!(second_prompt));
+        assert!(
+            read_bytes > 4 * RECEIPT_BYTES,
+            "the schedule itself is large: {read_bytes} bytes"
+        );
         Ok(())
     }
 
@@ -6575,7 +6911,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let schedule_id = created["schedule_id"].clone();
+        let schedule_id = created["receipt"]["schedule_id"].clone();
         let mut asked_once = 0;
         for verb in [
             "meerkat_schedule_get",
@@ -6795,7 +7131,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let creating = ScheduleId::parse(created["schedule_id"].as_str().unwrap()).unwrap();
+        let creating =
+            ScheduleId::parse(created["receipt"]["schedule_id"].as_str().unwrap()).unwrap();
         let ordinary = service.create(schedule_request_for(&writer)).await.unwrap();
         let stored = service.get(&creating).await.unwrap();
 
@@ -6892,7 +7229,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let creating = ScheduleId::parse(created["schedule_id"].as_str().unwrap()).unwrap();
+        let creating =
+            ScheduleId::parse(created["receipt"]["schedule_id"].as_str().unwrap()).unwrap();
         let active = service.get(&creating).await.unwrap();
 
         for name in [
@@ -6997,7 +7335,8 @@ mod tests {
         )
         .await
         .expect("the host's own call writes one");
-        let helper = ScheduleId::parse(created["schedule_id"].as_str().unwrap()).unwrap();
+        let helper =
+            ScheduleId::parse(created["receipt"]["schedule_id"].as_str().unwrap()).unwrap();
         let ordinary = service.create(schedule_request()).await.unwrap();
         let stored = service.get(&helper).await.unwrap();
 
@@ -7078,7 +7417,7 @@ mod tests {
         )
         .await
         .expect("the host's own call writes one");
-        let id = ScheduleId::parse(created["schedule_id"].as_str().unwrap()).unwrap();
+        let id = ScheduleId::parse(created["receipt"]["schedule_id"].as_str().unwrap()).unwrap();
         let paused = service.pause(&id).await.unwrap();
 
         let scoped = CurrentSessionScheduleToolDispatcher::new(
@@ -7308,7 +7647,8 @@ mod tests {
 
         // A resume through the tools built for a session is judged on the
         // same word as a create.
-        let stored = ScheduleId::parse(taken.unwrap()["schedule_id"].as_str().unwrap()).unwrap();
+        let stored =
+            ScheduleId::parse(taken.unwrap()["receipt"]["schedule_id"].as_str().unwrap()).unwrap();
         service.pause(&stored).await.unwrap();
         let turn = || unrestricted_round().with_runtime_identity(writer.clone(), None);
         let refused = judged_call(
@@ -7352,7 +7692,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let schedule_id = created["schedule_id"].clone();
+        let schedule_id = created["receipt"]["schedule_id"].clone();
         let renamed = judged_call(
             &tools,
             &turn_of(&writer),
@@ -7559,8 +7899,8 @@ mod tests {
             )
             .await
             .expect("the host's own call writes one");
-            let own_id = own["schedule_id"].clone();
-            let other_id = into_other["schedule_id"].clone();
+            let own_id = own["receipt"]["schedule_id"].clone();
+            let other_id = into_other["receipt"]["schedule_id"].clone();
             let stored = service.list().await.unwrap();
 
             let moved = session_request("resumable_session", &other, &prompt)["target"].clone();
@@ -7751,7 +8091,7 @@ mod tests {
         )
         .await
         .expect("a writer the host states unrestricted schedules into another session");
-        let by_id = json!({ "schedule_id": taken["schedule_id"] });
+        let by_id = json!({ "schedule_id": taken["receipt"]["schedule_id"] });
         let mut renamed = by_id.clone();
         renamed["name"] = json!("renamed");
         let refused = judged_call(
@@ -7792,7 +8132,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let schedule_id = created["schedule_id"].clone();
+        let schedule_id = created["receipt"]["schedule_id"].clone();
         let renamed = judged_call(
             &tools,
             &turn_of(&writer),

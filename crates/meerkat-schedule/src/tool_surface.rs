@@ -154,7 +154,7 @@ mod tests {
             serde_json::to_string(&schedule_request()).unwrap(),
         )
         .await;
-        let schedule_id = created["schedule_id"]
+        let schedule_id = created["receipt"]["schedule_id"]
             .as_str()
             .expect("create should return schedule_id");
 

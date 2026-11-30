@@ -242,12 +242,13 @@ async def test_agent_memory_record_id_is_sent_when_named_and_read_when_answered(
 
     updated = await handle.update_agent_memory(
         "identity:desk",
+        None,
         record_id="mem-1",
         title="Release checklist",
         body="Checklist moved to 15:30.",
     )
     recalled = await handle.recall_agent_memory("identity:desk", record_id="mem-1")
-    forgotten = await handle.forget_agent_memory("identity:desk", record_id="mem-1")
+    forgotten = await handle.forget_agent_memory("identity:desk", None, record_id="mem-1")
 
     assert calls == [
         (
@@ -268,9 +269,9 @@ async def test_agent_memory_record_id_is_sent_when_named_and_read_when_answered(
 
     # A call that names neither id is refused before anything is sent.
     with pytest.raises(ValueError):
-        await handle.forget_agent_memory("identity:desk")
+        await handle.forget_agent_memory("identity:desk", None)
     with pytest.raises(ValueError):
-        await handle.update_agent_memory("identity:desk", title="T", body="B")
+        await handle.update_agent_memory("identity:desk", None, title="T", body="B")
     assert len(calls) == 3
 
 

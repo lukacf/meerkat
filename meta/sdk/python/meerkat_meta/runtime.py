@@ -4512,7 +4512,7 @@ class MobHandle:
     async def forget_agent_memory(
         self,
         identity: str,
-        memory_id: str | None = None,
+        memory_id: str | None,
         *,
         realm: str | None = None,
         record_id: str | None = None,
@@ -4522,7 +4522,8 @@ class MobHandle:
         ``memory_id`` names one version: a version an update replaced is
         withdrawn alone and the record stays recalled. ``record_id`` names
         the record: its active version is withdrawn, whichever version's id
-        is given. Name the record by one of them.
+        is given. Name the record by one of them; pass ``None`` as
+        ``memory_id`` to name it by ``record_id`` alone.
         """
         if memory_id is None and record_id is None:
             raise ValueError("forget_agent_memory needs a memory_id or a record_id")
@@ -4539,7 +4540,7 @@ class MobHandle:
     async def update_agent_memory(
         self,
         identity: str,
-        memory_id: str | None = None,
+        memory_id: str | None,
         *,
         title: str,
         body: str,
@@ -4556,7 +4557,8 @@ class MobHandle:
 
         ``memory_id`` names the active version to replace. ``record_id``
         names the record: its active version is edited, whichever version's
-        id is given. Name the record by one of them. The result's
+        id is given. Name the record by one of them; pass ``None`` as
+        ``memory_id`` to name it by ``record_id`` alone. The result's
         ``memory_id`` is the new version's id and its ``record_id`` the
         record's, which stays the same across updates.
         """

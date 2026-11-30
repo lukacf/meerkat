@@ -347,8 +347,9 @@ display name, absent when nobody holds it), `due_at` when set,
 links; at most 100 are answered, and `links_truncated: true` says more exist.
 A closed item answers its links the same way, and the option combines with
 the evidence options. The read asks the store for the item's edges and reads
-the linked items by their ids, so its cost follows the links and not the
-size of the namespace.
+the linked items by their ids: it reads no list of the namespace's items and
+none of its history. In the SQLite store the edges are found in one pass over
+the namespace's edge rows by their two id columns.
 
 A session confined to one work item (an attention-scoped session) may read no
 other item, and `include_links` answers it nothing of one. Of the item's

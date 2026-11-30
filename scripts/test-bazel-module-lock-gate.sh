@@ -330,8 +330,15 @@ elif case == "failing:1":
     print("stub bb: evaluation failed", file=sys.stderr)
     raise SystemExit(1)
 elif case in ("foreign-rows:1", "foreign-rows:2"):
-    # Every recorded digest matches and both passes agree, yet a generated
-    # row names a version of demo that the Cargo lockfile does not hold.
+    # Every recorded digest matches and the lockfile was complete, yet a
+    # generated row names a version of demo that the Cargo lockfile does not
+    # hold.
+    record(crate_repositories=("crates__demo-2.0.0",))
+elif case == "completing-foreign-rows:1":
+    # The same row from a first pass that also completes the lockfile.
+    record(crate_repositories=("crates__demo-2.0.0",))
+    LIVE.write_text("complete\n")
+elif case == "completing-foreign-rows:2":
     record(crate_repositories=("crates__demo-2.0.0",))
 elif case in ("unread-lockfile:1", "unread-lockfile:2"):
     # A row of the Bazel-only set, whose lockfile in this checkout is not a
@@ -458,11 +465,12 @@ fi
 
 # The generated rows have to be rows of the Cargo lockfiles. The recorded
 # digests say which files an evaluation read, not that the generated rows
-# beside them belong to those files, and Bazel takes a module lock whose
-# recorded inputs match as it stands. Each fixture of cases 16 to 19 is made
+# beside them belong to those files, and Bazel does not ask: while nothing
+# it recorded for the extension differs, it takes the module lock as it
+# stands. Each fixture of cases 16 to 19 is made
 # here from the committed module lock: one row renamed to a version no
 # lockfile holds (999.0.0), or one checksum replaced by zeros. No recorded
-# digest is touched.
+# digest is touched, and nothing else of the lock.
 ROW_MUTATOR="${TEST_ROOT}/mutate_generated_row.py"
 cat > "$ROW_MUTATOR" <<'PYEOF'
 """Change one generated crate repository of a hub: `version` renames it to a
@@ -518,7 +526,7 @@ if ! grep -q "crate repository \`${renamed}\` has no row in ${LIVE_LOCK}" "${TES
 fi
 if grep -q "is out of date" "${TEST_ROOT}/foreign-live.log" ||
   ! grep -q "generates rows that the Cargo lockfiles do not account for" "${TEST_ROOT}/foreign-live.log" ||
-  ! grep -q "Every recorded input matches" "${TEST_ROOT}/foreign-live.log" ||
+  ! grep -q "Every workspace file the module lock records matches" "${TEST_ROOT}/foreign-live.log" ||
   ! grep -q "git restore --source=<commit> MODULE.bazel.lock" "${TEST_ROOT}/foreign-live.log" ||
   ! grep -q "make buildbuddy-lock-update" "${TEST_ROOT}/foreign-live.log" ||
   ! grep -q "or origin/main" "${TEST_ROOT}/foreign-live.log"; then
@@ -559,48 +567,80 @@ fi
 
 # 19. A stale recorded input beside a foreign row: a Cargo.lock change
 #     without a refresh leaves both. Out of date (status 4), the row listed
-#     with it, and the advice is the refresh alone.
+#     after the out-of-date lines under a heading of its own. The refresh is
+#     the advice for the out-of-date lines; of the row the gate says only
+#     what was judged. Where a recorded input differs, the refresh evaluates
+#     the crate extension and writes the rows anew.
 stale_and_foreign="${TEST_ROOT}/stale-and-foreign-MODULE.bazel.lock"
 "$PYTHON" "$MUTATOR" "$foreign_main" "$stale_and_foreign" rehash
 status="$(run_checker "$stale_and_foreign" "${TEST_ROOT}/stale-and-foreign.log")"
 if ! grep -q "is out of date" "${TEST_ROOT}/stale-and-foreign.log" ||
+  ! grep -q "It also generates rows that the Cargo lockfiles do not account for" "${TEST_ROOT}/stale-and-foreign.log" ||
   ! grep -q "has no row in Cargo.lock" "${TEST_ROOT}/stale-and-foreign.log" ||
-  grep -q "Every recorded input matches" "${TEST_ROOT}/stale-and-foreign.log"; then
-  fail "a stale module lock with a foreign row is not reported as out of date with the row named" \
+  ! grep -q "For the rows: a recorded input does not match the tree, so the refresh evaluates" "${TEST_ROOT}/stale-and-foreign.log" ||
+  ! grep -q 'For the lines under "is out of date":' "${TEST_ROOT}/stale-and-foreign.log" ||
+  grep -q "was not judged" "${TEST_ROOT}/stale-and-foreign.log" ||
+  grep -q "Every workspace file the module lock records matches" "${TEST_ROOT}/stale-and-foreign.log"; then
+  fail "a stale module lock with a foreign row is not reported as out of date with the row named and what the refresh does for it" \
     "$(cat "${TEST_ROOT}/stale-and-foreign.log")"
 fi
 if [[ "$status" -ne 4 ]]; then
   fail "a stale module lock with a foreign row does not exit 4 (got ${status})"
+fi
+#     Where status 4 comes only from a file that is not recorded, no
+#     recorded input differs: whether the refresh evaluates the extension,
+#     and so writes the row anew, was not judged, and the gate says so.
+unrecorded_and_foreign="${TEST_ROOT}/unrecorded-and-foreign-MODULE.bazel.lock"
+"$PYTHON" "$MUTATOR" "$foreign_main" "$unrecorded_and_foreign" drop
+status="$(run_checker "$unrecorded_and_foreign" "${TEST_ROOT}/unrecorded-and-foreign.log")"
+if [[ "$status" -ne 4 ]] ||
+  ! grep -q "Cargo.lock: workspace file is not recorded as an extension input" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
+  ! grep -q "has no row in Cargo.lock" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
+  ! grep -q "For the rows: no recorded input was found to differ from its file" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
+  ! grep -q "was not judged" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
+  grep -q "so the refresh evaluates" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
+  grep -q "Every workspace file the module lock records matches" "${TEST_ROOT}/unrecorded-and-foreign.log"; then
+  fail "an unrecorded file beside a foreign row does not exit 4 with the row named and its advice left unjudged (exit ${status})" \
+    "$(cat "${TEST_ROOT}/unrecorded-and-foreign.log")"
 fi
 
 # The refresh command ends with the gate, and its closing lines follow the
 # gate's exit status. Each closing may say only what is true of every outcome
 # it can follow.
 
-# 20. Status 3 at the end of a refresh: both passes agree and every digest is
-#     recorded as it is, so only the gate can refuse the result. (Cases 10
-#     and 11 pass with a row for demo 1.0.0+build.1, which crate_universe
-#     names demo-1.0.0-build.1.) Two passes DID settle here, so the closing
-#     of case 14 would be false.
-status="$(run_refresh foreign-rows)"
-if [[ "$status" -eq 0 ]]; then
-  fail "a refresh that settled on a generated row its Cargo lockfile does not hold was accepted" \
-    "$(cat "${TEST_ROOT}/refresh-foreign-rows/refresh.log")"
-fi
-if ! grep -q "crate repository \`crates__demo-2.0.0\` has no row in Cargo.lock" \
-  "${TEST_ROOT}/refresh-foreign-rows/refresh.log"; then
-  fail "the refresh's foreign-row failure does not name the repository and the lockfile" \
-    "$(cat "${TEST_ROOT}/refresh-foreign-rows/refresh.log")"
-fi
-if grep -q "Two passes did not settle that" "${TEST_ROOT}/refresh-foreign-rows/refresh.log" ||
-  grep -q "did not accept the result (status" "${TEST_ROOT}/refresh-foreign-rows/refresh.log" ||
-  ! grep -q "This refresh could not put that right" "${TEST_ROOT}/refresh-foreign-rows/refresh.log" ||
-  ! grep -q "then run this command again" "${TEST_ROOT}/refresh-foreign-rows/refresh.log"; then
-  fail "the refresh's closing lines after a foreign-row refusal do not say what happened" \
-    "$(cat "${TEST_ROOT}/refresh-foreign-rows/refresh.log")"
-fi
+# 20. Status 3 at the end of a refresh: every digest is recorded as it is,
+#     so only the gate can refuse the result. (Cases 10 and 11 pass with a
+#     row for demo 1.0.0+build.1, which crate_universe names
+#     demo-1.0.0-build.1.) Two passes DID settle here, so the closing of
+#     case 14 would be false. The closing says what the command did and what
+#     the gate judged; it does not say that the two passes agree, which the
+#     command compares only where the first pass left the dedicated lockfile
+#     as it was. So the same closing follows both: the lockfile complete
+#     before the first pass, and completed by it.
+for mode in foreign-rows completing-foreign-rows; do
+  status="$(run_refresh "$mode")"
+  if [[ "$status" -eq 0 ]]; then
+    fail "a refresh (${mode}) that settled on a generated row its Cargo lockfile does not hold was accepted" \
+      "$(cat "${TEST_ROOT}/refresh-${mode}/refresh.log")"
+  fi
+  if ! grep -q "crate repository \`crates__demo-2.0.0\` has no row in Cargo.lock" \
+    "${TEST_ROOT}/refresh-${mode}/refresh.log"; then
+    fail "the refresh's (${mode}) foreign-row failure does not name the repository and the lockfile" \
+      "$(cat "${TEST_ROOT}/refresh-${mode}/refresh.log")"
+  fi
+  if grep -q "Two passes did not settle that" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
+    grep -q "did not accept the result (status" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
+    grep -q "passes agree" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
+    ! grep -q "the refresh made its two passes and the offline gate" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
+    ! grep -q "This refresh did not put that right. Put back a module lock" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
+    grep -q "another run" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
+    ! grep -q "then run this command again" "${TEST_ROOT}/refresh-${mode}/refresh.log"; then
+    fail "the refresh's (${mode}) closing lines after a foreign-row refusal say more, or less, than was done and judged" \
+      "$(cat "${TEST_ROOT}/refresh-${mode}/refresh.log")"
+  fi
+done
 #     And case 14 (status 4) keeps its own closing.
-if grep -q "This refresh could not put that right" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
+if grep -q "This refresh did not put that right" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
   grep -q "did not accept the result (status" "${TEST_ROOT}/refresh-out-of-step/refresh.log"; then
   fail "the out-of-step refresh is closed with another status's lines" \
     "$(cat "${TEST_ROOT}/refresh-out-of-step/refresh.log")"
@@ -614,8 +654,8 @@ refresh_closes_other_refusal() {
   local mode="$1"
   local log="${TEST_ROOT}/refresh-${mode}/refresh.log"
   if grep -q "Two passes did not settle" "$log" ||
-    grep -q "This refresh could not put that right" "$log" ||
-    grep -q "will not change" "$log" ||
+    grep -q "This refresh did not put that right" "$log" ||
+    grep -q "will not" "$log" ||
     ! grep -q "did not accept the result (status 1; its lines are above)" "$log" ||
     ! grep -q "until the gate accepts it" "$log"; then
     fail "the refresh's closing lines after the ${mode} refusal claim more than the gate said" \
@@ -940,9 +980,9 @@ printf 'version = 4\n\n[[package]]\nname = "demo"\nversion = "3.0.0"\n' > "${roo
 pair_refused "a recorded input that cannot be read beside a row its lockfile does not hold" 1 "$root" \
   "tools: recorded as an extension input, and it cannot be read" \
   "crate repository \`crates__demo-1.0.0-build.1\` has no row in Cargo.lock" \
-  "so whether a refresh would write these" "rows anew was not judged"
+  "Something else is refused with them" "What would put these rows right was not judged"
 pair_silent_of "a recorded input that cannot be read beside a row its lockfile does not hold" \
-  "Every recorded input matches" "git restore" "is out of date" "Refresh with"
+  "Every workspace file the module lock records matches" "git restore" "is out of date" "Refresh with"
 
 # 29. A Cargo lockfile that is TOML and whose `package` is no array of
 #     tables cannot be read as one: status 1, whatever that value is. An
@@ -1189,6 +1229,20 @@ fi
 if [[ "$status" -ne 3 ]]; then
   fail "a row under no crate repository, with every recorded input matching, does not exit 3 (got ${status})"
 fi
+#     The same row beside a MODULE.bazel that is missing: status 1, the row
+#     named, and none of status 3's lines, which hold only where every part
+#     of the check was made (no crate repository was checked here).
+status="$(run_checker "$orphan_lock" "${TEST_ROOT}/orphan-no-module.log" "${TEST_ROOT}/no-such-MODULE.bazel")"
+if [[ "$status" -ne 1 ]] ||
+  ! grep -q "generated repository \`${named}\` is under no crate repository its scope records" "${TEST_ROOT}/orphan-no-module.log" ||
+  ! grep -q "module file is missing, so no crate repository was checked" "${TEST_ROOT}/orphan-no-module.log" ||
+  ! grep -q "What would put these rows right was not judged" "${TEST_ROOT}/orphan-no-module.log" ||
+  grep -q "Every workspace file the module lock records matches" "${TEST_ROOT}/orphan-no-module.log" ||
+  grep -q "Bazel takes this module lock as it stands" "${TEST_ROOT}/orphan-no-module.log" ||
+  grep -q "git restore --source" "${TEST_ROOT}/orphan-no-module.log"; then
+  fail "a foreign row beside a MODULE.bazel that was not read is given lines that were not judged (exit ${status})" \
+    "$(cat "${TEST_ROOT}/orphan-no-module.log")"
+fi
 
 # 34. The same name in two scopes. The committed module lock holds one scope
 #     per extension, `general`; that an extension can have more, one per
@@ -1298,6 +1352,75 @@ fi
 if [[ "$status" -ne 0 ]]; then
   fail "a row that states no checksum and is a row of its lockfile by name was refused (exit ${status})" \
     "$(cat "${TEST_ROOT}/second-extension.log")"
+fi
+
+# 40. A file that its parser does not read through is a refusal with its
+#     line, not a traceback: one nested deeper than the parser reads, or one
+#     holding a number the parser does not convert (Python's JSON and TOML
+#     parsers raise errors of other kinds than a syntax error for these). In
+#     case 10's checkout, each file recorded as it is so that it stands
+#     alone: status 1. For the number only the status and the file are
+#     asserted; the parser's own words are not this gate's.
+UNPARSED="${TEST_ROOT}/write_unparsed.py"
+cat > "$UNPARSED" <<'PYEOF'
+"""Write a file that is well formed and that a parser does not read through:
+`deep` nests arrays 100000 deep, `number` writes an integer of 5000 digits.
+For `json` the value is one more member of an otherwise empty module lock;
+for `toml` it is the value of the key `package`."""
+
+import pathlib
+import sys
+
+path, form, kind = sys.argv[1:4]
+value = "[" * 100000 + "]" * 100000 if kind == "deep" else "1" * 5000
+if form == "json":
+    text = '{"moduleExtensions": {}, "extra": ' + value + "}\n"
+else:
+    text = "package = " + value + "\n"
+pathlib.Path(path).write_text(text, encoding="utf-8")
+PYEOF
+TOO_DEEP="it is nested deeper than this check's parser reads"
+root="$(pair_root deep-lock)"
+"$PYTHON" "$UNPARSED" "${root}/MODULE.bazel.lock" json deep
+pair_refused "a module lock nested deeper than the parser reads" 1 "$root" \
+  "MODULE.bazel.lock: cannot be read as a module lock: ${TOO_DEEP}"
+root="$(pair_root number-lock)"
+"$PYTHON" "$UNPARSED" "${root}/MODULE.bazel.lock" json number
+pair_refused "a module lock with a number of 5000 digits" 1 "$root" "MODULE.bazel.lock: "
+root="$(pair_root deep-manifest)"
+"$PYTHON" "$UNPARSED" "${root}/Cargo.toml" toml deep
+"$PYTHON" "$RERECORD" "$root"
+pair_refused "a root manifest nested deeper than the parser reads" 1 "$root" \
+  "the root manifest cannot be read as a workspace manifest (${TOO_DEEP})"
+root="$(pair_root number-manifest)"
+"$PYTHON" "$UNPARSED" "${root}/Cargo.toml" toml number
+"$PYTHON" "$RERECORD" "$root"
+pair_refused "a root manifest with a number of 5000 digits" 1 "$root" \
+  "the root manifest cannot be read as a workspace manifest ("
+root="$(pair_root deep-lockfile)"
+"$PYTHON" "$UNPARSED" "${root}/Cargo.lock" toml deep
+"$PYTHON" "$RERECORD" "$root"
+pair_refused "a Cargo lockfile nested deeper than the parser reads" 1 "$root" \
+  "Cargo.lock: Cargo lockfile of crate repository \`crates\` cannot be read: ${TOO_DEEP}"
+root="$(pair_root number-lockfile)"
+"$PYTHON" "$UNPARSED" "${root}/Cargo.lock" toml number
+"$PYTHON" "$RERECORD" "$root"
+pair_refused "a Cargo lockfile with a number of 5000 digits" 1 "$root" \
+  "Cargo.lock: Cargo lockfile of crate repository \`crates\` cannot be read"
+
+# 41. The accepted line names the module lock's path. A character of the
+#     path that the output's encoding cannot write is printed as an escape;
+#     the line is not lost to an error. The checkout's directory has a name
+#     that is not ASCII, and Python's output is set to ASCII.
+root="$(pair_root $'caf\303\251')"
+set +e
+PYTHONIOENCODING=ascii "$PYTHON" "$CHECKER" "$root" >"${TEST_ROOT}/ascii-output.log" 2>&1
+ascii_status=$?
+set -e
+if [[ "$ascii_status" -ne 0 ]] || grep -q "Traceback" "${TEST_ROOT}/ascii-output.log" ||
+  ! grep -q "3 recorded workspace inputs match on-disk content" "${TEST_ROOT}/ascii-output.log"; then
+  fail "the accepted line is lost when the output cannot write a character of the path (exit ${ascii_status})" \
+    "$(cat "${TEST_ROOT}/ascii-output.log")"
 fi
 
 echo "bazel module lock gate contract holds"

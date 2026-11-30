@@ -26,9 +26,9 @@
 # the result, so a refresh that left MODULE.bazel.lock and a file it records
 # out of step fails here, in the same command, and not at the next push. The
 # gate also refuses generated rows that the Cargo lockfiles do not account
-# for while every recorded input matches (a module lock changed as text can
-# hold such rows); the refresh evaluates nothing then, and this command says
-# so.
+# for while the module lock records the workspace as it is (a module lock
+# changed as text can hold such rows); this command then says that the
+# refresh did not put them right, and points to the gate's lines.
 #
 # Usage: buildbuddy-module-lock-update [--root DIR]
 #   BUILDBUDDY_BB names the bb binary (default: the pinned CLI that
@@ -112,13 +112,17 @@ gate_status=0
 # is true of every outcome it can follow.
 if [[ "${gate_status}" -eq 3 ]]; then
   # The lock records the workspace as it is, and generated rows are not rows
-  # of their Cargo lockfile or are under no crate repository.
-  echo "buildbuddy-module-lock-update: the two passes agree and ${module_lock} records the" >&2
-  echo "  workspace as it is, yet it generates rows that the Cargo lockfiles do not account" >&2
-  echo "  for (above). This refresh could not put that right: with every recorded input" >&2
-  echo "  matching, the crate extension has nothing to evaluate, and running the refresh again" >&2
-  echo "  will not change that. Put back a module lock that an evaluation wrote, as the gate" >&2
-  echo "  says above, then run this command again. Do not commit ${module_lock}." >&2
+  # of their Cargo lockfile or are under no crate repository. Said here: what
+  # this command did (two passes) and what the gate judged. Not said: that
+  # the two passes agree, which this command compares only where the first
+  # pass left the dedicated lockfile as it was; nor what another run would
+  # do, which nothing here judged.
+  echo "buildbuddy-module-lock-update: the refresh made its two passes and the offline gate" >&2
+  echo "  refuses the result (above): ${module_lock} records the workspace as it is, yet it" >&2
+  echo "  generates rows that the Cargo lockfiles do not account for." >&2
+  echo "  This refresh did not put that right. Put back a module lock that an evaluation wrote," >&2
+  echo "  as the gate says above, then run this command again." >&2
+  echo "  Do not commit ${module_lock}." >&2
   exit 1
 fi
 if [[ "${gate_status}" -eq 4 ]]; then

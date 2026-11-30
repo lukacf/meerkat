@@ -41,10 +41,14 @@ records the file's current digest.
 
 It also holds the generated rows to the Cargo lockfiles. The recorded digests
 say which files an evaluation read; they do not say that the generated rows
-beside them belong to those files, and Bazel does not ask: with every
-recorded input matching, `bb mod deps --lockfile_mode=error` accepts the
-module lock as it stands and `make buildbuddy-lock-update` changes nothing
-in it, whatever its generated rows name. A module lock changed as text, by
+beside them belong to those files, and Bazel does not ask. Beside the
+generated rows Bazel records, for the extension, its inputs (the workspace
+files this check reads, and entries for the environment and for repository
+mappings, which it does not read), a digest of the extension's own code and
+a digest of its use in MODULE.bazel. While none of these
+differs, `bb mod deps --lockfile_mode=error` accepts the module lock as it
+stands and `make buildbuddy-lock-update` changes nothing in it, whatever its
+generated rows name. A module lock changed as text, by
 hand or by a merge of two versions of it, can be in that state. So every
 crate repository the module lock generates
 (`<repository>__<crate>-<version>`) must be a package of that repository's
@@ -82,7 +86,12 @@ the module lock is accepted treats every nonzero status as a refusal.
      not record something it has to: the root Cargo.toml or Cargo.lock, a
      member's manifest, the Cargo lockfile of a crate repository, a crate
      repository that MODULE.bazel declares. Prints "<module lock> is out of
-     date:", each finding, and the refresh command.
+     date:", each finding, and the refresh command, which is the advice for
+     those findings. Rows the Cargo lockfiles do not account for are listed
+     after them under a heading of their own, and a last line says what the
+     refresh does for the rows: it writes them anew where a recorded input
+     does not match the tree (then the crate extension is evaluated); where
+     none was found to differ, that was not judged.
   3  Foreign rows only: the module lock records the workspace as it is,
      everything could be read, and generated rows are not accounted for by
      the Cargo lockfiles: a row that is no package of its repository's
@@ -92,21 +101,28 @@ the module lock is accepted treats every nonzero status as a refusal.
      back a module lock that an evaluation wrote.
   1  Any other refusal, with nothing judged out of date. Something could not
      be read, so a part of the check was not made: the module lock is
-     missing, is not JSON, writes a key twice, has another shape, or records
-     a path that cannot be one; MODULE.bazel, the root Cargo.toml, a recorded
-     input or a Cargo lockfile cannot be read, the members of the workspace
-     cannot be found (a directory that may not be listed or searched, a
-     member pattern this check does not read), or a
+     missing, is not JSON, writes a key twice, has another shape, is nested
+     deeper than the parser reads, holds a number the parser does not
+     convert, or records a path that cannot be one; MODULE.bazel, the root
+     Cargo.toml, a recorded input or a Cargo lockfile cannot be read, the
+     members of the workspace cannot be found (a directory that may not be
+     listed or searched, a member pattern this check does not read), or a
      lockfile's `package` is no array of tables. Or a crate repository in
      MODULE.bazel names no lockfile, or its call cannot be read. Or the
      module lock records no workspace file. Each prints its own line and
-     what it needs.
+     what it needs. Rows the Cargo lockfiles do not account for are listed
+     here too, under the heading of status 3, but without its advice: that
+     every workspace file the lock records matches, and what would put the
+     rows right, is said only where every part of the check was made.
 An uncaught error of this script would also end in 1, with a traceback. Every
 file and directory it reads is read under a handler, so one that is missing,
 is a directory where a file is read, may not be read or searched, is not
-UTF-8 text or is not of its format is a refusal with its line. That does not
-show that no such error is left: an error in the logic below would still end
-that way.
+UTF-8 text or is not of its format is a refusal with its line; so is a file
+nested deeper than its parser reads. Both output streams write a character
+their encoding does not have as an escape. Two errors are known to be left:
+running out of memory on a very large file, and an output stream that is
+closed while this check writes to it. And an error in the logic below would
+still end that way.
 
 Which `workspace.members` patterns it reads. An entry with a wildcard (`*`,
 `?`, `[`) is a pattern. The members a pattern matches are found by pathlib's
@@ -142,6 +158,8 @@ MAIN_REPO_FILE_PREFIX = "FILE:@@//"
 CRATE_HUB_RULE_SUFFIX = "//crate_universe:extensions.bzl%_generate_repo"
 CRATE_EXTENSION_SUFFIX = "//crate_universe:extensions.bzl%crate"
 ENCODING = "utf-8"
+# The JSON and TOML parsers stop at a depth of nesting (RecursionError).
+NESTED_TOO_DEEP = "it is nested deeper than this check's parser reads"
 
 ACCEPTED = 0
 REFUSED = 1
@@ -364,7 +382,10 @@ def cargo_lockfile_packages(path: pathlib.Path) -> dict[str, set[str]]:
     """Map `<crate>-<version>`, as crate_universe writes it, -> the checksums the lockfile holds for it."""
 
     packages: dict[str, set[str]] = {}
-    table = tomllib.loads(path.read_text(encoding=ENCODING)).get("package", [])
+    try:
+        table = tomllib.loads(path.read_text(encoding=ENCODING)).get("package", [])
+    except RecursionError:
+        raise LockfileUnreadable(NESTED_TOO_DEEP) from None
     if not isinstance(table, list) or not all(isinstance(package, dict) for package in table):
         raise LockfileUnreadable("`package` is not an array of tables")
     for package in table:
@@ -409,8 +430,8 @@ def foreign_generated_rows(
                 unreadable.append(
                     f"{lockfile}: Cargo lockfile of crate repository `{hub}` does not exist"
                 )
-            # ValueError: not TOML, not UTF-8, or a name MODULE.bazel gives
-            # that cannot be a path.
+            # ValueError: not TOML, not UTF-8, a number the TOML parser does
+            # not convert, or a name MODULE.bazel gives that cannot be a path.
             except (OSError, ValueError, LockfileUnreadable) as error:
                 packages_of[lockfile] = None
                 unreadable.append(
@@ -536,7 +557,10 @@ def workspace_input_files(root: pathlib.Path) -> list[str]:
         raise WorkspaceUnreadable("it does not exist") from None
     except OSError as error:
         raise WorkspaceUnreadable(f"it cannot be read: {error.strerror or error}") from None
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+    except RecursionError:
+        raise WorkspaceUnreadable(NESTED_TOO_DEEP) from None
+    except ValueError as error:
+        # Not TOML, not UTF-8, or a number the TOML parser does not convert.
         raise WorkspaceUnreadable(
             f"it is not TOML; a merge can leave conflict markers in it: {error}"
         ) from None
@@ -556,6 +580,15 @@ def workspace_input_files(root: pathlib.Path) -> list[str]:
 
 
 def main() -> int:
+    # Every line this check prints can name a path. A stream would raise on
+    # a character its encoding cannot write (a path the locale cannot
+    # encode); both write such a character as an escape instead. Standard
+    # error does so by default; standard output, which gets the accepted
+    # line, does not.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
     if len(sys.argv) not in (2, 3, 4):
         print(
             "Usage: check_bazel_module_lock_inputs.py REPO_ROOT "
@@ -575,9 +608,11 @@ def main() -> int:
         "(git restore --source=<commit> MODULE.bazel.lock), then: make buildbuddy-lock-update"
     )
     try:
-        lock = json.loads(
-            lock_path.read_text(encoding=ENCODING), object_pairs_hook=reject_duplicate_keys
-        )
+        text = lock_path.read_text(encoding=ENCODING)
+        try:
+            lock = json.loads(text, object_pairs_hook=reject_duplicate_keys)
+        except RecursionError:
+            raise LockRefused(NESTED_TOO_DEEP) from None
         scopes = extension_scopes(lock)
         recorded = recorded_main_repo_files(scopes)
     except FileNotFoundError:
@@ -588,7 +623,8 @@ def main() -> int:
         print(f"{lock_path}: module lockfile is not valid JSON: {error}", file=sys.stderr)
         print(restore, file=sys.stderr)
         return REFUSED
-    except LockRefused as error:
+    except (LockRefused, ValueError) as error:
+        # ValueError: a number the JSON parser does not convert.
         print(f"{lock_path}: cannot be read as a module lock: {error}", file=sys.stderr)
         print(restore, file=sys.stderr)
         return REFUSED
@@ -618,7 +654,6 @@ def main() -> int:
     # path is a file, not a directory). A file that is there and cannot be
     # read was not judged, and is not called out of date.
     stale: list[str] = []
-    unread_inputs = False
     for relative_path, digests in sorted(recorded.items()):
         candidate = root / relative_path
         try:
@@ -627,7 +662,6 @@ def main() -> int:
             stale.append(f"{relative_path}: recorded as an extension input but no longer exists")
             continue
         except OSError as error:
-            unread_inputs = True
             not_read.append(
                 f"{candidate}: recorded as an extension input, and it cannot be read "
                 f"({error.strerror or error}), so whether its record matches it was not judged.\n"
@@ -683,7 +717,8 @@ def main() -> int:
         for name in sorted(recorded_hubs - names_read):
             unlocked.append(
                 f"{lock_path.name} records crate repository `{name}`, which this check did not read "
-                "in MODULE.bazel: a call it cannot read, or a module lock that is out of date"
+                "in MODULE.bazel: its call is in a form this check cannot read, or MODULE.bazel "
+                "does not declare it; which of the two was not judged"
             )
         unrecorded_locks = [
             f"{path}: Cargo lockfile of crate repository `{name}` is not recorded as an extension input"
@@ -700,6 +735,9 @@ def main() -> int:
         root, scopes, crate_lockfiles
     )
     out_of_date = bool(stale or missing or unrecorded_locks)
+    # A part of the check was not made: what holds only when every part was
+    # made is not said of the rows beside it.
+    partial = bool(not_read or unlocked or unreadable_lockfiles)
 
     for error in not_read:
         print(error, file=sys.stderr)
@@ -723,15 +761,27 @@ def main() -> int:
             print(f"  - {path}: workspace file is not recorded as an extension input", file=sys.stderr)
         for error in unrecorded_locks:
             print(f"  - {error}", file=sys.stderr)
-        # A recorded input that changed without a refresh leaves such rows
-        # too; the refresh writes them anew.
-        for error in foreign_rows:
-            print(f"  - {error}", file=sys.stderr)
+        if foreign_rows:
+            print("It also generates rows that the Cargo lockfiles do not account for:", file=sys.stderr)
+            for error in foreign_rows:
+                print(f"  - {error}", file=sys.stderr)
         print("", file=sys.stderr)
+        # The refresh is the advice for the out-of-date lines. What it does
+        # for the rows depends on whether it evaluates the crate extension,
+        # and that was judged only where a recorded input differs.
+        if foreign_rows:
+            print('For the lines under "is out of date":', file=sys.stderr)
         print("Refresh with: make buildbuddy-lock-update", file=sys.stderr)
         print("Then stage MODULE.bazel.lock (and tools/bazel/meerkat_live_crates.Cargo.lock when", file=sys.stderr)
         print("the refresh changed it). Bazel refuses stale module locks in", file=sys.stderr)
         print("error mode, which is every BuildBuddy release-binary lane.", file=sys.stderr)
+        if foreign_rows and stale:
+            print("For the rows: a recorded input does not match the tree, so the refresh evaluates the", file=sys.stderr)
+            print("crate extension, and an evaluation writes the generated rows anew.", file=sys.stderr)
+        elif foreign_rows:
+            print("For the rows: no recorded input was found to differ from its file, so whether the refresh", file=sys.stderr)
+            print("evaluates the crate extension, and with it writes the rows anew, was not judged.", file=sys.stderr)
+            print("The refresh ends with this check, which refuses rows that are still there.", file=sys.stderr)
     elif foreign_rows:
         print(
             f"{lock_path} generates rows that the Cargo lockfiles do not account for:",
@@ -740,22 +790,25 @@ def main() -> int:
         for error in foreign_rows:
             print(f"  - {error}", file=sys.stderr)
         print("", file=sys.stderr)
-        if unread_inputs:
-            # Whether every recorded input matches was not judged, so
-            # neither was what a refresh would do with these rows.
-            print("A recorded input could not be read (above), so whether a refresh would write these", file=sys.stderr)
-            print("rows anew was not judged.", file=sys.stderr)
+        if partial:
+            print("Something else is refused with them (its lines are above or below), and a part of", file=sys.stderr)
+            print("this check was not made. What would put these rows right was not judged.", file=sys.stderr)
         else:
-            print("Every recorded input matches the tree, so Bazel takes this module lock as it stands", file=sys.stderr)
-            print("and the refresh command has nothing to evaluate: running it does not change these", file=sys.stderr)
-            print("rows. A module lock changed as text, by hand or by a merge of two versions of it,", file=sys.stderr)
-            print("can hold them. Put back a module lock that an evaluation wrote, then refresh:", file=sys.stderr)
+            # What this check judged: the workspace files the lock records.
+            # What Bazel also holds an evaluation to is named, not judged.
+            print("Every workspace file the module lock records matches the tree. While nothing else that", file=sys.stderr)
+            print("Bazel recorded for the crate extension differs either (its other inputs, the extension's", file=sys.stderr)
+            print("code, its use in MODULE.bazel), the refresh changes nothing in the module lock, and", file=sys.stderr)
+            print("Bazel takes this module lock as it stands, whatever its generated rows name.", file=sys.stderr)
+            print("A module lock changed as text, by hand or by a merge of two versions of it, can hold such", file=sys.stderr)
+            print("rows. Put back a module lock that an evaluation wrote, then refresh:", file=sys.stderr)
             print("  git restore --source=<commit> MODULE.bazel.lock", file=sys.stderr)
             print("  make buildbuddy-lock-update", file=sys.stderr)
             print("<commit>: one whose module lock an evaluation wrote, such as the commit this branch", file=sys.stderr)
             print("started from, a parent of a merge that changed the file, or origin/main.", file=sys.stderr)
-            print("The recorded inputs that differ from that commit make the crate extension evaluate", file=sys.stderr)
-            print("on this tree; if none differs, that commit's module lock is already the right one.", file=sys.stderr)
+            print("Where something Bazel recorded for the extension differs between that commit and this", file=sys.stderr)
+            print("tree, the refresh evaluates the extension; where nothing does, that commit's module lock", file=sys.stderr)
+            print("is already the right one.", file=sys.stderr)
 
     if unreadable_lockfiles:
         print(

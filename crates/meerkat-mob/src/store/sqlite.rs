@@ -507,6 +507,82 @@ fn se(error: impl std::fmt::Display) -> MobStoreError {
     MobStoreError::Internal(error.to_string())
 }
 
+/// Whether a failure of the shared SQLite mechanics passes by itself, read
+/// from its type and the engine's typed result code, never from its text:
+/// the engine answered that the database is busy or locked (also as the
+/// cause of a WAL conversion that stayed contended, or of a migration that
+/// could not run), or the maintenance fence refused the operation while
+/// another holder has it. Nothing is known to be wrong with what is stored,
+/// and the same operation may pass once the other party is done.
+fn passes_by_itself(error: &meerkat_sqlite::SqliteStoreError) -> bool {
+    use meerkat_sqlite::SqliteStoreError as Sqlite;
+    match error {
+        Sqlite::MaintenanceFenceHeld { .. } => true,
+        Sqlite::Sqlite(source)
+        | Sqlite::WalConversionContended { source, .. }
+        | Sqlite::MigrationFailed { source, .. } => meerkat_sqlite::is_busy_or_locked(source),
+        _ => false,
+    }
+}
+
+/// The store's answer when one of its doors could not open the database
+/// ([`open_connection`], [`open_existing_read_connection`],
+/// [`read_mob_store_file`]): [`MobStoreError::Unavailable`] for a failure
+/// that passes by itself ([`passes_by_itself`]), and for every other failure
+/// the answer it has always had.
+fn door_error(error: meerkat_sqlite::SqliteStoreError) -> MobStoreError {
+    if passes_by_itself(&error) {
+        MobStoreError::Unavailable(error.to_string())
+    } else {
+        se(error)
+    }
+}
+
+/// The store's answer for an engine failure of a statement a door runs, or
+/// of a read of the event log: [`MobStoreError::Unavailable`] when the
+/// engine's result code says the database is busy or locked, and for every
+/// other failure the answer it has always had. The statements of an
+/// operation that writes keep [`se`]: a write that fails answers as before.
+fn engine_error(error: rusqlite::Error) -> MobStoreError {
+    if meerkat_sqlite::is_busy_or_locked(&error) {
+        MobStoreError::Unavailable(error.to_string())
+    } else {
+        se(error)
+    }
+}
+
+/// Test seam: the busy wait the store's doors hand the engine on this
+/// thread, in place of the profile's own (a minute). A row that holds a
+/// database locked reads the door's answer without waiting the minute out.
+#[cfg(test)]
+mod door_busy_wait {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    /// The wait set for this thread, if any.
+    pub(super) fn get() -> Option<Duration> {
+        WAIT.with(Cell::get)
+    }
+
+    /// While this lives, the doors opened on this thread wait `wait`.
+    pub(super) struct Shortened;
+
+    pub(super) fn shorten(wait: Duration) -> Shortened {
+        WAIT.with(|cell| cell.set(Some(wait)));
+        Shortened
+    }
+
+    impl Drop for Shortened {
+        fn drop(&mut self) {
+            WAIT.with(|cell| cell.set(None));
+        }
+    }
+}
+
 fn encode_json<T: Serialize>(value: &T) -> Result<Vec<u8>, MobStoreError> {
     serde_json::to_vec(value).map_err(|e| MobStoreError::Serialization(e.to_string()))
 }
@@ -2653,8 +2729,18 @@ impl std::ops::DerefMut for MobConn {
     }
 }
 
+/// The store's door for an operation that may write: the operation guard
+/// of the maintenance fence, a create-capable connection, the schema's
+/// migrations and the data reconciliation every open runs.
+///
+/// A door that could not open the database for a reason that passes by
+/// itself answers [`MobStoreError::Unavailable`] ([`door_error`],
+/// [`engine_error`]): another holder has the maintenance fence, or the
+/// engine answered busy or locked after its own wait. Nothing was read for
+/// the operation and nothing written, whether it meant to read or to write.
+/// Every other failure of the door answers as it always has.
 fn open_connection(path: &Path) -> Result<MobConn, MobStoreError> {
-    let guard = meerkat_sqlite::OperationGuard::for_database(path).map_err(se)?;
+    let guard = meerkat_sqlite::OperationGuard::for_database(path).map_err(door_error)?;
     let mut conn = meerkat_sqlite::open_with(
         path,
         meerkat_sqlite::ConnectionProfile::PRIMARY,
@@ -2662,11 +2748,13 @@ fn open_connection(path: &Path) -> Result<MobConn, MobStoreError> {
             // Schema-eligibility refusal precedes the Primary profile's WAL
             // conversion.
             schema_preflight: &[&MOB_DOMAIN],
+            #[cfg(test)]
+            busy_timeout: door_busy_wait::get(),
             ..meerkat_sqlite::OpenOptions::default()
         },
     )
-    .map_err(se)?;
-    meerkat_sqlite::apply_domain_migrations(&mut conn, &MOB_DOMAIN).map_err(se)?;
+    .map_err(door_error)?;
+    meerkat_sqlite::apply_domain_migrations(&mut conn, &MOB_DOMAIN).map_err(door_error)?;
     // Data reconciliation (not schema): reconcile the durable cursor
     // allocator with MAX(cursor) and heal NULL event routes on every open.
     repair_next_event_cursor(&conn)?;
@@ -2687,8 +2775,18 @@ fn open_existing_read_connection(path: &Path) -> Result<Connection, MobStoreErro
     // maintenance fence; reader quiescence during maintenance happens at the
     // SQLite layer. No schema preflight either: a read-only open never
     // mutates the file, and refusal belongs to the write-capable openers.
-    let conn =
-        meerkat_sqlite::open(path, meerkat_sqlite::ConnectionProfile::ReadOnly).map_err(se)?;
+    // A read-only open reads nothing yet: a database that is busy or locked
+    // answers so at the read's first statement ([`engine_error`]).
+    let conn = meerkat_sqlite::open_with(
+        path,
+        meerkat_sqlite::ConnectionProfile::ReadOnly,
+        meerkat_sqlite::OpenOptions {
+            #[cfg(test)]
+            busy_timeout: door_busy_wait::get(),
+            ..meerkat_sqlite::OpenOptions::default()
+        },
+    )
+    .map_err(door_error)?;
     #[cfg(any(test, feature = "test-support"))]
     store_read_park::park_if_armed(path);
     Ok(conn)
@@ -3054,19 +3152,23 @@ mod store_read_park {
     }
 }
 
+/// The store's own instance marker, written once and read at every open of
+/// the store ([`SqliteMobStores::open`]). Its statements are the door's: a
+/// database another connection holds for writing answers busy here, and
+/// that answer is typed ([`engine_error`]).
 fn initialize_identity_store_instance(conn: &Connection) -> Result<String, MobStoreError> {
     let candidate = uuid::Uuid::new_v4().to_string();
     conn.execute(
         "INSERT OR IGNORE INTO mob_identity_store_meta (key, value) VALUES (?1, ?2)",
         params![IDENTITY_STORE_INSTANCE_KEY, candidate],
     )
-    .map_err(se)?;
+    .map_err(engine_error)?;
     conn.query_row(
         "SELECT value FROM mob_identity_store_meta WHERE key = ?1",
         params![IDENTITY_STORE_INSTANCE_KEY],
         |row| row.get(0),
     )
-    .map_err(se)
+    .map_err(engine_error)
 }
 
 fn verify_identity_store_instance(
@@ -3162,7 +3264,7 @@ fn latest_event_cursor_from_connection(conn: &Connection) -> Result<u64, MobStor
     let cursor: Option<i64> = conn
         .query_row("SELECT MAX(cursor) FROM mob_events", [], |row| row.get(0))
         .optional()
-        .map_err(se)?
+        .map_err(engine_error)?
         .flatten();
     Ok(cursor.map_or(0, i64_to_cursor))
 }
@@ -3183,7 +3285,7 @@ fn poll_events_from_connection(
 ) -> Result<Vec<MobEvent>, MobStoreError> {
     let mut stmt = conn
         .prepare("SELECT event_json FROM mob_events WHERE cursor > ?1 ORDER BY cursor LIMIT ?2")
-        .map_err(se)?;
+        .map_err(engine_error)?;
     let rows = stmt
         .query_map(
             params![
@@ -3192,10 +3294,10 @@ fn poll_events_from_connection(
             ],
             |row| row.get::<_, Vec<u8>>(0),
         )
-        .map_err(se)?;
+        .map_err(engine_error)?;
     let mut result = Vec::new();
     for row in rows {
-        let bytes = row.map_err(se)?;
+        let bytes = row.map_err(engine_error)?;
         result.push(
             decode_stored_mob_event(&bytes)
                 .map_err(|e| MobStoreError::Serialization(e.to_string()))?,
@@ -5417,9 +5519,17 @@ fn read_mob_store_file<T>(
             )));
         }
     }
-    let conn = meerkat_sqlite::open(path, meerkat_sqlite::ConnectionProfile::ReadOnly)
-        .map_err(|error| mob_store_file_refusal(path, error))?;
-    let snapshot = conn.unchecked_transaction().map_err(se)?;
+    let conn = meerkat_sqlite::open_with(
+        path,
+        meerkat_sqlite::ConnectionProfile::ReadOnly,
+        meerkat_sqlite::OpenOptions {
+            #[cfg(test)]
+            busy_timeout: door_busy_wait::get(),
+            ..meerkat_sqlite::OpenOptions::default()
+        },
+    )
+    .map_err(|error| mob_store_file_refusal(path, error))?;
+    let snapshot = conn.unchecked_transaction().map_err(engine_error)?;
     // The schema check runs inside the read transaction, so the reads below
     // see the schema it verified. It refuses and never migrates.
     match meerkat_sqlite::preflight_domain_version(&snapshot, &MOB_DOMAIN) {
@@ -5433,12 +5543,14 @@ fn read_mob_store_file<T>(
         Err(error) => return Err(mob_store_file_refusal(path, error)),
     }
     let value = read(&snapshot)?;
-    snapshot.commit().map_err(se)?;
+    snapshot.commit().map_err(engine_error)?;
     Ok(value)
 }
 
-/// A store this build does not read is a typed refusal; any other failure is
-/// a read failure.
+/// A store this build does not read is a typed refusal; a store that could
+/// not be read for a reason that passes by itself answers
+/// [`MobStoreError::Unavailable`] ([`passes_by_itself`]); any other failure
+/// is a read failure.
 fn mob_store_file_refusal(
     path: &Path,
     error: meerkat_sqlite::SqliteStoreError,
@@ -5462,6 +5574,12 @@ fn mob_store_file_refusal(
                 path: path.to_path_buf(),
                 detail: "the file is not a SQLite database".to_string(),
             }
+        }
+        other if passes_by_itself(&other) => {
+            MobStoreFileReadFault::Read(MobStoreError::Unavailable(format!(
+                "mob store {} could not be read now: {other}",
+                path.display()
+            )))
         }
         other => MobStoreFileReadFault::Read(MobStoreError::ReadFailed(format!(
             "mob store {} could not be read: {other}",
@@ -11267,13 +11385,13 @@ impl MobEventStore for SqliteMobEventStore {
             let conn = open_existing_read_connection(&path)?;
             let mut stmt = conn
                 .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let mut result = Vec::new();
             for row in rows {
-                let bytes = row.map_err(se)?;
+                let bytes = row.map_err(engine_error)?;
                 result.push(
                     decode_stored_mob_event(&bytes)
                         .map_err(|e| MobStoreError::Serialization(e.to_string()))?,
@@ -19791,5 +19909,318 @@ mod identity_fence_contention_tests {
             took[WRITES * 99 / 100],
             took[WRITES - 1]
         );
+    }
+}
+
+/// A store that cannot be read for a reason that passes by itself answers
+/// the typed [`MobStoreError::Unavailable`] at its own doors, and a failure
+/// that lasts does not.
+///
+/// The two causes are real: a second connection that holds the database
+/// (the engine then answers busy, after its own wait), and the maintenance
+/// fence held by another holder (a lock on the fence's own lock file by
+/// another descriptor, as another process's fence is). No row waits a fixed
+/// time: the holder is released by dropping it, and the door is asked again.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod passing_failure_tests {
+    use super::*;
+    use crate::MobQuarantineClass;
+    use crate::storage::MobStorage;
+
+    /// The wait the doors of these rows hand the engine: the engine's own
+    /// wait for a held database, a minute in a release, kept short.
+    const DOOR_WAIT: Duration = Duration::from_millis(50);
+
+    /// A mob store at a path of its own, opened once and closed.
+    fn a_store() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mob.db");
+        drop(SqliteMobStores::open(&path).expect("open a new mob store"));
+        (dir, path)
+    }
+
+    /// A second connection that holds the whole database: its locking mode
+    /// is exclusive, so its first read takes the database's exclusive lock
+    /// and keeps it until the connection closes. No other connection reads
+    /// or writes the database meanwhile.
+    fn holds_the_database(path: &Path) -> Connection {
+        let holder = Connection::open(path).expect("a second connection");
+        holder
+            .pragma_update_and_check(None, "locking_mode", "EXCLUSIVE", |row| {
+                row.get::<_, String>(0)
+            })
+            .expect("exclusive locking mode");
+        let _events: i64 = holder
+            .query_row("SELECT COUNT(*) FROM mob_events", [], |row| row.get(0))
+            .expect("the holder's read takes the database's lock");
+        holder
+    }
+
+    /// A second connection that holds the database's write lock: readers
+    /// still read (the database is in WAL mode), writers wait.
+    fn holds_the_write_lock(path: &Path) -> Connection {
+        let holder = Connection::open(path).expect("a second connection");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("the holder takes the write lock");
+        holder
+    }
+
+    /// Another holder of the store's maintenance fence: an exclusive lock
+    /// on the fence's lock file through a descriptor of its own, which is
+    /// what another process's fence is to this one. (This process's own
+    /// fence admits its own operations.)
+    fn another_holder_fences(path: &Path) -> std::fs::File {
+        let foreign = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(meerkat_sqlite::fence_lock_path(path))
+            .expect("the fence's lock file");
+        foreign.try_lock().expect("another holder takes the fence");
+        foreign
+    }
+
+    /// The store's typed answer inside a mob error, if it is one.
+    fn store_answer(error: &crate::MobError) -> Option<&MobStoreError> {
+        match error {
+            crate::MobError::StorageError(source) => source.downcast_ref::<MobStoreError>(),
+            _ => None,
+        }
+    }
+
+    fn is_unavailable(error: &MobStoreError) -> bool {
+        matches!(error, MobStoreError::Unavailable(_))
+    }
+
+    /// The open of the store's bundle, as a load makes it, with how the
+    /// load classes its failure.
+    fn open_as_a_load(path: &Path) -> Result<(), (bool, MobQuarantineClass)> {
+        match MobStorage::persistent(path) {
+            Ok(storage) => {
+                drop(storage);
+                Ok(())
+            }
+            Err(error) => Err((
+                store_answer(&error).is_some_and(is_unavailable),
+                error.restore_quarantine_class(),
+            )),
+        }
+    }
+
+    /// A database another connection holds answers the typed Unavailable at
+    /// each of the store's doors, and the load classes it as a store that
+    /// could not serve; once the holder lets go the same doors read.
+    #[test]
+    fn a_store_whose_database_another_connection_holds_answers_unavailable_until_it_lets_go() {
+        let (_dir, path) = a_store();
+        let _wait = door_busy_wait::shorten(DOOR_WAIT);
+        let holder = holds_the_database(&path);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((true, MobQuarantineClass::StoreUnavailable)),
+            "the store's open, as a load makes it"
+        );
+        let opened = open_connection(&path).map(drop);
+        assert!(
+            opened.as_ref().is_err_and(is_unavailable),
+            "the door of an operation that may write: {opened:?}"
+        );
+        let latest = latest_event_cursor_sync(&path);
+        assert!(
+            latest.as_ref().is_err_and(is_unavailable),
+            "a read of the event log: {latest:?}"
+        );
+        let polled = poll_events_sync(&path, 0, 10).map(|events| events.len());
+        assert!(
+            polled.as_ref().is_err_and(is_unavailable),
+            "a poll of the event log: {polled:?}"
+        );
+        let with_no_mob = read_mob_store_file(&path, |_| Ok(()));
+        assert!(
+            matches!(
+                with_no_mob,
+                Err(MobStoreFileReadFault::Read(MobStoreError::Unavailable(_)))
+            ),
+            "the read of a store with no running mob"
+        );
+
+        drop(holder);
+        assert_eq!(open_as_a_load(&path), Ok(()), "the holder let go");
+        assert_eq!(latest_event_cursor_sync(&path).expect("the log reads"), 0);
+        assert!(read_mob_store_file(&path, |_| Ok(())).is_ok());
+    }
+
+    /// A database another connection holds for writing answers the typed
+    /// Unavailable at the store's open, which writes the store's instance
+    /// marker; the reads of the event log are not held by a writer and
+    /// still read.
+    #[test]
+    fn a_store_another_connection_writes_answers_unavailable_at_its_open_and_still_reads() {
+        let (_dir, path) = a_store();
+        let _wait = door_busy_wait::shorten(DOOR_WAIT);
+        let holder = holds_the_write_lock(&path);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((true, MobQuarantineClass::StoreUnavailable)),
+            "the store's open, as a load makes it"
+        );
+        assert_eq!(
+            latest_event_cursor_sync(&path).expect("a writer does not hold the readers"),
+            0
+        );
+
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("the holder lets go");
+        drop(holder);
+        assert_eq!(open_as_a_load(&path), Ok(()), "the holder let go");
+    }
+
+    /// A store whose maintenance fence another holder has answers the typed
+    /// Unavailable at the door every guarded operation takes, a read
+    /// included, and the load classes it as a store that could not serve;
+    /// once the fence is released the same operations pass. The reads of
+    /// the event log take no fence and are not refused.
+    #[tokio::test]
+    async fn a_store_another_holder_fences_answers_unavailable_until_the_fence_is_released() {
+        let (_dir, path) = a_store();
+        let stores = SqliteMobStores::open(&path).expect("the store, opened before the fence");
+        let mob_id = MobId::from("fenced");
+        let fence = another_holder_fences(&path);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((true, MobQuarantineClass::StoreUnavailable)),
+            "the store's open, as a load makes it"
+        );
+        let read = stores.spec_store().get_spec(&mob_id).await;
+        assert!(
+            read.as_ref().is_err_and(is_unavailable),
+            "a guarded read of a store that was open before the fence: {read:?}"
+        );
+        assert_eq!(
+            stores
+                .event_store()
+                .latest_cursor()
+                .await
+                .expect("the event log's reads take no fence"),
+            0
+        );
+
+        fence.unlock().expect("the other holder releases the fence");
+        drop(fence);
+        assert_eq!(open_as_a_load(&path), Ok(()), "the fence is released");
+        assert_eq!(
+            stores
+                .spec_store()
+                .get_spec(&mob_id)
+                .await
+                .expect("the read passes"),
+            None
+        );
+    }
+
+    /// A file that is not a store never answers Unavailable: the failure
+    /// lasts, and the load classes it as a store that needs repair.
+    #[test]
+    fn a_file_that_is_not_a_store_does_not_answer_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mob.db");
+        std::fs::write(&path, b"this is not a mob store").expect("a file that is no database");
+        let _wait = door_busy_wait::shorten(DOOR_WAIT);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((false, MobQuarantineClass::StoreUnreadable)),
+            "the store's open, as a load makes it"
+        );
+        let latest = latest_event_cursor_sync(&path);
+        assert!(
+            latest.as_ref().is_err_and(|error| !is_unavailable(error)),
+            "a read of the event log: {latest:?}"
+        );
+        assert!(
+            matches!(
+                read_mob_store_file(&path, |_| Ok(())),
+                Err(MobStoreFileReadFault::ForeignSchema { .. })
+            ),
+            "the read of a store with no running mob refuses a file that is no store"
+        );
+    }
+
+    /// A store of another schema (its ledger names a version this build
+    /// does not know) never answers Unavailable, with or without a writer
+    /// elsewhere: the failure lasts, and the load classes it as a store
+    /// that needs repair.
+    #[test]
+    fn a_store_of_another_schema_does_not_answer_unavailable() {
+        let (_dir, path) = a_store();
+        {
+            let raw = Connection::open(&path).expect("a raw connection");
+            let moved = raw
+                .execute("UPDATE meerkat_schema SET version = version + 1000", [])
+                .expect("move the ledger past this build");
+            assert!(moved > 0, "the store has a schema ledger");
+        }
+        let _wait = door_busy_wait::shorten(DOOR_WAIT);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((false, MobQuarantineClass::StoreUnreadable)),
+            "the store's open, as a load makes it"
+        );
+        assert!(
+            matches!(
+                read_mob_store_file(&path, |_| Ok(())),
+                Err(MobStoreFileReadFault::ForeignSchema { .. })
+            ),
+            "the read of a store with no running mob refuses a store of another schema"
+        );
+    }
+
+    /// The answer rests on the engine's typed result code and the fence's
+    /// typed refusal, never on a failure's text: a failure whose text says
+    /// "database is locked" under another code is not Unavailable, and a
+    /// busy or locked code is, whatever its text.
+    #[test]
+    fn the_typed_answer_reads_the_result_code_and_never_the_text() {
+        let failure = |code: std::os::raw::c_int, text: &str| {
+            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(text.to_string()))
+        };
+        for (code, text, passes) in [
+            (rusqlite::ffi::SQLITE_BUSY, "an unrelated text", true),
+            (rusqlite::ffi::SQLITE_LOCKED, "an unrelated text", true),
+            (rusqlite::ffi::SQLITE_CORRUPT, "database is locked", false),
+            (rusqlite::ffi::SQLITE_NOTADB, "database is busy", false),
+            (rusqlite::ffi::SQLITE_IOERR, "database is locked", false),
+        ] {
+            assert_eq!(
+                is_unavailable(&engine_error(failure(code, text))),
+                passes,
+                "engine code {code} with the text {text:?}"
+            );
+            assert_eq!(
+                is_unavailable(&door_error(meerkat_sqlite::SqliteStoreError::Sqlite(
+                    failure(code, text)
+                ))),
+                passes,
+                "a door's failure with engine code {code} and the text {text:?}"
+            );
+        }
+        let path = PathBuf::from("/a/mob.db");
+        assert!(is_unavailable(&door_error(
+            meerkat_sqlite::SqliteStoreError::MaintenanceFenceHeld { path: path.clone() }
+        )));
+        assert!(!is_unavailable(&door_error(
+            meerkat_sqlite::SqliteStoreError::UnsupportedDatabaseFile {
+                path,
+                detail: "maintenance fence is held; database is locked".to_string(),
+            }
+        )));
     }
 }

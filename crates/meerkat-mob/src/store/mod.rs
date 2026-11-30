@@ -612,11 +612,17 @@ pub enum MobStoreError {
         inconsistency: crate::error::IncarnationInconsistency,
     },
 
-    /// The store could not serve this read now (a host store that answered
-    /// unavailable): nothing is known to be wrong with the stored data, and
-    /// a later read may pass. A read that fails otherwise, stored data that
-    /// does not decode included, is [`Self::ReadFailed`] or
-    /// [`Self::Serialization`].
+    /// The store could not serve this read now: nothing is known to be wrong
+    /// with the stored data, and a later read may pass. A host store answers
+    /// it when the host answered unavailable. The bundled SQLite store
+    /// answers it when its database is busy or locked (the engine's typed
+    /// result codes, after the engine's own wait) or when another holder has
+    /// the store's maintenance fence: at the open every operation makes, in
+    /// the reads of the event log, and in the reads of a store with no
+    /// running mob. A read that fails otherwise, stored data that does not
+    /// decode included, is [`Self::ReadFailed`] or [`Self::Serialization`];
+    /// a file that is not a store, or is a store of another schema, never
+    /// answers this.
     #[error("Store unavailable: {0}")]
     Unavailable(String),
 }

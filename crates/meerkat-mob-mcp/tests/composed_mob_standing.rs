@@ -955,3 +955,399 @@ async fn a_busy_owned_mob_beside_an_operation_nothing_accounts_for_keeps_the_mob
     assert_composed_idle(&after, "after the helper's turn ended");
     scene.fixture.teardown().await;
 }
+
+impl Scene {
+    /// The agent mob tools of a session that is no member of any mob here
+    /// and manages each of `mobs` as it runs now, and no other mob.
+    async fn tools_managing(&self, mobs: &[&MobId]) -> Arc<dyn AgentToolDispatcher> {
+        let mut authority =
+            meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
+                .expect("generated authority");
+        for mob in mobs {
+            let incarnation = self
+                .state()
+                .handle_for(mob)
+                .await
+                .unwrap_or_else(|error| panic!("the handle of {mob}: {error}"))
+                .live_incarnation();
+            authority = meerkat_runtime::mob_operator_authority::grant_manage_mob(
+                &authority,
+                mob.as_str(),
+                incarnation,
+            )
+            .unwrap_or_else(|error| panic!("grant manage scope over {mob}: {error}"));
+        }
+        Arc::new(AgentMobToolSurface::new(
+            Arc::clone(self.state()),
+            None,
+            authority,
+            "claude-sonnet-4-5".to_string(),
+            SessionId::new(),
+            None,
+            None,
+            None,
+        ))
+    }
+
+    /// The `standing` that `mob_list_members` carries for `mob` when the
+    /// caller of `tools` asks for it.
+    async fn listed_standing(&self, tools: &Arc<dyn AgentToolDispatcher>, mob: &MobId) -> Value {
+        let listed = call(
+            tools,
+            "mob_list_members",
+            json!({ "mob_id": mob.as_str(), "include_standing": true }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the tool lists the members of {mob}: {error:?}"));
+        assert!(
+            listed["standing"].is_object(),
+            "asked with manage scope, the list carries the standing: {listed}"
+        );
+        listed["standing"].clone()
+    }
+
+    /// [`Self::listed_standing`], asked until `settled` accepts it.
+    async fn lists_standing(
+        &self,
+        tools: &Arc<dyn AgentToolDispatcher>,
+        mob: &MobId,
+        when: &str,
+        settled: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let mut last = Value::Null;
+        let waited = tokio::time::timeout(SETTLE_BOUND, async {
+            loop {
+                let listed = self.listed_standing(tools, mob).await;
+                if settled(&listed) {
+                    break listed;
+                }
+                last = listed;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let Ok(listed) = waited else {
+            panic!("{when}: the tool's standing never settled; last answer: {last}");
+        };
+        eprintln!("ROW {when}: {listed}");
+        listed
+    }
+}
+
+/// The words a tool result and the wire share: the standing, its causes,
+/// its reason, its counts and the mark. The tool adds its sentence, the
+/// wire the mob id.
+fn shared_words(answered: &Value) -> Value {
+    let mut words = serde_json::Map::new();
+    for member in ["standing", "reason", "causes", "counts", "composed"] {
+        if let Some(value) = answered.get(member) {
+            words.insert(member.to_string(), value.clone());
+        }
+    }
+    Value::Object(words)
+}
+
+/// The standing a tool carries for a mob that reads `unknown` with exactly
+/// `owned_mob_members_unread` and that nothing composed for its caller:
+/// the mob's own words and counts, no mark.
+fn assert_the_tools_own_unknown(listed: &Value, when: &str) {
+    assert_eq!(
+        shared_words(listed),
+        json!({
+            "standing": "unknown",
+            "causes": ["owned_mob_members_unread"],
+            "counts": zero_counts(),
+        }),
+        "{when}: {listed}"
+    );
+    assert!(listed["sentence"].is_string(), "{when}: {listed}");
+}
+
+/// THE TOOL CARRIES THE COMPOSED ANSWER. A caller that manages the
+/// launch's mob and the helper mob its planner owns asks for the standing
+/// with `mob_list_members`. The tool gives the answer `mob/standing` gives,
+/// word for word: `idle` with the mark and the mob's own counts while both
+/// mobs are quiet, `busy` with the mark while the helper's member runs a
+/// turn. Its sentence says that the answer covers the mobs the members own.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_carries_the_composed_standing_for_a_caller_that_manages_every_mob() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    let tools = scene.tools_managing(&[&launch, &helper]).await;
+
+    let listed = scene
+        .lists_standing(
+            &tools,
+            &launch,
+            "the tool, every mob managed, both quiet",
+            is_idle,
+        )
+        .await;
+    assert_composed_idle(&listed, "the tool, both mobs quiet");
+    assert!(
+        listed["sentence"]
+            .as_str()
+            .is_some_and(|sentence| sentence.contains("the mobs its members own")),
+        "{listed}"
+    );
+    let wire = scene
+        .stands(&launch, "mob/standing, both mobs quiet", is_idle)
+        .await;
+    assert_eq!(
+        shared_words(&listed),
+        shared_words(&wire),
+        "{listed} {wire}"
+    );
+
+    let (work, spec) = scene.holds_a_turn_of(&helper, "helper-one").await;
+    let listed = scene
+        .lists_standing(
+            &tools,
+            &launch,
+            "the tool, a turn held in the helper mob",
+            |listed| {
+                assert_ne!(listed["standing"], json!("idle"), "{listed}");
+                is_busy(listed)
+            },
+        )
+        .await;
+    assert_composed_busy(&listed, "the tool, a turn held in the helper mob");
+    assert!(
+        listed["sentence"]
+            .as_str()
+            .is_some_and(|sentence| sentence.contains("a mob that a member of this mob owns")),
+        "{listed}"
+    );
+    let wire = scene
+        .stands(
+            &launch,
+            "mob/standing, a turn held in the helper mob",
+            is_busy,
+        )
+        .await;
+    assert_eq!(
+        shared_words(&listed),
+        shared_words(&wire),
+        "{listed} {wire}"
+    );
+
+    scene.ends_the_held_turn(work, spec).await;
+    let listed = scene
+        .lists_standing(&tools, &launch, "the tool, after the turn ended", is_idle)
+        .await;
+    assert_composed_idle(&listed, "the tool, after the turn ended");
+    scene.fixture.teardown().await;
+}
+
+/// A CALLER THAT MAY NOT VIEW A MOB BELOW GETS THE MOB'S OWN ANSWER, THE
+/// SAME WHATEVER THAT MOB IS DOING. The caller manages the launch's mob
+/// and not the helper mob its planner owns. While the console owner's
+/// `mob/standing` reads `idle`, then `busy`, then `idle` for the launch's
+/// mob, the tool answers the same value every time: `unknown` with exactly
+/// `owned_mob_members_unread`, the mob's own counts and no mark. Nothing
+/// of the helper mob's work reaches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_gives_the_mobs_own_answer_when_its_caller_may_not_view_a_mob_below() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    let tools = scene.tools_managing(&[&launch]).await;
+
+    let wire = scene
+        .stands(&launch, "mob/standing, the helper mob quiet", is_idle)
+        .await;
+    assert_composed_idle(&wire, "the console owner, the helper mob quiet");
+    let quiet = scene
+        .lists_standing(
+            &tools,
+            &launch,
+            "the tool, the helper mob not managed and quiet",
+            |listed| {
+                assert_ne!(listed["standing"], json!("idle"), "{listed}");
+                assert_ne!(listed["standing"], json!("busy"), "{listed}");
+                is_unknown_with_the_cause(listed)
+            },
+        )
+        .await;
+    assert_the_tools_own_unknown(&quiet, "the helper mob not managed and quiet");
+    for _ in 0..5 {
+        assert_eq!(scene.listed_standing(&tools, &launch).await, quiet);
+    }
+
+    let (work, spec) = scene.holds_a_turn_of(&helper, "helper-one").await;
+    let wire = scene
+        .stands(
+            &launch,
+            "mob/standing, a turn held in the helper mob",
+            is_busy,
+        )
+        .await;
+    assert_composed_busy(&wire, "the console owner, a turn held in the helper mob");
+    let busy = scene.listed_standing(&tools, &launch).await;
+    eprintln!("ROW the tool, the helper mob not managed and busy: {busy}");
+    for _ in 0..5 {
+        assert_eq!(
+            scene.listed_standing(&tools, &launch).await,
+            quiet,
+            "the same answer while the helper mob is busy"
+        );
+    }
+    assert_eq!(busy, quiet, "the same answer while the helper mob is busy");
+
+    scene.ends_the_held_turn(work, spec).await;
+    scene
+        .stands(&launch, "mob/standing, after the turn ended", is_idle)
+        .await;
+    assert_eq!(
+        scene.listed_standing(&tools, &launch).await,
+        quiet,
+        "the same answer after the turn ended"
+    );
+    scene.fixture.teardown().await;
+}
+
+/// A host's rule for the members a caller's tools may know of: a member
+/// whose row carries the label `kept_for` is hidden from every caller whose
+/// own row does not carry the same value.
+struct HideKeptMembers;
+
+impl meerkat_mob::MemberToolAudience for HideKeptMembers {
+    fn hides(
+        &self,
+        _mob_id: &MobId,
+        _caller: Option<&AgentIdentity>,
+        caller_labels: Option<&std::collections::BTreeMap<String, String>>,
+        _target: &AgentIdentity,
+        target_labels: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> bool {
+        let kept_for = |labels: Option<&std::collections::BTreeMap<String, String>>| {
+            labels.and_then(|labels| labels.get("kept_for")).cloned()
+        };
+        match kept_for(target_labels) {
+            Some(keeper) => kept_for(caller_labels) != Some(keeper),
+            None => false,
+        }
+    }
+}
+
+/// A MEMBER THE HOST HIDES FROM THE CALLER KEEPS THE ANSWER THE MOB'S OWN.
+/// A host builds a mob with a member tool audience. Its planner owns a
+/// quiet helper mob, and the caller manages both mobs. While the audience
+/// hides no member from the caller, the tool gives the composed `idle`.
+/// Once the mob seats a member the audience hides from the caller, the
+/// caller's view of the mob is filtered: the tool answers the mob's own
+/// `unknown` with exactly `owned_mob_members_unread`, the same value while
+/// the helper mob is quiet and while it is busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_from_its_caller() {
+    let scene = Scene::new().await;
+    let guarded = scene.owned_id("guarded");
+    let helper = scene.owned_id("guarded-helper");
+    let builder = meerkat_mob::MobBuilder::new(
+        support::council_definition(guarded.as_str()),
+        meerkat_mob::MobStorage::in_memory(),
+    )
+    .with_session_service(scene.state().session_service())
+    .allow_ephemeral_sessions(true)
+    .with_member_tool_audience(Arc::new(HideKeptMembers))
+    .with_runtime_adapter(
+        scene
+            .fixture
+            .runtime_adapter
+            .clone()
+            .expect("a runtime-backed fixture"),
+    );
+    let handle = builder.create().await.expect("the host builds its mob");
+    scene
+        .state()
+        .mob_insert_handle(guarded.clone(), handle)
+        .await;
+    let seats = |member: &str, kept_for: Option<&str>| {
+        let mut spec = meerkat_mob::SpawnMemberSpec::host_root("participant", member);
+        spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+        spec.backend = Some(meerkat_mob::MobBackendKind::Session);
+        match kept_for {
+            Some(keeper) => spec.with_labels(std::collections::BTreeMap::from([(
+                "kept_for".to_string(),
+                keeper.to_string(),
+            )])),
+            None => spec,
+        }
+    };
+    scene
+        .state()
+        .mob_spawn_spec(&guarded, seats(PLANNER, None))
+        .await
+        .expect("seat the planner");
+    scene
+        .creates_a_mob(&guarded, PLANNER, &helper, &["helper-one"])
+        .await;
+    let tools = scene.tools_managing(&[&guarded, &helper]).await;
+
+    // The audience hides no member from the caller: the composed answer.
+    let shown = scene
+        .lists_standing(
+            &tools,
+            &guarded,
+            "the tool, a guarded mob that hides no member",
+            is_idle,
+        )
+        .await;
+    assert_composed_idle(&shown, "a guarded mob that hides no member");
+
+    // A member the audience hides from the caller.
+    scene
+        .state()
+        .mob_spawn_spec(&guarded, seats("kept", Some("somebody-else")))
+        .await
+        .expect("seat the member the audience hides");
+    let filtered = scene
+        .lists_standing(
+            &tools,
+            &guarded,
+            "the tool, a member hidden from the caller, the helper mob quiet",
+            |listed| {
+                assert_ne!(listed["standing"], json!("busy"), "{listed}");
+                is_unknown_with_the_cause(listed)
+            },
+        )
+        .await;
+    assert_the_tools_own_unknown(&filtered, "a member hidden, the helper mob quiet");
+    // The console owner still reads the composed answer: nothing is hidden
+    // from it.
+    let wire = scene
+        .stands(&guarded, "mob/standing of the guarded mob", is_idle)
+        .await;
+    assert_composed_idle(&wire, "the console owner, the guarded mob");
+    for _ in 0..5 {
+        let again = scene.listed_standing(&tools, &guarded).await;
+        assert_ne!(again["standing"], json!("idle"), "{again}");
+        assert_eq!(again, filtered, "asked again, the helper mob quiet");
+    }
+
+    let (work, spec) = scene.holds_a_turn_of(&helper, "helper-one").await;
+    scene
+        .stands(
+            &guarded,
+            "mob/standing, a turn held in the helper mob",
+            is_busy,
+        )
+        .await;
+    for _ in 0..5 {
+        assert_eq!(
+            scene.listed_standing(&tools, &guarded).await,
+            filtered,
+            "the same answer while the helper mob is busy"
+        );
+    }
+    eprintln!("ROW the tool, a member hidden from the caller, the helper mob busy: {filtered}");
+    scene.ends_the_held_turn(work, spec).await;
+    scene.fixture.teardown().await;
+}

@@ -14154,7 +14154,10 @@ impl MobMcpState {
     /// operation no owned mob accounts for, composes nothing, `busy`
     /// included. The counts stay the mob's own. [`Self::mob_idle_observation`]
     /// and a handle's [`MobStandingView::ask`] give the mob's own answer,
-    /// uncomposed. All the reads of one answer share the one bound.
+    /// uncomposed. All the reads of one answer share the one bound. The
+    /// agent tool that carries a mob's standing (`mob_list_members` with
+    /// `include_standing`) gives this answer too, by the same rule through
+    /// the same path, as far as its caller may view the mobs below itself.
     pub async fn mob_standing(
         &self,
         mob_id: &MobId,

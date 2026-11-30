@@ -7,8 +7,21 @@
 //! member's session, the mob's actor cannot read another mob's work, and it
 //! answers `unknown` with the cause `owned_mob_members_unread`. That answer
 //! is the actor's and stays as it is. The surface hosts every one of those
-//! mobs and can ask each of them: this module is that composition, and
-//! nothing but [`MobMcpState::mob_standing`] uses it.
+//! mobs and can ask each of them: this module is that composition. Two
+//! callers use it, through the one path
+//! [`MobMcpState::standing_words_over_owned_mobs`]: `mob/standing`
+//! ([`MobMcpState::mob_standing`]) and the agent tool that carries a mob's
+//! standing ([`MobMcpState::mob_standing_for_agent`]).
+//!
+//! WHOSE VIEW. Every read that contributes to an answer is made under the
+//! caller's own view ([`StandingCaller`]). `mob/standing` is the console
+//! owner's, who may read every mob this state serves: the owner check is
+//! each read's first statement. An agent's tool may have a mob read only
+//! when its caller could read that mob with its own tools: it manages the
+//! mob, and the mob's host hides none of its members from the caller. That
+//! is asked of every mob of a read before the mob is observed. One mob the
+//! caller may not view ends the read, and the answer is the asked mob's
+//! own, the same words and counts whatever the mobs below are doing.
 //!
 //! THE RULE. When a mob's own answer is `unknown` and its ONLY cause is
 //! `owned_mob_members_unread`, an answer is composed only over a tree the
@@ -91,6 +104,19 @@ use meerkat_mob::{
 };
 
 use crate::{HostedMobIdle, HostedMobIdleAsked, MobMcpState, MobStandingWords, hosted_set};
+
+/// Who asks for one standing: under whose view every read of it is made.
+#[derive(Clone, Copy)]
+pub(crate) enum StandingCaller<'a> {
+    /// `mob/standing`: the console owner, who may read every mob this state
+    /// serves. The owner check is the first statement of each read.
+    ConsoleOwner,
+    /// An agent's mob tool, after its own admission over the mob it asked
+    /// about. A mob contributes to the answer only when the tool's caller
+    /// may view it ([`crate::AgentMobToolSurface::may_view_for_standing`]),
+    /// which is asked before the mob is observed, of every mob of the read.
+    Agent(&'a crate::AgentMobToolSurface),
+}
 
 /// What the composition answers in place of a mob's own `unknown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,36 +368,109 @@ impl MobMcpState {
         &self,
         mob_id: &MobId,
     ) -> Result<MobStandingWords, MobError> {
-        let (observation, actor) = match self.mob_idle_observation_served(mob_id).await? {
-            (HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation)), Some(actor))
-                if matches!(own_reading(&observation), OwnReading::OwnedMembersUnread(_)) =>
-            {
-                (observation, actor)
+        match self.mob_idle_observation_served(mob_id).await? {
+            (HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation)), Some(actor)) => {
+                self.standing_words_over_owned_mobs(
+                    mob_id,
+                    &observation,
+                    actor,
+                    StandingCaller::ConsoleOwner,
+                )
+                .await
             }
-            (HostedMobIdleAsked::Answered(observed), _) => {
-                return Ok(MobStandingWords::of(&observed));
-            }
-            (HostedMobIdleAsked::ActorRefused(_), _) => {
-                return Ok(MobStandingWords::unanswered(
-                    meerkat_contracts::WireMobUnknownCause::ObservationFailed,
-                ));
-            }
+            (HostedMobIdleAsked::Answered(observed), _) => Ok(MobStandingWords::of(&observed)),
+            (HostedMobIdleAsked::ActorRefused(_), _) => Ok(MobStandingWords::unanswered(
+                meerkat_contracts::WireMobUnknownCause::ObservationFailed,
+            )),
+        }
+    }
+
+    /// The standing an agent's mob tool carries for the mob `handle`
+    /// serves, which the tool's own admission resolved: the answer of
+    /// `mob/standing`, composed by the same rule through the same path
+    /// ([`Self::standing_words_over_owned_mobs`]), under the view of the
+    /// tool's caller ([`StandingCaller::Agent`]) and within the one bound
+    /// ([`crate::MOB_STANDING_ANSWER_BOUND`]) over all its reads.
+    ///
+    /// The mob that was asked about is observed through `handle`, as the
+    /// caller's admission allows, never through the id again. An actor that
+    /// refuses the read answers `unknown` with `observation_failed`; a read
+    /// that is not answered within the bound, the reads of the mobs below
+    /// included, answers `unknown` with `observation_timed_out`; neither
+    /// has counts. A read below that is refused composes nothing: the
+    /// answer is then the mob's own.
+    pub(crate) async fn mob_standing_for_agent(
+        &self,
+        mob_id: &MobId,
+        handle: &MobHandle,
+        tools: &crate::AgentMobToolSurface,
+    ) -> crate::MobStandingView {
+        use meerkat_contracts::WireMobUnknownCause as Cause;
+        let asked = async {
+            let actor = handle.actor_task_watch();
+            let Ok(observation) = handle.observe_idle().await else {
+                return MobStandingWords::unanswered(Cause::ObservationFailed);
+            };
+            self.standing_words_over_owned_mobs(
+                mob_id,
+                &observation,
+                actor,
+                StandingCaller::Agent(tools),
+            )
+            .await
+            .unwrap_or_else(|_| MobStandingWords::of_observation(&observation))
         };
-        let tree = self.read_owned_tree(mob_id, &observation, actor).await?;
+        tokio::time::timeout(crate::MOB_STANDING_ANSWER_BOUND, asked)
+            .await
+            .unwrap_or_else(|_| MobStandingWords::unanswered(Cause::ObservationTimedOut))
+            .into_view()
+    }
+
+    /// The one path of a standing that may be composed: the words of
+    /// `observation`, the own observation of `mob_id` that `actor` answered,
+    /// and, where it names only the members of the mobs its members own,
+    /// the answer composed over those mobs under `caller`'s view (the
+    /// module's rule). `Err` is a refusal of a read below.
+    async fn standing_words_over_owned_mobs(
+        &self,
+        mob_id: &MobId,
+        observation: &MobIdleObservation,
+        actor: MobActorTaskWatch,
+        caller: StandingCaller<'_>,
+    ) -> Result<MobStandingWords, MobError> {
+        if !matches!(own_reading(observation), OwnReading::OwnedMembersUnread(_)) {
+            return Ok(MobStandingWords::of_observation(observation));
+        }
+        let tree = self
+            .read_owned_tree(mob_id, observation, actor, caller)
+            .await?;
         Ok(match compose(&tree) {
-            Some(composed) => MobStandingWords::composed(&observation, composed),
-            None => MobStandingWords::of_observation(&observation),
+            Some(composed) => MobStandingWords::composed(observation, composed),
+            None => MobStandingWords::of_observation(observation),
         })
+    }
+
+    /// A clone of the set's own handle of `mob_id`, while the set serves
+    /// the mob. No lease and no foreground owner: the caller drops it.
+    async fn served_handle(&self, mob_id: &MobId) -> Option<MobHandle> {
+        let hosted = self.hosted.read().await;
+        match hosted.hosted(mob_id) {
+            hosted_set::Hosted::Managed(store) => store.handle().cloned(),
+            _ => None,
+        }
     }
 
     /// The two rounds over `mob_id` and every mob below it. `observation`
     /// is the first round's observation of `mob_id` itself, answered by
-    /// `actor`.
+    /// `actor`. Every mob is read under `caller`'s view: a mob an agent's
+    /// tool may not view ends the read before that mob is observed, with
+    /// nothing composed.
     async fn read_owned_tree(
         &self,
         mob_id: &MobId,
         observation: &MobIdleObservation,
         actor: MobActorTaskWatch,
+        caller: StandingCaller<'_>,
     ) -> Result<Vec<TreeMob>, MobError> {
         let mut tree: Vec<TreeRead> = Vec::new();
         let mut walk = TreeWalk::from_asked(mob_id);
@@ -388,6 +487,19 @@ impl MobMcpState {
                 // stands.
                 Err(MetTwice(_)) => return Ok(Vec::new()),
             };
+            // The caller's view, before the mob is observed (the mob that
+            // was asked about, before its members are read): a mob it may
+            // not view, or one this state does not serve now, ends the
+            // read. What that mob is doing is never looked at.
+            if let StandingCaller::Agent(tools) = caller {
+                let viewed = match self.served_handle(&mob_id).await {
+                    Some(handle) => tools.may_view_for_standing(&mob_id, &handle).await,
+                    None => false,
+                };
+                if !viewed {
+                    return Ok(Vec::new());
+                }
+            }
             let observed = match asked.take() {
                 Some(observed) => Some(observed),
                 None => match self.mob_idle_observation_served(&mob_id).await? {

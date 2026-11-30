@@ -134,7 +134,7 @@ impl WorkGraphToolContract {
                 "Read a WorkGraph observability snapshot, most recently updated items first. A snapshot that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`."
             }
             Self::Events => {
-                "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`. Each event names its `actor`, the caller that wrote it, when the host knew one. `exclude_own: true` leaves out the events you wrote yourself; `labels` keeps only the events of items that carried every named label when the event was written."
+                "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`. Each event names its `actor`, the caller that wrote it, when the host knew one. `exclude_own: true` leaves out the events you wrote yourself; `labels` keeps only the events of items that carried every named label before the event or after it, so the event that takes a label off an item is still in that label's feed."
             }
             Self::Claim => "Claim a ready WorkGraph item with CAS revision checking.",
             Self::Release => "Release a claimed WorkGraph item.",
@@ -791,7 +791,7 @@ fn events_schema() -> Value {
             json!({
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Keep only the events of items that carried every one of these labels when the event was written. An event with no item is in no label's feed."
+                "description": "Keep only the events of items that carried every one of these labels before the event or after it: the event that takes a label off an item is in that label's feed, the item's later events are not. An event with no item is in no label's feed."
             }),
         ),
         (

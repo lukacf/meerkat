@@ -64,8 +64,9 @@ pub struct WorkGraphEventFilter {
     pub after_seq: Option<i64>,
     pub limit: Option<usize>,
     /// Keep only the events of items that carried every one of these labels
-    /// when the event was written (the item's snapshot in the event). An
-    /// event with no item matches no label. Empty keeps every event.
+    /// before the event or after it (the labels the event records from
+    /// before a change, and the item's snapshot in the event). An event
+    /// with no item matches no label. Empty keeps every event.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub labels: BTreeSet<String>,
     /// Leave out the events the caller itself wrote. The caller is the one
@@ -2571,9 +2572,9 @@ fn is_internal_execution_event(kind: WorkGraphEventKind) -> bool {
     )
 }
 
-/// The labels the event's item carried when the event was written: those of
-/// the item snapshot an item event holds. `None` for an event that holds no
-/// item snapshot.
+/// The labels the event's item carries after the event: those of the item
+/// snapshot an item event holds. `None` for an event that holds no item
+/// snapshot.
 fn event_item_labels(event: &WorkGraphEvent) -> Option<BTreeSet<&str>> {
     let item = event.payload.get("item")?;
     Some(
@@ -2589,15 +2590,21 @@ fn event_item_labels(event: &WorkGraphEvent) -> Option<BTreeSet<&str>> {
     )
 }
 
-/// Whether a public feed read with `filter` keeps `event`, by the two feed
-/// filters: the excluded actor's own events are left out (an event with no
-/// actor is nobody's own), and with labels asked only the events of items
-/// that carried every one of them at the event are kept. The SQLite store
-/// states the same rule in its query (`sqlite_feed_filter_clauses`).
-pub(crate) fn event_passes_feed_filters(
-    event: &WorkGraphEvent,
-    filter: &WorkGraphEventFilter,
-) -> bool {
+/// Whether a public event read with `filter` keeps `event`, by the two feed
+/// filters of [`WorkGraphEventFilter`]:
+///
+/// - `exclude_actor`: an event whose actor is that key is left out; an event
+///   with no actor is nobody's own and is kept.
+/// - `labels`: an event is kept when its item carried every asked label
+///   after the event (the item snapshot in the payload) or every asked label
+///   before it (`previous_labels`, present on an event that changed the
+///   labels). An event that holds no item snapshot is in no label's feed.
+///
+/// A [`WorkGraphStore`](crate::WorkGraphStore) that overrides
+/// `list_public_events` applies this rule to each event before it counts
+/// the event against the limit. The SQLite store states the same rule in
+/// its query.
+pub fn event_passes_feed_filters(event: &WorkGraphEvent, filter: &WorkGraphEventFilter) -> bool {
     if let Some(excluded) = &filter.exclude_actor
         && event.actor.as_ref() == Some(excluded)
     {
@@ -2606,12 +2613,17 @@ pub(crate) fn event_passes_feed_filters(
     if filter.labels.is_empty() {
         return true;
     }
-    event_item_labels(event).is_some_and(|carried| {
+    let after = event_item_labels(event).is_some_and(|carried| {
         filter
             .labels
             .iter()
             .all(|label| carried.contains(label.as_str()))
-    })
+    });
+    after
+        || event
+            .previous_labels
+            .as_ref()
+            .is_some_and(|carried| filter.labels.iter().all(|label| carried.contains(label)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5507,10 +5519,13 @@ fn list_sqlite_events(
 }
 
 /// The two feed filters of a public event read as clauses of its one query:
-/// the rule `event_passes_feed_filters` states for the memory store. They
-/// read the event's own JSON: its actor, and the labels of the item snapshot
-/// it holds. An event whose JSON does not parse is kept by both, so the read
-/// fails on it as it does with no filter instead of leaving it out.
+/// the rule `event_passes_feed_filters` states. They read the event's own
+/// JSON: its actor, the labels of the item snapshot it holds and the labels
+/// it records from before a change. A row whose text is not JSON is kept by
+/// both, so the read fails on it as it does with no filter. A row that is
+/// JSON is judged by what it holds: with no actor member it is nobody's
+/// own, and with no item snapshot and no earlier labels it is in no label's
+/// feed.
 #[cfg(not(target_arch = "wasm32"))]
 fn sqlite_feed_filter_clauses(
     filter: &WorkGraphEventFilter,
@@ -5537,14 +5552,27 @@ fn sqlite_feed_filter_clauses(
             params.len()
         ));
     }
-    for label in &filter.labels {
-        params.push(Box::new(label.clone()));
+    if !filter.labels.is_empty() {
+        // Every asked label among the labels after the event, or every one
+        // among the labels before it.
+        let mut after = Vec::with_capacity(filter.labels.len());
+        let mut before = Vec::with_capacity(filter.labels.len());
+        for label in &filter.labels {
+            params.push(Box::new(label.clone()));
+            let label_param = params.len();
+            after.push(format!(
+                "EXISTS (SELECT 1 FROM json_each(event_json, '$.payload.item.labels') \
+                 WHERE json_each.value = ?{label_param})"
+            ));
+            before.push(format!(
+                "EXISTS (SELECT 1 FROM json_each(event_json, '$.previous_labels') \
+                 WHERE json_each.value = ?{label_param})"
+            ));
+        }
         clauses.push(format!(
-            "CASE WHEN json_valid(event_json) THEN EXISTS (\
-                 SELECT 1 FROM json_each(event_json, '$.payload.item.labels') \
-                 WHERE json_each.value = ?{} \
-             ) ELSE 1 END",
-            params.len()
+            "CASE WHEN json_valid(event_json) THEN (({}) OR ({})) ELSE 1 END",
+            after.join(" AND "),
+            before.join(" AND ")
         ));
     }
     Ok(())

@@ -4222,6 +4222,7 @@ export interface WorkGraphEvent {
   kind: WorkGraphEventKind;
   namespace: string;
   payload?: unknown;
+  previous_labels?: string[] | null;
   realm_id: string;
   seq?: number | null;
 }
@@ -8753,6 +8754,7 @@ export function parseWorkGraphEvent(value: unknown): WorkGraphEvent {
     kind: parseWorkGraphEventKind(requireWireField(data, "kind", "WorkGraphEvent")),
     namespace: expectWireString(requireWireField(data, "namespace", "WorkGraphEvent"), "WorkGraphEvent.namespace"),
     ...(data["payload"] === undefined || data["payload"] === null ? {} : { payload: data["payload"] }),
+    ...(data["previous_labels"] === undefined || data["previous_labels"] === null ? {} : { previous_labels: expectWireArray(data["previous_labels"], "WorkGraphEvent.previous_labels").map((entry) => expectWireString(entry, "WorkGraphEvent.previous_labels[]")) }),
     realm_id: expectWireString(requireWireField(data, "realm_id", "WorkGraphEvent"), "WorkGraphEvent.realm_id"),
     ...(data["seq"] === undefined || data["seq"] === null ? {} : { seq: expectWireInteger(data["seq"], "WorkGraphEvent.seq") }),
   };

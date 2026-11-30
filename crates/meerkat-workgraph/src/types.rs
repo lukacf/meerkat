@@ -1677,6 +1677,14 @@ pub struct WorkGraphEvent {
     /// such an event is nobody's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<WorkOwnerKey>,
+    /// The labels the item carried before this event, on an event that
+    /// changed them; the labels after it are those of the item in the
+    /// payload. Absent on an event that changed no label and on every event
+    /// an earlier release wrote. A label feed keeps an event whose item
+    /// carried the asked labels before it or after it, so the event that
+    /// takes a label off an item is still in that label's feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_labels: Option<BTreeSet<String>>,
 }
 
 impl WorkGraphEvent {
@@ -1698,6 +1706,7 @@ impl WorkGraphEvent {
             payload,
             facts: Vec::new(),
             actor: None,
+            previous_labels: None,
         }
     }
 
@@ -1718,6 +1727,7 @@ impl WorkGraphEvent {
             payload,
             facts: Vec::new(),
             actor: None,
+            previous_labels: None,
         }
     }
 

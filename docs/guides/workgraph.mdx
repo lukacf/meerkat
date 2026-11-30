@@ -245,9 +245,13 @@ owns recurring readiness and lease-expiry sweeps.
 An event also names its `actor`: the caller whose call wrote it, as the host
 knows it. For a tool call this is the member whose session made the call, or
 the session's own key when the session is no member's. It is never taken from
-the call's arguments. An event written with no caller known to the host (a
-host's own service call, a call with no runtime identity, every event an
-earlier release wrote) has no `actor` and is nobody's own.
+the call's arguments. An event that WorkGraph derives while it serves a call
+names that caller too: a parent that a failed or cancelled child ends when a
+member tries to claim it is closed with that member as its actor, and a
+readiness observation names the caller of the service that observed it. An
+event written with no caller known to the host (a host's own service call, a
+call with no runtime identity, every event an earlier release wrote) has no
+`actor` and is nobody's own.
 
 `workgraph_events` reads the feed after a sequence number and can narrow it:
 
@@ -257,12 +261,21 @@ earlier release wrote) has no `actor` and is nobody's own.
 
 - `exclude_own` leaves out the events the caller itself wrote and keeps the
   ones with no actor. A surface with no caller bound by the host refuses it.
-- `labels` keeps the events of items that carried every listed label when
-  the event was written. An item relabelled later keeps its earlier events
-  under the old label; an event with no item is in no label's feed.
+- `labels` keeps the events of items that carried every listed label before
+  the event or after it. The update that takes a label off an item is still
+  in that label's feed (the event records the labels from before the change
+  as `previous_labels`), so a follower of the label sees the item leave; the
+  item's later events are in its new labels' feeds only. An event with no
+  item is in no label's feed.
 
 Both are applied inside the read: a page that says `truncated: true` is full,
 and `next_after_seq` continues it.
+
+The host is asked who the caller is only for a call whose answer depends on
+it: a write, and an event read with `exclude_own`. If the host cannot answer,
+those calls are refused; `workgraph_get`, `workgraph_list`, `workgraph_ready`,
+`workgraph_snapshot` and an event read without `exclude_own` are answered as
+before.
 
 For long execution, keep the ownership split. A durable job owns attempts and
 results. When composed by a host, `JobTerminalEvidenceProjector` adds typed

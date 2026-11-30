@@ -53704,7 +53704,7 @@
         "type": "boolean"
       },
       "labels": {
-        "description": "Keep only the events of items that carried every one of these labels\nwhen the event was written (the item's snapshot in the event). An\nevent with no item matches no label. Empty keeps every event.",
+        "description": "Keep only the events of items that carried every one of these labels\nbefore the event or after it (the labels the event records from\nbefore a change, and the item's snapshot in the event). An event\nwith no item matches no label. Empty keeps every event.",
         "items": {
           "type": "string"
         },

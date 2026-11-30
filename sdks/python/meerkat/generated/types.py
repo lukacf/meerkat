@@ -5736,6 +5736,7 @@ class WorkGraphEvent:
     facts: Optional[list[Any]] = None
     item_id: Optional[str] = None
     payload: Optional[Any] = None
+    previous_labels: Optional[list[str]] = None
     seq: Optional[int] = None
 
     @classmethod
@@ -5752,6 +5753,7 @@ class WorkGraphEvent:
             kind=parse_work_graph_event_kind(_require_wire_field(data, 'kind', 'WorkGraphEvent')),
             namespace=_expect_wire_str(_require_wire_field(data, 'namespace', 'WorkGraphEvent'), 'WorkGraphEvent.namespace'),
             payload=data.get('payload'),
+            previous_labels=([_expect_wire_str(_item, 'WorkGraphEvent.previous_labels[]') for _item in _expect_wire_list(data['previous_labels'], 'WorkGraphEvent.previous_labels')] if data.get('previous_labels') is not None else None),
             realm_id=_expect_wire_str(_require_wire_field(data, 'realm_id', 'WorkGraphEvent'), 'WorkGraphEvent.realm_id'),
             seq=(_expect_wire_int(data['seq'], 'WorkGraphEvent.seq') if data.get('seq') is not None else None),
         )

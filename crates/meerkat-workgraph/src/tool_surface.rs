@@ -328,9 +328,11 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
         // The caller of this call is the host's fact for the session it is
         // dispatched in: the member whose session it is, else the session
         // itself. A dispatch with no runtime identity acts for no caller.
+        // The host is asked only for a call whose answer depends on the
+        // caller, so its failure refuses nothing else.
         let bound;
         let service = match context.origin_session_id() {
-            Some(session_id) => {
+            Some(session_id) if call_depends_on_caller(call.name, &args) => {
                 bound = self
                     .service
                     .for_session_caller(session_id)
@@ -340,7 +342,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
                     })?;
                 &bound
             }
-            None => &self.service,
+            _ => &self.service,
         };
         let mut scoped_close = None;
         if let Some(projection) = projection {
@@ -396,6 +398,27 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             })?;
         Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into())
     }
+}
+
+/// Whether the answer of this call depends on who makes it. A write does:
+/// its events name the caller as their actor. An event read does when it
+/// asks for the caller's own events to be left out (any `exclude_own` other
+/// than `false`). The other reads do not. A name this function does not
+/// know is treated as a write.
+fn call_depends_on_caller(name: &str, args: &Value) -> bool {
+    use crate::tools::WorkGraphToolContract as Tool;
+    let caller_free_read = [Tool::Get, Tool::List, Tool::Ready, Tool::Snapshot]
+        .iter()
+        .any(|tool| tool.name() == name);
+    if caller_free_read {
+        return false;
+    }
+    if name == Tool::Events.name() {
+        return args
+            .get("exclude_own")
+            .is_some_and(|asked| !matches!(asked, Value::Bool(false) | Value::Null));
+    }
+    true
 }
 
 async fn validate_attention_projection_current(

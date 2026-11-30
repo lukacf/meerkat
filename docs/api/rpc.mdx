@@ -3722,6 +3722,14 @@ Read the public event history of the namespace. Params are a
   Maximum events returned; above 1,000 is `INVALID_PARAMS`.
 </ParamField>
 
+<ParamField body="labels" type="string[]">
+  Keep only the events of items that carried every listed label before the event or after it: the update that takes a label off an item is still in that label's feed. An event with no item is in no label's feed.
+</ParamField>
+
+<ParamField body="exclude_own" type="boolean" default="false">
+  Leave out the events the caller itself wrote. The caller is the one the host bound to the WorkGraph service that reads. This server binds no caller to its `workgraph/*` methods, so `true` is refused here; an agent's `workgraph_events` tool call has its session's caller.
+</ParamField>
+
 The result is `{"events": [...], "truncated": bool, "next_after_seq": N,
 "event_high_water_mark": N}`, in `seq` order. `truncated` is true when
 matching events exist after the last one returned, and `next_after_seq` is
@@ -3734,9 +3742,11 @@ Each event carries `seq`, `realm_id`, `namespace`, optional `item_id`, `kind`
 (`created`, `updated`, `readiness_observed`, `claimed`, `released`, `blocked`,
 `closed`, `linked`, `evidence_added`, `attention_created`,
 `attention_updated`), `at`, a kind-specific `payload` (an item event carries
-the whole item), and any typed `facts`
+the whole item), any typed `facts`
 committed with the mutation (`{"kind": "item_ready" | "lease_expired" |
-"namespace_terminal", ...}`). Flow execution-binding events are kept in the
+"namespace_terminal", ...}`), an optional `actor` (the key of the caller that
+wrote the event, when the host knew one) and, on an update that changed the
+item's labels, `previous_labels` (the labels before it). Flow execution-binding events are kept in the
 durable journal but omitted from this projection.
 
 ### workgraph/goal/status

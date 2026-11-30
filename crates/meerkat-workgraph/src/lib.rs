@@ -57,6 +57,7 @@ pub use service::{AttentionTargetRealmResolver, WorkExecutionBridge, WorkGraphSe
 pub use store::{
     DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence, WorkGraphEventFilter,
     WorkGraphNamespaceRead, WorkGraphStore, WorkGraphStoreKind, WorkItemAdmissionInsert,
+    event_passes_feed_filters,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{SqliteWorkGraphStore, WORKGRAPH_DOMAIN, prepare_pre_0_8_10_workgraph_attention};

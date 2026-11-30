@@ -84,6 +84,71 @@ async fn the_recorded_progress_of_a_member_is_its_last_status_reads() {
     );
 }
 
+/// A member's recorded progress goes with the member: once the member is
+/// retired its name has none, and a member spawned under that name later
+/// has none until its own status is read. It never reads the earlier
+/// member's.
+#[tokio::test]
+async fn the_recorded_progress_of_a_retired_members_name_is_gone() {
+    let (handle, service) =
+        create_test_mob(with_unique_mob_id(sample_definition(), "retired-progress")).await;
+    let member = AgentIdentity::from("retired-progress-worker");
+    handle
+        .spawn_spec(worker_spec("retired-progress-worker"))
+        .await
+        .expect("spawn worker");
+    service.set_execution_snapshots(std::iter::repeat_n(test_member_execution_snapshot(1, 0), 4));
+    handle
+        .member_status(&member)
+        .await
+        .expect("member status")
+        .progress
+        .expect("a local member's status carries progress");
+    let machine_identity = crate::machines::mob_machine::AgentIdentity::from_domain(&member);
+    let mut published = handle.machine_state_watch_rx.clone();
+    tokio::time::timeout(
+        STEP,
+        published.wait_for(|state| {
+            state
+                .member_last_observed_at_ms
+                .contains_key(&machine_identity)
+        }),
+    )
+    .await
+    .expect("the read's observation is published promptly")
+    .expect("the machine state watch stays open");
+    assert!(handle.member_recorded_progress(&member).is_some());
+
+    service.set_execution_snapshots(std::iter::empty());
+    handle.retire(member.clone()).await.expect("retire worker");
+    tokio::time::timeout(
+        STEP,
+        published.wait_for(|state| {
+            !state
+                .member_last_observed_at_ms
+                .contains_key(&machine_identity)
+        }),
+    )
+    .await
+    .expect("the retire is published promptly")
+    .expect("the machine state watch stays open");
+    assert_eq!(
+        handle.member_recorded_progress(&member),
+        None,
+        "a retired member's name has no recorded progress"
+    );
+
+    handle
+        .spawn_spec(worker_spec("retired-progress-worker"))
+        .await
+        .expect("spawn a worker under the retired member's name");
+    assert_eq!(
+        handle.member_recorded_progress(&member),
+        None,
+        "a member spawned under the name starts with no recorded progress"
+    );
+}
+
 /// The limit a lane's depth is read beside is the lane's own bound.
 #[tokio::test]
 async fn the_admission_limits_name_the_lane_capacity() {

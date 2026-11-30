@@ -201,8 +201,7 @@ async fn a_fact_for_a_hidden_member_is_answered_as_one_for_an_absent_member() ->
 
 /// A mob status read answers a member hidden from the caller as a name no
 /// member holds, under each posture: named, the two answers are the same
-/// answer (`hidden` where the rules refuse the caller the name, `unknown`
-/// where they do not), and the read that names no member lists neither. The
+/// answer, `hidden`, and the read that names no member lists neither. The
 /// member's owner reads its facts.
 #[tokio::test]
 async fn a_mob_status_read_answers_a_hidden_member_as_an_absent_one() -> TestResult {
@@ -215,10 +214,7 @@ async fn a_mob_status_read_answers_a_hidden_member_as_an_absent_one() -> TestRes
         let app = console_json_router_with_state(state);
         let hidden = console_rpc_as(&app, Some(&bob), METHOD, naming(HIDDEN)).await;
         let absent = console_rpc_as(&app, Some(&bob), METHOD, naming(ABSENT)).await;
-        let expected = match posture {
-            REFUSED => "hidden",
-            _ => "unknown",
-        };
+        let expected = "hidden";
         if absent["result"]["members"] != json!([{ "identity": ABSENT, "answer": expected }]) {
             differences.push(format!(
                 "{posture}: a name no member holds is answered {absent}, expected {expected}"

@@ -20085,6 +20085,15 @@ async fn handle_console_runtime_rpc_with_visibility(
             let entries = handle.list_members_including_retiring().await;
             // One reading of the lane gauge for the whole answer.
             let backlog = handle.member_admission_backlog();
+            // Only an administrator is entitled to every member. Every other
+            // caller can be kept out of one: by the access rules, or as the
+            // one operator of a console that identifies nobody is kept out
+            // of a member private to a person.
+            let administrator = access_view.is_some_and(|view| view.is_admin());
+            // Whether the listing left out a roster entry it could not
+            // attribute (a generated runtime id that is not its identity's
+            // current one).
+            let mut left_out = false;
             let members = match named {
                 // The members the caller may view: the rows `meta/list_members`
                 // answers, by the same rule.
@@ -20102,6 +20111,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                         .await
                         .is_some()
                         {
+                            left_out = true;
                             continue;
                         }
                         listed.push(crate::mob_handle_runtime::member_entry_to_json(entry));
@@ -20131,29 +20141,36 @@ async fn handle_console_runtime_rpc_with_visibility(
                         .collect()
                 }
                 // Each named member, judged under its name as a read of one
-                // member is (`meta/member_status`): a name the rules refuse
-                // the caller reads hidden whether or not a member holds it,
-                // and a member private to another person reached here under
-                // a name no member holds.
+                // member is (`meta/member_status`). A caller who is not an
+                // administrator reads one word, `hidden`, for every name it
+                // is shown no member under: a name the rules refuse it, a
+                // member private to another person (reached here under a
+                // name no member holds) and a name no member holds read
+                // alike. Only an administrator, who is shown every member,
+                // reads `unknown` for a name no member holds.
                 Some(names) => names
                     .into_iter()
                     .map(|name| {
                         let refused = access_view
                             .filter(|view| view.enforced())
                             .is_some_and(|view| !view.allows_agent(ACTION_AGENT_VIEW, &name));
-                        let answer = if refused {
-                            crate::mob_status_read::MemberStatusAnswer::Hidden
+                        let found = if refused {
+                            None
                         } else {
                             let identity =
                                 crate::member_comms_id::roster_member_id_for_supplied_id(&name);
-                            match entries.iter().find(|entry| entry.agent_identity == identity) {
-                                Some(entry) => crate::mob_status_read::member_facts(
-                                    &handle,
-                                    &backlog,
-                                    &entry.agent_identity,
-                                ),
-                                None => crate::mob_status_read::MemberStatusAnswer::Unknown,
+                            entries.iter().find(|entry| entry.agent_identity == identity)
+                        };
+                        let answer = match found {
+                            Some(entry) => crate::mob_status_read::member_facts(
+                                &handle,
+                                &backlog,
+                                &entry.agent_identity,
+                            ),
+                            None if administrator && !refused => {
+                                crate::mob_status_read::MemberStatusAnswer::Unknown
                             }
+                            None => crate::mob_status_read::MemberStatusAnswer::Hidden,
                         };
                         crate::mob_status_read::MemberStatusRow {
                             identity: name,
@@ -20163,14 +20180,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                     .collect(),
             };
             // Whether the answer can have left a member out is the caller's
-            // entitlement alone, never what the mob holds: an administrator
-            // reads every member, and so does the one operator of a console
-            // that keeps nobody apart and enforces no rule.
-            let entitled_to_every_member = access_view.is_none_or(|view| {
-                view.is_admin() || (!view.enforced() && !view.kept_apart_from_other_people())
-            });
+            // standing alone, never what the mob holds: an administrator's
+            // answer is complete unless the listing left an entry out, and
+            // every other caller's may be incomplete whether or not a member
+            // was left out.
             let answer = crate::mob_status_read::MobStatusAnswer {
-                view: if entitled_to_every_member {
+                view: if administrator && !left_out {
                     crate::mob_status_read::StatusView::Complete
                 } else {
                     crate::mob_status_read::StatusView::MayBeIncomplete

@@ -7,14 +7,15 @@
 //! last recorded them ([`meerkat_mob::MobHandle::member_recorded_progress`]),
 //! the parked deliveries are the mob actor's lane gauge
 //! ([`meerkat_mob::MobHandle::member_admission_backlog`]), and the limit is
-//! the mob's own ([`meerkat_mob::MobHandle::member_admission_limits`]). The
-//! read enters no actor queue, reads no session and wakes no member.
+//! the mob's own ([`meerkat_mob::MobHandle::member_admission_limits`]).
+//! Reading these facts enters no actor queue, reads no session and wakes no
+//! member.
 //!
 //! A fact a read does not hold is said so and never read as a zero: a fact
-//! is `observed` with its value or `not_observed` with its cause. A member
-//! the caller is refused reads `hidden`, with its name and no fact. Who may
-//! read which member is the door's to judge; this module only shapes the
-//! answer.
+//! is `observed` with its value or `not_observed` with its cause. A named
+//! member the caller is shown no member under reads `hidden`, with its name
+//! and no fact, whether a member holds the name or none does. Who may read
+//! which member is the door's to judge; this module only shapes the answer.
 
 use meerkat_mob::ids::AgentIdentity;
 use meerkat_mob::{MemberAdmissionBacklogSnapshot, MemberHealthClass, MobHandle};
@@ -40,6 +41,8 @@ pub(crate) enum StatusFact<T> {
 pub(crate) enum NotObservedCause {
     /// The mob has recorded no observation of the member's progress yet: it
     /// records one when the member's status is read (`meta/member_status`).
+    /// A member that is not running needs none: it reads observed, with no
+    /// work and healthy.
     NeverObserved,
 }
 
@@ -57,10 +60,12 @@ pub(crate) enum MemberStatusAnswer {
         /// The member's health class, as MobMachine last recorded it.
         health: StatusFact<MemberHealthClass>,
     },
-    /// The caller is refused the member under this name. Nothing but the
-    /// name is in the row.
+    /// The caller is shown no member under this name: the access rules
+    /// refuse it the name, or no member it may see holds it. The two read
+    /// alike. Nothing but the name is in the row.
     Hidden,
-    /// The mob holds no member under this name.
+    /// The mob holds no member under this name. Only a caller who is shown
+    /// every member, an administrator, reads it.
     Unknown,
 }
 
@@ -73,10 +78,11 @@ pub(crate) struct MemberStatusRow {
     pub(crate) answer: MemberStatusAnswer,
 }
 
-/// Whether the answer can have left members out. It is decided by what the
-/// caller is entitled to and by nothing else: a caller who is not entitled
-/// to every member reads `may_be_incomplete` whether or not a member was
-/// left out.
+/// Whether the answer can have left members out. It is decided by the
+/// caller's standing and never by what the mob holds: only an
+/// administrator's answer is `complete`, and only while the listing left no
+/// roster entry out; every other caller reads `may_be_incomplete` whether
+/// or not a member was left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StatusView {
@@ -100,8 +106,9 @@ pub(crate) struct MobStatusAnswer {
 }
 
 /// The members a request names under `members`: `None` when it names none
-/// (the read then lists the members its caller may view), else each name
-/// once, in the order given.
+/// (no `members`, or `null`: the read then lists the members its caller may
+/// view), else each name once, in the order given. An empty list names no
+/// member and is answered no row.
 pub(crate) fn requested_members(params: &Value) -> Result<Option<Vec<String>>, String> {
     let Some(members) = params.get("members") else {
         return Ok(None);

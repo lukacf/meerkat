@@ -57,6 +57,13 @@
 // be produced by the scan, with the same source files and scope. Either
 // mismatch fails, naming the file and line.
 //
+// A row's named tests must exist in its target and be compiled by the build
+// that runs them: the row's features, or, for a library row of a package
+// whose library test binary compiles in parts (the planner's
+// UNIT_SPLIT_PACKAGES), those features with the split and part features of
+// each part the planner places the row in. Every such part row must compile
+// at least one of the named tests: a row that selects no test fails its job.
+//
 // Scope: a reference in test-only code (a test target, a #[cfg(test)]
 // module, a #[test] function) is read by that target's tests ("target"); a
 // reference in library, binary or build-script code can be reached by every
@@ -80,6 +87,9 @@ const { normalizePath, readMetadata, root, workspacePackages, packageDir } = awa
 );
 const { loadNonRustReaders, INVENTORY_PATH } = await import("./ci-non-rust-readers.mjs");
 const { CORE, loadProducts } = await import("./ci-products.mjs");
+// The planner's split of a package's library test binary into parts, and
+// the parts it places a reader row's sources in (see checkInventory).
+const { UNIT_SPLIT_PACKAGES, readerLibraryParts } = await import("./ci-cargo-lanes.mjs");
 // A crate of a product other than Core (ci/products.json) lives under that
 // product's root, and its root-relative literals ("docs/...", ".claude/...")
 // name the product's own tree: they resolve against the product root.
@@ -1352,6 +1362,18 @@ export function checkInventory(refs, inventory, model) {
     for (const feature of target["required-features"] ?? []) {
       if (!row.features.includes(feature)) problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) must list required feature ${feature}`);
     }
+    // The builds that run the row's named tests. A library row of a package
+    // whose library test binary compiles in parts (the planner's
+    // UNIT_SPLIT_PACKAGES) runs in the parts the planner places its sources
+    // in (readerLibraryParts), each with the split feature and that part's
+    // feature; every other row is one build with the row's features.
+    const split = row.target === "lib" && row.tests?.length ? UNIT_SPLIT_PACKAGES.find((entry) => entry.package === row.package) : undefined;
+    const placed = split ? readerLibraryParts(split, pkg, row.sources) : null;
+    const builds = placed?.parts
+      ? placed.parts.map((part) => ({ part, features: [...row.features, split.split, `${split.part}${part}`], selects: 0 }))
+      : [{ part: null, features: row.features, selects: 0 }];
+    const describe = (build) => (build.features.length ? `--features ${build.features.join(",")}` : "default features");
+    let defined = true;
     for (const test of row.tests ?? []) {
       const files = targetFiles.get(`${row.package}\0${row.target}`) ?? [];
       const sites = files.flatMap((file) => {
@@ -1360,15 +1382,37 @@ export function checkInventory(refs, inventory, model) {
       });
       if (sites.length === 0) {
         problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which no file of that target defines`);
+        defined = false;
         continue;
       }
       // A test the row's build compiles out runs in no lane, and the row's
       // `--no-tests=fail` fails when it names no other test.
-      const enabled = enabledFeatures(pkg, row.features);
-      if (!sites.some((site) => site.every((cfg) => evalCfg(cfg, enabled) !== false))) {
-        const gates = [...new Set(sites.flatMap((site) => site.filter((cfg) => evalCfg(cfg, enabled) === false).map(cfgText)))];
+      const compiling = builds.filter((build) => {
+        const enabled = enabledFeatures(pkg, build.features);
+        return sites.some((site) => site.every((cfg) => evalCfg(cfg, enabled) !== false));
+      });
+      for (const build of compiling) build.selects += 1;
+      if (compiling.length > 0) continue;
+      const gatesOf = (build) => {
+        const enabled = enabledFeatures(pkg, build.features);
+        return [...new Set(sites.flatMap((site) => site.filter((cfg) => evalCfg(cfg, enabled) === false).map(cfgText)))];
+      };
+      if (placed?.parts) {
+        const rowsSaid = builds.map((build) => `part ${build.part}: ${describe(build)}`).join("; ");
+        const gates = [...new Set(builds.flatMap(gatesOf))];
+        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which none of its part rows compiles (${rowsSaid}): cfg(${gates.join("), cfg(")}); the planner places the row in the parts whose modules its sources (${row.sources.join(", ")}) hold, so a named test must be defined where one of those parts compiles it`);
+      } else {
+        const gates = gatesOf(builds[0]);
         const build = row.features.length ? `--features ${row.features.join(",")}` : "default features";
         problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which its build (${build}) compiles out: cfg(${gates.join("), cfg(")}); list the feature that compiles it in the row's "features" (a feature another dev-dependency turns on is not counted)`);
+      }
+    }
+    // A part row that compiles none of the row's named tests selects no
+    // test: its `--no-tests=fail` would fail the job.
+    if (placed?.parts && defined) {
+      for (const build of builds) {
+        if (build.selects > 0) continue;
+        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) gets a row of part ${build.part} (${describe(build)}) for its sources (${row.sources.join(", ")}), and that part compiles none of its named tests (${row.tests.join(", ")}): the row would select no test`);
       }
     }
   }

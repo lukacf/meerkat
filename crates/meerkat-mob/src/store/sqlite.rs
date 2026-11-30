@@ -525,11 +525,13 @@ fn passes_by_itself(error: &meerkat_sqlite::SqliteStoreError) -> bool {
     }
 }
 
-/// The store's answer when one of its doors could not open the database
-/// ([`open_connection`], [`open_existing_read_connection`],
-/// [`read_mob_store_file`]): [`MobStoreError::Unavailable`] for a failure
-/// that passes by itself ([`passes_by_itself`]), and for every other failure
-/// the answer it has always had.
+/// The store's answer when one of its doors could not open the database:
+/// [`MobStoreError::Unavailable`] for a failure that passes by itself
+/// ([`passes_by_itself`]), and for every other failure the answer it has
+/// always had. The doors: [`open_connection`],
+/// [`open_existing_read_connection`], [`read_mob_store_file`], the identity
+/// store's read and write doors, and the fence claims of a definition
+/// update and of a verified resume.
 fn door_error(error: meerkat_sqlite::SqliteStoreError) -> MobStoreError {
     if passes_by_itself(&error) {
         MobStoreError::Unavailable(error.to_string())
@@ -539,10 +541,11 @@ fn door_error(error: meerkat_sqlite::SqliteStoreError) -> MobStoreError {
 }
 
 /// The store's answer for an engine failure of a statement a door runs, or
-/// of a read of the event log: [`MobStoreError::Unavailable`] when the
-/// engine's result code says the database is busy or locked, and for every
-/// other failure the answer it has always had. The statements of an
-/// operation that writes keep [`se`]: a write that fails answers as before.
+/// of a read through the read-only door: [`MobStoreError::Unavailable`]
+/// when the engine's result code says the database is busy or locked, and
+/// for every other failure the answer it has always had. The statements of
+/// an operation that writes keep [`se`]: a write that fails after its open
+/// answers as before.
 fn engine_error(error: rusqlite::Error) -> MobStoreError {
     if meerkat_sqlite::is_busy_or_locked(&error) {
         MobStoreError::Unavailable(error.to_string())
@@ -551,48 +554,80 @@ fn engine_error(error: rusqlite::Error) -> MobStoreError {
     }
 }
 
-/// The options a door of the store opens with: `options` as given. In this
-/// crate's own test builds, and nowhere else, a row may have shortened the
-/// busy wait for its thread ([`door_busy_wait`]); that wait then takes the
-/// place of the profile's.
-#[cfg_attr(not(test), allow(clippy::missing_const_for_fn))]
-fn door_options(options: meerkat_sqlite::OpenOptions) -> meerkat_sqlite::OpenOptions {
+/// The options a door of the store at `path` opens with: `options` as
+/// given. In this crate's own test builds, and nowhere else, a row may have
+/// shortened the busy wait for the database at `path`
+/// ([`door_busy_wait`]); that wait then takes the place of the profile's.
+fn door_options(path: &Path, options: meerkat_sqlite::OpenOptions) -> meerkat_sqlite::OpenOptions {
     #[cfg(test)]
     let options = meerkat_sqlite::OpenOptions {
-        busy_timeout: door_busy_wait::get().or(options.busy_timeout),
+        busy_timeout: door_busy_wait::of(path).or(options.busy_timeout),
         ..options
     };
+    #[cfg(not(test))]
+    let _ = path;
     options
 }
 
-/// Test seam: the busy wait the store's doors hand the engine on this
-/// thread, in place of the profile's own (a minute). A row that holds a
-/// database locked reads the door's answer without waiting the minute out.
+/// How long a fence claim of the store (a definition update, a verified
+/// resume) waits for the maintenance fence before it answers.
+const FENCE_CLAIM_WAIT: Duration = Duration::from_secs(30);
+
+/// The wait of a fence claim of the store at `path`: [`FENCE_CLAIM_WAIT`].
+/// In this crate's own test builds, and nowhere else, a row may have
+/// shortened the waits of the database at `path` ([`door_busy_wait`]); the
+/// claim then waits that long.
+fn fence_claim_wait(path: &Path) -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = door_busy_wait::of(path) {
+        return wait;
+    }
+    #[cfg(not(test))]
+    let _ = path;
+    FENCE_CLAIM_WAIT
+}
+
+/// Test seam: the busy wait the store's doors hand the engine for one
+/// database, in place of the profile's own (a minute). A row that holds its
+/// own database locked reads the doors' answers without waiting the minute
+/// out. Keyed by the database's path: a row shortens the wait of its own
+/// store only, on whatever thread the store's work runs.
 #[cfg(test)]
 mod door_busy_wait {
-    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::Duration;
 
-    thread_local! {
-        static WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+    fn waits() -> MutexGuard<'static, HashMap<PathBuf, Duration>> {
+        static WAITS: OnceLock<Mutex<HashMap<PathBuf, Duration>>> = OnceLock::new();
+        WAITS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The wait set for this thread, if any.
-    pub(super) fn get() -> Option<Duration> {
-        WAIT.with(Cell::get)
+    fn key(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
-    /// While this lives, the doors opened on this thread wait `wait`.
-    pub(super) struct Shortened;
+    /// The wait set for the database at `path`, if any.
+    pub(super) fn of(path: &Path) -> Option<Duration> {
+        waits().get(&key(path)).copied()
+    }
 
-    pub(super) fn shorten(wait: Duration) -> Shortened {
-        WAIT.with(|cell| cell.set(Some(wait)));
-        Shortened
+    /// While this lives, the doors of its database wait as it was told.
+    pub(super) struct Shortened(PathBuf);
+
+    pub(super) fn shorten(path: &Path, wait: Duration) -> Shortened {
+        let key = key(path);
+        waits().insert(key.clone(), wait);
+        Shortened(key)
     }
 
     impl Drop for Shortened {
         fn drop(&mut self) {
-            WAIT.with(|cell| cell.set(None));
+            waits().remove(&self.0);
         }
     }
 }
@@ -1087,6 +1122,8 @@ fn migration_0002_event_route(tx: &Transaction<'_>) -> Result<(), rusqlite::Erro
 /// unreadable stay NULL and remain conservatively visible to every identity
 /// observation.
 fn heal_unrouted_events(conn: &Connection) -> Result<(), MobStoreError> {
+    // The door runs this at every open: its statements answer as the door
+    // does ([`engine_error`]).
     let unrouted = {
         let mut statement = conn
             .prepare(
@@ -1095,14 +1132,14 @@ fn heal_unrouted_events(conn: &Connection) -> Result<(), MobStoreError> {
                  WHERE mob_id IS NULL
                  ORDER BY cursor",
             )
-            .map_err(se)?;
+            .map_err(engine_error)?;
         statement
             .query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
             })
-            .map_err(se)?
+            .map_err(engine_error)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(se)?
+            .map_err(engine_error)?
     };
     for (cursor, bytes) in unrouted {
         if let Some(mob_id) = stored_event_envelope_mob_id(&bytes) {
@@ -1110,7 +1147,7 @@ fn heal_unrouted_events(conn: &Connection) -> Result<(), MobStoreError> {
                 "UPDATE mob_events SET mob_id = ?2 WHERE cursor = ?1 AND mob_id IS NULL",
                 params![cursor, mob_id],
             )
-            .map_err(se)?;
+            .map_err(engine_error)?;
         }
     }
     Ok(())
@@ -2758,12 +2795,15 @@ fn open_connection(path: &Path) -> Result<MobConn, MobStoreError> {
     let mut conn = meerkat_sqlite::open_with(
         path,
         meerkat_sqlite::ConnectionProfile::PRIMARY,
-        door_options(meerkat_sqlite::OpenOptions {
-            // Schema-eligibility refusal precedes the Primary profile's WAL
-            // conversion.
-            schema_preflight: &[&MOB_DOMAIN],
-            ..meerkat_sqlite::OpenOptions::default()
-        }),
+        door_options(
+            path,
+            meerkat_sqlite::OpenOptions {
+                // Schema-eligibility refusal precedes the Primary profile's
+                // WAL conversion.
+                schema_preflight: &[&MOB_DOMAIN],
+                ..meerkat_sqlite::OpenOptions::default()
+            },
+        ),
     )
     .map_err(door_error)?;
     meerkat_sqlite::apply_domain_migrations(&mut conn, &MOB_DOMAIN).map_err(door_error)?;
@@ -2788,11 +2828,13 @@ fn open_existing_read_connection(path: &Path) -> Result<Connection, MobStoreErro
     // SQLite layer. No schema preflight either: a read-only open never
     // mutates the file, and refusal belongs to the write-capable openers.
     // A read-only open reads nothing yet: a database that is busy or locked
-    // answers so at the read's first statement ([`engine_error`]).
+    // answers so at the read's first statement, which every read through
+    // this door maps with [`engine_error`] (the identity store's reads at
+    // their first statement, the store's instance marker).
     let conn = meerkat_sqlite::open_with(
         path,
         meerkat_sqlite::ConnectionProfile::ReadOnly,
-        door_options(meerkat_sqlite::OpenOptions::default()),
+        door_options(path, meerkat_sqlite::OpenOptions::default()),
     )
     .map_err(door_error)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -3179,58 +3221,102 @@ fn initialize_identity_store_instance(conn: &Connection) -> Result<String, MobSt
     .map_err(engine_error)
 }
 
+/// The store's instance marker as `conn` reads it.
+fn read_identity_store_instance(conn: &Connection) -> Result<String, rusqlite::Error> {
+    conn.query_row(
+        "SELECT value FROM mob_identity_store_meta WHERE key = ?1",
+        params![IDENTITY_STORE_INSTANCE_KEY],
+        |row| row.get(0),
+    )
+}
+
+/// The marker read failed for a reason that lasts, or inside a write.
+fn identity_instance_marker_unreadable(error: &rusqlite::Error) -> MobStoreError {
+    MobStoreError::ReadFailed(format!(
+        "identity store instance marker is unavailable: {error}"
+    ))
+}
+
+fn identity_store_replaced() -> MobStoreError {
+    identity_authority_blocked(
+        None,
+        "identity store database was replaced while this store handle was live",
+    )
+}
+
 fn verify_identity_store_instance(
     conn: &Connection,
     expected_store_instance_id: &str,
 ) -> Result<(), MobStoreError> {
-    let actual: String = conn
-        .query_row(
-            "SELECT value FROM mob_identity_store_meta WHERE key = ?1",
-            params![IDENTITY_STORE_INSTANCE_KEY],
-            |row| row.get(0),
-        )
-        .map_err(|error| {
-            MobStoreError::ReadFailed(format!(
-                "identity store instance marker is unavailable: {error}"
-            ))
-        })?;
+    let actual = read_identity_store_instance(conn)
+        .map_err(|error| identity_instance_marker_unreadable(&error))?;
     if actual != expected_store_instance_id {
-        return Err(identity_authority_blocked(
-            None,
-            "identity store database was replaced while this store handle was live",
-        ));
+        return Err(identity_store_replaced());
     }
     Ok(())
 }
 
+/// The identity store's door for a read: the read-only door, then the
+/// store's instance marker, which is the read's first statement.
+///
+/// A door that could not be opened, or a marker that could not be read,
+/// because the database is busy or locked answers the typed
+/// [`MobStoreError::Unavailable`], as the store's other doors do. Every
+/// other failure keeps the identity store's own answer.
 fn open_existing_identity_read_connection(
     path: &Path,
     expected_store_instance_id: &str,
 ) -> Result<Connection, MobStoreError> {
-    let conn = open_existing_read_connection(path).map_err(|error| {
-        MobStoreError::ReadFailed(format!("identity store database is unavailable: {error}"))
+    let conn = open_existing_read_connection(path).map_err(|error| match error {
+        unavailable @ MobStoreError::Unavailable(_) => unavailable,
+        error => {
+            MobStoreError::ReadFailed(format!("identity store database is unavailable: {error}"))
+        }
     })?;
-    verify_identity_store_instance(&conn, expected_store_instance_id)?;
+    let actual = read_identity_store_instance(&conn).map_err(|error| {
+        if meerkat_sqlite::is_busy_or_locked(&error) {
+            engine_error(error)
+        } else {
+            identity_instance_marker_unreadable(&error)
+        }
+    })?;
+    if actual != expected_store_instance_id {
+        return Err(identity_store_replaced());
+    }
     Ok(conn)
 }
 
+/// The identity store's door for a write: the operation guard of the
+/// maintenance fence and a connection that never creates the database.
+///
+/// A door that could not be opened for a reason that passes by itself
+/// answers the typed [`MobStoreError::Unavailable`] ([`door_error`]):
+/// nothing was written. Every other failure of the door keeps its answer,
+/// and a write that fails after its open answers as before.
 fn open_existing_identity_write_connection(
     path: &Path,
     _expected_store_instance_id: &str,
 ) -> Result<MobConn, MobStoreError> {
-    let guard = meerkat_sqlite::OperationGuard::for_database(path).map_err(se)?;
+    let guard = meerkat_sqlite::OperationGuard::for_database(path).map_err(door_error)?;
     let conn = meerkat_sqlite::open_with(
         path,
         meerkat_sqlite::ConnectionProfile::Primary { create: false },
-        meerkat_sqlite::OpenOptions {
-            // Identity authority lives in the mob database: a future file
-            // is refused before the profile's WAL conversion.
-            schema_preflight: &[&MOB_DOMAIN],
-            ..meerkat_sqlite::OpenOptions::default()
-        },
+        door_options(
+            path,
+            meerkat_sqlite::OpenOptions {
+                // Identity authority lives in the mob database: a future
+                // file is refused before the profile's WAL conversion.
+                schema_preflight: &[&MOB_DOMAIN],
+                ..meerkat_sqlite::OpenOptions::default()
+            },
+        ),
     )
     .map_err(|error| {
-        MobStoreError::WriteFailed(format!("identity store database is unavailable: {error}"))
+        if passes_by_itself(&error) {
+            door_error(error)
+        } else {
+            MobStoreError::WriteFailed(format!("identity store database is unavailable: {error}"))
+        }
     })?;
     Ok(MobConn {
         conn,
@@ -5530,7 +5616,7 @@ fn read_mob_store_file<T>(
     let conn = meerkat_sqlite::open_with(
         path,
         meerkat_sqlite::ConnectionProfile::ReadOnly,
-        door_options(meerkat_sqlite::OpenOptions::default()),
+        door_options(path, meerkat_sqlite::OpenOptions::default()),
     )
     .map_err(|error| mob_store_file_refusal(path, error))?;
     let snapshot = conn.unchecked_transaction().map_err(engine_error)?;
@@ -9015,7 +9101,7 @@ impl MobRuntimeMetadataStore for SqliteMobRuntimeMetadataStore {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let record: Option<MobPlacedSpawnCarrierRecord> =
                 row.map(|bytes| decode_json(&bytes)).transpose()?;
             if let Some(record) = &record {
@@ -9039,15 +9125,15 @@ impl MobRuntimeMetadataStore for SqliteMobRuntimeMetadataStore {
                     "SELECT agent_identity, record_json FROM mob_runtime_placed_spawns
                      WHERE mob_id = ?1 ORDER BY agent_identity",
                 )
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let rows = stmt
                 .query_map(params![mob_id.as_str()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
                 })
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let mut records = Vec::new();
             for row in rows {
-                let (agent_identity, bytes) = row.map_err(se)?;
+                let (agent_identity, bytes) = row.map_err(engine_error)?;
                 let record: MobPlacedSpawnCarrierRecord = decode_json(&bytes)?;
                 record.validate_for_store_key(&mob_id, &agent_identity)?;
                 records.push(record);
@@ -10106,7 +10192,7 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
         let process = self.definition_resume_gate().write_owned().await;
         let path = self.path.clone();
         let fence = tokio::task::spawn_blocking(move || {
-            meerkat_sqlite::ExclusiveFence::acquire(&path, Duration::from_secs(30))
+            meerkat_sqlite::ExclusiveFence::acquire(&path, fence_claim_wait(&path))
         })
         .await
         .map_err(|error| {
@@ -10114,7 +10200,10 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
                 "definition update fence task failed before acquisition: {error}"
             ))
         })?
-        .map_err(|error| MobStoreError::Internal(error.to_string()))?;
+        // A fence that could not be taken within its bound (operations in
+        // flight, or another holder) has written nothing and passes by
+        // itself: the typed answer ([`door_error`]).
+        .map_err(door_error)?;
         Ok(MobDefinitionUpdateClaim::Sqlite {
             _process: process,
             _fence: fence,
@@ -10128,11 +10217,12 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
         let path = self.path.clone();
         let guard = tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
+            let wait = fence_claim_wait(&path);
             loop {
                 match meerkat_sqlite::OperationGuard::for_database(&path) {
                     Ok(guard) => return Ok(guard),
                     Err(meerkat_sqlite::SqliteStoreError::MaintenanceFenceHeld { .. })
-                        if started.elapsed() < Duration::from_secs(30) =>
+                        if started.elapsed() < wait =>
                     {
                         std::thread::sleep(Duration::from_millis(25));
                     }
@@ -10146,7 +10236,10 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
                 "verified resume fence task failed before acquisition: {error}"
             ))
         })?
-        .map_err(|error| MobStoreError::Internal(error.to_string()))?;
+        // The fence another holder still has after the wait above refuses
+        // this resume for now: the typed answer ([`door_error`]), so a
+        // restore that meets it here is classed as it is at the open.
+        .map_err(door_error)?;
         Ok(MobDefinitionResumeClaim::Sqlite {
             _process: process,
             _guard: guard,
@@ -11492,9 +11585,13 @@ fn get_next_cursor(conn: &Connection) -> Result<u64, MobStoreError> {
 /// primary-key conflict. A valid metadata value above MAX(cursor) is retained
 /// so pruning never reuses a previously issued cursor.
 fn repair_next_event_cursor(conn: &Connection) -> Result<u64, MobStoreError> {
+    // The door runs this at every open, and an append runs it inside its
+    // write transaction. Its statements answer as the door does
+    // ([`engine_error`]); inside a write transaction the database is
+    // already this connection's, so nothing changes for an append.
     let physical_max: Option<i64> = conn
         .query_row("SELECT MAX(cursor) FROM mob_events", [], |row| row.get(0))
-        .map_err(se)?;
+        .map_err(engine_error)?;
     let physical_floor = match physical_max {
         Some(max) if max > 0 => {
             let cursor = u64::try_from(max).map_err(se)?;
@@ -11513,7 +11610,7 @@ fn repair_next_event_cursor(conn: &Connection) -> Result<u64, MobStoreError> {
             |row| row.get(0),
         )
         .optional()
-        .map_err(se)?;
+        .map_err(engine_error)?;
     let stored_next = match &stored {
         Some(rusqlite::types::Value::Integer(value)) if *value > 0 => u64::try_from(*value).ok(),
         _ => None,
@@ -11547,7 +11644,7 @@ fn set_next_cursor(conn: &Connection, value: u64) -> Result<(), MobStoreError> {
         "INSERT OR REPLACE INTO mob_event_meta (key, value) VALUES (?1, ?2)",
         params![EVENT_CURSOR_KEY, cursor_to_i64(value)?],
     )
-    .map_err(se)?;
+    .map_err(engine_error)?;
     Ok(())
 }
 
@@ -11677,7 +11774,7 @@ impl MobRunStore for SqliteMobRunStore {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(se)?;
+                .map_err(engine_error)?;
             match bytes {
                 Some(b) => Ok(Some(decode_json(&b)?)),
                 None => Ok(None),
@@ -11696,13 +11793,15 @@ impl MobRunStore for SqliteMobRunStore {
         let flow_id = flow_id.cloned();
         run_sqlite_task(self.observer_owner(), move || {
             let conn = open_existing_read_connection(&path)?;
-            let mut stmt = conn.prepare("SELECT run_json FROM mob_runs").map_err(se)?;
+            let mut stmt = conn
+                .prepare("SELECT run_json FROM mob_runs")
+                .map_err(engine_error)?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let mut runs = Vec::new();
             for row in rows {
-                let bytes = row.map_err(se)?;
+                let bytes = row.map_err(engine_error)?;
                 let run: MobRun = decode_json(&bytes)?;
                 if run.mob_id == mob_id && flow_id.as_ref().is_none_or(|fid| run.flow_id == *fid) {
                     runs.push(run);
@@ -11814,13 +11913,13 @@ impl MobRunStore for SqliteMobRunStore {
                     "SELECT intent_json FROM mob_run_remote_turn_intents \
                      WHERE run_id = ?1 ORDER BY dispatch_sequence ASC",
                 )
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let rows = stmt
                 .query_map(params![run_key], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let mut intents = Vec::new();
             for row in rows {
-                intents.push(decode_json(&row.map_err(se)?)?);
+                intents.push(decode_json(&row.map_err(engine_error)?)?);
             }
             Ok(intents)
         })
@@ -11924,13 +12023,13 @@ impl MobRunStore for SqliteMobRunStore {
                     "SELECT receipt_json FROM mob_run_remote_turn_receipts \
                      WHERE run_id = ?1 ORDER BY dispatch_sequence ASC",
                 )
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let rows = stmt
                 .query_map(params![run_key], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(se)?;
+                .map_err(engine_error)?;
             let mut receipts = Vec::new();
             for row in rows {
-                receipts.push(decode_json(&row.map_err(se)?)?);
+                receipts.push(decode_json(&row.map_err(engine_error)?)?);
             }
             Ok(receipts)
         })
@@ -19918,7 +20017,7 @@ mod identity_fence_contention_tests {
 
 /// A store that cannot be read for a reason that passes by itself answers
 /// the typed [`MobStoreError::Unavailable`] at its own doors, and a failure
-/// that lasts does not.
+/// that lasts answers as it always has once the store can be read.
 ///
 /// The two causes are real: a second connection that holds the database
 /// (the engine then answers busy, after its own wait), and the maintenance
@@ -19936,13 +20035,17 @@ mod passing_failure_tests {
     /// wait for a held database, a minute in a release, kept short.
     const DOOR_WAIT: Duration = Duration::from_millis(50);
 
-    /// A mob store at a path of its own, opened once and closed.
-    fn a_store() -> (tempfile::TempDir, PathBuf) {
+    /// A mob store at a path of its own, opened and kept.
+    fn a_store() -> (tempfile::TempDir, PathBuf, SqliteMobStores) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mob.db");
-        drop(SqliteMobStores::open(&path).expect("open a new mob store"));
-        (dir, path)
+        let stores = SqliteMobStores::open(&path).expect("open a new mob store");
+        (dir, path, stores)
     }
+
+    /// How long a holder waits to take its own lock: the store's change
+    /// watch may be reading for a moment. A bound for failure only.
+    const HOLDER_GUARD: Duration = Duration::from_secs(30);
 
     /// A second connection that holds the whole database: its locking mode
     /// is exclusive, so its first read takes the database's exclusive lock
@@ -19950,6 +20053,9 @@ mod passing_failure_tests {
     /// or writes the database meanwhile.
     fn holds_the_database(path: &Path) -> Connection {
         let holder = Connection::open(path).expect("a second connection");
+        holder
+            .busy_timeout(HOLDER_GUARD)
+            .expect("the holder's own wait");
         holder
             .pragma_update_and_check(None, "locking_mode", "EXCLUSIVE", |row| {
                 row.get::<_, String>(0)
@@ -19965,6 +20071,9 @@ mod passing_failure_tests {
     /// still read (the database is in WAL mode), writers wait.
     fn holds_the_write_lock(path: &Path) -> Connection {
         let holder = Connection::open(path).expect("a second connection");
+        holder
+            .busy_timeout(HOLDER_GUARD)
+            .expect("the holder's own wait");
         holder
             .execute_batch("BEGIN IMMEDIATE")
             .expect("the holder takes the write lock");
@@ -20015,12 +20124,16 @@ mod passing_failure_tests {
     }
 
     /// A database another connection holds answers the typed Unavailable at
-    /// each of the store's doors, and the load classes it as a store that
+    /// each of the store's doors and in the reads through them, the store's
+    /// own async reads included, and the load classes it as a store that
     /// could not serve; once the holder lets go the same doors read.
-    #[test]
-    fn a_store_whose_database_another_connection_holds_answers_unavailable_until_it_lets_go() {
-        let (_dir, path) = a_store();
-        let _wait = door_busy_wait::shorten(DOOR_WAIT);
+    #[tokio::test]
+    async fn a_store_whose_database_another_connection_holds_answers_unavailable_until_it_lets_go()
+    {
+        let (_dir, path, stores) = a_store();
+        let instance = stores.identity_store_instance_id.clone();
+        let mob_id = MobId::from("held");
+        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
         let holder = holds_the_database(&path);
 
         assert_eq!(
@@ -20033,15 +20146,52 @@ mod passing_failure_tests {
             opened.as_ref().is_err_and(is_unavailable),
             "the door of an operation that may write: {opened:?}"
         );
-        let latest = latest_event_cursor_sync(&path);
+        let latest = stores.event_store().latest_cursor().await;
         assert!(
             latest.as_ref().is_err_and(is_unavailable),
-            "a read of the event log: {latest:?}"
+            "the event log's latest cursor: {latest:?}"
+        );
+        let replayed = stores
+            .event_store()
+            .replay_all()
+            .await
+            .map(|events| events.len());
+        assert!(
+            replayed.as_ref().is_err_and(is_unavailable),
+            "a replay of the event log: {replayed:?}"
         );
         let polled = poll_events_sync(&path, 0, 10).map(|events| events.len());
         assert!(
             polled.as_ref().is_err_and(is_unavailable),
             "a poll of the event log: {polled:?}"
+        );
+        let runs = stores
+            .run_store()
+            .list_runs(&mob_id, None)
+            .await
+            .map(|runs| runs.len());
+        assert!(
+            runs.as_ref().is_err_and(is_unavailable),
+            "a read through the read-only door beside the event log: {runs:?}"
+        );
+        let spec = stores
+            .spec_store()
+            .get_spec(&mob_id)
+            .await
+            .map(|spec| spec.is_some());
+        assert!(
+            spec.as_ref().is_err_and(is_unavailable),
+            "a guarded read: {spec:?}"
+        );
+        let identity_read = open_existing_identity_read_connection(&path, &instance).map(drop);
+        assert!(
+            identity_read.as_ref().is_err_and(is_unavailable),
+            "the identity store's door for a read: {identity_read:?}"
+        );
+        let identity_write = open_existing_identity_write_connection(&path, &instance).map(drop);
+        assert!(
+            identity_write.as_ref().is_err_and(is_unavailable),
+            "the identity store's door for a write: {identity_write:?}"
         );
         let with_no_mob = read_mob_store_file(&path, |_| Ok(()));
         assert!(
@@ -20054,7 +20204,26 @@ mod passing_failure_tests {
 
         drop(holder);
         assert_eq!(open_as_a_load(&path), Ok(()), "the holder let go");
-        assert_eq!(latest_event_cursor_sync(&path).expect("the log reads"), 0);
+        assert_eq!(
+            stores
+                .event_store()
+                .latest_cursor()
+                .await
+                .expect("the log reads"),
+            0
+        );
+        assert_eq!(
+            stores
+                .run_store()
+                .list_runs(&mob_id, None)
+                .await
+                .expect("the runs read")
+                .len(),
+            0
+        );
+        open_existing_identity_read_connection(&path, &instance)
+            .map(drop)
+            .expect("the identity store's read door opens");
         assert!(read_mob_store_file(&path, |_| Ok(())).is_ok());
     }
 
@@ -20064,8 +20233,9 @@ mod passing_failure_tests {
     /// still read.
     #[test]
     fn a_store_another_connection_writes_answers_unavailable_at_its_open_and_still_reads() {
-        let (_dir, path) = a_store();
-        let _wait = door_busy_wait::shorten(DOOR_WAIT);
+        let (_dir, path, stores) = a_store();
+        drop(stores);
+        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
         let holder = holds_the_write_lock(&path);
 
         assert_eq!(
@@ -20087,14 +20257,22 @@ mod passing_failure_tests {
 
     /// A store whose maintenance fence another holder has answers the typed
     /// Unavailable at the door every guarded operation takes, a read
-    /// included, and the load classes it as a store that could not serve;
-    /// once the fence is released the same operations pass. The reads of
-    /// the event log take no fence and are not refused.
+    /// included, at the identity store's door for a write, and at the two
+    /// fence claims (of a verified resume, which a restore takes after the
+    /// store's open, and of a definition update) once their wait is over.
+    /// The load classes it as a store that could not serve; once the fence
+    /// is released the same operations pass. The reads through the
+    /// read-only door take no fence and are not refused.
     #[tokio::test]
     async fn a_store_another_holder_fences_answers_unavailable_until_the_fence_is_released() {
-        let (_dir, path) = a_store();
-        let stores = SqliteMobStores::open(&path).expect("the store, opened before the fence");
+        use crate::store::private::MobEventStoreSealed as _;
+
+        let (_dir, path, stores) = a_store();
+        let instance = stores.identity_store_instance_id.clone();
         let mob_id = MobId::from("fenced");
+        // The claims wait for the fence; the rows' wait stands in for
+        // their thirty seconds.
+        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
         let fence = another_holder_fences(&path);
 
         assert_eq!(
@@ -20102,10 +20280,33 @@ mod passing_failure_tests {
             Err((true, MobQuarantineClass::StoreUnavailable)),
             "the store's open, as a load makes it"
         );
+        let resume = stores
+            .event_store()
+            .acquire_definition_resume_claim()
+            .await
+            .map(drop);
+        assert!(
+            resume.as_ref().is_err_and(is_unavailable),
+            "the fence claim of a verified resume: {resume:?}"
+        );
+        let update = stores
+            .event_store()
+            .acquire_definition_update_claim()
+            .await
+            .map(drop);
+        assert!(
+            update.as_ref().is_err_and(is_unavailable),
+            "the fence claim of a definition update: {update:?}"
+        );
         let read = stores.spec_store().get_spec(&mob_id).await;
         assert!(
             read.as_ref().is_err_and(is_unavailable),
             "a guarded read of a store that was open before the fence: {read:?}"
+        );
+        let identity_write = open_existing_identity_write_connection(&path, &instance).map(drop);
+        assert!(
+            identity_write.as_ref().is_err_and(is_unavailable),
+            "the identity store's door for a write: {identity_write:?}"
         );
         assert_eq!(
             stores
@@ -20119,6 +20320,18 @@ mod passing_failure_tests {
         fence.unlock().expect("the other holder releases the fence");
         drop(fence);
         assert_eq!(open_as_a_load(&path), Ok(()), "the fence is released");
+        stores
+            .event_store()
+            .acquire_definition_resume_claim()
+            .await
+            .map(drop)
+            .expect("the resume's claim is taken");
+        stores
+            .event_store()
+            .acquire_definition_update_claim()
+            .await
+            .map(drop)
+            .expect("the update's claim is taken");
         assert_eq!(
             stores
                 .spec_store()
@@ -20129,14 +20342,14 @@ mod passing_failure_tests {
         );
     }
 
-    /// A file that is not a store never answers Unavailable: the failure
+    /// A file that is not a store does not answer Unavailable: the failure
     /// lasts, and the load classes it as a store that needs repair.
     #[test]
     fn a_file_that_is_not_a_store_does_not_answer_unavailable() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mob.db");
         std::fs::write(&path, b"this is not a mob store").expect("a file that is no database");
-        let _wait = door_busy_wait::shorten(DOOR_WAIT);
+        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
 
         assert_eq!(
             open_as_a_load(&path),
@@ -20158,12 +20371,14 @@ mod passing_failure_tests {
     }
 
     /// A store of another schema (its ledger names a version this build
-    /// does not know) never answers Unavailable, with or without a writer
-    /// elsewhere: the failure lasts, and the load classes it as a store
-    /// that needs repair.
+    /// does not know) does not answer Unavailable, also while another
+    /// connection holds the write lock: the door reads the ledger before
+    /// it writes, a writer does not hold that read, and the failure lasts.
+    /// The load classes it as a store that needs repair.
     #[test]
     fn a_store_of_another_schema_does_not_answer_unavailable() {
-        let (_dir, path) = a_store();
+        let (_dir, path, stores) = a_store();
+        drop(stores);
         {
             let raw = Connection::open(&path).expect("a raw connection");
             let moved = raw
@@ -20171,7 +20386,7 @@ mod passing_failure_tests {
                 .expect("move the ledger past this build");
             assert!(moved > 0, "the store has a schema ledger");
         }
-        let _wait = door_busy_wait::shorten(DOOR_WAIT);
+        let _wait = door_busy_wait::shorten(&path, DOOR_WAIT);
 
         assert_eq!(
             open_as_a_load(&path),
@@ -20185,17 +20400,57 @@ mod passing_failure_tests {
             ),
             "the read of a store with no running mob refuses a store of another schema"
         );
+
+        let writer = holds_the_write_lock(&path);
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((false, MobQuarantineClass::StoreUnreadable)),
+            "with a writer elsewhere the ledger is still read, and still refused"
+        );
+        writer
+            .execute_batch("ROLLBACK")
+            .expect("the writer lets go");
+    }
+
+    /// What the door can tell depends on what it could read. It takes the
+    /// fence before it looks at the file, so a file that is no store
+    /// answers Unavailable while another holder has the fence, and its
+    /// lasting answer once the fence is released.
+    #[test]
+    fn a_file_that_is_no_store_answers_its_lasting_failure_only_once_the_fence_is_released() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mob.db");
+        std::fs::write(&path, b"this is not a mob store").expect("a file that is no database");
+        let fence = another_holder_fences(&path);
+
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((true, MobQuarantineClass::StoreUnavailable)),
+            "while the fence is held the door has read nothing of the file"
+        );
+
+        fence.unlock().expect("the other holder releases the fence");
+        drop(fence);
+        assert_eq!(
+            open_as_a_load(&path),
+            Err((false, MobQuarantineClass::StoreUnreadable)),
+            "once it can be read the file answers what it is"
+        );
     }
 
     /// The answer rests on the engine's typed result code and the fence's
     /// typed refusal, never on a failure's text: a failure whose text says
     /// "database is locked" under another code is not Unavailable, and a
-    /// busy or locked code is, whatever its text.
+    /// busy or locked code is, whatever its text. A WAL conversion that
+    /// stayed contended and a migration that could not run pass by
+    /// themselves exactly when the engine failure they carry does.
     #[test]
     fn the_typed_answer_reads_the_result_code_and_never_the_text() {
+        use meerkat_sqlite::SqliteStoreError;
         let failure = |code: std::os::raw::c_int, text: &str| {
             rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(text.to_string()))
         };
+        let path = PathBuf::from("/a/mob.db");
         for (code, text, passes) in [
             (rusqlite::ffi::SQLITE_BUSY, "an unrelated text", true),
             (rusqlite::ffi::SQLITE_LOCKED, "an unrelated text", true),
@@ -20209,19 +20464,35 @@ mod passing_failure_tests {
                 "engine code {code} with the text {text:?}"
             );
             assert_eq!(
-                is_unavailable(&door_error(meerkat_sqlite::SqliteStoreError::Sqlite(
-                    failure(code, text)
-                ))),
+                is_unavailable(&door_error(SqliteStoreError::Sqlite(failure(code, text)))),
                 passes,
                 "a door's failure with engine code {code} and the text {text:?}"
             );
+            assert_eq!(
+                is_unavailable(&door_error(SqliteStoreError::WalConversionContended {
+                    path: path.clone(),
+                    waited_ms: 60_000,
+                    source: failure(code, text),
+                })),
+                passes,
+                "a contended WAL conversion with engine code {code} and the text {text:?}"
+            );
+            assert_eq!(
+                is_unavailable(&door_error(SqliteStoreError::MigrationFailed {
+                    domain: "mob".to_string(),
+                    version: 1,
+                    name: "a migration".to_string(),
+                    source: failure(code, text),
+                })),
+                passes,
+                "a failed migration with engine code {code} and the text {text:?}"
+            );
         }
-        let path = PathBuf::from("/a/mob.db");
         assert!(is_unavailable(&door_error(
-            meerkat_sqlite::SqliteStoreError::MaintenanceFenceHeld { path: path.clone() }
+            SqliteStoreError::MaintenanceFenceHeld { path: path.clone() }
         )));
         assert!(!is_unavailable(&door_error(
-            meerkat_sqlite::SqliteStoreError::UnsupportedDatabaseFile {
+            SqliteStoreError::UnsupportedDatabaseFile {
                 path,
                 detail: "maintenance fence is held; database is locked".to_string(),
             }

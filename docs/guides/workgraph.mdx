@@ -261,6 +261,10 @@ call with no runtime identity, every event an earlier release wrote) has no
 
 - `exclude_own` leaves out the events the caller itself wrote and keeps the
   ones with no actor. A surface with no caller bound by the host refuses it.
+  So does a host whose WorkGraph store is a custom one that does not name
+  the actor on the events it builds itself (a claim, a readiness
+  observation, a parent's end): such a store records no actor there, so the
+  read is refused and never answered with the caller's own events left in.
 - `labels` keeps the events of items that carried every listed label before
   the event or after it. The update that takes a label off an item is still
   in that label's feed (the event records the labels from before the change

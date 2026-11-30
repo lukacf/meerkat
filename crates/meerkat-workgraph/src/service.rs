@@ -274,14 +274,22 @@ impl WorkGraphService {
 
     /// The actor a feed read leaves out: the bound caller when the filter
     /// asks for the feed without the caller's own events, nobody otherwise.
-    /// A service value with no caller cannot say whose events are its own
-    /// and refuses the request.
+    /// The request is refused, never answered with those events left in,
+    /// where it cannot be kept: on a store that does not name the actor on
+    /// the events it builds itself (the store's typed refusal), and for a
+    /// service value with no caller, which cannot say whose events are its
+    /// own.
     fn excluded_actor(
         &self,
         filter: &WorkGraphEventFilter,
     ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
         if !filter.exclude_own {
             return Ok(None);
+        }
+        if !self.store.records_event_actors() {
+            return Err(WorkGraphError::UnsupportedBackend(
+                self.store.kind().to_string(),
+            ));
         }
         self.caller.clone().map(Some).ok_or_else(|| {
             WorkGraphError::InvalidInput(
@@ -1458,7 +1466,7 @@ impl WorkGraphService {
         let expected_revision = request.expected_revision;
         if let Some(claimed) = self
             .store
-            .claim_item_atomically(&realm_id, &namespace, request, now, self.caller.clone())
+            .claim_item_atomically_by(&realm_id, &namespace, request, now, self.caller.clone())
             .await?
         {
             return Ok(claimed);
@@ -1583,7 +1591,7 @@ impl WorkGraphService {
         let observed_at = request.observed_at;
         if let Some(observed) = self
             .store
-            .observe_readiness_atomically(&realm_id, &namespace, request, self.caller.clone())
+            .observe_readiness_atomically_by(&realm_id, &namespace, request, self.caller.clone())
             .await?
         {
             return Ok(observed);
@@ -2288,7 +2296,7 @@ impl WorkGraphService {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         self.store
-            .reconcile_child_join_atomically(
+            .reconcile_child_join_atomically_by(
                 realm_id,
                 namespace,
                 parent_id,
@@ -2987,10 +2995,9 @@ mod tests {
             namespace: &WorkNamespace,
             request: crate::ClaimWorkItemRequest,
             observed_at: DateTime<Utc>,
-            actor: Option<WorkOwnerKey>,
         ) -> Result<Option<WorkItem>, crate::WorkGraphError> {
             self.inner
-                .claim_item_atomically(realm_id, namespace, request, observed_at, actor)
+                .claim_item_atomically(realm_id, namespace, request, observed_at)
                 .await
         }
 
@@ -2999,10 +3006,9 @@ mod tests {
             realm_id: &str,
             namespace: &WorkNamespace,
             request: ObserveReadinessRequest,
-            actor: Option<WorkOwnerKey>,
         ) -> Result<Option<WorkItem>, crate::WorkGraphError> {
             self.inner
-                .observe_readiness_atomically(realm_id, namespace, request, actor)
+                .observe_readiness_atomically(realm_id, namespace, request)
                 .await
         }
 
@@ -3013,7 +3019,6 @@ mod tests {
             parent_id: &WorkItemId,
             expected_revision: u64,
             observed_at: DateTime<Utc>,
-            actor: Option<WorkOwnerKey>,
         ) -> Result<Option<WorkItem>, crate::WorkGraphError> {
             self.inner
                 .reconcile_child_join_atomically(
@@ -3022,7 +3027,6 @@ mod tests {
                     parent_id,
                     expected_revision,
                     observed_at,
-                    actor,
                 )
                 .await
         }

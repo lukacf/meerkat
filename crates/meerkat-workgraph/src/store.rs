@@ -167,29 +167,23 @@ pub trait WorkGraphStore: Send + Sync {
     /// Atomically evaluate the current blocker/child graph and admit a claim.
     /// `Ok(None)` means a failed/cancelled child policy must be reconciled by
     /// the service before the caller retries; no claim mutation was committed.
-    /// `_actor` is the caller the host bound to the claiming service, if any:
-    /// the store builds this mutation's events itself and names it on them.
     async fn claim_item_atomically(
         &self,
         _realm_id: &str,
         _namespace: &WorkNamespace,
         _request: ClaimWorkItemRequest,
         _observed_at: DateTime<Utc>,
-        _actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         Err(unsupported(self.kind()))
     }
 
     /// Atomically evaluate the current blocker/child graph and record the
     /// Schedule-owned readiness observation. WorkGraph owns no clock or loop.
-    /// `_actor` is the caller the host bound to the observing service, if
-    /// any, named on the events this observation builds.
     async fn observe_readiness_atomically(
         &self,
         _realm_id: &str,
         _namespace: &WorkNamespace,
         _request: ObserveReadinessRequest,
-        _actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         Err(unsupported(self.kind()))
     }
@@ -197,8 +191,6 @@ pub trait WorkGraphStore: Send + Sync {
     /// Atomically reconcile one parent's failed/cancelled child policy against
     /// the current graph. A terminal transition and attention shutdown commit
     /// together; `None` means no propagation is currently authorized.
-    /// `_actor` is the caller the host bound to the reconciling service, if
-    /// any, named on the events this reconciliation builds.
     async fn reconcile_child_join_atomically(
         &self,
         _realm_id: &str,
@@ -206,9 +198,79 @@ pub trait WorkGraphStore: Send + Sync {
         _parent_id: &WorkItemId,
         _expected_revision: u64,
         _observed_at: DateTime<Utc>,
-        _actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         Err(unsupported(self.kind()))
+    }
+
+    /// [`Self::claim_item_atomically`] for `actor`, the caller the host bound
+    /// to the claiming service, if any. The store builds this mutation's
+    /// events itself, so it is the store that names the actor on them.
+    ///
+    /// The service calls this method, never the one above. The provided body
+    /// is one call of `claim_item_atomically`: a store that overrides only
+    /// that method keeps its atomic claim as written and names no actor on
+    /// the events it builds. A store that names the actor overrides this
+    /// method, commits the events with it in the same mutation, and answers
+    /// `true` from [`Self::records_event_actors`].
+    async fn claim_item_atomically_by(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ClaimWorkItemRequest,
+        observed_at: DateTime<Utc>,
+        _actor: Option<WorkOwnerKey>,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.claim_item_atomically(realm_id, namespace, request, observed_at)
+            .await
+    }
+
+    /// [`Self::observe_readiness_atomically`] for `actor`, the caller the
+    /// host bound to the observing service, if any. As for
+    /// [`Self::claim_item_atomically_by`]: the service calls this method, and
+    /// the provided body is one call of the method without the actor.
+    async fn observe_readiness_atomically_by(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ObserveReadinessRequest,
+        _actor: Option<WorkOwnerKey>,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.observe_readiness_atomically(realm_id, namespace, request)
+            .await
+    }
+
+    /// [`Self::reconcile_child_join_atomically`] for `actor`, the caller the
+    /// host bound to the reconciling service, if any. As for
+    /// [`Self::claim_item_atomically_by`]: the service calls this method, and
+    /// the provided body is one call of the method without the actor.
+    async fn reconcile_child_join_atomically_by(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        parent_id: &WorkItemId,
+        expected_revision: u64,
+        observed_at: DateTime<Utc>,
+        _actor: Option<WorkOwnerKey>,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.reconcile_child_join_atomically(
+            realm_id,
+            namespace,
+            parent_id,
+            expected_revision,
+            observed_at,
+        )
+        .await
+    }
+
+    /// Whether this store names the bound caller on the events it builds
+    /// itself: `true` only for a store that overrides the three `_by`
+    /// methods above and writes their actor. The provided answer is `false`.
+    /// A read that leaves out the caller's own events
+    /// ([`WorkGraphEventFilter::exclude_own`]) needs every event to name its
+    /// writer, so the service refuses it on a store that answers `false`
+    /// instead of answering it with those events left in.
+    fn records_event_actors(&self) -> bool {
+        false
     }
 
     /// Atomically update one item and its attention bindings under one store
@@ -1001,7 +1063,51 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         Ok(item)
     }
 
+    fn records_event_actors(&self) -> bool {
+        true
+    }
+
     async fn claim_item_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ClaimWorkItemRequest,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.claim_item_atomically_by(realm_id, namespace, request, observed_at, None)
+            .await
+    }
+
+    async fn observe_readiness_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ObserveReadinessRequest,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.observe_readiness_atomically_by(realm_id, namespace, request, None)
+            .await
+    }
+
+    async fn reconcile_child_join_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        parent_id: &WorkItemId,
+        expected_revision: u64,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.reconcile_child_join_atomically_by(
+            realm_id,
+            namespace,
+            parent_id,
+            expected_revision,
+            observed_at,
+            None,
+        )
+        .await
+    }
+
+    async fn claim_item_atomically_by(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
@@ -1080,7 +1186,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         Ok(Some(item))
     }
 
-    async fn observe_readiness_atomically(
+    async fn observe_readiness_atomically_by(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
@@ -1158,7 +1264,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         Ok(Some(item))
     }
 
-    async fn reconcile_child_join_atomically(
+    async fn reconcile_child_join_atomically_by(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
@@ -3082,7 +3188,51 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         })
     }
 
+    fn records_event_actors(&self) -> bool {
+        true
+    }
+
     async fn claim_item_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ClaimWorkItemRequest,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.claim_item_atomically_by(realm_id, namespace, request, observed_at, None)
+            .await
+    }
+
+    async fn observe_readiness_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ObserveReadinessRequest,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.observe_readiness_atomically_by(realm_id, namespace, request, None)
+            .await
+    }
+
+    async fn reconcile_child_join_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        parent_id: &WorkItemId,
+        expected_revision: u64,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.reconcile_child_join_atomically_by(
+            realm_id,
+            namespace,
+            parent_id,
+            expected_revision,
+            observed_at,
+            None,
+        )
+        .await
+    }
+
+    async fn claim_item_atomically_by(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
@@ -3180,7 +3330,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         })
     }
 
-    async fn observe_readiness_atomically(
+    async fn observe_readiness_atomically_by(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
@@ -3275,7 +3425,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         })
     }
 
-    async fn reconcile_child_join_atomically(
+    async fn reconcile_child_join_atomically_by(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,

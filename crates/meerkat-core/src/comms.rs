@@ -18,6 +18,12 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+mod attachment;
+pub use attachment::{
+    MAX_PEER_ATTACHMENT_TEXT_BYTES, MAX_PEER_ATTACHMENTS, PeerAttachment, PeerAttachmentContent,
+    PeerAttachmentsRefusal, check_peer_attachments, peer_attachment_notice_lines,
+};
+
 /// Comms request intent used for all supervisor bridge commands.
 ///
 /// This is auth-exempt at peer ingress so a supervisor can complete the

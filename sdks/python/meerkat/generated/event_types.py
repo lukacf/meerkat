@@ -1480,12 +1480,8 @@ class ModelFallbackSkippedTarget(TypedDict, total=False):
     reason: Required[ModelFallbackSkipReason]
 
 
-# Why an agent declared that it takes no action. A closed set.
-#
-# The reason is what the agent declared, not a finding of the runtime: a
-# turn that called other tools before it declared still carries the reason,
-# and the run's tool-call count says what else ran.
-NoActionReason = Literal['nothing_to_do', 'already_done', 'not_addressed_to_me', 'waiting_on_another', 'superseded']
+# Why the agent declared that it takes no action. The vocabulary may grow: a reader keeps a word it does not know.
+NoActionReason = Literal['nothing_to_do', 'already_done', 'not_addressed_to_me', 'waiting_on_another', 'superseded'] | str
 
 
 class NoActionDeclaration(TypedDict, total=False):

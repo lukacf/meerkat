@@ -576,7 +576,7 @@ export interface NoActionDeclaration {
   reason: NoActionReason;
 }
 
-export type NoActionReason = "nothing_to_do" | "already_done" | "not_addressed_to_me" | "waiting_on_another" | "superseded";
+export type NoActionReason = "nothing_to_do" | "already_done" | "not_addressed_to_me" | "waiting_on_another" | "superseded" | string;
 
 export type ObjectiveId = string;
 

@@ -1014,7 +1014,7 @@ jobs:
   # time limit is generous on purpose: no hosted run of this build exists
   # yet, and it is to be set from the first nights.
   nushell-rows:
-    name: Nushell rows of the shell tool
+    name: Real-shell rows of the shell tool
     needs: sdk-host
     if: ${{ !cancelled() && !inputs.graph_only }}
     runs-on: ubuntu-24.04
@@ -1067,7 +1067,7 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
-      - name: Nushell rows against the pinned Nushell
+      - name: Real-shell rows against the pinned Nushell
         run: bash scripts/ci-nightly-nushell-rows.sh "${RUNNER_TEMP}/pinned-nushell"
 
   # Default OFF: the self-hosted GCP graph runs only while the repository

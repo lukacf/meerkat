@@ -78,6 +78,8 @@ mod tests {
     use crate::builtin::shell::config::ShellConfig;
     #[cfg(feature = "integration-real-tests")]
     use crate::builtin::shell::real_shell_job_fixture::RealShellJobs;
+    #[cfg(feature = "integration-real-tests")]
+    use crate::builtin::shell::types::JobStatus;
     use serde_json::json;
 
     // ==================== ShellJobsListTool Struct Tests ====================
@@ -179,9 +181,24 @@ mod tests {
         spawned.sort_unstable();
         assert_eq!(pairs, spawned);
 
-        // Both run to their end before the stores go.
-        jobs.terminal_status(&id1).await;
-        jobs.terminal_status(&id2).await;
+        // Both then run to their end, each with its own output, and the
+        // list says so.
+        for (id, said) in [(&id1, "one"), (&id2, "two")] {
+            let ended = jobs.terminal_status(id).await;
+            assert!(
+                matches!(
+                    &ended,
+                    JobStatus::Completed { exit_code: Some(0), stdout, .. } if stdout.trim() == said
+                ),
+                "the job that echoes {said} ends completed with that output: {ended:?}"
+            );
+        }
+        let result = tool.call(json!({})).await.unwrap().into_json().unwrap();
+        let listed = result.as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        for job in listed {
+            assert_eq!(job["status"], "completed", "{job}");
+        }
     }
 
     #[tokio::test]

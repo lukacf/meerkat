@@ -30,14 +30,17 @@
 //! a member is named in the mob crate's rows
 //! (`runtime::tests::peer_input_ended_unrun`).
 //!
-//! Not ends (the session lives on, the record and its mark stand, nothing is
-//! owed and nothing is sent):
+//! Not ends (the session lives on, the marked record and its mark stand, and
+//! nothing is owed or sent for that record):
 //!
 //! - a reset: `the_machine_decides_the_end_from_its_own_state_for_the_input`
 //!   and `an_applied_input_whose_run_is_cancelled_is_answered_when_the_session_ends`
 //!   in the parent module;
-//! - the recall of one queued input, which ends that input and no other:
-//!   `an_unrun_end_owes_one_answer` in the parent module, at its recall end;
+//! - the recall of one queued input, which ends that input and no other. The
+//!   recalled input's own sender is owed the answer for an input that ended
+//!   without a run (`an_unrun_end_owes_one_answer` in the parent module, at
+//!   its recall end); a marked record stands across it:
+//!   [`a_marked_record_stands_when_another_queued_input_is_recalled`];
 //! - a cancelled run, which is what marks the record:
 //!   `an_applied_request_whose_run_is_cancelled_can_still_be_replied_to` in
 //!   the parent module;
@@ -233,6 +236,46 @@ async fn a_marked_record_stands_across_a_recycle_and_a_replaced_executors_sweep(
                 false,
             ),
             "{kind:?} at the retire: (answers sent, still owed, marked, the record left)"
+        );
+    }
+}
+
+/// THE RECALL OF ONE QUEUED INPUT IS NO END. A record stands, marked. A
+/// plain message of the same peer is then accepted and queued, and recalled.
+/// The recall ends that message and no other input: its sender is owed the
+/// answer for an input that ended without a run. The marked record stands as
+/// it was: marked, with nothing owed for it and nothing sent.
+#[tokio::test]
+async fn a_marked_record_stands_when_another_queued_input_is_recalled() {
+    for kind in [Kind::Request, Kind::Message] {
+        let (machine, session_id, handle, runtime, authority, interaction, sender) =
+            interrupted_after_a_committed_round(kind).await;
+        let queued = PeerCorrelationId::new();
+        let (queued_input, _waiter) = admit(
+            &machine,
+            &session_id,
+            &handle,
+            Kind::Message,
+            queued,
+            sender,
+        )
+        .await;
+        let recalled = machine
+            .recall_queued_input(&session_id, &queued_input)
+            .await
+            .map(|answer| format!("{answer:?}"))
+            .unwrap_or_else(|error| format!("recall failed: {error}"));
+        assert_eq!(
+            (
+                handle.end_answer_owed(queued),
+                handle.end_answer_owed(interaction),
+                is_marked(&authority, interaction),
+                record_left(&handle, kind, interaction),
+                runtime.sent(),
+            ),
+            (unrun(sender), None, true, true, Vec::new()),
+            "{kind:?} after the recall ({recalled}): (owed for the recalled message, owed for \
+             the marked record, marked, the record left, answers sent)"
         );
     }
 }

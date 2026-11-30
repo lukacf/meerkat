@@ -111,6 +111,8 @@ use meerkat_mob::{
     MobMachineStateChanges, MobStanding, MobUnknownCause,
 };
 
+#[cfg(target_arch = "wasm32")]
+use crate::tokio;
 use crate::{HostedMobIdle, HostedMobIdleAsked, MobMcpState, MobStandingWords, hosted_set};
 
 /// Who asks for one standing: under whose view every read of it is made.

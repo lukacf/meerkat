@@ -6,9 +6,12 @@
 //! member's session, and the observation answers `unknown` with the cause
 //! `owned_mob_members_unread`. The surface hosts both mobs and reads both:
 //! it answers `idle` when every such operation is a member of an owned mob
-//! that itself stands idle, `busy` when an owned mob is busy, and leaves the
-//! answer `unknown` with the cause in every other case. The mob's own
-//! observation is not changed by it.
+//! that itself stands idle, `busy` when every such operation is a member of
+//! an owned mob and one of those mobs is busy, and leaves the answer
+//! `unknown` with the cause in every other case: an owned mob that stands
+//! stopped, closed, finished or unknown, or an operation no owned mob
+//! accounts for, also beside a busy one. The mob's own observation is not
+//! changed by it.
 //!
 //! Every row seats its members on the production persistent session service
 //! with a runtime adapter and prints each answer as the wire carries it.
@@ -686,5 +689,218 @@ async fn a_mob_owned_by_a_member_of_an_owned_mob_is_read_too() {
         )
         .await;
     assert_plain_idle(&after, "after the innermost turn ended");
+    scene.fixture.teardown().await;
+}
+
+fn stands_as(word: &'static str) -> impl Fn(&Value) -> bool {
+    move |answered| answered["standing"] == json!(word)
+}
+
+/// A STOPPED HELPER MOB KEEPS THE PLANNER'S MOB UNKNOWN. The planner's
+/// helper mob is stopped: it is not idle, and it is not busy. The launch's
+/// mob stays `unknown` with exactly `owned_mob_members_unread`, never
+/// `idle`. Once the helper mob is resumed, it stands `idle` again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_whose_member_owns_a_stopped_mob_stays_unknown_with_the_cause() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    scene
+        .stands(&launch, "the launch's mob before the stop", is_idle)
+        .await;
+
+    scene
+        .state()
+        .mob_stop(&helper)
+        .await
+        .expect("stop the helper mob");
+    scene
+        .stands(&helper, "the helper mob, stopped", stands_as("stopped"))
+        .await;
+    scene
+        .stays_unknown_with_the_cause(&launch, "the launch's mob, the mob its member owns stopped")
+        .await;
+
+    scene
+        .state()
+        .mob_resume(&helper)
+        .await
+        .expect("resume the helper mob");
+    let after = scene
+        .stands(
+            &launch,
+            "the launch's mob after the helper mob resumed",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&after, "after the helper mob resumed");
+    scene.fixture.teardown().await;
+}
+
+/// A FINISHED HELPER MOB NEVER COMPOSES AN ANSWER. A helper mob that
+/// completed retires its members, so in the end nothing stands under the
+/// planner's session and the launch's mob stands `idle` by its own
+/// observation. On the way there, for as long as the launch's mob's own
+/// observation still names the helper mob's member (it read so before and
+/// after an answer of the surface), the surface answers `unknown` with
+/// exactly `owned_mob_members_unread`: a finished mob below is no quiet mob
+/// and no busy one. The `idle` at the end is the mob's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_whose_member_owns_a_finished_mob_is_never_composed() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    scene
+        .stands(&launch, "the launch's mob before the completion", is_idle)
+        .await;
+
+    scene
+        .state()
+        .mob_complete(&helper)
+        .await
+        .expect("complete the helper mob");
+    let finished = scene
+        .stands(&helper, "the helper mob, completed", stands_as("finished"))
+        .await;
+    assert_eq!(finished["reason"], json!("completed"), "{finished}");
+
+    let names_the_member = |observed: &meerkat_mob::MobIdleObservation| {
+        matches!(observed.standing(), MobStanding::Unknown(unread)
+            if unread.causes().eq([MobUnknownCause::OwnedMobMembersUnread]))
+    };
+    let mut answers_while_seated = 0_usize;
+    let settled = tokio::time::timeout(SETTLE_BOUND, async {
+        loop {
+            let before = scene.own_observation(&launch).await;
+            let answered = scene.standing(&launch).await;
+            let after = scene.own_observation(&launch).await;
+            if names_the_member(&before) && names_the_member(&after) {
+                answers_while_seated += 1;
+                assert!(
+                    is_unknown_with_the_cause(&answered),
+                    "the finished mob's member still seated: {answered}"
+                );
+                assert_eq!(answered["counts"], zero_counts(), "{answered}");
+            }
+            if after.standing() == MobStanding::Idle && is_idle(&answered) {
+                break answered;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the launch's mob stands idle by its own observation once the member is gone");
+    eprintln!(
+        "ROW the launch's mob, the mob its member owns finished \
+         ({answers_while_seated} answers while its member was still seated): {settled}"
+    );
+    assert_plain_idle(&settled, "the finished mob's member gone");
+    scene.fixture.teardown().await;
+}
+
+/// A HELPER MOB WHOSE ADMISSION IS CLOSED KEEPS THE PLANNER'S MOB UNKNOWN.
+/// The helper mob's admission is closed while its actor still answers and
+/// its member is still seated under the planner's session: the launch's
+/// mob stays `unknown` with exactly `owned_mob_members_unread`, never
+/// `idle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_whose_member_owns_a_closed_mob_stays_unknown_with_the_cause() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    scene
+        .stands(&launch, "the launch's mob before the close", is_idle)
+        .await;
+
+    scene
+        .state()
+        .handle_for(&helper)
+        .await
+        .expect("the helper's handle")
+        .close_admission(meerkat_mob::MobAdmissionCloseReason::StandDown)
+        .await
+        .expect("close the helper mob's admission");
+    let closed = scene
+        .stands(
+            &helper,
+            "the helper mob, its admission closed",
+            stands_as("closed"),
+        )
+        .await;
+    assert_eq!(closed["reason"], json!("stand_down"), "{closed}");
+    scene
+        .stays_unknown_with_the_cause(&launch, "the launch's mob, the mob its member owns closed")
+        .await;
+    scene.fixture.teardown().await;
+}
+
+/// A BUSY HELPER MOB BESIDE AN OPERATION NOTHING ACCOUNTS FOR. The helper
+/// mob's member runs a turn, and the planner's session also holds a seated
+/// member of no hosted mob. One busy mob below is a witness of work, but
+/// the read does not cover everything the launch's mob did not match: the
+/// launch's mob stays `unknown` with exactly `owned_mob_members_unread`,
+/// never `busy` and never `idle`. Once the stray member ended, it stands
+/// `busy`; once the turn ended, `idle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_owned_mob_beside_an_operation_nothing_accounts_for_keeps_the_mob_unknown() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    scene
+        .stands(&launch, "the launch's mob before the stray member", is_idle)
+        .await;
+
+    let planner = scene.session_of(&launch, PLANNER).await;
+    let stray = scene.seats_a_stray_member_under(&planner).await;
+    let (work, spec) = scene.holds_a_turn_of(&helper, "helper-one").await;
+    scene
+        .stands(&helper, "the helper mob, its member's turn held", is_busy)
+        .await;
+    let unknown = scene
+        .stands(
+            &launch,
+            "the launch's mob, a busy helper mob beside a stray member",
+            |answered| {
+                assert_ne!(answered["standing"], json!("idle"), "{answered}");
+                assert_ne!(answered["standing"], json!("busy"), "{answered}");
+                is_unknown_with_the_cause(answered)
+            },
+        )
+        .await;
+    assert_eq!(unknown["counts"], zero_counts(), "{unknown}");
+
+    scene.ends_the_stray_member(&planner, &stray).await;
+    scene
+        .stands(
+            &launch,
+            "the launch's mob after the stray member ended, the turn still held",
+            |answered| {
+                assert_ne!(answered["standing"], json!("idle"), "{answered}");
+                is_busy(answered)
+            },
+        )
+        .await;
+
+    scene.ends_the_held_turn(work, spec).await;
+    let after = scene
+        .stands(
+            &launch,
+            "the launch's mob after the helper's turn ended",
+            is_idle,
+        )
+        .await;
+    assert_plain_idle(&after, "after the helper's turn ended");
     scene.fixture.teardown().await;
 }

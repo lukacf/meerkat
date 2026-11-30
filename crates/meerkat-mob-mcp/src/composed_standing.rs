@@ -11,17 +11,25 @@
 //! nothing but [`MobMcpState::mob_standing`] uses it.
 //!
 //! THE RULE. When a mob's own answer is `unknown` and its ONLY cause is
-//! `owned_mob_members_unread`:
+//! `owned_mob_members_unread`, an answer is composed only over a tree the
+//! read COVERS: every mob below it (a mob one of its members owns, or a mob
+//! a member of such a mob owns, and so on) was read, its observation and
+//! its roster; each of them stands idle, busy, or `unknown` with that one
+//! cause, by its own observation; and for every mob of the tree that
+//! stands `unknown` with that cause, the members of the mobs its members
+//! own account for EXACTLY the operations its observation did not match.
+//! Over a covered tree:
 //!
-//! - the composed answer is `busy` when a mob below it (a mob one of its
-//!   members owns, or a mob a member of such a mob owns, and so on) is
-//!   busy;
-//! - it is `idle` when every mob below it was read, each stands idle by its
-//!   own observation or by this same rule, the members of the owned mobs
-//!   account for EXACTLY the operations the mob's observation did not
-//!   match, and nothing moved while the mobs were read;
-//! - in every other case the mob's own answer is given unchanged: `unknown`
-//!   with the cause.
+//! - the composed answer is `busy` when a mob below is busy;
+//! - it is `idle` when no mob is busy and nothing moved while the mobs were
+//!   read.
+//!
+//! In every other case the mob's own answer is given unchanged: `unknown`
+//! with the cause. A tree that is not covered composes nothing, `busy`
+//! included: a mob below that stands stopped, closed, finished or `unknown`
+//! by another cause, a mob that was not read, or one operation that nothing
+//! accounts for, keeps the answer as the mob's actor gave it, whatever the
+//! other mobs below are doing.
 //!
 //! The inputs are typed reads, and nothing is kept: each mob's own
 //! observation, each mob's roster, the owner session a mob records, and the
@@ -61,8 +69,10 @@
 //! equal, every forward-only fact is equal, and the mob machine published
 //! no state in between. Each mob then held still from its first set of
 //! facts to its second, and all those intervals contain the instant
-//! between the two rounds. `busy` needs one witness: a mob below that
-//! reads busy in either round.
+//! between the two rounds. `busy` needs one witness over a covered tree: a
+//! mob below that reads busy in either round. A busy mob is a leaf of the
+//! read: its roster is read, for the accounting of the mob above it, and
+//! nothing below it is.
 //!
 //! A mob met twice in one read (its owner session is on two rosters of the
 //! tree, or the ownership runs in a circle) ends the read with the mob's
@@ -88,7 +98,8 @@ pub(crate) enum ComposedStanding {
     /// Every mob below was read and stands idle, their members account for
     /// exactly the operations the mob did not match, and nothing moved.
     Idle,
-    /// A mob below is busy.
+    /// Every mob below was read, their members account for exactly the
+    /// operations the mob did not match, and a mob below is busy.
     Busy,
 }
 
@@ -145,17 +156,22 @@ struct TreeMob {
     held_still: bool,
 }
 
-/// Whether the first round leaves `idle` possible: every mob of the tree
-/// was observed and its roster read, each reads idle or `unknown` with only
-/// the owned members unread, and the members of the mobs its members own
-/// account for exactly the operations it did not match.
-fn first_round_allows_idle(tree: &[TreeMob]) -> bool {
-    tree.iter().all(|mob| {
+/// Whether the first round covers the tree: every mob of it was observed
+/// and its roster read, the mob that was asked about reads `unknown` with
+/// only the owned members unread, every mob below it reads idle, busy or
+/// `unknown` with only that cause, and for each mob that reads `unknown`
+/// the members of the mobs its members own account for exactly the
+/// operations it did not match. Nothing is composed over a tree that is
+/// not covered.
+fn first_round_covers(tree: &[TreeMob]) -> bool {
+    tree.iter().enumerate().all(|(at, mob)| {
         let (Some(first), Some(roster)) = (mob.first.as_ref(), mob.roster.as_ref()) else {
             return false;
         };
         match own_reading(first) {
-            OwnReading::Idle => true,
+            // The mob that was asked about answers for itself unless it
+            // reads `unknown` with the one cause.
+            OwnReading::Idle | OwnReading::Busy => at > 0,
             OwnReading::OwnedMembersUnread(unmatched) => {
                 let owned_members: BTreeSet<&SessionId> = tree
                     .iter()
@@ -176,9 +192,19 @@ fn first_round_allows_idle(tree: &[TreeMob]) -> bool {
                     .count();
                 accounted == unmatched
             }
-            OwnReading::Busy | OwnReading::Other => false,
+            OwnReading::Other => false,
         }
     })
+}
+
+/// The observations of the mobs below the one that was asked about, of
+/// both rounds.
+fn observed_below(tree: &[TreeMob]) -> impl Iterator<Item = OwnReading> + '_ {
+    tree.iter()
+        .skip(1)
+        .flat_map(|mob| [mob.first.as_ref(), mob.second.as_ref()])
+        .flatten()
+        .map(own_reading)
 }
 
 /// The composition's one decision, over what the two rounds read. `None`:
@@ -188,20 +214,21 @@ fn compose(tree: &[TreeMob]) -> Option<ComposedStanding> {
     let OwnReading::OwnedMembersUnread(_) = own_reading(asked.first.as_ref()?) else {
         return None;
     };
-    // Busy needs one witness: a mob below that reads busy in either round.
-    let busy_below = tree.iter().skip(1).any(|mob| {
-        [mob.first.as_ref(), mob.second.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|observation| own_reading(observation) == OwnReading::Busy)
-    });
-    if busy_below {
+    // Nothing is composed over a tree the read does not cover, and a mob
+    // below that reads anything but idle, busy or the one cause, in either
+    // round, leaves the tree uncovered.
+    if !first_round_covers(tree) || observed_below(tree).any(|read| read == OwnReading::Other) {
+        return None;
+    }
+    // Over a covered tree busy needs one witness: a mob below that reads
+    // busy in either round.
+    if observed_below(tree).any(|read| read == OwnReading::Busy) {
         return Some(ComposedStanding::Busy);
     }
     let held_still = tree
         .iter()
         .all(|mob| mob.held_still && mob.first.is_some() && mob.first == mob.second);
-    (first_round_allows_idle(tree) && held_still).then_some(ComposedStanding::Idle)
+    held_still.then_some(ComposedStanding::Idle)
 }
 
 /// What only moves forward in one member session, as the mob's own scan
@@ -225,6 +252,51 @@ enum SessionWitness {
     },
 }
 
+/// The order in which one read meets the mobs of the tree: the mob that
+/// was asked about, then, breadth first, the mobs found under each mob that
+/// was read. A mob enters once.
+#[derive(Debug)]
+struct TreeWalk {
+    met: Vec<MobId>,
+    next: VecDeque<(MobId, Option<SessionId>)>,
+}
+
+/// A mob the walk was about to read a second time: the session it records
+/// as its owner is on two rosters of the read, or the ownership runs in a
+/// circle. What was read is no tree.
+#[derive(Debug, PartialEq, Eq)]
+struct MetTwice(MobId);
+
+impl TreeWalk {
+    fn from_asked(mob_id: &MobId) -> Self {
+        Self {
+            met: Vec::new(),
+            next: VecDeque::from([(mob_id.clone(), None)]),
+        }
+    }
+
+    /// The next mob to read, with the session it records as its owner
+    /// (`None` for the mob that was asked about). `Ok(None)` once every mob
+    /// that was found has been read.
+    fn next_mob(&mut self) -> Result<Option<(MobId, Option<SessionId>)>, MetTwice> {
+        let Some((mob_id, owner)) = self.next.pop_front() else {
+            return Ok(None);
+        };
+        if self.met.contains(&mob_id) {
+            return Err(MetTwice(mob_id));
+        }
+        self.met.push(mob_id.clone());
+        Ok(Some((mob_id, owner)))
+    }
+
+    /// The mobs found under the mob that was read last: each with the
+    /// session of that mob's roster which owns it.
+    fn found(&mut self, owned: Vec<(MobId, SessionId)>) {
+        self.next
+            .extend(owned.into_iter().map(|(owned, owner)| (owned, Some(owner))));
+    }
+}
+
 /// One mob of the tree while it is read: what the decision reads, and what
 /// the second round needs to read the same mob again.
 struct TreeRead {
@@ -235,6 +307,19 @@ struct TreeRead {
     /// sessions with their forward-only facts. `None` when the first round
     /// could not take them.
     held: Option<FirstRound>,
+}
+
+/// How much of one mob's members the first round reads, by what the mob's
+/// own observation said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MembersRead {
+    /// `unknown` with only the owned members unread: the roster, the facts
+    /// of each member session, and the mobs its members own.
+    WithOwnedMobs,
+    /// Idle: the roster and the facts of each member session.
+    Facts,
+    /// Busy: the roster alone.
+    RosterOnly,
 }
 
 struct FirstRound {
@@ -289,19 +374,20 @@ impl MobMcpState {
         actor: MobActorTaskWatch,
     ) -> Result<Vec<TreeMob>, MobError> {
         let mut tree: Vec<TreeRead> = Vec::new();
-        let mut next: VecDeque<(MobId, Option<SessionId>)> = VecDeque::new();
-        next.push_back((mob_id.clone(), None));
+        let mut walk = TreeWalk::from_asked(mob_id);
         let mut asked = Some((*observation, actor));
 
         // THE FIRST ROUND: each mob's observation, then its roster and the
         // forward-only facts of its member sessions, then the mobs its
         // members own.
-        while let Some((mob_id, owner)) = next.pop_front() {
-            if tree.iter().any(|read| read.mob_id == mob_id) {
+        loop {
+            let (mob_id, owner) = match walk.next_mob() {
+                Ok(Some(next)) => next,
+                Ok(None) => break,
                 // Met twice: the tree is not one. The mob's own answer
                 // stands.
-                return Ok(Vec::new());
-            }
+                Err(MetTwice(_)) => return Ok(Vec::new()),
+            };
             let observed = match asked.take() {
                 Some(observed) => Some(observed),
                 None => match self.mob_idle_observation_served(&mob_id).await? {
@@ -322,22 +408,24 @@ impl MobMcpState {
                 held: None,
             };
             if let Some((observation, actor)) = observed {
-                let reading = own_reading(&observation);
-                if matches!(
-                    reading,
-                    OwnReading::Idle | OwnReading::OwnedMembersUnread(_)
-                ) {
-                    let expands = matches!(reading, OwnReading::OwnedMembersUnread(_));
-                    let owned = self.read_members(&mut read, actor, expands).await;
-                    next.extend(owned.into_iter().map(|(owned, owner)| (owned, Some(owner))));
+                let members = match own_reading(&observation) {
+                    OwnReading::OwnedMembersUnread(_) => Some(MembersRead::WithOwnedMobs),
+                    OwnReading::Idle => Some(MembersRead::Facts),
+                    OwnReading::Busy => Some(MembersRead::RosterOnly),
+                    OwnReading::Other => None,
+                };
+                if let Some(members) = members {
+                    let owned = self.read_members(&mut read, actor, members).await;
+                    walk.found(owned);
                 }
             }
             tree.push(read);
         }
         let first_round: Vec<TreeMob> = tree.iter().map(|read| read.mob.clone()).collect();
-        if compose(&first_round).is_some() || !first_round_allows_idle(&first_round) {
-            // Decided already (a mob below is busy), or idle is out of
-            // reach: a second round changes neither.
+        if compose(&first_round).is_some() || !first_round_covers(&first_round) {
+            // Decided already (the tree is covered and a mob below is
+            // busy), or the tree is not covered: a second round changes
+            // neither.
             return Ok(first_round);
         }
 
@@ -379,9 +467,12 @@ impl MobMcpState {
     /// The first round's read of one mob's members, after `actor` answered
     /// its observation: a mark on the machine's published state, the
     /// roster, and the forward-only facts of each member session. For a
-    /// mob that `expands` (its observation left member operations
-    /// unmatched) it returns the mobs this state serves whose recorded
-    /// owner is a session of the roster, each with that session.
+    /// mob whose observation left member operations unmatched
+    /// ([`MembersRead::WithOwnedMobs`]) it returns the mobs this state
+    /// serves whose recorded owner is a session of the roster, each with
+    /// that session. Of a busy mob ([`MembersRead::RosterOnly`]) the roster
+    /// alone is read: the mob above it accounts its operations against it,
+    /// and a busy mob is not read a second time.
     ///
     /// A clone of the set's own handle of the mob is taken for the mark and
     /// the roster and dropped at once: it is no lease and no foreground
@@ -390,8 +481,9 @@ impl MobMcpState {
         &self,
         read: &mut TreeRead,
         actor: MobActorTaskWatch,
-        expands: bool,
+        members_read: MembersRead,
     ) -> Vec<(MobId, SessionId)> {
+        let expands = members_read == MembersRead::WithOwnedMobs;
         // One read of the set: the handle of the mob while `actor` still
         // serves it, and, for a mob that expands, the owner each other
         // served mob records.
@@ -441,6 +533,10 @@ impl MobMcpState {
             return Vec::new();
         };
         let roster: BTreeSet<SessionId> = sessions.iter().cloned().collect();
+        if members_read == MembersRead::RosterOnly {
+            read.mob.roster = Some(roster);
+            return Vec::new();
+        }
         let mut witness = Vec::with_capacity(sessions.len());
         for session_id in &sessions {
             let Some(read_once) = self.session_witness(session_id).await else {
@@ -909,6 +1005,37 @@ mod tests {
         ]
     }
 
+    /// The planner's mob with two unmatched operations and the two quiet
+    /// mobs the planner owns, one member each.
+    fn planner_and_two_helpers(quiet: &MobIdleObservation, s: &Sessions) -> Vec<TreeMob> {
+        vec![
+            held_still(
+                None,
+                &owned_unread(quiet, 2),
+                &[&s.planner, &s.worker],
+                &[
+                    Some(&s.planner),
+                    Some(&s.worker),
+                    Some(&s.helper),
+                    Some(&s.inner),
+                ],
+            ),
+            held_still(Some(&s.planner), quiet, &[&s.helper], &[Some(&s.helper)]),
+            held_still(Some(&s.planner), quiet, &[&s.inner], &[Some(&s.inner)]),
+        ]
+    }
+
+    /// A busy mob as the first round reads it: observed once, its roster
+    /// read, nothing else.
+    fn busy_leaf(owner: &SessionId, quiet: &MobIdleObservation, roster: &[&SessionId]) -> TreeMob {
+        TreeMob {
+            owner: Some(owner.clone()),
+            first: Some(busy(quiet)),
+            roster: Some(roster.iter().map(|session| (*session).clone()).collect()),
+            ..TreeMob::default()
+        }
+    }
+
     #[tokio::test]
     async fn a_quiet_owned_mob_whose_members_account_for_the_operations_composes_idle() {
         let quiet = &quiet().await;
@@ -942,13 +1069,130 @@ mod tests {
         println!("ROW busy in the second round: {:?}", compose(&second_round));
         assert_eq!(compose(&second_round), Some(ComposedStanding::Busy));
 
-        // Busy needs no accounting: one witness is enough.
+        // A busy mob as the first round reads it: its roster and nothing
+        // else, and no second round.
+        let as_read = vec![
+            planner_and_quiet_helper(quiet, &s).remove(0),
+            busy_leaf(&s.planner, quiet, &[&s.helper]),
+        ];
+        println!("ROW busy, read as a leaf: {:?}", compose(&as_read));
+        assert_eq!(compose(&as_read), Some(ComposedStanding::Busy));
+    }
+
+    /// BUSY IS COMPOSED ONLY OVER A COVERED TREE. One busy mob below is a
+    /// witness of work, but the answer is composed only when every mob
+    /// below was read and the operations are accounted for exactly: beside
+    /// an operation nothing accounts for, a mob that was not read, or a mob
+    /// that stands unknown by another cause, the mob's own answer stands.
+    #[tokio::test]
+    async fn a_busy_owned_mob_composes_nothing_over_a_tree_that_is_not_covered() {
+        let quiet = &quiet().await;
+        let s = Sessions::new();
+
         let mut beside_a_stray = planner_and_quiet_helper(quiet, &s);
         beside_a_stray[0].first = Some(owned_unread(quiet, 2));
         beside_a_stray[0].second = beside_a_stray[0].first;
         beside_a_stray[0].standing.push(Some(s.stray.clone()));
         beside_a_stray[1].first = Some(busy(quiet));
-        assert_eq!(compose(&beside_a_stray), Some(ComposedStanding::Busy));
+        println!(
+            "ROW busy beside an operation nothing accounts for: {:?}",
+            compose(&beside_a_stray)
+        );
+        assert_eq!(compose(&beside_a_stray), None);
+
+        // The busy mob's roster was not read: nothing says that the
+        // unmatched operation is its member.
+        let mut no_roster = planner_and_quiet_helper(quiet, &s);
+        no_roster[1] = busy_leaf(&s.planner, quiet, &[&s.helper]);
+        no_roster[1].roster = None;
+        println!("ROW busy, its roster not read: {:?}", compose(&no_roster));
+        assert_eq!(compose(&no_roster), None);
+
+        // The unmatched operation is no member of the busy mob.
+        let mut another_member = planner_and_quiet_helper(quiet, &s);
+        another_member[1] = busy_leaf(&s.planner, quiet, &[&s.inner]);
+        assert_eq!(compose(&another_member), None);
+
+        // Two mobs the planner owns, one busy: the other one not read, or
+        // unknown by another cause.
+        for other in [None, Some(unknown_otherwise(quiet))] {
+            let mut tree = planner_and_two_helpers(quiet, &s);
+            tree[1].first = Some(busy(quiet));
+            tree[2].first = other;
+            tree[2].second = other;
+            println!(
+                "ROW one owned mob busy, the other {}: {:?}",
+                other.map_or("not read", |_| "unknown by another cause"),
+                compose(&tree)
+            );
+            assert_eq!(compose(&tree), None);
+        }
+
+        // The same tree, the second mob quiet: busy.
+        let mut covered = planner_and_two_helpers(quiet, &s);
+        covered[1].first = Some(busy(quiet));
+        println!(
+            "ROW one owned mob busy, the other quiet: {:?}",
+            compose(&covered)
+        );
+        assert_eq!(compose(&covered), Some(ComposedStanding::Busy));
+    }
+
+    /// AN OWNED MOB THAT IS STOPPED, CLOSED OR FINISHED KEEPS THE ANSWER
+    /// UNKNOWN: alone, beside a busy mob, and when it reads so only in the
+    /// second round.
+    #[tokio::test]
+    async fn an_owned_mob_that_is_stopped_closed_or_finished_composes_nothing() {
+        let quiet = &quiet().await;
+        let s = Sessions::new();
+        let mut stopped = *quiet;
+        stopped.phase = MobState::Stopped;
+        assert_eq!(stopped.standing(), MobStanding::Stopped);
+        let mut closed = *quiet;
+        closed.admission_closed = Some(meerkat_mob::MobAdmissionCloseReason::IdleClose);
+        assert!(matches!(closed.standing(), MobStanding::Closed(_)));
+        let mut completed = *quiet;
+        completed.phase = MobState::Completed;
+        assert!(matches!(completed.standing(), MobStanding::Finished(_)));
+        let mut destroyed = *quiet;
+        destroyed.phase = MobState::Destroyed;
+        assert!(matches!(destroyed.standing(), MobStanding::Finished(_)));
+
+        for (word, owned) in [
+            ("stopped", stopped),
+            ("closed", closed),
+            ("finished (completed)", completed),
+            ("finished (destroyed)", destroyed),
+        ] {
+            let mut alone = planner_and_quiet_helper(quiet, &s);
+            alone[1].first = Some(owned);
+            alone[1].second = Some(owned);
+            println!("ROW the owned mob {word}: {:?}", compose(&alone));
+            assert_eq!(compose(&alone), None, "{word}");
+
+            let mut beside_busy = planner_and_two_helpers(quiet, &s);
+            beside_busy[1].first = Some(busy(quiet));
+            beside_busy[2].first = Some(owned);
+            beside_busy[2].second = Some(owned);
+            println!(
+                "ROW the owned mob {word}, another owned mob busy: {:?}",
+                compose(&beside_busy)
+            );
+            assert_eq!(compose(&beside_busy), None, "{word} beside busy");
+
+            let mut second_round = planner_and_quiet_helper(quiet, &s);
+            second_round[1].second = Some(owned);
+            assert_eq!(compose(&second_round), None, "{word} in the second round");
+
+            let mut second_round_beside_busy = planner_and_two_helpers(quiet, &s);
+            second_round_beside_busy[1].second = Some(busy(quiet));
+            second_round_beside_busy[2].second = Some(owned);
+            assert_eq!(
+                compose(&second_round_beside_busy),
+                None,
+                "{word} in the second round beside busy"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1087,6 +1331,79 @@ mod tests {
             compose(&differs)
         );
         assert_eq!(compose(&differs), None);
+    }
+
+    /// A MOB ENTERS A READ ONCE. The walk gives each mob that was found
+    /// once, in the order it was found. A mob found a second time (the
+    /// ownership runs in a circle, or the session that owns it is on two
+    /// rosters of the read) ends the walk there: the read then composes
+    /// nothing, and the mob's own answer stands.
+    #[test]
+    fn a_mob_met_twice_ends_the_walk() {
+        let [asked, first, second, third] = ["asked", "first", "second", "third"].map(MobId::from);
+        let s = Sessions::new();
+
+        // Two mobs under the mob that was asked about, a third under the
+        // first: each is read once, breadth first.
+        let mut walk = TreeWalk::from_asked(&asked);
+        assert_eq!(walk.next_mob(), Ok(Some((asked.clone(), None))));
+        walk.found(vec![
+            (first.clone(), s.planner.clone()),
+            (second.clone(), s.planner.clone()),
+        ]);
+        assert_eq!(
+            walk.next_mob(),
+            Ok(Some((first.clone(), Some(s.planner.clone()))))
+        );
+        walk.found(vec![(third.clone(), s.helper.clone())]);
+        assert_eq!(
+            walk.next_mob(),
+            Ok(Some((second.clone(), Some(s.planner.clone()))))
+        );
+        assert_eq!(
+            walk.next_mob(),
+            Ok(Some((third.clone(), Some(s.helper.clone()))))
+        );
+        assert_eq!(walk.next_mob(), Ok(None));
+        println!("ROW a tree of four mobs: each read once, then the walk ends");
+
+        // A circle: a member of the first mob owns the mob that was asked
+        // about.
+        let mut circle = TreeWalk::from_asked(&asked);
+        assert_eq!(circle.next_mob(), Ok(Some((asked.clone(), None))));
+        circle.found(vec![(first.clone(), s.planner.clone())]);
+        assert_eq!(
+            circle.next_mob(),
+            Ok(Some((first.clone(), Some(s.planner.clone()))))
+        );
+        circle.found(vec![(asked.clone(), s.helper.clone())]);
+        let met = circle.next_mob();
+        println!("ROW the ownership runs in a circle: {met:?}");
+        assert_eq!(met, Err(MetTwice(asked.clone())));
+
+        // The session that owns the second mob is on two rosters: the mob
+        // that was asked about finds it, and so does the first mob.
+        let mut two_rosters = TreeWalk::from_asked(&asked);
+        assert_eq!(two_rosters.next_mob(), Ok(Some((asked.clone(), None))));
+        two_rosters.found(vec![
+            (first.clone(), s.planner.clone()),
+            (second.clone(), s.planner.clone()),
+        ]);
+        assert_eq!(
+            two_rosters.next_mob(),
+            Ok(Some((first.clone(), Some(s.planner.clone()))))
+        );
+        two_rosters.found(vec![(second.clone(), s.planner.clone())]);
+        assert_eq!(
+            two_rosters.next_mob(),
+            Ok(Some((second.clone(), Some(s.planner.clone()))))
+        );
+        let met = two_rosters.next_mob();
+        println!("ROW the owner of a mob is on two rosters: {met:?}");
+        assert_eq!(met, Err(MetTwice(second)));
+
+        // A read that ended so composes nothing.
+        assert_eq!(compose(&[]), None);
     }
 
     #[tokio::test]

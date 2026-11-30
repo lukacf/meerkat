@@ -14105,13 +14105,17 @@ impl MobMcpState {
     /// observation is `unknown` with the one cause
     /// `owned_mob_members_unread` (a member of it owns a mob with seated
     /// members, which the mob's actor cannot read) is read together with
-    /// the mobs its members own, which this state serves and can ask. It
-    /// answers `idle` when each of those mobs stands idle, their members
-    /// account for exactly the operations the mob did not match and
-    /// nothing moved while they were read; `busy` when one of them is
-    /// busy; and `unknown` with the cause otherwise (a mob that is not
-    /// loaded or stands unknown itself, an operation no owned mob accounts
-    /// for). The counts stay the mob's own. [`Self::mob_idle_observation`]
+    /// the mobs its members own, which this state serves and can ask. An
+    /// answer is composed only when every one of those mobs was read, each
+    /// stands idle, busy or `unknown` with that one cause, and their
+    /// members account for exactly the operations the mob did not match:
+    /// then it answers `busy` when one of them is busy, and `idle` when
+    /// none is and nothing moved while they were read. Otherwise it
+    /// answers `unknown` with the cause, as the mob's actor did, whatever
+    /// the other mobs are doing: a mob that is not loaded, or stands
+    /// stopped, closed, finished or unknown by another cause, or an
+    /// operation no owned mob accounts for, composes nothing, `busy`
+    /// included. The counts stay the mob's own. [`Self::mob_idle_observation`]
     /// and a handle's [`MobStandingView::ask`] give the mob's own answer,
     /// uncomposed. All the reads of one answer share the one bound.
     pub async fn mob_standing(

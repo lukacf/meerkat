@@ -9421,9 +9421,10 @@ async fn process_queue(
                 if let Err(error) = turn_start {
                     tracing::error!(%run_id, error = %error, "failed to start runtime turn state");
                     if dispatched_as_resumed_run {
-                        // A resumed run never replays its inputs, although
-                        // the executor was not called: the replay below would
-                        // queue them again over the run's provisional tail.
+                        // The failure of a resumed run is not replayed,
+                        // although the executor was not called: the replay
+                        // below would queue the run's inputs again over its
+                        // provisional tail.
                         drop(queue_authority_guard);
                         return stop_runtime_loop_executor_from_dsl_effect(
                             driver,

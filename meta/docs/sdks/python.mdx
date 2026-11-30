@@ -1081,14 +1081,18 @@ work in flight or owed (`counts.runs` counts member turns and flow runs).
 `unknown` is a mob with nothing counted in flight whose evidence was not all
 read: `causes` names each missing piece and is never empty for it. A mob
 whose member created or owns another mob with members reads `unknown` with
-`owned_mob_members_unread`: ask that mob's standing too. A mob that is not
+`owned_mob_members_unread`: the read of a mob does not read the members of a
+mob its members own. A mob that is not
 loaded reads `dormant`, or `stopped` when the host's records keep its stop,
 without counts, and nothing is loaded for the call. `standing`, `reason` and
 `causes` are open lists (`MOB_STANDINGS`, `MOB_STANDING_REASONS`,
 `MOB_UNKNOWN_CAUSES`): a word newer than this SDK is kept as its text,
 `known_standing` is false for such a standing, and it never reads as idle.
-The call asks a loaded mob's actor once: use it on an occasion, not in a
-tight loop. It needs the gateway's `mob_standing` feature capability
+The call asks a loaded mob's actor once, and the gateway bounds the wait
+at five seconds. The stdio gateway answers its host Meerkat's verdict; a
+Console answers a caller it does not show every member of the mob
+`unknown` with the one cause `members_not_visible` and no counts, whatever
+those members are doing. The call needs the gateway's `mob_standing` feature capability
 (`supports_mob_standing`) beside `hosted_mobs`; a gateway before 0.9.20 has
 neither the capability nor the method, and the call raises
 `CapabilityUnavailableError` without sending anything.

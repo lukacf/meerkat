@@ -8,7 +8,11 @@
   host is idle, busy, or not known to be either, as a `MobStanding`
   (`mobId`, `standing`, `isIdle`, `knownStanding`, `reason`, `causes`,
   `counts`). `isIdle` is true for the word `idle` and for no other; an
-  `unknown` names its `causes`. New names: `MobStanding`,
+  `unknown` names its `causes`. A standing word or a cause this SDK does
+  not list is kept as it was sent and is never idle. `MOB_UNKNOWN_CAUSES`
+  lists `members_not_visible`: the one cause of the answer a Console gives
+  a caller it does not show every member the standing would be read from
+  (`unknown`, no counts). New names: `MobStanding`,
   `MobStandingCounts`, `MobStandingWord`, `MobStandingReason`,
   `MobUnknownCause`, `parseMobStanding`, `MOB_STANDING`,
   `supportsMobStanding`, and `MOB_STANDINGS`, `MOB_STANDING_REASONS` and

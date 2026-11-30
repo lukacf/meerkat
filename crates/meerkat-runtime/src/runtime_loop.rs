@@ -5427,6 +5427,30 @@ fn failed_run_contributor_disposition(
     }
 }
 
+/// Whether the loop dispatches `primitive` as a resumed run: it carries the
+/// `ResumeRun` kind [`resumed_run_primitive`] stamps on a run that continues
+/// from its provisional tail. A call of such a run's committed rounds may
+/// already have run, so the run never replays its inputs: a failure for
+/// which an ordinary run's inputs are queued again stops the executor
+/// instead, with the run's round commits kept, and the next start repairs
+/// the run as interrupted or resumes it. A run without a tail keeps its
+/// batch's own kind and is not such a dispatch.
+fn primitive_dispatched_as_resumed_run(primitive: &RunPrimitive) -> bool {
+    primitive
+        .turn_metadata()
+        .and_then(|metadata| metadata.execution_kind)
+        == Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun)
+}
+
+/// The reason the executor stop of a resumed run's failure carries.
+fn resumed_run_stop_reason(run_id: &RunId, failure: &str) -> String {
+    format!(
+        "resumed run {run_id} failed: {failure}; a resumed run never replays its inputs: the \
+         executor stops with the run's round commits kept, and the next start repairs the run \
+         from its tail or resumes it"
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn try_inputs_to_primitive_with_boundary(
     inputs: &[(InputId, Input)],
@@ -9377,6 +9401,7 @@ async fn process_queue(
                         }
                     }
                 };
+                let dispatched_as_resumed_run = primitive_dispatched_as_resumed_run(&primitive);
                 let turn_start =
                     prepare_turn_state_for_primitive(driver, &run_id, &primitive).await;
                 if let Ok(crate::run_progress::TurnStartSignal::Signalled) = turn_start {
@@ -9386,6 +9411,21 @@ async fn process_queue(
                 }
                 if let Err(error) = turn_start {
                     tracing::error!(%run_id, error = %error, "failed to start runtime turn state");
+                    if dispatched_as_resumed_run {
+                        // A resumed run never replays its inputs, although
+                        // the executor was not called: the replay below would
+                        // queue them again over the run's provisional tail.
+                        drop(queue_authority_guard);
+                        return stop_runtime_loop_executor_from_dsl_effect(
+                            driver,
+                            completions,
+                            executor,
+                            resumed_run_stop_reason(&run_id, &error.to_string()),
+                            handoff,
+                            turn_finalization_guard,
+                        )
+                        .await;
+                    }
                     let failure = CoreApplyFailureCause::executor_internal(error.to_string());
                     let completion_reason = RunFailureCompletionDetail::of_apply_failure(&failure);
                     let nondirected_input_ids = nondirected_completion_input_ids(
@@ -10345,21 +10385,41 @@ async fn process_queue(
                         // typed reason the run terminal carries.
                         let completion_detail =
                             RunFailureCompletionDetail::of_apply_failure(&e.apply_failure_cause());
-                        if executor_stopped || legacy_machine_terminal {
+                        // A run dispatched as a resumed run never takes the
+                        // replay an ordinary run's failure takes: a call of
+                        // its committed rounds may already have run, and its
+                        // provisional tail stands. Whatever refused or failed
+                        // the dispatch (the session service answers a stop
+                        // itself; a surface's step ahead of it answers an
+                        // ordinary failure), the executor stops, as for
+                        // `Stopped`. A cancellation settles the run, a
+                        // teardown hands the session over, and a registration
+                        // that must reload never reaches this point: those
+                        // keep their own routes.
+                        let resumed_run_never_replays = dispatched_as_resumed_run
+                            && !cancelled
+                            && !teardown_required
+                            && contributor_disposition
+                                == crate::meerkat_machine::FailedRunContributorDisposition::Replayed;
+                        if executor_stopped || legacy_machine_terminal || resumed_run_never_replays
+                        {
                             // `Stopped` and the legacy error-shaped terminal
                             // are fail-closed executor exits. Neither carries
                             // the required receipt/session witness, so neither
                             // may enter RunFailed/retry or consume an applied
                             // terminal. The sole failed-but-applied route is
                             // the successful `CoreApplyOutput` carrier above.
+                            let reason = if executor_stopped || legacy_machine_terminal {
+                                format!("runtime executor stopped during run {run_id}: {error_msg}")
+                            } else {
+                                resumed_run_stop_reason(&run_id, &error_msg)
+                            };
                             drop(terminal_authority_guard);
                             return stop_runtime_loop_executor_from_dsl_effect(
                                 driver,
                                 completions,
                                 executor,
-                                format!(
-                                    "runtime executor stopped during run {run_id}: {error_msg}"
-                                ),
+                                reason,
                                 handoff,
                                 turn_finalization_guard,
                             )

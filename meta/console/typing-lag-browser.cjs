@@ -674,28 +674,40 @@ function differingPixels(left, right) {
 /// REST_QUIET_MS pass. Different ones fail only after both pages have stayed
 /// the same for REST_DIFFER_MS, the longer time, since a page can stand
 /// still before a late change and a real difference stays for good. A pair
-/// that has not come to rest when FACT_BOUND_MS has passed fails as that.
-/// The result carries which it was and what was measured.
+/// that has not come to rest when FACT_BOUND_MS has passed fails as that: a
+/// page that keeps moving, and equally a renderer that drew a still page
+/// differently from capture to capture, which this read cannot tell from it.
+/// Between captures a frame of each page is waited for, or REST_FRAME_MS
+/// when a page gives none, so pages whose frames have stopped are still
+/// captured and judged. The result carries which it was and what was
+/// measured.
 const REST_QUIET_CAPTURES = 3;
 const REST_QUIET_MS = 300;
 const REST_DIFFER_MS = 2000;
+const REST_FRAME_MS = 500;
 async function capturedAtRest(left, right, clip) {
   let [a, b] = [await left.screenshot({ clip }), await right.screenshot({ clip })];
   if (a.equals(b)) return { a, b, equal: true, waited: false };
-  const started = Date.now();
+  const started = performance.now();
   const first = differingPixels(a, b);
-  let captures = 1, changedLeft = 0, changedRight = 0, quietCaptures = 1, quietSince = started;
+  let captures = 1, changedLeft = 0, changedRight = 0, quietCaptures = 1, quietSince = started, noFrame = 0;
   for (;;) {
-    await Promise.all([left, right].map((page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())))));
+    await Promise.all([left, right].map(async (page) => {
+      let pause;
+      const frame = page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve()))).then(() => true, () => true);
+      const gave = await Promise.race([frame, new Promise((resolve) => { pause = setTimeout(() => resolve(false), REST_FRAME_MS); })]);
+      clearTimeout(pause);
+      if (!gave) noFrame += 1;
+    }));
     const [nextA, nextB] = [await left.screenshot({ clip }), await right.screenshot({ clip })];
-    const now = Date.now();
+    const now = performance.now();
     captures += 1;
     const leftChanged = !nextA.equals(a), rightChanged = !nextB.equals(b);
     if (leftChanged) changedLeft += 1;
     if (rightChanged) changedRight += 1;
     if (leftChanged || rightChanged) { quietCaptures = 1; quietSince = now; } else quietCaptures += 1;
     [a, b] = [nextA, nextB];
-    const measured = { a, b, waited: true, first, captures, ms: now - started, changedLeft, changedRight, quietCaptures, quietMs: now - quietSince };
+    const measured = { a, b, waited: true, first, captures, ms: Math.round(now - started), changedLeft, changedRight, quietCaptures, quietMs: Math.round(now - quietSince), noFrame };
     const same = a.equals(b);
     if (same && quietCaptures >= REST_QUIET_CAPTURES && now - quietSince >= REST_QUIET_MS) return { ...measured, equal: true, atRest: true };
     if (!same && quietCaptures >= REST_QUIET_CAPTURES && now - quietSince >= REST_DIFFER_MS) return { ...measured, equal: false, atRest: true, diff: differingPixels(a, b) };
@@ -707,7 +719,8 @@ async function capturedAtRest(left, right, clip) {
 /// after a wait (a note, not a failure) and for a pair that was not (the
 /// failure).
 function restWords(result, leftName, rightName) {
-  const changes = `${leftName}'s capture changed ${result.changedLeft} times and ${rightName}'s ${result.changedRight} times over ${result.captures} captures in ${result.ms} ms`;
+  const frames = result.noFrame > 0 ? ` (a page gave no animation frame within ${REST_FRAME_MS} ms ${result.noFrame} times)` : "";
+  const changes = `${leftName}'s capture changed ${result.changedLeft} times and ${rightName}'s ${result.changedRight} times over ${result.captures} captures in ${result.ms} ms${frames}`;
   const rest = `each page showed the same pixels on its last ${result.quietCaptures} captures over ${result.quietMs} ms`;
   if (result.equal) return `the first captures differed (${result.first.any} pixels, max channel delta ${result.first.maxDelta}, ${result.first.where}) and the pages are equal at rest: ${rest}; ${changes}`;
   const diff = result.diff.any > 0 ? `they differ by ${result.diff.any} pixels, max channel delta ${result.diff.maxDelta}, ${result.diff.where}` : "they are equal";
@@ -899,20 +912,25 @@ function transcriptState(page) {
 /// visible rows and their offsets, and a pixel-identical transcript.
 const contentClip = (state) => ({ x: state.box.x + state.contentLeft + 1, y: state.box.y, width: state.box.width - state.contentLeft - 1, height: state.box.height });
 
-/// Two identical unwindowed pages compared the same way: the renderer must be
-/// pixel-stable (0 differing pixels at rest) before the windowed comparison
-/// means anything. A pair that was equal only after a wait is printed, and
-/// is not a failure: a page that was still painting says nothing about the
-/// renderer (capturedAtRest).
+/// Two identical unwindowed pages compared the same way: they must show the
+/// same pixels at rest (0 differing) before the windowed comparison means
+/// anything. A difference at rest says that the renderer draws the same page
+/// differently or that the two pages are not in the same state; this check
+/// cannot tell which, and its failure says so. A pair that was equal only
+/// after a wait is printed and counted in the summary line, and is not a
+/// failure: a page that was still painting says nothing about either
+/// (capturedAtRest).
 async function noiseFloor(left, right, turns, clipOf, positions) {
   const failures = [];
   let worst = { any: 0, maxDelta: 0 };
   let total = 0;
+  const waits = { positions: 0, longestMs: 0 };
   for (const y of positions) {
     for (const page of [left, right]) await page.evaluate((top) => { document.querySelector(".conv__body").scrollTop = top; }, y);
     await settled(left); await settled(right);
     const clip = clipOf(await transcriptState(right));
     const result = await capturedAtRest(left, right, clip);
+    if (result.waited) { waits.positions += 1; waits.longestMs = Math.max(waits.longestMs, result.ms); }
     if (result.equal && result.waited) process.stdout.write(`  noise floor turns=${turns} scrollTop=${y}: ${restWords(result, "the first page", "the second page")}\n`);
     const diff = result.equal ? { any: 0, maxDelta: 0 } : result.diff;
     worst = { any: Math.max(worst.any, diff.any), maxDelta: Math.max(worst.maxDelta, diff.maxDelta) };
@@ -920,12 +938,17 @@ async function noiseFloor(left, right, turns, clipOf, positions) {
     if (!result.equal) {
       await fs.writeFile(path.join(outDir, `noise-${turns}-${y}-a.png`), result.a);
       await fs.writeFile(path.join(outDir, `noise-${turns}-${y}-b.png`), result.b);
-      failures.push(`turns=${turns} scrollTop=${y}: two identical unwindowed pages ${restWords(result, "the first page", "the second page")}${result.atRest ? "; the renderer is no longer pixel-stable" : ""} (screenshots in ${outDir})`);
+      failures.push(`turns=${turns} scrollTop=${y}: two identical unwindowed pages ${restWords(result, "the first page", "the second page")}${result.atRest ? "; either the renderer draws the same page differently or the two pages are not in the same state" : ""} (screenshots in ${outDir})`);
     }
   }
-  process.stdout.write(`[typing-lag-browser] noise floor turns=${turns}: identical pages differ by ${total} pixels over ${positions.length} positions (at most ${worst.any} per position), max channel delta ${worst.maxDelta}\n`);
+  process.stdout.write(`[typing-lag-browser] noise floor turns=${turns}: identical pages differ by ${total} pixels over ${positions.length} positions (at most ${worst.any} per position), max channel delta ${worst.maxDelta}; ${waitWords(waits)}\n`);
   return failures;
 }
+
+/// How often a comparison's first captures differed, so that it had to wait
+/// for pages at rest, and the longest such wait: a trend to watch, in the
+/// summary line of each comparison.
+const waitWords = (waits) => (waits.positions === 0 ? "first captures equal at every position" : `first captures differed at ${waits.positions} positions (longest wait for rest ${waits.longestMs} ms)`);
 
 async function equivalence(browser, baseUrl, turns) {
   const failures = [];
@@ -942,6 +965,7 @@ async function equivalence(browser, baseUrl, turns) {
   let checked = 0;
   let maxElements = 0;
   const differing = { any: 0, maxDelta: 0 };
+  const waits = { positions: 0, longestMs: 0 };
   for (const y of positions) {
     if (y === "resize") {
       for (const page of [windowed, oracle]) await page.setViewportSize({ width: 1180, height: 820 });
@@ -977,6 +1001,7 @@ async function equivalence(browser, baseUrl, turns) {
     // The same judgment as the noise floor's: pixels are compared on pages
     // at rest, and a pair equal only after a wait is printed, not failed.
     const shots = await capturedAtRest(windowed, oracle, clip);
+    if (shots.waited) { waits.positions += 1; waits.longestMs = Math.max(waits.longestMs, shots.ms); }
     if (shots.equal && shots.waited) process.stdout.write(`  equivalence ${where}: ${restWords(shots, "the windowed page", "the unwindowed page")}\n`);
     if (!shots.equal) {
       differing.any += shots.diff.any;
@@ -991,7 +1016,7 @@ async function equivalence(browser, baseUrl, turns) {
   failures.push(...await pinning(windowed, turns));
   failures.push(...await feedNavigation(windowed, turns));
   failures.push(...await inAppFind(windowed, turns));
-  process.stdout.write(`[typing-lag-browser] equivalence turns=${turns}: ${checked} scroll positions, windowed elements<=${maxElements} mounted turns=${(await transcriptState(windowed)).mountedTurns} vs unwindowed elements=${base.elements} turns=${base.mountedTurns}; pixels differing ${differing.any} (max channel delta ${differing.maxDelta})\n`);
+  process.stdout.write(`[typing-lag-browser] equivalence turns=${turns}: ${checked} scroll positions, windowed elements<=${maxElements} mounted turns=${(await transcriptState(windowed)).mountedTurns} vs unwindowed elements=${base.elements} turns=${base.mountedTurns}; pixels differing ${differing.any} (max channel delta ${differing.maxDelta}); ${waitWords(waits)}\n`);
   if (MAX_MOUNTED_ELEMENTS !== null && maxElements > MAX_MOUNTED_ELEMENTS) failures.push(`turns=${turns}: windowed transcript mounted ${maxElements} elements > ${MAX_MOUNTED_ELEMENTS}`);
   await windowed.context().close();
   await oracle.context().close();

@@ -7,6 +7,10 @@
 //! holds the handover the agent wrote, as structured data on the compaction's
 //! summary row. It is never read out of the summary's prose, and a later
 //! compaction carries it on without asking anyone to write it again.
+//!
+//! The last row is about the search tool beside it: what a compaction
+//! discards is indexed with the offset it had, and after two compactions
+//! a search answers those offsets.
 
 #![allow(
     clippy::expect_used,
@@ -45,6 +49,10 @@ mod tests {
     const HANDOVER_TOOL: &str = "memory_handover";
     /// A prompt that makes the scripted model write its whole handover.
     const WRITE_PROMPT: &str = "write down what you owe";
+    /// The search tool, and the prompt that makes the scripted model call it
+    /// with the word that follows.
+    const SEARCH_TOOL: &str = "memory_search";
+    const SEARCH_PROMPT: &str = "search your memory for: ";
     /// A prompt that makes the scripted model edit one field of it.
     const EDIT_PROMPT: &str = "the next action changed";
     /// What the scripted model answers a compaction's summary request with.
@@ -85,7 +93,8 @@ mod tests {
 
     /// Scripted model. A compaction's summary request answers
     /// [`SUMMARY_PROSE`]; a request that opens a turn on [`WRITE_PROMPT`] or
-    /// [`EDIT_PROMPT`] asks for one call of the handover tool; every other
+    /// [`EDIT_PROMPT`] asks for one call of the handover tool, and one on
+    /// [`SEARCH_PROMPT`] for one call of the search tool; every other
     /// request answers `ok`. Keeps the messages of every request that is not
     /// a summary request, and counts the summary requests.
     struct ScriptedClient {
@@ -173,11 +182,11 @@ mod tests {
                     },
                 ]
             };
-            let handover_call = |id: &str, args: serde_json::Value| {
+            let tool_call = |id: &str, name: &str, args: serde_json::Value| {
                 vec![
                     LlmEvent::ToolCallComplete {
                         id: id.to_string(),
-                        name: HANDOVER_TOOL.to_string(),
+                        name: name.to_string(),
                         args,
                         meta: None,
                     },
@@ -195,9 +204,22 @@ mod tests {
                     .lock()
                     .expect("contexts")
                     .push(request.messages.to_vec());
-                match opening_prompt(request).as_deref() {
-                    Some(WRITE_PROMPT) => handover_call("toolu_handover_write", written_handover()),
-                    Some(EDIT_PROMPT) => handover_call("toolu_handover_edit", edited_field()),
+                let prompt = opening_prompt(request);
+                let search_word = prompt
+                    .as_deref()
+                    .and_then(|prompt| prompt.strip_prefix(SEARCH_PROMPT));
+                match (prompt.as_deref(), search_word) {
+                    (Some(WRITE_PROMPT), _) => {
+                        tool_call("toolu_handover_write", HANDOVER_TOOL, written_handover())
+                    }
+                    (Some(EDIT_PROMPT), _) => {
+                        tool_call("toolu_handover_edit", HANDOVER_TOOL, edited_field())
+                    }
+                    (_, Some(word)) => tool_call(
+                        &format!("toolu_search_{word}"),
+                        SEARCH_TOOL,
+                        serde_json::json!({"query": word, "limit": 20}),
+                    ),
                     _ => text("ok"),
                 }
             };
@@ -603,6 +625,176 @@ mod tests {
                 "after the compaction the turn that is close again is not told: boundaries \
                  {again:?} after {first_boundary:?}"
             ));
+        }
+
+        assert!(unmet.is_empty(), "{unmet:#?}");
+        host.stand_down().await;
+    }
+
+    /// The word each turn of the search row is about: one word per turn, and
+    /// no word in two turns. The first list's turns run before the first
+    /// compaction, the second list's between the two.
+    const WORDS_BEFORE_THE_FIRST: [&str; 10] = [
+        "amber", "basalt", "cobalt", "dahlia", "ember", "fjord", "garnet", "heron", "ivory",
+        "juniper",
+    ];
+    const WORDS_BEFORE_THE_SECOND: [&str; 10] = [
+        "kelp", "lotus", "marble", "nectar", "onyx", "pearl", "quartz", "russet", "sorrel", "topaz",
+    ];
+
+    /// The prompt of the turn about `word`.
+    fn fact_prompt(word: &str) -> String {
+        format!("the {word} fact")
+    }
+
+    /// The offset of the user row that is exactly `prompt` in `messages`.
+    fn offset_of_prompt(messages: &[Message], prompt: &str) -> Option<u64> {
+        messages
+            .iter()
+            .position(
+                |message| matches!(message, Message::User(user) if user.text_content() == prompt),
+            )
+            .and_then(|offset| u64::try_from(offset).ok())
+    }
+
+    /// What the search tool answered the search for `word` in `messages`:
+    /// the source range of each result whose content holds the word, or what
+    /// went wrong.
+    fn ranges_answered(messages: &[Message], word: &str) -> Result<Vec<(u64, u64)>, String> {
+        let call = format!("toolu_search_{word}");
+        let result = messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResults { results, .. } => Some(results),
+                _ => None,
+            })
+            .flatten()
+            .find(|result| result.tool_use_id == call)
+            .ok_or_else(|| format!("no result of the search for `{word}` is stored"))?;
+        if result.is_error {
+            return Err(format!(
+                "the search for `{word}` answered an error: {}",
+                result.text_content()
+            ));
+        }
+        let answered: Vec<serde_json::Value> = serde_json::from_str(&result.text_content())
+            .map_err(|error| format!("the search for `{word}` answered no list: {error}"))?;
+        answered
+            .iter()
+            .filter(|entry| {
+                entry["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains(word))
+            })
+            .map(|entry| {
+                let range = &entry["source_range"];
+                match (range["start"].as_u64(), range["end"].as_u64()) {
+                    (Some(start), Some(end)) => Ok((start, end)),
+                    _ => Err(format!(
+                        "the result for `{word}` holds no source range: {entry}"
+                    )),
+                }
+            })
+            .collect()
+    }
+
+    /// What a compaction discards is indexed with the offset it had in the
+    /// transcript it was discarded from. After two compactions a search for
+    /// a message of each answers that offset, and one answered range belongs
+    /// to one message: two messages that different compactions discarded do
+    /// not share a range. Every unmet fact is reported, so one run shows all
+    /// of them.
+    #[tokio::test]
+    async fn a_search_after_two_compactions_answers_one_source_range_per_message() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(ScriptedClient::new());
+        let host = Host::open(temp.path(), Arc::clone(&client)).await;
+        let id = host.create().await;
+
+        // Each cycle's turns, then a compaction. A prompt a compaction
+        // discarded is one the transcript held before it and not after it;
+        // its offset is the one it had before.
+        let mut discarded: Vec<(&str, usize, u64)> = Vec::new();
+        for (round, words) in [
+            (1_usize, WORDS_BEFORE_THE_FIRST),
+            (2_usize, WORDS_BEFORE_THE_SECOND),
+        ] {
+            for word in words {
+                host.run_prompt(&id, &fact_prompt(word)).await;
+            }
+            let before = host.stored_messages(&id).await;
+            host.compact_then_run(&id, &format!("the turn after compaction {round}"))
+                .await;
+            assert_eq!(
+                client.compactions(),
+                round,
+                "compaction {round} ran before the turn's first model request"
+            );
+            let after = host.stored_messages(&id).await;
+            for word in WORDS_BEFORE_THE_FIRST
+                .into_iter()
+                .chain(WORDS_BEFORE_THE_SECOND)
+            {
+                let prompt = fact_prompt(word);
+                if let (Some(offset), None) = (
+                    offset_of_prompt(&before, &prompt),
+                    offset_of_prompt(&after, &prompt),
+                ) {
+                    discarded.push((word, round, offset));
+                }
+            }
+        }
+        for round in [1_usize, 2] {
+            assert!(
+                discarded.iter().any(|(_, by, _)| *by == round),
+                "setup: compaction {round} discarded a turn's prompt: {discarded:?}"
+            );
+        }
+
+        let mut unmet: Vec<String> = Vec::new();
+        let mut answered: Vec<(&str, usize, (u64, u64))> = Vec::new();
+        for (word, round, offset) in &discarded {
+            host.run_prompt(&id, &format!("{SEARCH_PROMPT}{word}"))
+                .await;
+            let stored = host.stored_messages(&id).await;
+            match ranges_answered(&stored, word) {
+                Err(refusal) => unmet.push(refusal),
+                Ok(ranges) => match ranges.as_slice() {
+                    [range] => {
+                        if *range != (*offset, offset + 1) {
+                            unmet.push(format!(
+                                "`{word}` was row {offset} of the transcript compaction {round} \
+                                 discarded it from, and the search answers the range {range:?}"
+                            ));
+                        }
+                        answered.push((*word, *round, *range));
+                    }
+                    other => unmet.push(format!(
+                        "the search for `{word}` answers {} results that hold it: {other:?}",
+                        other.len()
+                    )),
+                },
+            }
+        }
+        assert_eq!(client.compactions(), 2, "a search compacts nothing");
+
+        // One answered range, one message.
+        let mut by_range: std::collections::BTreeMap<(u64, u64), Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (word, round, range) in &answered {
+            by_range
+                .entry(*range)
+                .or_default()
+                .push(format!("`{word}` (discarded by compaction {round})"));
+        }
+        for (range, messages) in by_range {
+            if messages.len() > 1 {
+                unmet.push(format!(
+                    "the range {range:?} is answered for {}: one range, {} messages",
+                    messages.join(" and for "),
+                    messages.len()
+                ));
+            }
         }
 
         assert!(unmet.is_empty(), "{unmet:#?}");

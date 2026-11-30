@@ -3132,10 +3132,24 @@ async fn a_get_whose_load_meets_a_store_that_cannot_be_opened_answers_the_quaran
 /// a quarantined mob, and so does a create under its id: the id stays taken
 /// until the store is repaired. The other mobs of the host are served.
 ///
-/// The store is judged by the host's own read of its stores after the start
-/// (the mob set's sweep, a task of the set), not by a request of the row.
-/// The row waits for that fact: it reads the entry until it is
-/// `quarantined`, under a hang guard, and asserts nothing by time.
+/// What judges the store here is the host's own read of its stores after
+/// the start (the mob set's sweep, a task of the set), not the row's `get`.
+/// A `get` loads a mob only when its creator reads as the host, and after a
+/// restart the creator of this mob is in no record of the host and cannot
+/// be read from a store that does not open (the mob set's read of it
+/// answers "not known"). In the row before this one the mob was created by
+/// the same process, so the host's record holds its creator and the `get`'s
+/// own load quarantines the store.
+///
+/// The row reads the entry until it is `quarantined`, under a hang guard.
+/// So it shows that the host quarantines such a store with no request
+/// loading it. It does not show when: it would also pass if the sweep asked
+/// the store again before it loaded it. That the sweep loads a store that
+/// cannot be read at its first ask, and does not ask it again, is pinned in
+/// the mob set's own rows (meerkat-mob-mcp,
+/// `a_dormant_store_that_cannot_be_read_is_loaded_at_its_first_ask_and_quarantined`
+/// and
+/// `a_dormant_store_whose_read_fails_untyped_is_loaded_at_once_and_not_asked_again`).
 #[tokio::test]
 async fn a_mob_whose_store_cannot_be_opened_is_quarantined_and_keeps_its_id() {
     let temp = tempfile::tempdir().expect("tempdir");

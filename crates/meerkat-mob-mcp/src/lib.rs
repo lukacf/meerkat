@@ -33494,9 +33494,10 @@ mod tests {
 
     /// A destroyed mob the set still manages, as after a destroy through
     /// the mob's own handle, is handed out by the read of one mob that
-    /// loads nothing, as `handle_for` hands it out: a stand-down asks for
-    /// it to stop an actor that may still run. `mob_handles_snapshot` is
-    /// the read that withholds it.
+    /// loads nothing, as `handle_for` hands it out: the set still manages
+    /// it and its actor may still run, and what a caller does with a
+    /// destroyed mob is the caller's (the first-start step skips it).
+    /// `mob_handles_snapshot` is the read that withholds it.
     #[tokio::test]
     async fn handle_if_managed_hands_out_a_destroyed_mob_the_set_still_manages() {
         let svc = Arc::new(MockSessionSvc::new());

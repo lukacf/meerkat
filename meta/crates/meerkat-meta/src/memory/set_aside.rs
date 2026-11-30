@@ -146,9 +146,14 @@ pub(crate) struct HostedJournal<'a> {
 pub(crate) struct HostedMobs<'a> {
     /// The mobs whose event logs can be read.
     pub(crate) journals: Vec<HostedJournal<'a>>,
-    /// The ids of the persisted mobs that do not run (held before their
-    /// activation, or not restored): no event log of theirs can be read
-    /// here.
+    /// The ids of the persisted mobs whose event log the step does not
+    /// read: the mobs that do not run (held before their activation, or
+    /// not restored), and a mob the inventory listed as running whose
+    /// handle the set no longer handed out when the step asked for it.
+    /// Such a mob was put to sleep since the inventory. It is named also
+    /// when it was woken again before the step looked a second time: its
+    /// log was not read either way, so "not read" holds for it and "does
+    /// not run" may not.
     pub(crate) not_restored: Vec<String>,
 }
 
@@ -533,8 +538,9 @@ pub(crate) struct FirstStart {
     /// the store: it reads no log.
     pub(crate) mobs_read: Vec<String>,
     /// The ids of the hosted mobs the step did not read: persisted mobs
-    /// that do not run. The names only their event logs hold are left
-    /// as they are, also by every later start.
+    /// that do not run, or that the set did not hand out when the step
+    /// asked for them. The names only their event logs hold are left as
+    /// they are, also by every later start.
     pub(crate) not_read: Vec<String>,
 }
 

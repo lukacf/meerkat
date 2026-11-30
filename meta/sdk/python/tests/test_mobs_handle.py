@@ -2218,6 +2218,13 @@ def test_a_standing_reads_idle_for_the_word_idle_and_no_other() -> None:
     dormant = read({"mob_id": "mob-b", "standing": "dormant"})
     assert (dormant.is_idle, dormant.counts, dormant.causes) == (False, None, ())
 
+    # The answer to a caller the gateway does not show every member: the
+    # word, the one cause, no reason and no counts. It is never idle.
+    withheld = read({"mob_id": "mob-b", "standing": "unknown", "causes": ["members_not_visible"]})
+    assert (withheld.standing, withheld.known_standing, withheld.is_idle) == ("unknown", True, False)
+    assert (withheld.causes, withheld.reason, withheld.counts) == (("members_not_visible",), None, None)
+    assert "members_not_visible" in meerkat_meta.MOB_UNKNOWN_CAUSES
+
     # A word newer than this SDK is kept as its text and is never idle.
     later = read({"mob_id": "mob-b", "standing": "resting", "counts": ZERO_COUNTS, "later": 1})
     assert (later.standing, later.known_standing, later.is_idle) == ("resting", False, False)

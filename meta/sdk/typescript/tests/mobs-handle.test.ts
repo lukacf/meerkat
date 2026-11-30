@@ -2251,6 +2251,24 @@ describe("where a mob of the host stands", () => {
     const dormant = read({ mob_id: "mob-b", standing: "dormant" });
     assert.deepEqual([dormant.isIdle, dormant.counts, dormant.causes], [false, null, []]);
 
+    // The answer to a caller the gateway does not show every member: the
+    // word, the one cause, no reason and no counts. It is never idle.
+    const withheld = read({
+      mob_id: "mob-b",
+      standing: "unknown",
+      causes: ["members_not_visible"],
+    });
+    assert.deepEqual(withheld, {
+      mobId: "mob-b",
+      standing: "unknown",
+      isIdle: false,
+      knownStanding: true,
+      reason: null,
+      causes: ["members_not_visible"],
+      counts: null,
+    });
+    assert.equal(sdk.MOB_UNKNOWN_CAUSES.has("members_not_visible"), true);
+
     // A word newer than this SDK is kept as its text and is never idle.
     const later = read({ mob_id: "mob-b", standing: "resting", counts: ZERO_COUNTS, later: 1 });
     assert.deepEqual(

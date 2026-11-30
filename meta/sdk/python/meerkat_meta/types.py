@@ -4413,8 +4413,11 @@ MOB_STANDING_REASONS: frozenset[str] = frozenset(
 )
 
 # What an ``unknown`` standing could not read, could not validate or found
-# lost, one word per piece of evidence; the last two say that the mob's
-# actor did not answer in time or could not be asked. An open list.
+# lost, one word per piece of evidence. ``observation_timed_out`` and
+# ``observation_failed`` say that the mob's actor did not answer in time or
+# could not be asked. ``members_not_visible`` is the one cause of the answer
+# a gateway gives a caller it does not show every member the standing would
+# be read from; that answer has no counts. An open list.
 MOB_UNKNOWN_CAUSES: frozenset[str] = frozenset(
     {
         "no_runtime_adapter",
@@ -4436,6 +4439,7 @@ MOB_UNKNOWN_CAUSES: frozenset[str] = frozenset(
         "member_operation_missing",
         "observation_timed_out",
         "observation_failed",
+        "members_not_visible",
     }
 )
 
@@ -4476,7 +4480,11 @@ class MobStandingCounts:
 @dataclass(frozen=True)
 class MobStanding:
     """Where one mob of a host stands, as ``meta/mobs/standing`` answers it:
-    Meerkat's own answer for the mob, handed on by the gateway unchanged.
+    Meerkat's own answer for the mob, handed on by the gateway unchanged to a
+    caller it shows every member the answer was read from. The stdio gateway
+    this SDK starts answers its host so. A Console answers a caller it does
+    not show every such member ``unknown`` with the one cause
+    ``members_not_visible`` and no counts, whatever those members are doing.
 
     ``standing`` is one of :data:`MOB_STANDINGS`; a gateway newer than this
     SDK may send another word, which is kept as its text with
@@ -4493,7 +4501,8 @@ class MobStanding:
     schedule that is due, a delivery another owner holds for a member and
     the mobs its members created are not part of the answer. A mob whose
     member owns a mob with members reads ``unknown`` with
-    ``owned_mob_members_unread``: ask that mob's standing too.
+    ``owned_mob_members_unread``: the read of a mob does not read the
+    members of a mob its members own.
 
     It is what the gateway said when it was asked: the mob may be busy
     again at the next call.

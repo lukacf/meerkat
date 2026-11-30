@@ -6550,8 +6550,11 @@ export const MOB_STANDING_REASONS: ReadonlySet<string> = new Set(MOB_STANDING_RE
 
 /**
  * What an `unknown` standing could not read, could not validate or found
- * lost, one word per piece of evidence; the last two say that the mob's
- * actor did not answer in time or could not be asked. An open list.
+ * lost, one word per piece of evidence. `observation_timed_out` and
+ * `observation_failed` say that the mob's actor did not answer in time or
+ * could not be asked. `members_not_visible` is the one cause of the answer a
+ * gateway gives a caller it does not show every member the standing would be
+ * read from; that answer has no counts. An open list.
  */
 export const MOB_UNKNOWN_CAUSE_TOKENS = [
   "no_runtime_adapter",
@@ -6573,6 +6576,7 @@ export const MOB_UNKNOWN_CAUSE_TOKENS = [
   "member_operation_missing",
   "observation_timed_out",
   "observation_failed",
+  "members_not_visible",
 ] as const;
 /** One cause of an unknown standing this SDK lists. */
 export type MobUnknownCause = (typeof MOB_UNKNOWN_CAUSE_TOKENS)[number];
@@ -6594,7 +6598,11 @@ export interface MobStandingCounts {
 
 /**
  * Where one mob of a host stands, as `meta/mobs/standing` answers it:
- * Meerkat's own answer for the mob, handed on by the gateway unchanged.
+ * Meerkat's own answer for the mob, handed on by the gateway unchanged to a
+ * caller it shows every member the answer was read from. The stdio gateway
+ * this SDK starts answers its host so. A Console answers a caller it does
+ * not show every such member `unknown` with the one cause
+ * `members_not_visible` and no counts, whatever those members are doing.
  *
  * `standing` is one of {@link MOB_STANDINGS}; a gateway newer than this SDK
  * may send another word, which is kept as its text with `knownStanding`
@@ -6610,8 +6618,8 @@ export interface MobStandingCounts {
  * `idle` covers the mob's own admission and nothing outside it: a schedule
  * that is due, a delivery another owner holds for a member and the mobs its
  * members created are not part of the answer. A mob whose member owns a mob
- * with members reads `unknown` with `owned_mob_members_unread`: ask that
- * mob's standing too.
+ * with members reads `unknown` with `owned_mob_members_unread`: the read of
+ * a mob does not read the members of a mob its members own.
  *
  * It is what the gateway said when it was asked: the mob may be busy again
  * at the next call.

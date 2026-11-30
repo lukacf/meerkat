@@ -846,8 +846,7 @@ class MobsHandle:
         ``held``) without counts, and nothing is loaded for the call.
 
         A loaded mob's actor is asked once and the gateway bounds the wait,
-        so the call costs one command on that mob: ask on an occasion, not
-        in a tight loop.
+        so the call costs one command on that mob.
 
         The gateway must advertise the ``mob_standing`` feature capability
         beside ``hosted_mobs``; without it the call raises

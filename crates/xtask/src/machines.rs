@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::Write as _,
+    io::{BufRead as _, BufReader, Write as _},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -4933,6 +4933,47 @@ fn owner_test_specs_for_machine(slug: &str) -> &'static [OwnerTestSpec] {
     }
 }
 
+/// What one owner test's run says about that test.
+///
+/// A listed owner test is required. `cargo test <name> -- --exact` succeeds
+/// when no test has that name ("running 0 tests ... test result: ok. 0
+/// passed"), so the process status alone cannot say that the test passed:
+/// the test binary must also report a passed test. Under `--exact` only a
+/// test of exactly the listed name can be that one. A failed process is a
+/// failure whatever was printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerTestOutcome {
+    /// The process succeeded and its test binary reported a passed test.
+    Passed,
+    /// The process failed.
+    Failed,
+    /// The process succeeded and no test passed: the name selects nothing
+    /// (the test was renamed or removed) or a test that did not run
+    /// (ignored).
+    SelectedNothing,
+}
+
+/// Reads the count from the test binary's `test result: ok. N passed; ...`
+/// lines, which start a line of their own whatever a test wrote before them
+/// (the `test <name> ... ok` line does not: a test that writes to the
+/// process's stdout lands inside it).
+fn owner_test_outcome(process_succeeded: bool, stdout: &str) -> OwnerTestOutcome {
+    if !process_succeeded {
+        return OwnerTestOutcome::Failed;
+    }
+    let passed: u64 = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("test result: ok. "))
+        .filter_map(|rest| rest.split_once(" passed;"))
+        .filter_map(|(count, _)| count.parse::<u64>().ok())
+        .sum();
+    if passed > 0 {
+        OwnerTestOutcome::Passed
+    } else {
+        OwnerTestOutcome::SelectedNothing
+    }
+}
+
 fn run_machine_owner_tests(root: &Path, machine: &MachineEntry) -> Result<()> {
     for spec in owner_test_specs_for_machine(&machine.slug) {
         println!(
@@ -4953,22 +4994,54 @@ fn run_machine_owner_tests(root: &Path, machine: &MachineEntry) -> Result<()> {
         cmd.arg("--")
             .arg("--exact")
             .arg("--test-threads=1")
-            .current_dir(root);
+            .current_dir(root)
+            .stdout(Stdio::piped());
 
-        let status = cmd.status().with_context(|| {
+        let run_context = || {
             format!(
                 "run owner test {}::{}/{}",
                 spec.package, spec.target, spec.filter
             )
-        })?;
-        if !status.success() {
-            bail!(
+        };
+        let mut child = cmd.spawn().with_context(run_context)?;
+        // The test binary's lines are shown as they come and kept, so the
+        // step can see whether a test passed.
+        let mut stdout = String::new();
+        if let Some(pipe) = child.stdout.take() {
+            let mut reader = BufReader::new(pipe);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                let read = reader
+                    .read_until(b'\n', &mut raw)
+                    .with_context(run_context)?;
+                if read == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&raw);
+                print!("{line}");
+                stdout.push_str(&line);
+            }
+        }
+        let status = child.wait().with_context(run_context)?;
+        match owner_test_outcome(status.success(), &stdout) {
+            OwnerTestOutcome::Passed => {}
+            OwnerTestOutcome::Failed => bail!(
                 "owner test failed for {}: {}::{}/{}",
                 machine.schema.machine,
                 spec.package,
                 spec.target,
                 spec.filter
-            );
+            ),
+            OwnerTestOutcome::SelectedNothing => bail!(
+                "owner test selected no test for {}: {}::{}/{} (the test binary succeeded and \
+                 reported no passed test; a renamed owner test is pointed at its present name, \
+                 not dropped)",
+                machine.schema.machine,
+                spec.package,
+                spec.target,
+                spec.filter
+            ),
         }
     }
 

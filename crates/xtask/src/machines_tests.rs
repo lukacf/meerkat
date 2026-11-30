@@ -67,6 +67,187 @@ fn owner_tests_are_registered_only_for_remaining_canonical_surfaces() {
     assert!(meerkat.iter().all(|spec| spec.features.is_empty()));
 }
 
+/// A repository root whose `scripts/repo-cargo` is a stand-in that prints
+/// what a test binary would print, so the owner-test step runs without a
+/// build.
+#[cfg(all(unix, feature = "machine-authority"))]
+fn root_with_stand_in_cargo(script: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().expect("tempdir");
+    let scripts = dir.path().join("scripts");
+    fs::create_dir_all(&scripts).expect("create scripts dir");
+    let cargo = scripts.join("repo-cargo");
+    fs::write(&cargo, script).expect("write the stand-in repo-cargo");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
+        .expect("mark the stand-in repo-cargo executable");
+    dir
+}
+
+#[cfg(all(unix, feature = "machine-authority"))]
+fn canonical_machine_entry(slug: &str) -> MachineEntry {
+    CanonicalRegistry::load()
+        .select(&SelectionArgs {
+            all: false,
+            machines: vec![slug.to_string()],
+            compositions: Vec::new(),
+        })
+        .expect("select one canonical machine")
+        .machines
+        .into_iter()
+        .next()
+        .expect("one machine entry")
+}
+
+/// What `cargo test <name> -- --exact` prints when no test has that name: the
+/// lines main printed for the session machine's fourth owner test. The
+/// process succeeds.
+#[cfg(all(unix, feature = "machine-authority"))]
+const STAND_IN_CARGO_SELECTS_NOTHING: &str = r#"#!/bin/sh
+echo
+echo "running 0 tests"
+echo
+echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.00s"
+"#;
+
+/// A test binary in which the named test exists, runs and passes. The name
+/// is the first argument after `test -p <package>` and an optional
+/// `--features <list>`.
+#[cfg(all(unix, feature = "machine-authority"))]
+const STAND_IN_CARGO_RUNS_THE_NAMED_TEST: &str = r#"#!/bin/sh
+shift 3
+if [ "$1" = "--features" ]; then shift 2; fi
+echo
+echo "running 1 test"
+echo "test $1 ... ok"
+echo
+echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s"
+"#;
+
+/// A test binary in which the named test runs and fails.
+#[cfg(all(unix, feature = "machine-authority"))]
+const STAND_IN_CARGO_FAILS_THE_NAMED_TEST: &str = r#"#!/bin/sh
+shift 3
+if [ "$1" = "--features" ]; then shift 2; fi
+echo
+echo "running 1 test"
+echo "test $1 ... FAILED"
+echo
+echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s"
+exit 101
+"#;
+
+/// A listed owner test is required. One that selects no test must fail the
+/// step, in a line of its own that names the machine and the test.
+#[cfg(all(unix, feature = "machine-authority"))]
+#[test]
+fn an_owner_test_that_selects_no_test_fails_the_step_naming_the_machine_and_the_test() {
+    let root = root_with_stand_in_cargo(STAND_IN_CARGO_SELECTS_NOTHING);
+    let machine = canonical_machine_entry("meerkat_machine");
+    let first = &owner_test_specs_for_machine("meerkat_machine")[0];
+
+    let error = run_machine_owner_tests(root.path(), &machine)
+        .expect_err("a required owner test that selected no test must fail the step");
+
+    let line = format!("{error:#}");
+    assert!(
+        line.contains("selected no test"),
+        "the failure must say that nothing was selected: {line}"
+    );
+    assert!(
+        line.contains(machine.schema.machine.as_str()),
+        "the failure must name the machine: {line}"
+    );
+    assert!(
+        line.contains(&format!(
+            "{}::{}/{}",
+            first.package, first.target, first.filter
+        )),
+        "the failure must name the owner test: {line}"
+    );
+}
+
+/// The control: owner tests that exist, run and pass still pass the step, for
+/// both machines that have any (with and without test features).
+#[cfg(all(unix, feature = "machine-authority"))]
+#[test]
+fn owner_tests_that_run_and_pass_pass_the_step() {
+    let root = root_with_stand_in_cargo(STAND_IN_CARGO_RUNS_THE_NAMED_TEST);
+    for slug in ["meerkat_machine", "mob_machine"] {
+        let machine = canonical_machine_entry(slug);
+        run_machine_owner_tests(root.path(), &machine).unwrap_or_else(|error| {
+            panic!("owner tests of {slug} ran and passed, so the step must pass: {error:#}")
+        });
+    }
+}
+
+/// A failing owner test is still reported as a failure, not as an empty
+/// selection.
+#[cfg(all(unix, feature = "machine-authority"))]
+#[test]
+fn an_owner_test_that_fails_fails_the_step_as_a_failure() {
+    let root = root_with_stand_in_cargo(STAND_IN_CARGO_FAILS_THE_NAMED_TEST);
+    let machine = canonical_machine_entry("mob_machine");
+
+    let error = run_machine_owner_tests(root.path(), &machine)
+        .expect_err("a failing owner test must fail the step");
+
+    let line = format!("{error:#}");
+    assert!(
+        line.contains("owner test failed for"),
+        "a failing test is a failure: {line}"
+    );
+    assert!(
+        !line.contains("selected no test"),
+        "a failing test selected a test: {line}"
+    );
+}
+
+/// The decision itself, on the lines a test binary prints: a succeeded
+/// process counts as a pass only when the binary reports a passed test.
+#[cfg(feature = "machine-authority")]
+#[test]
+fn owner_test_outcome_needs_a_passed_test_under_a_succeeded_process() {
+    let ran = "\nrunning 1 test\ntest runtime::tests::the_owner_test ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s\n";
+    assert_eq!(owner_test_outcome(true, ran), OwnerTestOutcome::Passed);
+    // A test that writes to the process's stdout lands inside its own
+    // `test <name> ... ok` line; the result line still starts its own.
+    let wrote = "running 1 test\ntest runtime::tests::the_owner_test ... a line the test wrote\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s\n";
+    assert_eq!(owner_test_outcome(true, wrote), OwnerTestOutcome::Passed);
+
+    // What main printed: no test has the name.
+    let nothing = "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.00s\n";
+    assert_eq!(
+        owner_test_outcome(true, nothing),
+        OwnerTestOutcome::SelectedNothing
+    );
+    // An ignored test did not run.
+    let ignored = "running 1 test\ntest runtime::tests::the_owner_test ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 12 filtered out; finished in 0.00s\n";
+    assert_eq!(
+        owner_test_outcome(true, ignored),
+        OwnerTestOutcome::SelectedNothing
+    );
+    // A run that says nothing readable about its tests proves no pass.
+    for silent in [
+        "",
+        "test runtime::tests::the_owner_test ... ok\n",
+        "test result: ok. some passed; 0 failed\n",
+        "  test result: ok. 1 passed; 0 failed\n",
+        "test result: FAILED. 1 passed; 1 failed\n",
+    ] {
+        assert_eq!(
+            owner_test_outcome(true, silent),
+            OwnerTestOutcome::SelectedNothing,
+            "no passed test is reported in {silent:?}"
+        );
+    }
+
+    // The printed lines only add a requirement: a failed process is a
+    // failure whatever it printed.
+    assert_eq!(owner_test_outcome(false, ran), OwnerTestOutcome::Failed);
+    assert_eq!(owner_test_outcome(false, nothing), OwnerTestOutcome::Failed);
+}
+
 #[cfg(feature = "machine-authority")]
 #[test]
 fn semantic_coverage_rejects_all_anchor_all_scenario_entries() {

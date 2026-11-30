@@ -30,6 +30,7 @@ mod recall;
 mod recycle_beside_a_steer;
 mod request_only_context;
 mod requester;
+mod resumed_run_not_replayed;
 mod waits_across_a_restart;
 
 /// How long a test makes the runner's append record lag the boundary take.

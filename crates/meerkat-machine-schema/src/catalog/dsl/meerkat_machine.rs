@@ -2509,6 +2509,14 @@ pub enum InputAbandonReason {
     /// supply a controller client for again. Resolves to the public
     /// `Abandoned` class.
     ResumeRefused,
+    /// The input was bound to a run that resumed from its committed rounds
+    /// after a restart, and the resumed run failed in a way an ordinary
+    /// run's failure replays. Those rounds hold the input's content and may
+    /// have carried out calls, so what the run did for the input is not
+    /// known: the reason says neither that the input ran nor that it did
+    /// not. The input ends with the run and never returns to a work lane.
+    /// Resolves to the public `Abandoned` class.
+    ResumedRunFailed,
 }
 
 /// Typed work-lane assignment for admitted inputs. Replaces the former

@@ -1666,3 +1666,183 @@ async fn a_reload_mark_of_a_failed_resumed_run_does_not_reach_a_successor_regist
         "a mark of the earlier registration does not reach its successor"
     );
 }
+
+/// Refuses its first dispatch with a request refused with nothing applied
+/// (a refused reasoning effort level) and completes every later one.
+struct RefusesItsFirstRequest {
+    refused: bool,
+    dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
+}
+
+#[async_trait::async_trait]
+impl CoreExecutor for RefusesItsFirstRequest {
+    async fn apply(
+        &mut self,
+        run_id: RunId,
+        primitive: RunPrimitive,
+    ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        let kind = primitive
+            .turn_metadata()
+            .and_then(|metadata| metadata.execution_kind);
+        let inputs = primitive.contributing_input_ids().to_vec();
+        self.dispatches
+            .lock()
+            .unwrap()
+            .push((run_id.clone(), kind, inputs.clone()));
+        if !std::mem::replace(&mut self.refused, true) {
+            let refusal = refused_reasoning_effort();
+            return Err(CoreExecutorError::apply_failed(
+                meerkat_core::lifecycle::core_executor::CoreApplyFailureCause::runtime_turn(
+                    refusal.to_string(),
+                )
+                .with_reason(
+                    meerkat_core::event::AgentErrorReason::ReasoningEffortRefused {
+                        refusal: Box::new(refusal),
+                    },
+                ),
+            ));
+        }
+        Ok(CoreApplyOutput::with_untyped_snapshot(
+            RunBoundaryReceiptDraft {
+                run_id,
+                boundary: primitive.apply_boundary(),
+                contributing_input_ids: inputs,
+                conversation_digest: None,
+                message_count: 0,
+            },
+            None,
+            None,
+        ))
+    }
+
+    async fn cancel_after_boundary(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+
+    async fn stop_runtime_executor(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+}
+
+/// CONTROL, green before and after, beside the row with both facts
+/// ([`the_input_of_a_failed_resumed_run_stores_its_reason_beside_the_failed_runs_receipt`]):
+/// an ordinary run, with no restart and no committed round, whose request is
+/// refused with nothing applied. Its input's reading has the same kind of
+/// receipt, the failed run's (`abandoned_with_error`), and no such reason:
+/// it ends `never_executed`, which is true of it. So a reader that holds
+/// the input of a failed resumed run can tell the two apart by the reason
+/// alone, and the ordinary case keeps the reading it had. The refused input
+/// is not dispatched again by the runtime either way; whether a consumer
+/// offers its content again is that consumer's policy, and this reading is
+/// the one it may act on.
+#[tokio::test]
+async fn an_ordinary_refused_request_keeps_its_own_reading_beside_a_failed_resumed_run() {
+    use crate::SessionServiceRuntimeExt as _;
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let session_id = SessionId::new();
+    let machine = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let _bindings = machine
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    machine
+        .ensure_session_with_executor(
+            session_id.clone(),
+            Box::new(RefusesItsFirstRequest {
+                refused: false,
+                dispatches: Arc::clone(&dispatches),
+            }),
+        )
+        .await
+        .expect("install the executor");
+
+    let refused = queued_prompt("an ordinary request that is refused");
+    let refused_id = refused.id().clone();
+    let (outcome, _completion) = machine
+        .accept_input_with_completion(&session_id, refused)
+        .await
+        .expect("the runtime admits the request");
+    assert!(outcome.is_accepted());
+    let ordinary_end = settled_row(&store, &session_id, &refused_id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let receipt = loop {
+        let read = machine
+            .input_terminal_completion(&session_id, &refused_id)
+            .await;
+        match read {
+            Ok(Some(receipt)) => break receipt,
+            other => assert!(
+                tokio::time::Instant::now() < deadline,
+                "the refused input's receipt becomes final: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let ordinary_reading = serde_json::json!({
+        "phase": serde_json::to_value(ordinary_end.0).unwrap(),
+        "terminal_outcome": serde_json::to_value(&ordinary_end.1).unwrap(),
+        "completion": serde_json::to_value(&receipt).unwrap()["completion_type"],
+    });
+    assert_eq!(
+        ordinary_reading,
+        serde_json::json!({
+            "phase": "abandoned",
+            "terminal_outcome": { "outcome_type": "abandoned", "reason": "never_executed" },
+            "completion": "abandoned_with_error",
+        }),
+        "an ordinary refused request: the failed run's receipt, and `never_executed`"
+    );
+    let resumed_reading = serde_json::json!({
+        "phase": "abandoned",
+        "terminal_outcome": { "outcome_type": "abandoned", "reason": "resumed_run_failed" },
+        "completion": "abandoned_with_error",
+    });
+    assert_eq!(
+        (
+            ordinary_reading["phase"] == resumed_reading["phase"],
+            ordinary_reading["completion"] == resumed_reading["completion"],
+            ordinary_reading["terminal_outcome"]["reason"].clone(),
+            resumed_reading["terminal_outcome"]["reason"].clone(),
+        ),
+        (
+            true,
+            true,
+            serde_json::json!("never_executed"),
+            serde_json::json!("resumed_run_failed"),
+        ),
+        "the reading of an ordinary refused request and of a failed resumed run's input differ \
+         in the reason alone"
+    );
+
+    let later = queued_prompt("admitted after the refusal");
+    let later_id = later.id().clone();
+    let (outcome, _completion) = machine
+        .accept_input_with_completion(&session_id, later)
+        .await
+        .expect("the runtime admits the later input");
+    assert!(outcome.is_accepted());
+    assert_eq!(
+        settled_row(&store, &session_id, &later_id).await,
+        consumed_row(),
+        "a later input runs and is consumed"
+    );
+    assert_eq!(
+        kinds_and_inputs(&dispatches.lock().unwrap()),
+        vec![
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![refused_id.clone()]
+            ),
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![later_id.clone()]
+            ),
+        ],
+        "counted once the later input has ended: the refused request was dispatched once, \
+         then the later input alone"
+    );
+}

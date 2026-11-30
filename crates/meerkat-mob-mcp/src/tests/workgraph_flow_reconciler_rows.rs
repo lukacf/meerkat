@@ -9,7 +9,8 @@
 //! handle hands out, which is why the reconciler has to make each pass's
 //! receiver current itself. One row holds a real Flow binding: the end of
 //! its run is projected onto the work item by a wake, before any safety
-//! tick.
+//! tick. Another holds that row's premise: on a host with no reconciler
+//! nothing projects the run's end, and a reconciler's first pass does.
 //!
 //! A pass is counted by its one read of the durable recovery queue. The rows
 //! hold the clock paused where they judge: a paused clock moves only when no
@@ -825,6 +826,145 @@ async fn reconciler_projects_a_bound_runs_end_by_a_wake_before_any_safety_tick()
         item.status,
         meerkat::WorkStatus::Open,
         "a failed run leaves the work item open"
+    );
+}
+
+/// WITHOUT A RECONCILER PASS NOTHING PROJECTS A BOUND RUN'S END. The premise
+/// of the row above, held by a row of its own. The same bound Flow is
+/// launched on a host whose reconciler was never started (no dispatcher and
+/// no public tools call is made, and nothing else starts one). The launch
+/// answers while the run is going; the run ends; and the work item carries
+/// no evidence of it, although the clock is then let run for two safety
+/// ticks with every task of the runtime idle. Then the reconciler is
+/// started, and its first pass puts the evidence on the item.
+///
+/// So what projects a run that ends after its launch answered is a pass of
+/// the reconciler and nothing else: a reconciler that made no pass for the
+/// run's end would leave the item as this row finds it, until its safety
+/// tick.
+#[tokio::test]
+async fn reconciler_pass_alone_projects_a_bound_runs_end() {
+    let workgraph = meerkat::WorkGraphService::new(Arc::new(meerkat::MemoryWorkGraphStore::new()));
+    let sessions = Arc::new(MockSessionSvc::new());
+    // As in the row above: the launch answers before the step's turn does.
+    sessions.set_interaction_answer_delay_ms(750);
+    let state = Arc::new(
+        MobMcpState::new(sessions, meerkat_mob::MobControlPrincipal::Owner)
+            .expect("runtime custody")
+            .with_workgraph_service(Some(workgraph.clone())),
+    );
+
+    // The mob is made through the state's own calls: a dispatcher would
+    // start the reconciler.
+    let definition = crate::agent_input::decode_agent_mob_definition(
+        serde_json::from_value(flow_enabled_definition(
+            "flow-reconciler-bound-run-unreconciled",
+        ))
+        .expect("the definition's input form"),
+    )
+    .expect("the mob's definition");
+    let mob = state
+        .mob_create_definition(definition)
+        .await
+        .expect("a mob is created");
+    state
+        .mob_spawn(
+            &mob,
+            ProfileName::from("worker"),
+            AgentIdentity::from("w1"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a worker is seated");
+
+    let item = workgraph
+        .create(meerkat::CreateWorkItemRequest {
+            title: "A bound Flow run that ends with no reconciler".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("a work item");
+    let launched = state
+        .launch_workgraph_flow(LaunchWorkGraphFlowRequest {
+            work_item_id: item.id.clone(),
+            realm_id: Some(item.realm_id.clone()),
+            namespace: Some(item.namespace.clone()),
+            expected_item_revision: item.revision,
+            mob_id: mob.clone(),
+            flow_id: meerkat_mob::FlowId::from("demo"),
+            activation_params: json!({"ticket": "WG-1"}),
+            idempotency_key: "flow-reconciler-bound-run-unreconciled".to_string(),
+            supersedes: None,
+        })
+        .await
+        .expect("the bound Flow is launched");
+    assert!(
+        !launched.evidence_projected,
+        "the launch answered after the run had ended and projected its end itself: run {:?}",
+        launched.run.as_ref().map(|run| &run.status),
+    );
+    let evidence_id = launched.binding.evidence_id();
+    let run_id = launched
+        .run
+        .as_ref()
+        .expect("the launch answers with its run")
+        .run_id
+        .clone();
+    let evidence_on_the_item = || async {
+        workgraph
+            .get(
+                Some(item.realm_id.clone()),
+                Some(item.namespace.clone()),
+                item.id.clone(),
+            )
+            .await
+            .expect("the work item is read")
+            .evidence_refs
+            .iter()
+            .any(|evidence| evidence.id == evidence_id && evidence.kind == "mob_flow_run_failed")
+    };
+
+    // The run ends by itself, as in the row above.
+    let handle = state.handle_for(&mob).await.expect("the mob's handle");
+    let ended = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let run = handle
+                .flow_status(run_id.clone())
+                .await
+                .expect("the run's status is read");
+            if run.is_some_and(|run| matches!(run.status, meerkat_mob::MobRunStatus::Failed)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the bound run ends as failed");
+
+    // Whatever would project the run's end without a reconciler has every
+    // chance here: the paused clock moves only when no task has anything
+    // left to do, and it is let run past two safety ticks.
+    tokio::time::pause();
+    tokio::time::sleep(SAFETY_TICK * 2).await;
+    assert!(
+        !evidence_on_the_item().await,
+        "the run's end is on the work item although no reconciler was started: something \
+         else projects it"
+    );
+    tokio::time::resume();
+
+    state.start_workgraph_flow_reconciler();
+    let projected = tokio::time::timeout(Duration::from_secs(20), async {
+        while !evidence_on_the_item().await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        projected.is_ok(),
+        "the reconciler's first pass projects the ended run onto the work item"
     );
 }
 

@@ -2651,4 +2651,137 @@ mod shell_family_monitor {
             after.terminal
         );
     }
+
+    /// A command that records its own process id in `marker` and then stays
+    /// alive for two minutes, as a background job that outlives its
+    /// session's turn does.
+    fn a_command_that_records_its_process_and_stays_alive(marker: &Path) -> String {
+        format!("printf '%s\\n' \"$$\" > '{}'; sleep 120", marker.display())
+    }
+
+    /// Whether the process `pid` is alive: signal 0 reaches it.
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// The durable jobs whose origin is `session_id`.
+    async fn jobs_of(lifetime: &Lifetime, session_id: &SessionId) -> Vec<meerkat_jobs::StoredJob> {
+        lifetime
+            .job_store
+            .list_all(16)
+            .await
+            .expect("list jobs")
+            .into_iter()
+            .filter(|job| &job.spec.origin_session_id == session_id)
+            .collect()
+    }
+
+    /// A session's background shell job does not outlive the session. Once
+    /// the session is archived (the end a retired member's session meets,
+    /// and the end of the old session when a member is respawned or reset
+    /// onto a fresh one), the job is cancelled and its process is gone.
+    #[tokio::test]
+    async fn an_archived_sessions_background_shell_job_is_ended() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let marker = temp.path().join("job-process");
+        let (script, seen) = OneCallScript::new(
+            "shell",
+            serde_json::json!({
+                "command": a_command_that_records_its_process_and_stays_alive(&marker),
+                "background": true,
+                "timeout_secs": 120,
+            }),
+        );
+        let lifetime = Lifetime::open(temp.path(), true, script).await;
+        let session = Session::new();
+        let session_id = session.id().clone();
+        lifetime.run_session(session, Profile::open()).await;
+
+        // Staging: the session's own call started one durable job that is
+        // running, and its process is alive.
+        let call_refused = seen
+            .lock()
+            .expect("seen")
+            .messages
+            .iter()
+            .find_map(call_answer_is_error);
+        assert_eq!(
+            call_refused,
+            Some(false),
+            "staging: the session's background `shell` call is answered without an error"
+        );
+        let started = jobs_of(&lifetime, &session_id).await;
+        assert_eq!(
+            started.len(),
+            1,
+            "staging: the call recorded one durable job of the session"
+        );
+        let job_id = started[0].job_id.clone();
+        let staged_by = std::time::Instant::now() + SETTLE;
+        let pid = loop {
+            let recorded = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.lines().next().map(str::to_string))
+                .filter(|pid| !pid.is_empty());
+            if let Some(pid) = recorded {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < staged_by,
+                "staging: the job's command never started"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            alive(&pid),
+            "staging: the job's process {pid} is alive before the archive"
+        );
+        let before = ended(&lifetime.job_store, &job_id, std::time::Duration::ZERO).await;
+        assert!(
+            before.terminal_result.is_none(),
+            "staging: the job is running before the archive: {:?}",
+            before.terminal_result
+        );
+
+        lifetime
+            .service
+            .archive_with_machine_protocol(
+                &session_id,
+                meerkat::MachineSessionArchiveProtocol::from_machine(lifetime.adapter.as_ref()),
+            )
+            .await
+            .expect("archive the session through machine authority");
+
+        let after = ended(&lifetime.job_store, &job_id, SETTLE).await;
+        assert_eq!(
+            after.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "the archived session's background job is cancelled (phase {:?}, cancel requested: {})",
+            after.phase,
+            after.cancel_requested
+        );
+        let gone_by = std::time::Instant::now() + SETTLE;
+        while alive(&pid) {
+            assert!(
+                std::time::Instant::now() < gone_by,
+                "the archived session's job process {pid} is still alive"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let left: Vec<_> = jobs_of(&lifetime, &session_id)
+            .await
+            .into_iter()
+            .filter(|job| job.terminal_result.is_none())
+            .map(|job| job.job_id)
+            .collect();
+        assert!(
+            left.is_empty(),
+            "no job of the archived session is left running: {left:?}"
+        );
+    }
 }

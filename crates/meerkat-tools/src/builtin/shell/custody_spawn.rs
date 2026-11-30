@@ -96,6 +96,11 @@ pub(super) struct SpawnedInCustody {
 /// exits, or closes its input, before it read all of it ends the write with
 /// a broken pipe: that is the command's choice, not a failure of the call.
 /// Dropping the feed stops a write nothing reads any more.
+///
+/// The write goes into a pipe whose reader may be gone. A Rust binary ignores
+/// SIGPIPE, so the write ends with an error; a host that embeds the library
+/// with SIGPIPE at its default action gets that signal, as it does from the
+/// other stdio transports.
 #[derive(Debug, Default)]
 pub(super) struct StdinFeed {
     writer: Option<tokio::task::JoinHandle<()>>,
@@ -126,9 +131,12 @@ impl Drop for StdinFeed {
     }
 }
 
-/// The pipe a launch that was given standard-input text must have. A launch
-/// without one is refused before anything is written, so a command never
-/// runs without the text its call gave it.
+/// The pipe a launch that was given standard-input text must have. Both
+/// piped modes give one, so a launch without it is at fault and is refused
+/// before anything is written. Behind the custody gate that is before the
+/// gate's release, so the command never runs. An ungated launch has already
+/// started by then: it is ended with its handle, which kills the direct
+/// child, without the group termination a refused gated entry gets.
 fn stdin_pipe(
     child: &mut ProcessChild,
     wanted: bool,

@@ -1319,6 +1319,12 @@ Execute a shell command. Uses POSIX-style parsing for policy checks; runs via Nu
   multi-line script into `command`. At most 1 MiB; a longer text is refused
   before anything runs and belongs in a file. Without `stdin` the command reads
   end of input at once. The command never reads the host's own standard input.
+  The text is written while the command's shell runs: when that shell ends,
+  writing stops, so a process it left running in the background does not get
+  the rest. While the shell program is Nushell (the default `[shell] program`),
+  a call that gives `stdin` is refused as invalid arguments and runs nothing;
+  it is taken where the program is another shell or the fallback shell is
+  used.
   With `background: true` the text is stored with the job's specification, like
   the command, and a text that contains the resolved value of one of the
   shell's environment variables is refused. The security mode judges `command`
@@ -1416,6 +1422,9 @@ the tool.
 | `max_notifications_per_window` | `60` | Notification rate limit. |
 | `notification_window_ms` | `60000` | Rate-limit window. |
 | `max_retained_diagnostic_bytes` | `262144` | Retained non-frame diagnostics cap. |
+
+`monitor_start` takes no `stdin`: the monitor's command reads end of input. A
+call that names `stdin` is refused as invalid arguments and starts nothing.
 
 ```json
 {

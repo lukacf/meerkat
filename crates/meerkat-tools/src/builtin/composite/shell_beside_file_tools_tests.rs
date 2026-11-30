@@ -99,7 +99,7 @@ fn project_with_background_jobs(configure: impl FnOnce(&mut ShellConfig)) -> Pro
     configure(&mut config);
     let dispatcher = CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
         Arc::new(MemoryTaskStore::new()),
-        &enabling(&["shell", "shell_job_status"]),
+        &enabling(&["shell", "shell_job_status", "monitor_start"]),
         None,
         Some(config),
         None,
@@ -382,9 +382,12 @@ async fn a_replayed_background_call_with_other_text_is_refused() {
     assert_eq!(again, job_id, "the same call names the same job");
 
     let other = submit("echo other text\n").await;
+    let refusal = other.expect_err("the same call with other text is not the admitted job");
     assert!(
-        other.is_err(),
-        "the same call with other text is not the admitted job: {other:?}"
+        refusal
+            .to_string()
+            .contains("already belongs to a different specification"),
+        "the refusal is the changed-submission refusal: {refusal}"
     );
     let status = ended(&project.dispatcher, &job_id).await;
     assert_eq!(
@@ -438,4 +441,112 @@ async fn background_text_holding_a_resolved_environment_value_is_refused() {
     );
     let status = ended(&project.dispatcher, &job_id).await;
     assert_eq!(printed(&status), "the variable is set", "{status}");
+}
+
+/// `monitor_start` takes no standard-input text. A call that names `stdin`
+/// is refused as invalid arguments and starts nothing; before, the argument
+/// was dropped without a word and the monitor started.
+#[tokio::test]
+async fn monitor_start_given_stdin_is_refused_and_starts_nothing() {
+    let project = project_with_background_jobs(|_| {});
+
+    let refusal = try_call_as(
+        &project.dispatcher,
+        "monitor-with-stdin",
+        "monitor_start",
+        json!({
+            "command": "printf ran > monitor-ran; printf '%s\\n' '{\"type\":\"complete\"}'",
+            "stdin": "text for a monitor\n",
+            "protocol": "framed_jsonl",
+            "delivery": "record",
+            "timeout_secs": 5,
+        }),
+    )
+    .await;
+
+    // If the call was accepted after all, give its monitor the time to run
+    // before the marker is read, so a late launch cannot hide behind the read.
+    if refusal.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while !project.root.join("monitor-ran").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+    assert!(
+        matches!(
+            &refusal,
+            Err(ToolError::InvalidArguments { name, reason })
+                if name == "monitor_start" && reason.contains("stdin")
+        ),
+        "expected the typed refusal, got {refusal:?}"
+    );
+    assert!(
+        !project.root.join("monitor-ran").exists(),
+        "the refused call started no monitor"
+    );
+}
+
+/// No row shows that the Nushell launch passes the text on to the command,
+/// so a call that gives `stdin` while the shell is Nushell is refused as
+/// invalid arguments and runs nothing. The same command without `stdin`
+/// runs as before.
+#[tokio::test]
+async fn stdin_is_refused_while_the_shell_is_nushell() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    // A program named `nu`: the refusal is decided before anything is
+    // launched, and the call without `stdin` needs something to run.
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let nu = bin.join("nu");
+    std::os::unix::fs::symlink("/bin/sh", &nu).unwrap();
+    let dispatcher = CompositeDispatcher::new(
+        Arc::new(MemoryTaskStore::new()),
+        &enabling(&["shell"]),
+        None,
+        Some(ShellConfig {
+            shell: "nu".to_string(),
+            shell_path: Some(nu),
+            ..sh_config(&root)
+        }),
+        None,
+        Some(SessionId::new().to_string()),
+    )
+    .expect("composite dispatcher");
+
+    let refusal = try_call_as(
+        &dispatcher,
+        "nushell-with-stdin",
+        "shell",
+        json!({ "command": "printf ran > with-stdin", "stdin": "text\n" }),
+    )
+    .await;
+    assert!(
+        matches!(
+            &refusal,
+            Err(ToolError::InvalidArguments { name, reason })
+                if name == "shell" && reason.contains("Nushell")
+        ),
+        "expected the typed refusal, got {refusal:?}"
+    );
+    assert!(
+        !root.join("with-stdin").exists(),
+        "the refused call ran nothing"
+    );
+
+    call(
+        &dispatcher,
+        "shell",
+        json!({ "command": "printf ran > without-stdin" }),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(root.join("without-stdin")).unwrap(),
+        b"ran",
+        "the same shell runs a call without stdin"
+    );
 }

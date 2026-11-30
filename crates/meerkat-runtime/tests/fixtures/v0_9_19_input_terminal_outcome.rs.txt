@@ -1,0 +1,76 @@
+/// Why an input was abandoned.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InputAbandonReason {
+    Retired,
+    Reset,
+    Stopped,
+    Destroyed,
+    Cancelled,
+    MaxAttemptsExhausted {
+        attempts: u32,
+    },
+    /// The input was staged onto a run that never began executing, and the
+    /// runtime refused the run rather than releasing the input back to a work
+    /// lane where an unobservable late execution could carry it out twice.
+    ///
+    /// Deliberately distinct from [`Self::Cancelled`]: nobody asked for this
+    /// work to stop. A host reading the reason is asking why its work did not
+    /// run, and "cancelled" would answer that question with something that
+    /// never happened.
+    NeverExecuted,
+    /// The input's run was in flight when its host stopped abruptly, and the
+    /// host's durable process custody proved that a tool process of that run
+    /// had already started (killed by recovery, or already exited). The input
+    /// is settled instead of replayed, so the tool's effects are never
+    /// repeated unknowingly; the model is told through a typed
+    /// tool-process-interrupted notice. Abandoned silently, without a receipt,
+    /// like a recovered predecessor input.
+    ToolProcessInterrupted,
+    /// A graceful stop kept the input durably queued for the next start
+    /// ([`crate::UnregisterQueuedInputs::Requeue`]), and the next start came
+    /// more than that stop's max age after the stop, so the input ended
+    /// without running. Resubmitting it is now correct.
+    RequeueExpired,
+    /// The input's resume was refused, so it ended without running. Either
+    /// its run was left open when its host stopped and is not resumed (the
+    /// host's resumed-run admission refused it, its first input is kept
+    /// governed work whose controller cannot be supplied again, or an input
+    /// of it is a kept resume refused as below), or the input itself is kept
+    /// governed work that a store kept (a graceful requeue stop kept it, or a
+    /// restart found it) and whose controller client did not survive the
+    /// store:
+    ///
+    /// - a governed resume of retained work whose installed host answers
+    ///   definitely that it supplies no controller for that work any more,
+    ///   does not answer within its budget, or whose destination its session
+    ///   has since superseded. A host that only cannot say now leaves it
+    ///   queued, with its attempts, until that budget runs out;
+    /// - a governed input admitted under its own authority association (a
+    ///   governed prompt, for example), whose client the host contract can
+    ///   supply again only with a fresh authentication of its caller. It ends
+    ///   before its attachment serves.
+    ///
+    /// Such an input ends before it is staged, and the runtime stages its
+    /// runtime-termination receipt in the same commit, as it does for a
+    /// settled run's inputs (rows 0.9.5 wrote for a settled run carry none).
+    /// Resubmitting it is correct only when the host knows the work was not
+    /// done elsewhere; a governed input is resubmitted with a fresh
+    /// authentication of its caller.
+    ResumeRefused,
+}
+
+/// Terminal outcome for an input.
+///
+/// The authoritative live copy is split across the DSL's typed terminal maps;
+/// persistence carries it on [`InputStateSeed`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "outcome_type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InputTerminalOutcome {
+    Consumed,
+    Superseded { superseded_by: InputId },
+    Coalesced { aggregate_id: InputId },
+    Abandoned { reason: InputAbandonReason },
+}

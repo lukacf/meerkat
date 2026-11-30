@@ -366,7 +366,8 @@ Returns a JSON array of result objects:
   {
     "content": "The text content of the memory entry",
     "score": 0.85,
-    "source_range": { "start": 3, "end": 4 }
+    "source_range": { "start": 3, "end": 4 },
+    "indexed_at": "2026-11-30T18:02:36.123456789+00:00"
   }
 ]
 ```
@@ -381,8 +382,18 @@ Returns a JSON array of result objects:
 
 <ResponseField name="source_range" type="object">
   The half-open `[start, end)` offset range of the source message(s) the entry
-  was indexed from. Memory is scoped to a single session; results do not carry a
+  was indexed from. The offsets count in the transcript as it was at the
+  compaction that indexed the entry; the next compaction replaces that
+  transcript, so the same range can come back for a message of a later
+  compaction. Memory is scoped to a single session; results do not carry a
   `session_id`, and there is no cross-session recall.
+</ResponseField>
+
+<ResponseField name="indexed_at" type="string">
+  The time of the compaction that indexed the entry, as the store holds it
+  (RFC 3339, UTC). Every entry of one compaction carries the same time, so a
+  `source_range` together with `indexed_at` names one message: two results
+  with the same range and different times are different messages.
 </ResponseField>
 
 ## The `memory_handover` tool

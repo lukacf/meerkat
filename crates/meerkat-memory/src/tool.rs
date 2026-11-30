@@ -12,7 +12,8 @@ use meerkat_core::AgentToolDispatcher;
 use meerkat_core::error::ToolError;
 use meerkat_core::memory::{MemorySearchScope, MemoryStore, MemoryStoreError};
 use meerkat_core::types::{
-    ContentBlock, ToolCallView, ToolDef, ToolProvenance, ToolResult, ToolSourceKind,
+    ContentBlock, MessageTimestamp, ToolCallView, ToolDef, ToolProvenance, ToolResult,
+    ToolSourceKind,
 };
 use meerkat_core::{MemoryOperation, ToolOperationTarget};
 use schemars::JsonSchema;
@@ -30,6 +31,17 @@ fn memory_search_error(error: MemoryStoreError) -> ToolError {
         message: error.to_string(),
         data: json!({ "code": error.error_code() }),
     }
+}
+
+/// The index time the store holds for an entry, as an RFC 3339 instant in
+/// UTC with the sub-second digits the store holds. `None` for a time before
+/// the epoch or outside the calendar.
+fn indexed_at_text(indexed_at: meerkat_core::time_compat::SystemTime) -> Option<String> {
+    let since_epoch = indexed_at
+        .duration_since(meerkat_core::time_compat::UNIX_EPOCH)
+        .ok()?;
+    let seconds = i64::try_from(since_epoch.as_secs()).ok()?;
+    MessageTimestamp::from_timestamp(seconds, since_epoch.subsec_nanos()).map(|at| at.to_rfc3339())
 }
 
 /// Input schema for the memory_search tool.
@@ -92,7 +104,11 @@ impl MemorySearchDispatcher {
                 Memory contains text from earlier turns in this session that \
                 were compacted away to save context space. Use this to recall \
                 information from earlier in this session, including turns \
-                compacted away before a resume."
+                compacted away before a resume. Each result's `source_range` \
+                counts messages in the transcript as it was at the compaction \
+                that indexed it, and `indexed_at` is the time of that \
+                compaction: two results with the same range and different \
+                times are different messages."
                 .to_string(),
             input_schema: input_schema(),
             provenance: Some(ToolProvenance {
@@ -256,13 +272,19 @@ impl AgentToolDispatcher for MemorySearchDispatcher {
                     "score": r.score,
                 });
                 // Expose the typed source handle (provenance), not a proxy turn.
-                if let (Value::Object(obj), Some(range)) =
-                    (&mut entry, r.metadata.source.source_range())
-                {
-                    obj.insert(
-                        "source_range".to_string(),
-                        json!({ "start": range.start(), "end": range.end() }),
-                    );
+                // The range counts in the transcript of the compaction that
+                // indexed the entry, so the stored index time stands beside
+                // it: the pair names one message of the session.
+                if let Value::Object(obj) = &mut entry {
+                    if let Some(range) = r.metadata.source.source_range() {
+                        obj.insert(
+                            "source_range".to_string(),
+                            json!({ "start": range.start(), "end": range.end() }),
+                        );
+                    }
+                    if let Some(indexed_at) = indexed_at_text(r.metadata.indexed_at) {
+                        obj.insert("indexed_at".to_string(), Value::String(indexed_at));
+                    }
                 }
                 entry
             })
@@ -446,6 +468,63 @@ mod tests {
             .expect("memory result exposes typed source range");
         assert_eq!(range["start"].as_u64().unwrap(), 7);
         assert_eq!(range["end"].as_u64().unwrap(), 8);
+        assert!(
+            parsed[0]["indexed_at"].is_string(),
+            "the stored index time stands beside the range: {}",
+            parsed[0]
+        );
+    }
+
+    /// A result carries the index time the store holds beside its source
+    /// range, so two entries that different compactions indexed from the
+    /// same offset are told apart.
+    #[tokio::test]
+    async fn two_entries_with_one_source_range_are_told_apart_by_their_index_time() {
+        let store: Arc<dyn MemoryStore> = Arc::new(crate::SimpleMemoryStore::new());
+        let session_id = SessionId::new();
+        let first = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+        let second = first + std::time::Duration::from_secs(90);
+        for (content, indexed_at) in [("the amber fact", first), ("the basalt fact", second)] {
+            let request = MemoryIndexRequest::new(
+                MemoryIndexScope::for_session(session_id.clone()),
+                meerkat_core::MemoryIndexableContent::Indexable(content.to_string()),
+                MemoryMetadata {
+                    session_id: session_id.clone(),
+                    source: MemorySource::Compaction {
+                        source_range: MessageRange::single(7),
+                    },
+                    indexed_at,
+                },
+            )
+            .unwrap();
+            store.index_scoped(request).await.unwrap();
+        }
+
+        let dispatcher = dispatcher(store, &session_id);
+        let (id, raw, name) = make_call(r#"{"query": "fact"}"#);
+        let outcome = dispatcher
+            .dispatch(call_view(&id, &raw, &name))
+            .await
+            .unwrap();
+        assert!(!outcome.result.is_error);
+        let parsed: Vec<Value> = serde_json::from_str(&outcome.result.text_content()).unwrap();
+        let handle_of = |word: &str| {
+            parsed
+                .iter()
+                .find(|entry| {
+                    entry["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(word))
+                })
+                .map(|entry| (entry["source_range"].clone(), entry["indexed_at"].clone()))
+                .unwrap()
+        };
+        let (amber_range, amber_time) = handle_of("amber");
+        let (basalt_range, basalt_time) = handle_of("basalt");
+        assert_eq!(amber_range, json!({ "start": 7, "end": 8 }));
+        assert_eq!(basalt_range, amber_range, "one range, two entries");
+        assert_eq!(amber_time, json!("2023-11-14T22:13:20.123456789+00:00"));
+        assert_eq!(basalt_time, json!("2023-11-14T22:14:50.123456789+00:00"));
     }
 
     #[tokio::test]

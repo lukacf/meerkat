@@ -1670,13 +1670,18 @@ The `limit` is capped at 20 regardless of the requested value.
   {
     "content": "The project codename is AURORA-7",
     "score": 0.87,
-    "source_range": { "start": 3, "end": 4 }
+    "source_range": { "start": 3, "end": 4 },
+    "indexed_at": "2026-11-30T18:02:36.123456789+00:00"
   }
 ]
 ```
 
 `source_range` is the half-open `[start, end)` offset range of the source
-message(s) the entry was indexed from. Memory is scoped to a single session;
+message(s) the entry was indexed from. The offsets count in the transcript as
+it was at the compaction that indexed the entry, and `indexed_at` is the time
+of that compaction as the store holds it (RFC 3339, UTC): the pair names one
+message, and two results with the same range and different times are
+different messages. Memory is scoped to a single session;
 results do not carry a `session_id`, and there is no cross-session recall.
 
 Returns an empty array if no matches are found.

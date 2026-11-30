@@ -375,6 +375,8 @@ impl DrainAuthorityState {
 /// How long a registration's teardown may spend sending the answers it owes
 /// for peer inputs it ended unfinished. An answer not handed to the
 /// transport within it is not sent.
+/// The same bound holds for the pass of a retire, a destroy, a stop and the
+/// sweep of a retired runtime.
 const OWED_PEER_END_ANSWER_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl MeerkatMachine {
@@ -395,6 +397,7 @@ impl MeerkatMachine {
     /// answer, and that input's completion bridge finished long ago, so
     /// nothing else would send it. An answer a completion bridge already
     /// claimed is skipped by the machine.
+    /// The sweep of a retired runtime calls it as well.
     pub(super) async fn send_owed_peer_end_answers_through_drain_runtime(
         &self,
         session_id: &SessionId,

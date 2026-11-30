@@ -15824,6 +15824,12 @@ impl MobMcpState {
     /// hands it out: [`Self::mob_handles_snapshot`] is the read that
     /// withholds it.
     ///
+    /// `None` does not say that no actor of the mob is left. A mob whose
+    /// idle unload is admitted and has not ended, in flight or left
+    /// without an answer, is not handed out while its actor may still
+    /// run. A caller that must know that no actor is left (a stand-down
+    /// that releases what the mobs hold) may not take `None` for it.
+    ///
     /// Like every read of the set it takes the set's census first. That is
     /// the set's own start, not a load for this call: a set that restores
     /// eagerly restores its mobs there, and a set that loads on demand
@@ -47721,6 +47727,80 @@ mod tests {
                 "the unload ends as it would have"
             );
             assert_eq!(inventory(&lazy).await.dormant, vec![mob_id]);
+        }
+
+        /// PIN: "none" from the read that loads nothing does not say that
+        /// no actor of the mob is left. A mob whose idle unload was
+        /// admitted and left without an answer (here its actor is read as
+        /// not ended) stays Unloading with nothing running for it. Once
+        /// the state's admission is closed nothing takes that unload up
+        /// again: the list still names the mob, the read hands out no
+        /// handle of it before and after the state's own stand-down, and
+        /// that stand-down answers clean. The loading lookup says what
+        /// the read does not: it refuses, and not as for a mob that is
+        /// gone. A caller that must know that no actor is left (a
+        /// stand-down that releases what the mobs hold) may not take the
+        /// read's "none" for it.
+        #[tokio::test]
+        async fn none_from_the_no_load_read_is_not_no_actor_for_a_mob_left_unloading() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["left-unloading"]).await;
+            let lazy = lazy_state(&svc, root.path());
+            lazy.mob_status(&mobs[0]).await.expect("load the mob");
+            // The unload's shutdown is sent and the actor is read as not
+            // ended: the unload is left without an answer.
+            lazy.unload_end_pending
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                lazy.unload_idle_mobs().await.is_empty(),
+                "the pass unloads nothing"
+            );
+            assert!(lazy.hosted.read().await.unload_left_unanswered(&mobs[0]));
+            let far = || std::time::Instant::now() + Duration::from_secs(30);
+            let names_it = |list: Vec<(MobId, meerkat_mob::MobLifecycleObservation)>| {
+                list.into_iter().any(|(mob_id, _)| mob_id == mobs[0])
+            };
+            assert!(
+                lazy.close_admission(far()).await.is_clean(),
+                "the state's admission closes"
+            );
+
+            assert!(
+                names_it(lazy.mob_list().await.expect("the list")),
+                "the list names a mob whose actor is not known to have ended"
+            );
+            let looked = lazy.handle_for(&mobs[0]).await.err();
+            assert!(
+                looked
+                    .as_ref()
+                    .is_some_and(|error| !matches!(error, MobError::MobNotFound(_))),
+                "the loading lookup refuses, and not as for a mob that is gone: {looked:?}"
+            );
+            let read = lazy
+                .handle_if_managed(&mobs[0])
+                .await
+                .expect("the read that loads nothing");
+            assert!(read.is_none(), "the read hands out no handle of it");
+
+            assert!(
+                lazy.stand_down(far()).await.is_clean(),
+                "the state's own stand-down answers clean"
+            );
+            let read = lazy
+                .handle_if_managed(&mobs[0])
+                .await
+                .expect("the read that loads nothing");
+            assert!(read.is_none(), "still no handle after the stand-down");
+            assert!(
+                lazy.hosted.read().await.unload_left_unanswered(&mobs[0]),
+                "nothing took the unload up again: the record is still Unloading with nothing \
+                 running for it"
+            );
+            assert!(
+                names_it(lazy.mob_list().await.expect("the list")),
+                "and the list still names the mob"
+            );
         }
 
         /// A quarantined mob is not handed out by the read of one mob that

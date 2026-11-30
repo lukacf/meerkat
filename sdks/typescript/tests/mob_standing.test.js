@@ -99,4 +99,51 @@ describe("mobStanding", () => {
     assert.equal(answered.reason, "a_reason_from_a_later_server");
     assert.deepEqual(answered.causes, ["a_cause_from_a_later_server"]);
   });
+
+  it("keeps the mark of a composed answer", async () => {
+    // A quiet planner whose helper mobs on the same host are quiet. The
+    // mob's own observation reads unknown with `owned_mob_members_unread`;
+    // the host read the mobs its members own with it, answers idle, and says
+    // that it composed the answer: `composed` holds the mob's own answer.
+    // The counts are the mob's own.
+    const composed = {
+      mob_id: "planner",
+      standing: "idle",
+      counts: QUIET.counts,
+      composed: {
+        own_standing: "unknown",
+        own_causes: ["owned_mob_members_unread"],
+      },
+    };
+    const { client } = answeringClient(composed);
+    const answered = await client.mobStanding("planner");
+    assert.deepEqual(answered, composed);
+    assert.equal(answered.composed.own_standing, "unknown");
+    assert.deepEqual(answered.composed.own_causes, ["owned_mob_members_unread"]);
+
+    // The mob's own answer carries no mark, and the wrapper adds none.
+    const own = await answeringClient(QUIET).client.mobStanding("quiet");
+    assert.equal("composed" in own, false);
+  });
+
+  it("does not read a word it does not know as idle beside a mark", async () => {
+    // The mark does not weaken the rule of the vocabularies: a standing word
+    // this SDK does not know stays that word beside a mark, and the words
+    // inside the mark are kept as sent.
+    const later = {
+      mob_id: "planner",
+      standing: "a_word_from_a_later_server",
+      composed: {
+        own_standing: "an_own_word_from_a_later_server",
+        own_causes: ["a_cause_from_a_later_server"],
+        a_member_from_a_later_server: true,
+      },
+    };
+    const { client } = answeringClient(later);
+    const answered = await client.mobStanding("planner");
+    assert.deepEqual(answered, later);
+    assert.notEqual(answered.standing, "idle");
+    assert.notEqual(answered.standing, "finished");
+    assert.equal(answered.composed.own_standing, "an_own_word_from_a_later_server");
+  });
 });

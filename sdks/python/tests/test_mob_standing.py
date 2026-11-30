@@ -138,3 +138,84 @@ def test_the_generated_types_admit_a_word_this_sdk_does_not_know() -> None:
             for word in typing.get_args(alternative)
         ]
         assert known in listed, alias
+
+
+# A quiet planner whose helper mobs on the same host are quiet. The mob's own
+# observation reads unknown with `owned_mob_members_unread`; the host read the
+# mobs its members own with it, answers idle, and says that it composed the
+# answer: `composed` holds the mob's own answer. The counts are the mob's own.
+_COMPOSED: dict[str, Any] = {
+    "mob_id": "planner",
+    "standing": "idle",
+    "counts": {
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    },
+    "composed": {
+        "own_standing": "unknown",
+        "own_causes": ["owned_mob_members_unread"],
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_mob_standing_keeps_the_mark_of_a_composed_answer() -> None:
+    client, _sent = _answering_client(_COMPOSED)
+
+    answered = await client.mob_standing("planner")
+
+    assert answered == _COMPOSED
+    assert answered["standing"] == "idle"
+    assert answered["composed"]["own_standing"] == "unknown"
+    assert answered["composed"]["own_causes"] == ["owned_mob_members_unread"]
+    assert answered["counts"] == _QUIET["counts"]
+
+    # The mob's own answer carries no mark, and the wrapper adds none.
+    client, _sent = _answering_client(_QUIET)
+    own = await client.mob_standing("quiet")
+    assert "composed" not in own
+
+
+@pytest.mark.asyncio
+async def test_a_word_this_sdk_does_not_know_is_not_idle_beside_a_mark() -> None:
+    # The mark does not weaken the rule of the vocabularies: a standing word
+    # this SDK does not know stays that word beside a mark, the words inside
+    # the mark are kept as sent, and a member of the mark this SDK does not
+    # know is not dropped. Nothing reads any of it as idle.
+    later = {
+        "mob_id": "planner",
+        "standing": "a_word_from_a_later_server",
+        "composed": {
+            "own_standing": "an_own_word_from_a_later_server",
+            "own_causes": ["a_cause_from_a_later_server"],
+            "a_member_from_a_later_server": True,
+        },
+    }
+    client, _sent = _answering_client(later)
+
+    answered = await client.mob_standing("planner")
+
+    assert answered == later
+    assert answered["standing"] not in ("idle", "finished")
+    assert answered["composed"]["own_standing"] == "an_own_word_from_a_later_server"
+
+
+def test_the_generated_answer_lists_the_mark_as_an_optional_member() -> None:
+    # The generated types carry the mark: an optional member of the answer,
+    # whose own answer is the one member it must have.
+    import dataclasses
+
+    from meerkat.generated import types as generated
+
+    answer = {field.name: field for field in dataclasses.fields(generated.MobStandingResult)}
+    assert "composed" in answer
+    assert answer["composed"].default is None
+    assert answer["mob_id"].default is dataclasses.MISSING
+    assert answer["standing"].default is dataclasses.MISSING
+
+    mark = {field.name: field for field in dataclasses.fields(generated.WireMobStandingComposed)}
+    assert set(mark) == {"own_standing", "own_causes"}
+    assert mark["own_standing"].default is dataclasses.MISSING
+    assert mark["own_causes"].default is None

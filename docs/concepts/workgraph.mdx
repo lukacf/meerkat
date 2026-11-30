@@ -234,6 +234,16 @@ lose the mark to a kill between the two. A store whose host did not opt in
 holds no continuity witness and marks nothing this way, and a write that
 carries no writer marks nothing either.
 
+The answer of such a write keeps three things apart. The write was made:
+every record of the item took the mark, or was left on purpose by the
+ledger's rules, as when the goal's own pursuer wrote. The write was valid
+and was not made, because its mark could not be: a record of the item, or
+the ledger's head, does not read, and a write that owes a mark is never
+committed without it. Or the store failed. When it is the commit call that
+fails, the answer is the store's error and whether the write and its mark
+were committed is not known: they went the same way, and the item read
+again tells which.
+
 One limit follows from how the first two cases are told apart: the ledger
 reads the count of stage attempts and nothing else. A turn the runtime
 ended as never executed after one counted stage attempt is read as ended

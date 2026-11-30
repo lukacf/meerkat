@@ -162,18 +162,25 @@ them.
   item write carries for the attention weighing ledger,
   `update_item_cas_written_by`, `claim_item_atomically_written_by`,
   `observe_readiness_atomically_written_by` and
-  `update_item_and_attention_cas_written_by`, and the public type
-  `AttentionItemWriteMark` they take. A store that keeps the ledger makes
-  the ledger's mark for the write's named writer in the write's own
-  transaction: a write that was answered is marked even when the process
-  is killed right after the answer, at exactly the revision the write
-  made. Each method has a default that drops the mark and calls the method
-  it is named after, so an existing implementation compiles unchanged; a
-  store that wraps a store with a ledger forwards them.
-  `AttentionItemWriteMark` has no public constructor: this crate builds
-  one from the operation that makes the write. A store handle that holds
-  no continuity witness marks nothing, and neither do the methods without
-  the suffix.
+  `update_item_and_attention_cas_written_by`, and the public types
+  `AttentionItemWriteMark`, which they take, and
+  `AttentionMarkedWriteError`, which they answer. A store that keeps the
+  ledger makes the ledger's mark for the write's named writer in the
+  write's own transaction: a write that was answered is marked even when
+  the process is killed right after the answer, at exactly the revision the
+  write made. The error has two variants: `Write(WorkGraphError)`, the
+  write's own refusal or a storage failure as the method without the suffix
+  answers it, and `MarkNotMade { binding_id, detail }`, a valid write that
+  was not committed because its mark could not be made (a weighing record
+  of the item, its binding or the ledger's head does not read). A mark the
+  ledger's rules leave on purpose is no error: the write is made. Each
+  method has a default that drops the mark and calls the method it is named
+  after, so an existing implementation compiles unchanged; a store that
+  wraps a store with a ledger forwards them. `AttentionItemWriteMark` has
+  no public constructor: this crate builds one from the operation that
+  makes the write. A store handle that holds no continuity witness marks
+  nothing, and the methods without the suffix mark nothing and are never
+  failed by the ledger.
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 

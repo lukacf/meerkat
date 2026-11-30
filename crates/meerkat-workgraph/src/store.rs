@@ -34,7 +34,7 @@ use tokio::sync::RwLock;
 // turn, so the module is allowed dead code until then.
 #[allow(dead_code)]
 mod attention_weighing;
-pub use attention_weighing::AttentionItemWriteMark;
+pub use attention_weighing::{AttentionItemWriteMark, AttentionMarkedWriteError};
 // The continuity witness the ledger's rows keep in memory and the ledger's
 // own answers, for the rows of other modules of this crate.
 #[cfg(test)]
@@ -308,7 +308,20 @@ pub trait WorkGraphStore: Send + Sync {
     /// nothing: it drops it. A store that wraps a store with a ledger
     /// must forward this method and its three siblings below, or no write
     /// through it is marked. `update_item_cas` itself is this act with no
-    /// mark: nothing is marked for it.
+    /// mark: nothing is marked for it, and no ledger ever fails it.
+    ///
+    /// The answer keeps three things apart. `Ok` is the write, made: every
+    /// weighing record of the item took the mark, or was left by the
+    /// ledger's machine on purpose. `AttentionMarkedWriteError::Write` is
+    /// the write's own refusal or a storage failure, as the method without
+    /// the suffix answers it. `AttentionMarkedWriteError::MarkNotMade` is a
+    /// valid write whose mark could not be made: it was not committed,
+    /// because a write that owes a mark is never committed without it.
+    ///
+    /// When the transaction's commit call fails, the answer is
+    /// `Write(WorkGraphError::Store(..))` with the storage engine's text,
+    /// and whether the write and its mark were committed is not known:
+    /// they went the same way, and the item read again tells which.
     ///
     /// The remaining item-moving method, `reconcile_child_join_atomically`,
     /// has no such sibling: its transaction stops every attention binding
@@ -319,9 +332,10 @@ pub trait WorkGraphStore: Send + Sync {
         expected_previous_revision: u64,
         event: WorkGraphEvent,
         _written_by: AttentionItemWriteMark,
-    ) -> Result<WorkItem, WorkGraphError> {
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
         self.update_item_cas(item, expected_previous_revision, event)
             .await
+            .map_err(AttentionMarkedWriteError::Write)
     }
 
     /// `claim_item_atomically` with what the write carries for the
@@ -333,9 +347,10 @@ pub trait WorkGraphStore: Send + Sync {
         request: ClaimWorkItemRequest,
         observed_at: DateTime<Utc>,
         _written_by: AttentionItemWriteMark,
-    ) -> Result<Option<WorkItem>, WorkGraphError> {
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
         self.claim_item_atomically(realm_id, namespace, request, observed_at)
             .await
+            .map_err(AttentionMarkedWriteError::Write)
     }
 
     /// `observe_readiness_atomically` with what the write carries for the
@@ -346,9 +361,10 @@ pub trait WorkGraphStore: Send + Sync {
         namespace: &WorkNamespace,
         request: ObserveReadinessRequest,
         _written_by: AttentionItemWriteMark,
-    ) -> Result<Option<WorkItem>, WorkGraphError> {
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
         self.observe_readiness_atomically(realm_id, namespace, request)
             .await
+            .map_err(AttentionMarkedWriteError::Write)
     }
 
     /// `update_item_and_attention_cas` with what the write carries for the
@@ -362,7 +378,7 @@ pub trait WorkGraphStore: Send + Sync {
         item_event: WorkGraphEvent,
         attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
         _written_by: AttentionItemWriteMark,
-    ) -> Result<WorkItem, WorkGraphError> {
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
         self.update_item_and_attention_cas(
             item,
             expected_previous_revision,
@@ -370,6 +386,7 @@ pub trait WorkGraphStore: Send + Sync {
             attention_updates,
         )
         .await
+        .map_err(AttentionMarkedWriteError::Write)
     }
 
     async fn get_item(
@@ -1319,6 +1336,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             AttentionItemWriteMark::none(),
         )
         .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
     }
 
     async fn update_item_cas_written_by(
@@ -1327,7 +1345,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         expected_previous_revision: u64,
         mut event: WorkGraphEvent,
         written_by: AttentionItemWriteMark,
-    ) -> Result<WorkItem, WorkGraphError> {
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let mut guard = self.inner.write().await;
         let key = item_key(&item.realm_id, &item.namespace, &item.id);
@@ -1336,14 +1354,16 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 item.realm_id.clone(),
                 item.namespace.clone(),
                 item.id.clone(),
-            ));
+            )
+            .into());
         };
         if current.revision != expected_previous_revision {
             return Err(WorkGraphError::StaleRevision {
                 id: item.id.clone(),
                 expected: expected_previous_revision,
                 actual: current.revision,
-            });
+            }
+            .into());
         }
         let previous = current.clone();
         enrich_item_transition_facts(
@@ -1353,9 +1373,12 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.edges.iter(),
             &mut event,
         )?;
+        // The marks this write owes, read before anything is changed: a
+        // mark that cannot be made leaves the store as it was.
+        let marks = guard.item_write_marks(&item, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         guard.append_event(event);
-        guard.mark_attention_in_item_write(&item, &written_by);
+        guard.apply_item_write_marks(marks);
         Ok(item)
     }
 
@@ -1374,6 +1397,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             AttentionItemWriteMark::none(),
         )
         .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
     }
 
     async fn claim_item_atomically_written_by(
@@ -1383,7 +1407,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         mut request: ClaimWorkItemRequest,
         observed_at: DateTime<Utc>,
         written_by: AttentionItemWriteMark,
-    ) -> Result<Option<WorkItem>, WorkGraphError> {
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
         let mut guard = self.inner.write().await;
         let key = item_key(realm_id, namespace, &request.id);
         let previous = guard.items.get(&key).cloned().ok_or_else(|| {
@@ -1394,7 +1418,8 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 id: previous.id.clone(),
                 expected: request.expected_revision,
                 actual: previous.revision,
-            });
+            }
+            .into());
         }
         WorkGraphMachine::validate_claim_request(&request, &observed_at)?;
         let items = guard
@@ -1447,12 +1472,15 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             edges.iter(),
             &mut event,
         )?;
+        // The marks this write owes, read before anything is changed: a
+        // mark that cannot be made leaves the store as it was.
+        let marks = guard.item_write_marks(&item, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
             guard.append_event(refresh_event);
         }
         guard.append_event(event);
-        guard.mark_attention_in_item_write(&item, &written_by);
+        guard.apply_item_write_marks(marks);
         Ok(Some(item))
     }
 
@@ -1469,6 +1497,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             AttentionItemWriteMark::none(),
         )
         .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
     }
 
     async fn observe_readiness_atomically_written_by(
@@ -1477,7 +1506,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         namespace: &WorkNamespace,
         mut request: ObserveReadinessRequest,
         written_by: AttentionItemWriteMark,
-    ) -> Result<Option<WorkItem>, WorkGraphError> {
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
         let mut guard = self.inner.write().await;
         let key = item_key(realm_id, namespace, &request.id);
         let previous = guard.items.get(&key).cloned().ok_or_else(|| {
@@ -1488,7 +1517,8 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 id: previous.id.clone(),
                 expected: request.expected_revision,
                 actual: previous.revision,
-            });
+            }
+            .into());
         }
         let items = guard
             .items
@@ -1541,12 +1571,15 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             edges.iter(),
             &mut event,
         )?;
+        // The marks this write owes, read before anything is changed: a
+        // mark that cannot be made leaves the store as it was.
+        let marks = guard.item_write_marks(&item, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
             guard.append_event(refresh_event);
         }
         guard.append_event(event);
-        guard.mark_attention_in_item_write(&item, &written_by);
+        guard.apply_item_write_marks(marks);
         Ok(Some(item))
     }
 
@@ -2261,6 +2294,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             AttentionItemWriteMark::none(),
         )
         .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
     }
 
     async fn update_item_and_attention_cas_written_by(
@@ -2270,7 +2304,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         mut item_event: WorkGraphEvent,
         attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
         written_by: AttentionItemWriteMark,
-    ) -> Result<WorkItem, WorkGraphError> {
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let mut guard = self.inner.write().await;
         let key = item_key(&item.realm_id, &item.namespace, &item.id);
@@ -2279,14 +2313,16 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 item.realm_id.clone(),
                 item.namespace.clone(),
                 item.id.clone(),
-            ));
+            )
+            .into());
         };
         if current.revision != expected_previous_revision {
             return Err(WorkGraphError::StaleRevision {
                 id: item.id.clone(),
                 expected: expected_previous_revision,
                 actual: current.revision,
-            });
+            }
+            .into());
         }
         for (attention, expected_revision, _) in &attention_updates {
             let key = attention_key(
@@ -2299,14 +2335,16 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                     attention.work_ref.realm_id.clone(),
                     attention.work_ref.namespace.clone(),
                     attention.work_ref.item_id.clone(),
-                ));
+                )
+                .into());
             };
             if current.machine_state.revision != *expected_revision {
                 return Err(WorkGraphError::StaleRevision {
                     id: attention.work_ref.item_id.clone(),
                     expected: *expected_revision,
                     actual: current.machine_state.revision,
-                });
+                }
+                .into());
             }
         }
         // Occupancy over the post-update state: exclude every binding this
@@ -2330,7 +2368,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 attention,
             );
             if let Some(occupant) = occupant {
-                return Err(active_target_conflict(attention, &occupant));
+                return Err(active_target_conflict(attention, &occupant).into());
             }
         }
         let previous = current.clone();
@@ -2341,6 +2379,13 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.edges.iter(),
             &mut item_event,
         )?;
+        // The marks this write owes, read before anything is changed: a
+        // mark that cannot be made leaves the store as it was.
+        let updated: Vec<&WorkAttentionBinding> = attention_updates
+            .iter()
+            .map(|(attention, _, _)| attention)
+            .collect();
+        let marks = guard.item_write_marks(&item, &updated, &written_by)?;
         guard.items.insert(key, item.clone());
         guard.append_event(item_event);
         for (attention, _, event) in attention_updates {
@@ -2352,7 +2397,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.attention.insert(key, attention);
             guard.append_event(event);
         }
-        guard.mark_attention_in_item_write(&item, &written_by);
+        guard.apply_item_write_marks(marks);
         Ok(item)
     }
 
@@ -3549,6 +3594,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             AttentionItemWriteMark::none(),
         )
         .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
     }
 
     async fn update_item_cas_written_by(
@@ -3557,9 +3603,10 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         expected_previous_revision: u64,
         mut event: WorkGraphEvent,
         written_by: AttentionItemWriteMark,
-    ) -> Result<WorkItem, WorkGraphError> {
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
-        self.with_connection(|conn| {
+        let mut mark_not_made = None;
+        let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -3599,16 +3646,23 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             }
             insert_event_tx(&tx, &event)?;
             // The ledger's mark of this write, in this transaction.
-            attention_weighing::mark_in_item_write_transaction(
+            if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
                 self.holds_attention_continuity_witness(),
                 &item,
                 &written_by,
-            );
+            ) {
+                // The transaction is let go with the write in it: a write
+                // that owes a mark is never committed without it.
+                let refused = WorkGraphError::Store(error.to_string());
+                mark_not_made = Some(error);
+                return Err(refused);
+            }
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(item)
-        })
+        });
+        attention_weighing::marked_write(written, mark_not_made)
     }
 
     async fn claim_item_atomically(
@@ -3626,6 +3680,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             AttentionItemWriteMark::none(),
         )
         .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
     }
 
     async fn claim_item_atomically_written_by(
@@ -3635,8 +3690,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         mut request: ClaimWorkItemRequest,
         observed_at: DateTime<Utc>,
         written_by: AttentionItemWriteMark,
-    ) -> Result<Option<WorkItem>, WorkGraphError> {
-        self.with_connection(|conn| {
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
+        let mut mark_not_made = None;
+        let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
@@ -3721,16 +3777,23 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             }
             insert_event_tx(&tx, &event)?;
             // The ledger's mark of this write, in this transaction.
-            attention_weighing::mark_in_item_write_transaction(
+            if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
                 self.holds_attention_continuity_witness(),
                 &item,
                 &written_by,
-            );
+            ) {
+                // The transaction is let go with the write in it: a write
+                // that owes a mark is never committed without it.
+                let refused = WorkGraphError::Store(error.to_string());
+                mark_not_made = Some(error);
+                return Err(refused);
+            }
             tx.commit()
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
             Ok(Some(item))
-        })
+        });
+        attention_weighing::marked_write(written, mark_not_made)
     }
 
     async fn observe_readiness_atomically(
@@ -3746,6 +3809,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             AttentionItemWriteMark::none(),
         )
         .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
     }
 
     async fn observe_readiness_atomically_written_by(
@@ -3754,8 +3818,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         mut request: ObserveReadinessRequest,
         written_by: AttentionItemWriteMark,
-    ) -> Result<Option<WorkItem>, WorkGraphError> {
-        self.with_connection(|conn| {
+    ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
+        let mut mark_not_made = None;
+        let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
@@ -3838,16 +3903,23 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             }
             insert_event_tx(&tx, &event)?;
             // The ledger's mark of this write, in this transaction.
-            attention_weighing::mark_in_item_write_transaction(
+            if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
                 self.holds_attention_continuity_witness(),
                 &item,
                 &written_by,
-            );
+            ) {
+                // The transaction is let go with the write in it: a write
+                // that owes a mark is never committed without it.
+                let refused = WorkGraphError::Store(error.to_string());
+                mark_not_made = Some(error);
+                return Err(refused);
+            }
             tx.commit()
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
             Ok(Some(item))
-        })
+        });
+        attention_weighing::marked_write(written, mark_not_made)
     }
 
     async fn reconcile_child_join_atomically(
@@ -4527,6 +4599,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             AttentionItemWriteMark::none(),
         )
         .await
+        .map_err(AttentionMarkedWriteError::into_write_error)
     }
 
     async fn update_item_and_attention_cas_written_by(
@@ -4536,9 +4609,10 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         mut item_event: WorkGraphEvent,
         attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
         written_by: AttentionItemWriteMark,
-    ) -> Result<WorkItem, WorkGraphError> {
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
-        self.with_connection(|conn| {
+        let mut mark_not_made = None;
+        let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -4608,16 +4682,23 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             }
             // The ledger's mark of this write, in this transaction and
             // after its binding updates.
-            attention_weighing::mark_in_item_write_transaction(
+            if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
                 self.holds_attention_continuity_witness(),
                 &item,
                 &written_by,
-            );
+            ) {
+                // The transaction is let go with the write in it: a write
+                // that owes a mark is never committed without it.
+                let refused = WorkGraphError::Store(error.to_string());
+                mark_not_made = Some(error);
+                return Err(refused);
+            }
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(item)
-        })
+        });
+        attention_weighing::marked_write(written, mark_not_made)
     }
 
     async fn get_attention(

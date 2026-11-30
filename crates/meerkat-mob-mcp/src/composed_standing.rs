@@ -19,9 +19,10 @@
 //! each read's first statement. An agent's tool may have a mob read only
 //! when its caller could read that mob with its own tools: it manages the
 //! mob, and the mob's host hides none of its members from the caller. That
-//! is asked of every mob of a read before the mob is observed. One mob the
-//! caller may not view ends the read, and the answer is the asked mob's
-//! own, the same words and counts whatever the mobs below are doing.
+//! is asked of every mob of a read before each observation of it, in the
+//! first round and again in the second. One mob the caller may not view
+//! ends the read, and the answer is the asked mob's own, the same words and
+//! counts whatever the mobs below are doing.
 //!
 //! THE RULE. When a mob's own answer is `unknown` and its ONLY cause is
 //! `owned_mob_members_unread`, an answer is composed only over a tree the
@@ -114,7 +115,8 @@ pub(crate) enum StandingCaller<'a> {
     /// An agent's mob tool, after its own admission over the mob it asked
     /// about. A mob contributes to the answer only when the tool's caller
     /// may view it ([`crate::AgentMobToolSurface::may_view_for_standing`]),
-    /// which is asked before the mob is observed, of every mob of the read.
+    /// which is asked of every mob of the read before each observation of
+    /// it.
     Agent(&'a crate::AgentMobToolSurface),
 }
 
@@ -450,6 +452,20 @@ impl MobMcpState {
         })
     }
 
+    /// Whether `caller` may have `mob_id` read now for the standing it
+    /// asked for. The console owner may: the owner check is the first
+    /// statement of each read. An agent's tool may when its caller may view
+    /// the mob, and never a mob this state does not serve now.
+    async fn viewed_by(&self, caller: StandingCaller<'_>, mob_id: &MobId) -> bool {
+        match caller {
+            StandingCaller::ConsoleOwner => true,
+            StandingCaller::Agent(tools) => match self.served_handle(mob_id).await {
+                Some(handle) => tools.may_view_for_standing(mob_id, &handle).await,
+                None => false,
+            },
+        }
+    }
+
     /// A clone of the set's own handle of `mob_id`, while the set serves
     /// the mob. No lease and no foreground owner: the caller drops it.
     async fn served_handle(&self, mob_id: &MobId) -> Option<MobHandle> {
@@ -491,14 +507,8 @@ impl MobMcpState {
             // was asked about, before its members are read): a mob it may
             // not view, or one this state does not serve now, ends the
             // read. What that mob is doing is never looked at.
-            if let StandingCaller::Agent(tools) = caller {
-                let viewed = match self.served_handle(&mob_id).await {
-                    Some(handle) => tools.may_view_for_standing(&mob_id, &handle).await,
-                    None => false,
-                };
-                if !viewed {
-                    return Ok(Vec::new());
-                }
+            if !self.viewed_by(caller, &mob_id).await {
+                return Ok(Vec::new());
             }
             let observed = match asked.take() {
                 Some(observed) => Some(observed),
@@ -550,6 +560,12 @@ impl MobMcpState {
             let Some(held) = read.held.as_mut() else {
                 continue;
             };
+            // The caller's view again, before the mob is observed a second
+            // time: every read that contributes is made under it. A view
+            // that was withdrawn since the first round ends the read.
+            if !self.viewed_by(caller, &read.mob_id).await {
+                return Ok(Vec::new());
+            }
             let (HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation)), Some(actor)) =
                 self.mob_idle_observation_served(&read.mob_id).await?
             else {
@@ -1061,6 +1077,20 @@ mod tests {
             .mob_create_definition(definition(launch))
             .await
             .expect("create the launch's mob");
+        let helper = seat_a_planner_owning_a_quiet_helper(state, &launch, helper).await;
+        (launch, helper)
+    }
+
+    /// Seat the member `planner` in the mob `launch` this state serves, and
+    /// have it create the mob `helper` with its own tool and seat one
+    /// member in it. Answers once `launch` stands `idle` through the
+    /// composed read.
+    async fn seat_a_planner_owning_a_quiet_helper(
+        state: &Arc<MobMcpState>,
+        launch: &MobId,
+        helper: &str,
+    ) -> MobId {
+        let launch = launch.clone();
         state
             .mob_spawn(
                 &launch,
@@ -1122,7 +1152,122 @@ mod tests {
         )
         .await;
         composed_idle(state, &launch, "the planner owns a quiet helper mob").await;
-        (launch, helper)
+        helper
+    }
+
+    /// A host's member tool audience that a row switches: while the flag is
+    /// set it hides every member from every caller, and none otherwise.
+    struct SwitchedAudience(Arc<std::sync::atomic::AtomicBool>);
+
+    impl meerkat_mob::MemberToolAudience for SwitchedAudience {
+        fn hides(
+            &self,
+            _mob_id: &MobId,
+            _caller: Option<&AgentIdentity>,
+            _caller_labels: Option<&std::collections::BTreeMap<String, String>>,
+            _target: &AgentIdentity,
+            _target_labels: Option<&std::collections::BTreeMap<String, String>>,
+        ) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// THE CALLER'S VIEW IS ASKED BEFORE EVERY READ, THE SECOND ROUND'S
+    /// TOO. A host builds a mob with a member tool audience; its planner
+    /// owns a quiet helper mob, and the tool's caller manages both. The
+    /// tool's composed read is parked between its two rounds, the host's
+    /// audience starts to hide the mob's members from the caller, and the
+    /// read goes on. Nothing else moved: every mob is as quiet as before.
+    /// The read answers the mob's own `unknown` with exactly
+    /// `owned_mob_members_unread` and no mark, never `idle`: the second
+    /// round's reads are no longer the caller's to have. Once the audience
+    /// hides nothing again, the tool composes `idle` again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_withdrawn_between_the_rounds_composes_nothing_for_the_tool() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = runtime_backed_state(root.path());
+        let hides = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut builder = meerkat_mob::MobBuilder::new(
+            definition("composed-view"),
+            meerkat_mob::MobStorage::in_memory(),
+        )
+        .with_session_service(state.session_service())
+        .allow_ephemeral_sessions(true)
+        .with_member_tool_audience(Arc::new(SwitchedAudience(Arc::clone(&hides))));
+        if let Some(adapter) = &state.runtime_adapter {
+            builder = builder.with_runtime_adapter(adapter.clone());
+        }
+        let handle = builder.create().await.expect("the host builds its mob");
+        let launch = handle.mob_id().clone();
+        state.mob_insert_handle(launch.clone(), handle).await;
+        state.declare_mob_set_restored();
+        let helper =
+            seat_a_planner_owning_a_quiet_helper(&state, &launch, "composed-view-helper").await;
+
+        let tools = tools_managing(&state, &[&launch, &helper]).await;
+        let asks = json!({ "mob_id": launch.as_str(), "include_standing": true });
+        let composed_for_the_tool = |when: &'static str| {
+            let tools = Arc::clone(&tools);
+            let asks = asks.clone();
+            async move {
+                tokio::time::timeout(Duration::from_mins(1), async {
+                    loop {
+                        let listed = call_json(&tools, "mob_list_members", asks.clone()).await;
+                        if listed["standing"]["standing"] == json!("idle") {
+                            break listed["standing"].clone();
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{when}: the tool never composed idle"))
+            }
+        };
+        let shown = composed_for_the_tool("the audience hides nothing").await;
+        println!("ROW the tool, the audience hides nothing: {shown}");
+        assert!(shown["composed"].is_object(), "{shown}");
+
+        // One read of the tool, parked between its rounds; the view is
+        // withdrawn while it is parked.
+        let hold = Arc::new(crate::InsertHold::default());
+        test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
+        let parked = tokio::spawn({
+            let tools = Arc::clone(&tools);
+            let asks = asks.clone();
+            async move { call_json(&tools, "mob_list_members", asks).await }
+        });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the tool's read reaches the gap between its rounds");
+        hides.store(true, std::sync::atomic::Ordering::SeqCst);
+        hold.release.notify_one();
+        let listed = parked.await.expect("the parked read ends");
+        let withdrawn = &listed["standing"];
+        println!("ROW the tool, its view withdrawn between the rounds: {withdrawn}");
+        assert_ne!(withdrawn["standing"], json!("idle"), "{withdrawn}");
+        assert_eq!(withdrawn["standing"], json!("unknown"), "{withdrawn}");
+        assert_eq!(
+            withdrawn["causes"],
+            json!(["owned_mob_members_unread"]),
+            "{withdrawn}"
+        );
+        assert!(withdrawn.get("composed").is_none(), "{withdrawn}");
+        assert!(withdrawn["counts"].is_object(), "{withdrawn}");
+
+        // The view given back: composed again.
+        hides.store(false, std::sync::atomic::Ordering::SeqCst);
+        let again = composed_for_the_tool("the audience hides nothing again").await;
+        assert!(again["composed"].is_object(), "{again}");
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
     }
 
     /// The mob tools of a session that is no member of any mob and manages
@@ -1690,6 +1835,64 @@ mod tests {
             compose(&differs)
         );
         assert_eq!(compose(&differs), None);
+    }
+
+    /// THE COUNTS OF A COMPOSED ANSWER ARE ZERO. A composed answer carries
+    /// the asked mob's own counts. Each of the four counts above zero makes
+    /// the mob's own observation read busy, and a mob that answers for
+    /// itself is never composed: so an answer that was composed, `busy`
+    /// included, has all four at zero.
+    #[tokio::test]
+    async fn a_mob_with_a_count_above_zero_reads_busy_by_itself_and_is_not_composed() {
+        let quiet = &quiet().await;
+        let s = Sessions::new();
+        let counted: [(&str, fn(&mut MobIdleObservation)); 4] = [
+            ("roster_transitions", |observation| {
+                observation.busy.roster_transitions = 1;
+            }),
+            ("runs", |observation| observation.busy.runs = 1),
+            ("parked_admission", |observation| {
+                observation.busy.parked_admission = 1;
+            }),
+            ("foreground_owners", |observation| {
+                observation.busy.foreground_owners = 1;
+            }),
+        ];
+        for (count, raise) in counted {
+            // The asked mob's observation: the owned members unread, and
+            // one count above zero.
+            let mut own = owned_unread(quiet, 1);
+            raise(&mut own);
+            assert_eq!(own.standing(), MobStanding::Busy, "{count}: {own:?}");
+            assert_eq!(own_reading(&own), OwnReading::Busy, "{count}");
+            // Beside a busy helper mob, which would compose busy for a mob
+            // that reads unknown with the one cause.
+            let mut tree = planner_and_quiet_helper(quiet, &s);
+            tree[0].first = Some(own);
+            tree[0].second = Some(own);
+            tree[1].first = Some(busy(quiet));
+            println!(
+                "ROW the asked mob's {count} above zero: {:?}",
+                compose(&tree)
+            );
+            assert_eq!(compose(&tree), None, "{count}");
+        }
+        // The counts a composed answer carries, busy and idle.
+        let own = owned_unread(quiet, 1);
+        for composed in [ComposedStanding::Busy, ComposedStanding::Idle] {
+            let wire =
+                json!(MobStandingWords::composed(&own, composed).into_wire(&MobId::from("m")));
+            assert_eq!(
+                wire["counts"],
+                json!({
+                    "roster_transitions": 0,
+                    "runs": 0,
+                    "parked_admission": 0,
+                    "foreground_owners": 0,
+                }),
+                "{wire}"
+            );
+        }
     }
 
     /// THE WORDS OF A COMPOSED ANSWER, on the wire and in the view a tool

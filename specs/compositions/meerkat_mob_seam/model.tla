@@ -88769,6 +88769,146 @@ meerkat_ResolveInboundPeerIdClaimUnclaimedDestroyed(arg_corr_id, arg_sender, arg
        /\ model_step_count' = model_step_count + 1
 
 
+meerkat_PeerInputEndedSettledMessageIdle(arg_corr_id, arg_sender, arg_is_request, arg_input_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "PeerInputEnded"
+       /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
+       /\ packet.payload.input_id = arg_input_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Idle"
+       /\ (packet.payload.is_request = FALSE)
+       /\ (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
+       /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ ~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history))
+       /\ meerkat_phase' = "Idle"
+       /\ meerkat_inbound_peer_message_senders' = MapRemove(meerkat_inbound_peer_message_senders, packet.payload.corr_id)
+       /\ UnchangedFrame_4f435674f9d1d477
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "PeerInputEndedSettledMessageIdle", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Idle"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_PeerInputEndedSettledMessageAttached(arg_corr_id, arg_sender, arg_is_request, arg_input_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "PeerInputEnded"
+       /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
+       /\ packet.payload.input_id = arg_input_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Attached"
+       /\ (packet.payload.is_request = FALSE)
+       /\ (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
+       /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ ~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history))
+       /\ meerkat_phase' = "Attached"
+       /\ meerkat_inbound_peer_message_senders' = MapRemove(meerkat_inbound_peer_message_senders, packet.payload.corr_id)
+       /\ UnchangedFrame_4f435674f9d1d477
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "PeerInputEndedSettledMessageAttached", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Attached"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_PeerInputEndedSettledMessageRunning(arg_corr_id, arg_sender, arg_is_request, arg_input_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "PeerInputEnded"
+       /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
+       /\ packet.payload.input_id = arg_input_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Running"
+       /\ (packet.payload.is_request = FALSE)
+       /\ (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
+       /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ ~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history))
+       /\ meerkat_phase' = "Running"
+       /\ meerkat_inbound_peer_message_senders' = MapRemove(meerkat_inbound_peer_message_senders, packet.payload.corr_id)
+       /\ UnchangedFrame_4f435674f9d1d477
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "PeerInputEndedSettledMessageRunning", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_PeerInputEndedSettledMessageRetired(arg_corr_id, arg_sender, arg_is_request, arg_input_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "PeerInputEnded"
+       /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
+       /\ packet.payload.input_id = arg_input_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Retired"
+       /\ (packet.payload.is_request = FALSE)
+       /\ (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
+       /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ ~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history))
+       /\ meerkat_phase' = "Retired"
+       /\ meerkat_inbound_peer_message_senders' = MapRemove(meerkat_inbound_peer_message_senders, packet.payload.corr_id)
+       /\ UnchangedFrame_4f435674f9d1d477
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "PeerInputEndedSettledMessageRetired", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Retired"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_PeerInputEndedSettledMessageStopped(arg_corr_id, arg_sender, arg_is_request, arg_input_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "PeerInputEnded"
+       /\ packet.payload.corr_id = arg_corr_id
+       /\ packet.payload.sender = arg_sender
+       /\ packet.payload.is_request = arg_is_request
+       /\ packet.payload.input_id = arg_input_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Stopped"
+       /\ (packet.payload.is_request = FALSE)
+       /\ (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+       /\ ((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))
+       /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))
+       /\ ~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history))
+       /\ meerkat_phase' = "Stopped"
+       /\ meerkat_inbound_peer_message_senders' = MapRemove(meerkat_inbound_peer_message_senders, packet.payload.corr_id)
+       /\ UnchangedFrame_4f435674f9d1d477
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "PeerInputEndedSettledMessageStopped", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
 meerkat_live_delegation_steer_records_are_authorized_and_single == ((DOMAIN meerkat_live_delegation_steer_digest_by_continuation = DOMAIN meerkat_live_delegation_steer_operation_by_continuation) /\ (DOMAIN meerkat_live_delegation_steer_reconciliation_by_continuation = DOMAIN meerkat_live_delegation_steer_operation_by_continuation) /\ (\A continuation_id \in DOMAIN meerkat_live_delegation_steer_delivered_by_continuation : (continuation_id \in DOMAIN meerkat_live_delegation_steer_operation_by_continuation)))
 meerkat_live_media_health_budget_and_verdicts_are_consistent == ((\A budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session : ((IF "value" \in DOMAIN (IF (budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session) THEN Some((IF budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session THEN meerkat_live_media_fault_reopens_by_session[budget_session] ELSE 0)) ELSE None) THEN (IF (budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session) THEN Some((IF budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session THEN meerkat_live_media_fault_reopens_by_session[budget_session] ELSE 0)) ELSE None)["value"] ELSE None) <= 1)) /\ (\A verdict_channel \in DOMAIN meerkat_live_media_fault_reopen_recommended_by_channel : (IF (verdict_channel \in meerkat_live_media_health_judged_channels) THEN TRUE ELSE (verdict_channel \in DOMAIN meerkat_live_close_status_by_channel))) /\ (\A judged_channel \in meerkat_live_media_health_judged_channels : (judged_channel \in DOMAIN meerkat_live_media_health_requested_output_by_channel)) /\ (IF (meerkat_session_id # None) THEN TRUE ELSE ((meerkat_live_media_health_requested_output_by_channel = [x \in {} |-> None]) /\ (meerkat_live_media_health_judged_channels = {}) /\ (meerkat_live_media_fault_reopen_recommended_by_channel = [x \in {} |-> None]) /\ (meerkat_live_media_fault_reopens_by_session = [x \in {} |-> None]))))
 meerkat_fence_requires_bound_runtime == (IF (meerkat_active_fence_token = None) THEN TRUE ELSE (meerkat_active_runtime_id # None))
@@ -149688,6 +149828,11 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ResolveInboundPeerIdClaim") /\ (meerkat_phase = "Retired") /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_end_answers_owed))))
     \/ /\ (packet.variant = "ResolveInboundPeerIdClaim") /\ (meerkat_phase = "Stopped") /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_end_answers_owed))))
     \/ /\ (packet.variant = "ResolveInboundPeerIdClaim") /\ (meerkat_phase = "Destroyed") /\ ((~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_request_requesters)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ~((packet.payload.corr_id \in DOMAIN meerkat_peer_end_answers_owed))))
+    \/ /\ (packet.variant = "PeerInputEnded") /\ (meerkat_phase = "Idle") /\ ((packet.payload.is_request = FALSE)) /\ ((IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history)))
+    \/ /\ (packet.variant = "PeerInputEnded") /\ (meerkat_phase = "Attached") /\ ((packet.payload.is_request = FALSE)) /\ ((IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history)))
+    \/ /\ (packet.variant = "PeerInputEnded") /\ (meerkat_phase = "Running") /\ ((packet.payload.is_request = FALSE)) /\ ((IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history)))
+    \/ /\ (packet.variant = "PeerInputEnded") /\ (meerkat_phase = "Retired") /\ ((packet.payload.is_request = FALSE)) /\ ((IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history)))
+    \/ /\ (packet.variant = "PeerInputEnded") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.is_request = FALSE)) /\ ((IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (packet.payload.input_id \in DOMAIN meerkat_input_phases) THEN Some((IF packet.payload.input_id \in DOMAIN meerkat_input_phases THEN meerkat_input_phases[packet.payload.input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))) /\ (((IF ~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) THEN TRUE ELSE (packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders)) /\ ((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_message_senders) /\ ((meerkat_inbound_peer_message_senders)[packet.payload.corr_id] = packet.payload.sender)))) /\ (~((packet.payload.corr_id \in DOMAIN meerkat_inbound_peer_requests))) /\ (~((packet.payload.corr_id \in meerkat_peer_inputs_ended_in_history)))
 
 mob__entry_packet__operator_instruction_write_well_formed(revision, digest, kind, profile, member) == ((revision >= 1) /\ (digest # "") /\ (IF ((kind = "Mob") /\ (profile = "") /\ (member = None)) THEN TRUE ELSE (IF ((kind = "Profile") /\ (profile # "") /\ (member = None)) THEN TRUE ELSE ((IF (kind = "Member") THEN TRUE ELSE (kind = "MemberAndForks")) /\ (profile = "") /\ (member # None)))))
 
@@ -156091,6 +156236,11 @@ CoreNext ==
     \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in OptionPeerIdValues : \E arg_is_message \in BOOLEAN : meerkat_ResolveInboundPeerIdClaimUnclaimedRetired(arg_corr_id, arg_sender, arg_is_message)
     \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in OptionPeerIdValues : \E arg_is_message \in BOOLEAN : meerkat_ResolveInboundPeerIdClaimUnclaimedStopped(arg_corr_id, arg_sender, arg_is_message)
     \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in OptionPeerIdValues : \E arg_is_message \in BOOLEAN : meerkat_ResolveInboundPeerIdClaimUnclaimedDestroyed(arg_corr_id, arg_sender, arg_is_message)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : \E arg_input_id \in StringValues : meerkat_PeerInputEndedSettledMessageIdle(arg_corr_id, arg_sender, FALSE, arg_input_id)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : \E arg_input_id \in StringValues : meerkat_PeerInputEndedSettledMessageAttached(arg_corr_id, arg_sender, FALSE, arg_input_id)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : \E arg_input_id \in StringValues : meerkat_PeerInputEndedSettledMessageRunning(arg_corr_id, arg_sender, FALSE, arg_input_id)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : \E arg_input_id \in StringValues : meerkat_PeerInputEndedSettledMessageRetired(arg_corr_id, arg_sender, FALSE, arg_input_id)
+    \/ \E arg_corr_id \in PeerCorrelationIdValues : \E arg_sender \in PeerIdValues : \E arg_input_id \in StringValues : meerkat_PeerInputEndedSettledMessageStopped(arg_corr_id, arg_sender, FALSE, arg_input_id)
     \/ \E arg_run_id \in RunIdValues : \E arg_status \in FlowRunStatusValues : mob_ClassifyFlowRunTerminalityTerminalRunning(arg_run_id, arg_status)
     \/ \E arg_run_id \in RunIdValues : \E arg_status \in FlowRunStatusValues : mob_ClassifyFlowRunTerminalityNonTerminalRunning(arg_run_id, arg_status)
     \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_status \in StepRunStatusValues : mob_ClassifyFlowStepTerminalityTerminalRunning(arg_run_id, arg_step_id, arg_status)

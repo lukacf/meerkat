@@ -9083,6 +9083,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveInboundPeerIdClaimUnclaimedDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`

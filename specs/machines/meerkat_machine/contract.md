@@ -31839,6 +31839,61 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `InboundPeerIdClaimResolved`
 - To: `Destroyed`
 
+### `PeerInputEndedSettledMessageIdle`
+- From: `Idle`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Idle`
+
+### `PeerInputEndedSettledMessageAttached`
+- From: `Attached`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Attached`
+
+### `PeerInputEndedSettledMessageRunning`
+- From: `Running`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Running`
+
+### `PeerInputEndedSettledMessageRetired`
+- From: `Retired`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Retired`
+
+### `PeerInputEndedSettledMessageStopped`
+- From: `Stopped`
+- On: `PeerInputEnded`(corr_id, sender, is_request, input_id)
+- Guards:
+  - `message_input`
+  - `ended_with_no_abandon`
+  - `message_on_record_for_sender`
+  - `not_a_request`
+  - `not_marked`
+- To: `Stopped`
+
 ## Coverage
 ### Code Anchors
 - `meerkat_machine` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/mod.rs` — authoritative MeerkatMachine command dispatch and state ownership for initialize, recover initializing, register, unregister, deferred session stage, deferred session keep-alive update, deferred session promotion, deferred session archive, deferred session drop, mob operator access resolution/restoration/profile mutation/create scope/manage scope/spawn-profile scope, reconfigure, stage filters and tools, prepare bindings, drain, interrupt, cancel boundary, cancellation, abort, wait, ingest, publish event, accept input, recover input lifecycle, classify input terminality, classify envelope, append/context starts, run preparation, primitive applied conversation/immediate, enter extraction, extraction validation passed/failed retry/exhausted, recoverable/fatal failure, retry requested, budget exhausted, steer accepted, increment attempt count, rollback staged, consume on accept, commit, fail, pending/call/finalize tool surface, retire/retired, runtime Reset, stop/stopped executor, destroy/destroyed, ensure executor, runtime notice, silent intents, recycle, MCP server lifecycle, peer ready operation, peer request, peer response, peer ingress, peer endpoint projection, session context advancement, interaction stream, product turn, ingress, supervisor trust-edge publication/revocation, trust reconcile, ops barrier, local endpoint, admission, completion, completion consumer cursors, compaction, submit op event, progress reported op, terminate op, resolve op lifecycle transition rejected feedback, notify op watcher, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, collect/enqueue, terminal records, model routing status, set model routing baseline, finite switch turn, until changed switch turn, assistant turn admission, image operation begin activate complete restore, routing approval, routing denial, scoped override, sync visibility revisions, and persistent reconfigure

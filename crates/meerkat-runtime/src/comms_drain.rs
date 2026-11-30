@@ -19648,13 +19648,15 @@ mod tests {
     }
 }
 
-/// What the completion bridge owes the peer that sent an accepted request or
-/// plain message when that input ends.
+/// What the drain owes the peer that sent an accepted request or plain
+/// message when that input ends.
 #[derive(Debug, Clone, Copy)]
 struct PeerInputEnd {
-    /// This delivery recorded the message's sender with the machine: the
-    /// bridge ends that sender's record when the input ended and no answer
-    /// is owed.
+    /// This delivery recorded the message's sender with the machine. When
+    /// nothing was admitted with a completion to wait for, no input can end
+    /// and the drain ends that record itself. The record of an admitted
+    /// input ends with the input: the driver reports the end and the
+    /// machine ends the record, so a completion bridge never does.
     settles_message_from: Option<meerkat_core::comms::PeerId>,
 }
 
@@ -19666,14 +19668,18 @@ struct PeerInputEnd {
 /// answer is sent now, through [`CommsRuntime::send_peer_input_end_answer`],
 /// which claims the entry before any transport. A send the transport refuses
 /// (the wire to that peer is gone) is not repeated and nothing is sent later.
-/// For every other end nothing is owed, and a message's sender record ends.
-async fn settle_peer_input_end(
+/// Returns whether an answer was owed.
+///
+/// A completion bridge calls this when its waiter resolves, and nothing
+/// else: a waiter also resolves when its run failed and the input went back
+/// to its lane, and then the input has not ended, nothing is owed yet and
+/// the peer's record must stand for the input's real end.
+async fn answer_owed_peer_input_end(
     comms_runtime: &Arc<dyn CommsRuntime>,
     interaction_id: meerkat_core::interaction::InteractionId,
-    end: PeerInputEnd,
-) {
+) -> bool {
     let Some(handle) = comms_runtime.peer_interaction_handle() else {
-        return;
+        return false;
     };
     let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction_id.0);
     if let Some(owed) = handle.end_answer_owed(corr_id) {
@@ -19693,8 +19699,27 @@ async fn settle_peer_input_end(
                 "comms_drain: the answer for a peer input that ended unfinished was not sent; nothing is sent later"
             ),
         }
+        return true;
+    }
+    false
+}
+
+/// The end of a delivery that was admitted with no completion to wait for:
+/// what is owed is sent ([`answer_owed_peer_input_end`]), and otherwise the
+/// sender record this delivery made ends here, since no input is left to
+/// end it.
+async fn settle_peer_input_end(
+    comms_runtime: &Arc<dyn CommsRuntime>,
+    interaction_id: meerkat_core::interaction::InteractionId,
+    end: PeerInputEnd,
+) {
+    if answer_owed_peer_input_end(comms_runtime, interaction_id).await {
         return;
     }
+    let Some(handle) = comms_runtime.peer_interaction_handle() else {
+        return;
+    };
+    let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction_id.0);
     if let Some(sender) = end.settles_message_from
         && let Err(error) = handle.message_input_settled(corr_id, sender)
     {
@@ -19825,12 +19850,13 @@ fn spawn_completion_bridge(
         };
 
         let runtime = comms_runtime.and_then(|runtime| runtime.upgrade());
-        // The input ended (or was never admitted with a completion): answer
-        // its sender if the machine holds an answer as owed for it, or
-        // settle its record. Whatever the waiter was answered, the machine's
-        // own record decides.
-        if let (Some(end), Some(runtime)) = (peer_input_end, runtime.as_ref()) {
-            settle_peer_input_end(runtime, interaction_id, end).await;
+        // The waiter resolved: answer the input's sender if the machine
+        // holds an answer as owed for it. Whatever the waiter was answered,
+        // the machine's own record decides, and the bridge ends no record:
+        // a waiter also resolves when its run failed and the input went
+        // back to its lane, so the input may not have ended.
+        if let (Some(_), Some(runtime)) = (peer_input_end, runtime.as_ref()) {
+            answer_owed_peer_input_end(runtime, interaction_id).await;
         }
         if !delivered_terminal && let Some(runtime) = runtime {
             runtime.abandon_interaction_stream(

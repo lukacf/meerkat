@@ -3584,13 +3584,15 @@ impl EphemeralRuntimeDriver {
             reason: Some(reason.into()),
         });
         state.updated_at = now;
-        // Every abandon this driver realizes passes here, in the critical
-        // section of the abandon itself: the end of a peer request's or a
-        // plain peer message's input is reported to the machine, which
-        // holds what the end was.
-        if phase == InputLifecycleState::Abandoned {
-            self.report_peer_input_end(input_id);
-        }
+        // Every terminal phase this driver realizes passes here, in the
+        // critical section of the end itself: the end of a peer request's
+        // or a plain peer message's input is reported to the machine, which
+        // holds what the end was. An abandon may owe the peer an answer. A
+        // message whose input ended in any other way (a run finished with
+        // it, a later input superseded it, an aggregate absorbed it) owes
+        // nothing and its sender's record ends. A run that failed and whose
+        // input went back to its lane is no end and does not pass here.
+        self.report_peer_input_end(input_id);
         Ok(())
     }
 
@@ -7243,8 +7245,9 @@ impl EphemeralRuntimeDriver {
     }
 
     /// Tell the machine that the input of a peer request or plain peer
-    /// message was abandoned, in the same critical section as its abandon:
-    /// which input, the peer it came from and its kind. The driver names
+    /// message ended (it was abandoned, consumed, superseded or coalesced),
+    /// in the same critical section as that end: which input, the peer it
+    /// came from and its kind. The driver names
     /// the input and decides nothing, and it hands the machine no phase,
     /// attempt count or reason: the machine holds all three for the input
     /// (the abandoning transition recorded the phase it abandoned from) and
@@ -7254,11 +7257,11 @@ impl EphemeralRuntimeDriver {
     /// is held (`peer_end_answers_owed`) until the comms drain claims and
     /// sends it.
     ///
-    /// The abandon itself never fails for this. A report that enables no
-    /// arm changes nothing and owes no answer: the machine holds no record
-    /// of that peer and kind under the id (a request already replied to, a
-    /// message recorded by no one, an input another peer sent under an id
-    /// that is not its own).
+    /// The end itself never fails for this. A report that enables no arm
+    /// changes nothing and owes no answer: the machine holds no record of
+    /// that peer and kind under the id (a request already replied to, a
+    /// request whose input a run finished with, a message recorded by no
+    /// one, an input another peer sent under an id that is not its own).
     fn report_peer_input_end(&mut self, input_id: &InputId) {
         let Some(PeerInputInteraction {
             corr_id,
@@ -7280,7 +7283,7 @@ impl EphemeralRuntimeDriver {
             tracing::debug!(
                 %input_id,
                 %error,
-                "the machine recorded no end for an abandoned peer input; its sender is owed no answer"
+                "the machine recorded nothing for the end of a peer input; its sender is owed no answer"
             );
         }
     }

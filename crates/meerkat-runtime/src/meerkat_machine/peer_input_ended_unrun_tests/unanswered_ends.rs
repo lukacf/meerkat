@@ -23,6 +23,11 @@
 //!   memory, and is sent at the next end of the same registration, if one
 //!   comes
 //!   ([`an_answer_in_flight_at_the_bound_is_no_longer_owed_and_one_not_reached_stays_owed`]);
+//! - an input whose run failed and that went back to its lane has not
+//!   ended, and its delivery's waiter is gone: when it later ends while its
+//!   session lives on, its answer is owed, nothing sends it then, and it is
+//!   sent at the session's next end, if one comes
+//!   ([`an_input_queued_again_after_a_failed_run_is_answered_at_the_sessions_next_end`]);
 //! - a registration whose drain serves no runtime has no sender at its
 //!   unregister: the entry is left and its handles are closed
 //!   (`an_unrun_end_owes_one_answer` in the parent module, at its
@@ -459,5 +464,101 @@ async fn an_answer_in_flight_at_the_bound_is_no_longer_owed_and_one_not_reached_
         ),
         "at the destroy that followed: (answers sent, what is still owed for the two): the \
          answer that was in flight at the bound is not owed and is not sent again"
+    );
+}
+
+/// QUEUED AGAIN AFTER A FAILED RUN, THEN ENDED WHILE THE SESSION LIVES ON. A
+/// run takes a plain peer message and fails; the message goes back to its
+/// lane with the attempt counted. That is no end: nothing is owed and the
+/// sender's record stands. A reset then ends the queued message while the
+/// session lives on.
+///
+/// - The message had been taken up, so the answer owed is the unfinished
+///   one, never the one for an input that ended without a run.
+/// - Nothing is sent at the reset. A reset runs no pass, and the delivery's
+///   waiter resolved at the failed run, so nothing observes this end. The
+///   answer stays owed, in memory.
+/// - The retire that follows is the session's next end: its pass sends that
+///   answer, once. This is the one send the answer gets, not a second try.
+///   Had no further end come, it would have stayed unsent.
+#[tokio::test]
+async fn an_input_queued_again_after_a_failed_run_is_answered_at_the_sessions_next_end() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let runtime = RecordingAnswers::installed(&machine, &session_id, &handle).await;
+    let interaction = PeerCorrelationId::new();
+    let sender = PeerId::new();
+    let (input_id, _waiter) = admit(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        interaction,
+        sender,
+    )
+    .await;
+    let run_id = take_into_a_run(&machine, &session_id).await;
+    crate::meerkat_machine::fail_runtime_loop_run(
+        &driver_of(&machine, &session_id).await,
+        run_id,
+        meerkat_core::lifecycle::core_executor::CoreApplyFailureCause::executor_internal(
+            "ordinary apply failure",
+        ),
+        crate::meerkat_machine::FailedRunContributorDisposition::Replayed,
+    )
+    .await
+    .expect("the failed run terminalizes");
+    assert_eq!(
+        (
+            stored(&machine, &session_id, &input_id).await,
+            handle.end_answer_owed(interaction),
+            handle.inbound_message_sender(interaction),
+            runtime.sent(),
+        ),
+        (
+            "Queued, attempts 1, run on record false".to_string(),
+            None,
+            Some(sender),
+            Vec::new(),
+        ),
+        "after the failed run: (the stored input, the answer owed, the sender on record, \
+         answers sent)"
+    );
+
+    let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+    let reset = crate::traits::RuntimeControlPlane::reset(machine.as_ref(), &runtime_id)
+        .await
+        .map(|report| format!("reset, {} abandoned", report.inputs_abandoned))
+        .unwrap_or_else(|error| format!("reset failed: {error}"));
+    assert_eq!(
+        (
+            reset,
+            handle.end_answer_owed(interaction),
+            handle.inbound_message_sender(interaction),
+            runtime.sent(),
+        ),
+        (
+            "reset, 1 abandoned".to_string(),
+            unfinished(sender),
+            None,
+            Vec::new(),
+        ),
+        "after the reset, the session living on: (the reset's answer, the answer owed, the \
+         sender on record, answers sent)"
+    );
+
+    let retired = crate::traits::RuntimeControlPlane::retire(machine.as_ref(), &runtime_id)
+        .await
+        .map(|report| format!("retired, {} abandoned", report.inputs_abandoned))
+        .unwrap_or_else(|error| format!("retire failed: {error}"));
+    assert_eq!(
+        (retired, runtime.sent(), handle.end_answer_owed(interaction)),
+        (
+            "retired, 0 abandoned".to_string(),
+            vec![(interaction, sender, PeerInputEndOutcome::EndedUnfinished)],
+            None,
+        ),
+        "at the retire, the session's next end: (the retire's answer, answers sent, still \
+         owed)"
     );
 }

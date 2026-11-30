@@ -26995,6 +26995,11 @@ pub enum TransitionId {
     PeerMarkedInputSessionEndedMessageRunning,
     PeerMarkedInputSessionEndedMessageRetired,
     PeerMarkedInputSessionEndedMessageStopped,
+    PeerInputEndedSettledMessageIdle,
+    PeerInputEndedSettledMessageAttached,
+    PeerInputEndedSettledMessageRunning,
+    PeerInputEndedSettledMessageRetired,
+    PeerInputEndedSettledMessageStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

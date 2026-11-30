@@ -240,7 +240,9 @@ pub enum InboundIdClaim {
 ///   has succeeded and its publication has been prepared;
 /// - a destroy of the runtime, once every step of it has succeeded;
 /// - a stop of the runtime that leaves its registration standing;
-/// - an unregister of the registration, whose teardown stops the runtime.
+/// - an unregister of the registration, whose teardown stops the runtime,
+///   also the one the runtime starts itself when an executor reports that
+///   its session requires teardown and the loop exits.
 ///
 /// The pass of a retire, of a stop and of an unregister runs in work the
 /// runtime owns. The pass of a destroy and of the sweep runs in the future
@@ -298,6 +300,10 @@ pub enum InboundIdClaim {
 ///   owed the answer does not learn whether it reached the peer. An answer
 ///   the pass had not reached stays owed and is sent at the next end of the
 ///   same registration, if one comes.
+/// - An input whose run failed and that went back to its lane has not
+///   ended, and the peer's record stands. Its delivery has no waiter left
+///   to observe a later end: when it ends while its session lives on, its
+///   answer is owed and is sent at the session's next end, if one comes.
 /// - A session whose comms drain serves no runtime runs no pass: what is
 ///   owed stays owed, unsent.
 /// - A stop whose cleanup fails runs no pass: what is still owed then is

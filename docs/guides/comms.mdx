@@ -729,7 +729,9 @@ ends at:
   succeeded and its publication has been prepared;
 - a destroy of its runtime, once every step of it has succeeded;
 - a stop of its runtime that leaves the registration standing;
-- an unregister of its registration, whose teardown stops the runtime.
+- an unregister of its registration, whose teardown stops the runtime, also
+  the one the runtime starts itself when an executor reports that its session
+  requires teardown and the loop exits.
 
 Each of these runs a pass that sends what is owed. The pass of a retire, of a
 stop and of an unregister runs in work the runtime owns. The pass of a
@@ -768,6 +770,10 @@ learned nothing about its input.
   that owed the answer does not learn whether it reached the peer. An answer
   the pass had not reached stays owed and is sent at the next end of the
   same registration, if one comes.
+- An input whose run failed and that went back to its lane has not ended,
+  and the peer's record stands. Its delivery has no waiter left to observe a
+  later end: when it ends while its session lives on, its answer is owed and
+  is sent at the session's next end, if one comes.
 - A session whose comms drain serves no runtime runs no pass.
 - A stop whose cleanup fails runs no pass: what is still owed then is sent at
   a retry of the stop or at the registration's next end, if one comes. An

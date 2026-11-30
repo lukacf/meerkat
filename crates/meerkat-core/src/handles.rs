@@ -3293,9 +3293,14 @@ pub trait PeerInteractionHandle: Send + Sync {
         ))
     }
 
-    /// Fire `PeerMessageInputSettled { corr_id, sender }` when the input of
-    /// the inbound plain message `corr_id` from `sender` ended and no answer
-    /// is owed for it: its sender record ends. Returns whether a record was
+    /// Fire `PeerMessageInputSettled { corr_id, sender }` for the inbound
+    /// plain message `corr_id` from `sender` when its delivery recorded the
+    /// sender and nothing was admitted with an input to end: its sender
+    /// record ends. The record of an admitted input is not ended this way:
+    /// the machine ends it when the runtime reports that input's end, and
+    /// a completion waiter that resolved is no proof of an end (it also
+    /// resolves when a run failed and the input was queued again).
+    /// Returns whether a record was
     /// removed; an id with no record of that sender is `Ok(false)`, which is
     /// also the default. So is a record the machine keeps because the
     /// message's input was abandoned with its effect already in the

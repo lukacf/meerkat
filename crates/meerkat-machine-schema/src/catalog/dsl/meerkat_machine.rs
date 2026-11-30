@@ -43029,14 +43029,15 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
-        // A plain message's input from `sender` ended in a way that owes no
-        // answer: its sender record ends. Those ways are a run that took
-        // the input and finished with it, and the two ends of a queued
-        // input that are no abandon: superseded by a later input, or
-        // coalesced into an aggregate. Neither of those two is reported to
-        // the sender: the input that replaced or absorbed it has an end of
-        // its own. The record must be that sender's: an id identifies
-        // nothing alone here either. Same phases as the claim.
+        // A plain message's delivery from `sender` recorded its sender and
+        // nothing was admitted with an input to end: its sender record
+        // ends, on the shell's word, since the machine holds no input to
+        // judge. The record of an admitted input does not end here: it ends
+        // with the input, by `PeerInputEndedSettledMessage` (a run finished
+        // with it, a later input superseded it, an aggregate absorbed it)
+        // or by the arms of an abandon. The record must be that sender's:
+        // an id identifies nothing alone here either. Same phases as the
+        // claim.
         transition PeerMessageInputSettled {
             per_phase [Idle, Attached, Running, Retired, Stopped, Destroyed]
             on input PeerMessageInputSettled { corr_id, sender }
@@ -43285,6 +43286,38 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {}
             to Idle
             emit InboundPeerIdClaimResolved { verdict: InboundPeerIdClaimVerdict::Unclaimed }
+        }
+
+        // Appended last. The input of this plain message reached a terminal
+        // phase that is no abandon: a run took it and finished with it, a
+        // later input superseded it, or an aggregate absorbed it. Nothing
+        // is owed for it and its sender's record ends. The driver reports
+        // this end as it reports an abandon, and the machine reads the
+        // phase from its own record of the input. An input whose run
+        // failed and that went back to its lane has not ended: no report
+        // is made for it, its record stands, and its later end is judged
+        // by the arms above. A request has no such arm: its record ends
+        // with its reply or with its input's abandon. Same phases as
+        // `AbandonInput`'s.
+        transition PeerInputEndedSettledMessage {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerInputEnded { corr_id, sender, is_request, input_id }
+            guard "message_input" { is_request == false }
+            guard "ended_with_no_abandon" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Consumed)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Superseded)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Coalesced)
+            }
+            guard "message_on_record_for_sender" {
+                self.inbound_peer_message_senders.contains_key(corr_id)
+                && self.inbound_peer_message_senders.get(corr_id).get("value") == sender
+            }
+            guard "not_a_request" { !self.inbound_peer_requests.contains_key(corr_id) }
+            guard "not_marked" { !self.peer_inputs_ended_in_history.contains(corr_id) }
+            update {
+                self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
         }
     }
         }

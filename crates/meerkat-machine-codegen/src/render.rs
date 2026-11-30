@@ -868,6 +868,11 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "PeerMarkedInputSessionEndedMessageRunning",
     "PeerMarkedInputSessionEndedMessageRetired",
     "PeerMarkedInputSessionEndedMessageStopped",
+    "PeerInputEndedSettledMessageIdle",
+    "PeerInputEndedSettledMessageAttached",
+    "PeerInputEndedSettledMessageRunning",
+    "PeerInputEndedSettledMessageRetired",
+    "PeerInputEndedSettledMessageStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

@@ -41733,6 +41733,71 @@ ResolveInboundPeerIdClaimUnclaimedDestroyed(corr_id, sender, is_message) ==
     /\ UnchangedFrame_6e87dff9f26a8c08
 
 
+PeerInputEndedSettledMessageIdle(corr_id, sender, is_request, input_id) ==
+    /\ phase = "Idle"
+    /\ (is_request = FALSE)
+    /\ (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
+    /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ ~((corr_id \in peer_inputs_ended_in_history))
+    /\ phase' = "Idle"
+    /\ model_step_count' = model_step_count + 1
+    /\ inbound_peer_message_senders' = MapRemove(inbound_peer_message_senders, corr_id)
+    /\ UnchangedFrame_2ae9df5bac71c6a7
+
+
+PeerInputEndedSettledMessageAttached(corr_id, sender, is_request, input_id) ==
+    /\ phase = "Attached"
+    /\ (is_request = FALSE)
+    /\ (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
+    /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ ~((corr_id \in peer_inputs_ended_in_history))
+    /\ phase' = "Attached"
+    /\ model_step_count' = model_step_count + 1
+    /\ inbound_peer_message_senders' = MapRemove(inbound_peer_message_senders, corr_id)
+    /\ UnchangedFrame_2ae9df5bac71c6a7
+
+
+PeerInputEndedSettledMessageRunning(corr_id, sender, is_request, input_id) ==
+    /\ phase = "Running"
+    /\ (is_request = FALSE)
+    /\ (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
+    /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ ~((corr_id \in peer_inputs_ended_in_history))
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ inbound_peer_message_senders' = MapRemove(inbound_peer_message_senders, corr_id)
+    /\ UnchangedFrame_2ae9df5bac71c6a7
+
+
+PeerInputEndedSettledMessageRetired(corr_id, sender, is_request, input_id) ==
+    /\ phase = "Retired"
+    /\ (is_request = FALSE)
+    /\ (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
+    /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ ~((corr_id \in peer_inputs_ended_in_history))
+    /\ phase' = "Retired"
+    /\ model_step_count' = model_step_count + 1
+    /\ inbound_peer_message_senders' = MapRemove(inbound_peer_message_senders, corr_id)
+    /\ UnchangedFrame_2ae9df5bac71c6a7
+
+
+PeerInputEndedSettledMessageStopped(corr_id, sender, is_request, input_id) ==
+    /\ phase = "Stopped"
+    /\ (is_request = FALSE)
+    /\ (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Consumed")) THEN TRUE ELSE (IF ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Superseded")) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_phases) THEN Some((IF input_id \in DOMAIN input_phases THEN input_phases[input_id] ELSE "None")) ELSE None) = Some("Coalesced"))))
+    /\ ((IF ~((corr_id \in DOMAIN inbound_peer_message_senders)) THEN TRUE ELSE (corr_id \in DOMAIN inbound_peer_message_senders)) /\ ((corr_id \in DOMAIN inbound_peer_message_senders) /\ ((inbound_peer_message_senders)[corr_id] = sender)))
+    /\ ~((corr_id \in DOMAIN inbound_peer_requests))
+    /\ ~((corr_id \in peer_inputs_ended_in_history))
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ inbound_peer_message_senders' = MapRemove(inbound_peer_message_senders, corr_id)
+    /\ UnchangedFrame_2ae9df5bac71c6a7
+
+
 Next ==
     \/ Initialize
     \/ (phase = "Idle") /\ \E arg_session_id \in SessionIdValues : \E candidate_id \in StringValues : \E candidate_run_id \in RunIdValues : \E class \in DurableTailRecoveryClassValues : \E observed_lifecycle \in DurableRecoveryObservedLifecycleValues : \E observed_current_run \in DurableRecoveryObservedRunValues : \E last_committed_sequence \in 0..2 : \E prior_commit \in DurableRecoveryPriorCommitValues : \E input_evidence \in DurableRecoveryInputEvidenceValues : \E ownership \in DurableRecoveryOwnershipValues : AuthorizeDurableTailRecoveryCommitIdle(arg_session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, ownership)
@@ -44753,6 +44818,11 @@ Next ==
     \/ (phase = "Retired") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in OptionPeerIdValues : \E is_message \in BOOLEAN : ResolveInboundPeerIdClaimUnclaimedRetired(corr_id, sender, is_message)
     \/ (phase = "Stopped") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in OptionPeerIdValues : \E is_message \in BOOLEAN : ResolveInboundPeerIdClaimUnclaimedStopped(corr_id, sender, is_message)
     \/ (phase = "Destroyed") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in OptionPeerIdValues : \E is_message \in BOOLEAN : ResolveInboundPeerIdClaimUnclaimedDestroyed(corr_id, sender, is_message)
+    \/ (phase = "Idle") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : \E input_id \in StringValues : PeerInputEndedSettledMessageIdle(corr_id, sender, FALSE, input_id)
+    \/ (phase = "Attached") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : \E input_id \in StringValues : PeerInputEndedSettledMessageAttached(corr_id, sender, FALSE, input_id)
+    \/ (phase = "Running") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : \E input_id \in StringValues : PeerInputEndedSettledMessageRunning(corr_id, sender, FALSE, input_id)
+    \/ (phase = "Retired") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : \E input_id \in StringValues : PeerInputEndedSettledMessageRetired(corr_id, sender, FALSE, input_id)
+    \/ (phase = "Stopped") /\ \E corr_id \in PeerCorrelationIdValues : \E sender \in PeerIdValues : \E input_id \in StringValues : PeerInputEndedSettledMessageStopped(corr_id, sender, FALSE, input_id)
     \/ TerminalStutter
 
 live_delegation_steer_records_are_authorized_and_single == ((DOMAIN live_delegation_steer_digest_by_continuation = DOMAIN live_delegation_steer_operation_by_continuation) /\ (DOMAIN live_delegation_steer_reconciliation_by_continuation = DOMAIN live_delegation_steer_operation_by_continuation) /\ (\A continuation_id \in DOMAIN live_delegation_steer_delivered_by_continuation : (continuation_id \in DOMAIN live_delegation_steer_operation_by_continuation)))

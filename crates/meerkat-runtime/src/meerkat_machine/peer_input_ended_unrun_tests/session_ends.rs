@@ -29,7 +29,12 @@
 //!   `an_interrupted_input_is_answered_once_when_the_runtime_is_stopped`
 //!   (`stop_end`);
 //! - the registration's unregister, whose teardown stops the runtime:
-//!   [`an_interrupted_input_is_answered_once_when_its_registration_is_unregistered`].
+//!   [`an_interrupted_input_is_answered_once_when_its_registration_is_unregistered`];
+//! - the unregister the runtime starts itself when an executor reports that
+//!   its session requires teardown and the loop exits, for an input the
+//!   failed run held and one that waited behind it (no marked record):
+//!   `a_loop_that_stops_by_itself_answers_what_its_run_held_and_what_waited_behind_it`
+//!   in `comms_drain::tests::peer_input_ended_unrun`.
 //!
 //! A destroy whose step fails after its durable commit or whose task ends
 //! before it answers, and a destroy or a sweep of a retired runtime whose

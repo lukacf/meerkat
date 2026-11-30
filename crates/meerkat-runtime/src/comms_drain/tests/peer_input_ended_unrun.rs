@@ -938,3 +938,6 @@ async fn an_id_is_free_for_another_peer_once_the_message_that_held_it_ended_and_
     );
     drain.abort();
 }
+
+/// A loop that stops by itself, and the path of its watcher.
+mod loop_stops_by_itself;

@@ -1,21 +1,25 @@
-//! Ends that answer nothing, and answers that stay owed: the explicit gaps.
+//! Ends that answer nothing, and answers that are lost or stay owed: the
+//! explicit gaps.
 //!
 //! An answer for an accepted peer input that ended is the machine's fact
-//! while it is owed, and it is held in memory only. It leaves when the
-//! machine's shell hands it to the transport: at the input's own end by its
-//! completion bridge, or at the next retire, destroy, stop, retired sweep or
-//! unregister of the same registration, if one comes. Nothing else sends it
-//! and nothing persists it, so these paths lose it or leave it, and each is
-//! stated here as it is:
+//! while it is owed, and it is held in memory only. It stops being owed when
+//! the machine's shell claims it to send it, before the transport is tried:
+//! at the input's own end by its completion bridge, or at the next retire,
+//! destroy, stop, retired sweep or unregister of the same registration, if
+//! one comes. Nothing else sends it and nothing persists it, so these paths
+//! lose it or leave it, and each is stated here as it is:
 //!
 //! - a degraded registration is discarded and reloaded from its store with
 //!   no stop, retire or unregister: nothing is sent, and its successor holds
 //!   no record of the peers its accepted inputs came from
 //!   ([`a_degraded_registration_is_discarded_and_its_senders_read_nothing`]);
-//! - the pass that sends what is owed at an end is bounded: an answer the
-//!   runtime does not hand off within the bound is not sent at that end and
-//!   stays owed, in memory, for the next end of the same registration
-//!   ([`an_answer_not_handed_off_within_the_bound_stays_owed_for_the_next_end`]);
+//! - the pass that sends what is owed at an end is bounded, and each answer
+//!   is claimed before its frame is handed to the transport: an answer whose
+//!   send is in flight when the bound fires is already claimed, is not sent
+//!   and is not owed any more, so it is lost. An answer the pass had not
+//!   reached stays owed, in memory, and is sent at the next end of the same
+//!   registration, if one comes
+//!   ([`an_answer_in_flight_at_the_bound_is_lost_and_one_not_reached_stays_owed`]);
 //! - a registration whose drain serves no runtime has no sender at its
 //!   unregister: the entry is left and its handles are closed
 //!   (`an_unrun_end_owes_one_answer` in the parent module, at its
@@ -136,17 +140,19 @@ async fn a_degraded_registration_is_discarded_and_its_senders_read_nothing() {
     );
 }
 
-/// The runtime a session's drain serves, whose send of an owed answer does
-/// not return while `stalled` holds, and answers as `RecordingAnswers` does
-/// once it is cleared.
-struct StallingAnswers {
+/// The runtime a session's drain serves, with the production sender's order
+/// (`meerkat_comms::CommsRuntime::send_peer_input_end_answer`): it reads
+/// what is owed, claims the entry, and only then awaits the transport. The
+/// transport does not return while `stalled` holds; once it is cleared the
+/// frame is "sent" and recorded, as `RecordingAnswers` records it.
+struct StallingTransport {
     notify: Arc<crate::tokio::sync::Notify>,
     peer_handle: Arc<dyn PeerInteractionHandle>,
     stalled: std::sync::atomic::AtomicBool,
     sent: std::sync::Mutex<Vec<(PeerCorrelationId, PeerId, PeerInputEndOutcome)>>,
 }
 
-impl StallingAnswers {
+impl StallingTransport {
     fn sent(&self) -> Vec<(PeerCorrelationId, PeerId, PeerInputEndOutcome)> {
         self.sent
             .lock()
@@ -156,7 +162,7 @@ impl StallingAnswers {
 }
 
 #[async_trait::async_trait]
-impl meerkat_core::agent::CommsRuntime for StallingAnswers {
+impl meerkat_core::agent::CommsRuntime for StallingTransport {
     fn inbox_notify(&self) -> Arc<crate::tokio::sync::Notify> {
         self.notify.clone()
     }
@@ -169,9 +175,6 @@ impl meerkat_core::agent::CommsRuntime for StallingAnswers {
         &self,
         in_reply_to: meerkat_core::InteractionId,
     ) -> Result<meerkat_core::comms::SendReceipt, meerkat_core::comms::SendError> {
-        if self.stalled.load(std::sync::atomic::Ordering::Acquire) {
-            std::future::pending::<()>().await;
-        }
         let corr_id = PeerCorrelationId::from_uuid(in_reply_to.0);
         let Some(owed) = self.peer_handle.end_answer_owed(corr_id) else {
             return Err(meerkat_core::comms::SendError::Validation(
@@ -181,6 +184,10 @@ impl meerkat_core::agent::CommsRuntime for StallingAnswers {
         self.peer_handle
             .end_answer_claimed(corr_id, owed.addressee)
             .map_err(|error| meerkat_core::comms::SendError::Validation(error.to_string()))?;
+        // The transport: the entry is claimed by now, as in production.
+        if self.stalled.load(std::sync::atomic::Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
         self.sent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -193,18 +200,24 @@ impl meerkat_core::agent::CommsRuntime for StallingAnswers {
     }
 }
 
-/// THE BOUNDED PASS. A queued peer message ends without a run at a retire.
-/// The runtime the session's drain serves does not hand the answer off: the
-/// retire's pass stops at its bound and the retire returns. The answer is
-/// not sent at that end and no later attempt is scheduled for it: it stays
-/// owed, in memory. The destroy that follows is the next end of the same
-/// registration; its runtime hands the answer off, and it is sent there,
-/// once. Had no further end come, the sender would have read nothing.
+/// THE BOUNDED PASS. Two queued peer messages end without a run at a retire,
+/// and the transport of the runtime the session's drain serves does not
+/// return. The retire's pass takes one answer, claims it and awaits the
+/// transport; the bound fires and the retire returns.
+///
+/// - The answer that was in flight is LOST: it was claimed before the
+///   transport was tried, so it is not owed any more, and it was not sent.
+///   Nothing sends it later, at this registration's next end or ever.
+/// - The answer the pass had not reached stays owed, in memory. No later
+///   attempt is scheduled for it. The destroy that follows is the next end
+///   of the same registration: its transport returns, and that answer is
+///   sent there, once. Had no further end come, it would have stayed unsent
+///   too.
 #[tokio::test]
-async fn an_answer_not_handed_off_within_the_bound_stays_owed_for_the_next_end() {
+async fn an_answer_in_flight_at_the_bound_is_lost_and_one_not_reached_stays_owed() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, handle) = idle_session(&machine).await;
-    let runtime = Arc::new(StallingAnswers {
+    let runtime = Arc::new(StallingTransport {
         notify: Arc::new(crate::tokio::sync::Notify::new()),
         peer_handle: Arc::clone(&handle),
         stalled: std::sync::atomic::AtomicBool::new(true),
@@ -214,17 +227,19 @@ async fn an_answer_not_handed_off_within_the_bound_stays_owed_for_the_next_end()
         .test_authorize_direct_comms_drain_runtime(&session_id, runtime.clone())
         .await
         .expect("the drain's runtime is installed");
-    let interaction = PeerCorrelationId::new();
     let sender = PeerId::new();
-    let (_input_id, _waiter) = admit(
-        &machine,
-        &session_id,
-        &handle,
-        Kind::Message,
-        interaction,
-        sender,
-    )
-    .await;
+    let interactions = [PeerCorrelationId::new(), PeerCorrelationId::new()];
+    for interaction in interactions {
+        let (_input_id, _waiter) = admit(
+            &machine,
+            &session_id,
+            &handle,
+            Kind::Message,
+            interaction,
+            sender,
+        )
+        .await;
+    }
 
     let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
     let retired = tokio::time::timeout(
@@ -235,11 +250,22 @@ async fn an_answer_not_handed_off_within_the_bound_stays_owed_for_the_next_end()
     .expect("the retire returns at the bound of its pass")
     .map(|report| report.inputs_abandoned)
     .map_err(|error| error.to_string());
+    // Which of the two the pass took first is the machine's own order.
+    let still_owed: Vec<PeerCorrelationId> = interactions
+        .into_iter()
+        .filter(|interaction| handle.end_answer_owed(*interaction).is_some())
+        .collect();
     assert_eq!(
-        (retired, runtime.sent(), handle.end_answer_owed(interaction)),
-        (Ok(1), Vec::new(), unrun(sender)),
-        "at the retire whose runtime stalled: (inputs it abandoned, answers sent, the answer \
-         still owed)"
+        (retired, runtime.sent(), still_owed.len()),
+        (Ok(2), Vec::new(), 1),
+        "at the retire whose transport stalled: (inputs it abandoned, answers sent, answers \
+         still owed): one was claimed and is in flight, the other was not reached"
+    );
+    let not_reached = still_owed[0];
+    assert_eq!(
+        handle.end_answer_owed(not_reached),
+        unrun(sender),
+        "the answer the pass had not reached is still owed, as it was"
     );
 
     runtime
@@ -250,11 +276,15 @@ async fn an_answer_not_handed_off_within_the_bound_stays_owed_for_the_next_end()
         .map(|_| ())
         .expect("destroy");
     assert_eq!(
-        (runtime.sent(), handle.end_answer_owed(interaction)),
         (
-            vec![(interaction, sender, PeerInputEndOutcome::EndedWithoutRun)],
-            None
+            runtime.sent(),
+            interactions.map(|interaction| handle.end_answer_owed(interaction)),
         ),
-        "at the destroy that followed: (answers sent, still owed)"
+        (
+            vec![(not_reached, sender, PeerInputEndOutcome::EndedWithoutRun)],
+            [None, None],
+        ),
+        "at the destroy that followed: (answers sent, what is still owed for the two): the \
+         answer that was in flight at the bound is neither sent nor owed"
     );
 }

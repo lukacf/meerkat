@@ -697,6 +697,104 @@ async function settled(page) {
   await page.waitForTimeout(150);
 }
 
+// How long a fact may take to hold before its check fails. Generous: it only
+// ends the wait on a page that never gets there; a slow runner is waited for.
+const FACT_BOUND_MS = 20000;
+// A fact holds once it was read on every one of this many animation frames
+// in a row, over at least this long, with the transcript at rest among them.
+const FACT_QUIET_FRAMES = 12;
+const FACT_QUIET_MS = 300;
+
+/// Waits on a fact, not for a time: whether the turn at `index` is shown in
+/// view and the transcript has come to rest with it there. Read once per
+/// animation frame. The turn is shown when it is in the transcript, not
+/// hidden, and not parked (a parked turn carries its measured size as
+/// `contain-intrinsic-block-size`, which the window takes away when it mounts
+/// the turn; the attribute alone can be removed by the caller). It is in view
+/// when its box overlaps the transcript's. The transcript is at rest while
+/// its scroll position, its scroll height, its turns in the DOM and the
+/// turn's own box stand still from one frame to the next.
+///
+/// Resolves with the last reading and `held`: true once the turn was shown in
+/// view on every frame of a quiet window, false when FACT_BOUND_MS passed
+/// first. `trail` is what the readings said over time (each change of state
+/// with its time), so a failure says what happened and when.
+function turnShownInView(page, index) {
+  return page.evaluate(({ index, boundMs, quietFrames, quietMs }) => new Promise((resolve) => {
+    const read = () => {
+      const body = document.querySelector(".conv__body");
+      const turn = document.querySelector(`.conv__body > [data-chat-turn-index="${index}"]`);
+      const view = body.getBoundingClientRect();
+      const box = turn ? turn.getBoundingClientRect() : null;
+      const reading = {
+        present: Boolean(turn),
+        hidden: turn ? turn.getAttribute("hidden") : null,
+        parkedSize: turn ? turn.style.getPropertyValue("contain-intrinsic-block-size") : "",
+        top: box ? Math.round((box.top - view.top) * 10) / 10 : null,
+        bottom: box ? Math.round((box.bottom - view.top) * 10) / 10 : null,
+        viewHeight: Math.round(view.height * 10) / 10,
+        scrollTop: body.scrollTop,
+        scrollHeight: body.scrollHeight,
+        turnsInDom: body.querySelectorAll(":scope > [data-chat-turn-index]").length,
+        turnsShown: body.querySelectorAll(":scope > [data-chat-turn-index]:not([hidden])").length,
+      };
+      reading.inView = Boolean(box) && box.bottom > view.top && box.top < view.bottom;
+      reading.state = !reading.present ? "gone"
+        : reading.hidden !== null ? "hidden"
+          : reading.parkedSize !== "" ? "parked"
+            : reading.inView ? "shown in view" : "out of view";
+      return reading;
+    };
+    const started = performance.now();
+    const trail = [];
+    let frames = 0;
+    let framesShown = 0;
+    let quiet = 0;
+    let quietSince = started;
+    let lastRest = null;
+    let last = null;
+    let done = false;
+    const finish = (held, stopped) => {
+      if (done) return;
+      done = true;
+      resolve({ ...(last ?? read()), held, frames, framesShown, ms: Math.round(performance.now() - started), trail, framesStopped: Boolean(stopped) });
+    };
+    const step = () => {
+      if (done) return;
+      const now = performance.now();
+      const reading = read();
+      frames += 1;
+      const ok = reading.state === "shown in view";
+      if (ok) framesShown += 1;
+      if (!last || last.state !== reading.state) {
+        if (trail.length < 16) trail.push(`${Math.round(now - started)} ms: ${reading.state}`);
+      }
+      const rest = [reading.scrollTop, reading.scrollHeight, reading.turnsInDom, reading.turnsShown, reading.top, reading.bottom].join(" ");
+      if (ok && rest === lastRest) quiet += 1;
+      else { quiet = ok ? 1 : 0; quietSince = now; }
+      lastRest = rest;
+      last = reading;
+      if (ok && quiet >= quietFrames && now - quietSince >= quietMs) return finish(true);
+      if (now - started >= boundMs) return finish(false);
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+    // Frames can stop (a page that is not drawn): the wait still ends.
+    setTimeout(() => finish(false, true), boundMs + 2000);
+  }), { index, boundMs: FACT_BOUND_MS, quietFrames: FACT_QUIET_FRAMES, quietMs: FACT_QUIET_MS });
+}
+
+/// What a reading of turnShownInView that did not hold says: which of the
+/// things it can be, with the values measured.
+function notShownInView(reading) {
+  const what = reading.state === "gone" ? "the turn is gone from the transcript"
+    : reading.state === "hidden" ? `the turn is hidden again (hidden="${reading.hidden}")`
+      : reading.state === "parked" ? `the window never mounted the turn (it is still parked at ${reading.parkedSize}; only this check's own removal of the attribute shows it)`
+        : reading.state === "out of view" ? `the turn is out of view (its box runs from ${reading.top} to ${reading.bottom} px, measured down from the transcript's top edge; the transcript is ${reading.viewHeight} px high)`
+          : "the turn is shown in view but the transcript never came to rest";
+  return `${what}; scrollTop ${reading.scrollTop}, scrollHeight ${reading.scrollHeight}, turns in the DOM ${reading.turnsInDom} (${reading.turnsShown} shown); shown in view on ${reading.framesShown} of ${reading.frames} frames read in ${reading.ms} ms${reading.framesStopped ? " (animation frames stopped)" : ""}; over time: ${reading.trail.join(", ")}`;
+}
+
 function transcriptState(page) {
   return page.evaluate(() => {
     const body = document.querySelector(".conv__body");
@@ -844,15 +942,11 @@ async function findBand(windowed, oracle, turns) {
       turn.scrollIntoView({ block: "center" });
       return { scrollHeight };
     }, target);
-    await settled(windowed); await settled(windowed);
-    const after = await windowed.evaluate((index) => {
-      const body = document.querySelector(".conv__body");
-      const turn = document.querySelector(`.conv__body > [data-chat-turn-index="${index}"]`);
-      if (!turn) return null;
-      const a = turn.getBoundingClientRect(), b = body.getBoundingClientRect();
-      return { scrollHeight: body.scrollHeight, hidden: turn.hasAttribute("hidden"), visible: a.bottom > b.top && a.top < b.bottom };
-    }, target);
-    if (!after || after.hidden || !after.visible) failures.push(`turns=${turns}: a find match in parked turn ${Number(target) + 1} did not leave it shown in view`);
+    // The fact, not a pause: how long the window takes to mount the turn and
+    // the transcript to come to rest depends on the runner.
+    const after = await turnShownInView(windowed, target);
+    if (process.env.EQUIVALENCE_DEBUG) process.stdout.write(`  find match in parked turn ${Number(target) + 1}: ${after.held ? "held" : "not held"} after ${after.frames} frames in ${after.ms} ms; over time: ${after.trail.join(", ")}\n`);
+    if (!after.held) failures.push(`turns=${turns}: a find match in parked turn ${Number(target) + 1} did not leave it shown in view within ${FACT_BOUND_MS} ms: ${notShownInView(after)}`);
     else if (Math.abs(after.scrollHeight - before.scrollHeight) > 0.5) failures.push(`turns=${turns}: revealing a parked turn changed the scroll height (${before.scrollHeight} to ${after.scrollHeight})`);
   }
   return failures;

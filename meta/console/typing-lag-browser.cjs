@@ -948,7 +948,7 @@ async function noiseFloor(left, right, turns, clipOf, positions) {
 /// How often a comparison's first captures differed, so that it had to wait
 /// for pages at rest, and the longest such wait: a trend to watch, in the
 /// summary line of each comparison.
-const waitWords = (waits) => (waits.positions === 0 ? "first captures equal at every position" : `first captures differed at ${waits.positions} positions (longest wait for rest ${waits.longestMs} ms)`);
+const waitWords = (waits) => (waits.positions === 0 ? "first captures equal at every position" : `first captures differed at ${waits.positions} ${waits.positions === 1 ? "position" : "positions"} (longest wait for rest ${waits.longestMs} ms)`);
 
 async function equivalence(browser, baseUrl, turns) {
   const failures = [];

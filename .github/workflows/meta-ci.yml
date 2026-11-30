@@ -23,7 +23,8 @@ name: Meta CI
 # Budget: the root CI's, with the root CI's own step. On a pull request the
 # lanes' execution path (each job's run time plus the jobs it waits for, the
 # classification included; runner queue excluded) may take 1080 s and the
-# push-to-terminal time without runner queue 1200 s; a push or a dispatch
+# push-to-terminal time without runner queue, and without the wait before
+# the attempt's first job was created, 1200 s; a push or a dispatch
 # only reports them. The gate runs ci.yml's "Enforce lane execution budget"
 # step, copied byte for byte (scripts/ci-release-projection-selftest.mjs and
 # meta/scripts/test_ci_workflow.py fail on any difference), with this
@@ -301,7 +302,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # One gateway build took 57 minutes; the suite runs after it.
+    timeout-minutes: 90
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -2904,6 +2906,13 @@ jobs:
 
           API_RETRY_DELAYS = [int(delay) for delay in os.environ.get("API_RETRY_DELAYS", "").split()]
           SERVER_ERROR = re.compile(r"HTTP 5\d\d")
+          # An attempt whose first job was created less than this many seconds
+          # after the attempt started reads as not held. The Actions service
+          # creates an ordinary run's first job a second or two after the attempt
+          # starts (0 to 2 s on the pull request runs of 2026-11-29 and 30), and
+          # such a run prints and decides exactly as it did before the wait was
+          # read: those seconds stay in the ceiling's figure.
+          HELD_FLOOR_SECONDS = 30
 
 
           def api(path):
@@ -2983,14 +2992,18 @@ jobs:
                   page = api(f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}")[0]
                   attempt_starts.append((n, ts(page["run_started_at"])))
 
+              listings = {}
+
               def attempt_jobs(n):
-                  return [
-                      job
-                      for page in api(
-                          f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
-                      )
-                      for job in page["jobs"]
-                  ]
+                  if n not in listings:
+                      listings[n] = [
+                          job
+                          for page in api(
+                              f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
+                          )
+                          for job in page["jobs"]
+                      ]
+                  return listings[n]
 
               def ran_in(started):
                   number, clock = attempt_starts[0]
@@ -3045,6 +3058,39 @@ jobs:
                           "conclusion": job["conclusion"],
                       }
                   )
+
+              # An attempt's clock starts when the run is requested, but its
+              # first job is created only when the Actions service lets the run
+              # in. Until then the attempt has no job: nothing of it runs and
+              # nothing of it waits for a runner (Meta CI run 46417545300: first
+              # job created 1209 s after the run started, 26 s of execution in
+              # all, verdict runaway at 1235 s). Those seconds are the attempt's
+              # held time. They are read from the attempt's own job listing, over
+              # the jobs that started in that attempt (a listing gives a job it
+              # carried over the re-run's creation time): the earliest creation
+              # time among them. That is the attempt's first job as long as the
+              # jobs that wait for no other job are created together when the
+              # run is let in and one of them starts, which is how the service
+              # creates jobs and is not judged here. A listing that names a job
+              # of the attempt as created after it started does not hold that
+              # attempt's creation times, and the attempt then reads as not held;
+              # so does one whose first job came within HELD_FLOOR_SECONDS.
+              clocks = dict(attempt_starts)
+              held = {}
+              for lane in lanes:
+                  ran = lane["attempt"]
+                  if ran not in held:
+                      own = [
+                          (ts(job["created_at"]), ts(job["started_at"]))
+                          for job in attempt_jobs(ran)
+                          if job.get("created_at") and job.get("started_at") and ran_in(ts(job["started_at"]))[0] == ran
+                      ]
+                      held[ran] = 0
+                      if own and all(created <= started for created, started in own):
+                          wait = int((min(created for created, _ in own) - clocks[ran]).total_seconds())
+                          if wait >= HELD_FLOOR_SECONDS:
+                              held[ran] = wait
+                  lane["held"] = held[ran]
               return lanes
 
 
@@ -3097,8 +3143,9 @@ jobs:
               )
               # The runaway ceiling is measured without runner queue: the
               # 40-job account cap is shared, so queue is reported, never
-              # budgeted.
-              lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"])
+              # budgeted. Neither is the attempt's held time, before its first
+              # job existed.
+              lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
 
           # Lanes that also wait for other lanes (LANE_UPSTREAMS; this
           # workflow's lanes wait for none and leave it unset; Meta CI, which
@@ -3137,7 +3184,7 @@ jobs:
                       lane["path_queued"] = lane["queued"] + (
                           longest["path_queued"] if longest["attempt"] == lane["attempt"] else 0
                       )
-                      lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"])
+                      lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
                       extended = True
               if not extended:
                   break
@@ -3167,6 +3214,7 @@ jobs:
           exec_path = exec_critical["exec_path"]
           terminal = critical["terminal"]
           queued = critical["path_queued"]
+          held = critical["held"]
           exec_terminal = runaway_critical["exec_terminal"]
 
           # The verdict is the measurement; only pull requests fail on it.
@@ -3174,7 +3222,7 @@ jobs:
               verdict_type = "runaway"
           elif exec_path > max_exec:
               verdict_type = "exec_over_budget"
-          elif queued >= queue_warn:
+          elif queued >= queue_warn or held >= queue_warn:
               verdict_type = "queue_delayed"
           else:
               verdict_type = "within_budget"
@@ -3197,17 +3245,34 @@ jobs:
               f"timeout-minutes bounds it."
               for lane in outside
           ]
+          # What a held attempt's lines add; an attempt that was not held
+          # prints what it always printed.
+          def before_first(lane):
+              return f" and {lane['held']} s before the attempt's first job was created" if lane["held"] else ""
+
+          left_out = "runner queue" + (
+              " and the wait for the attempt's first job" if runaway_critical["held"] else ""
+          )
+          held_notes = [
+              f"Attempt {ran}: of its jobs that started, the first was created {seconds} s after the attempt "
+              f"started. The ceiling and the table's last time column leave those seconds out, as they leave "
+              f"out runner queue."
+              for ran, seconds in sorted({lane["attempt"]: lane["held"] for lane in lanes}.items())
+              if seconds
+          ]
           verdict = (
               f"Lane execution: {exec_path}/{max_exec} s (execution critical path: {exec_critical['name']}); "
               f"push-to-terminal: {terminal} s (critical path: {critical['name']}, "
-              f"attempt {critical['attempt']}, {queued} s of it runner queue); "
-              f"push-to-terminal excluding runner queue: {exec_terminal}/{max_terminal} s "
+              f"attempt {critical['attempt']}, {queued} s of it runner queue{before_first(critical)}); "
+              f"push-to-terminal excluding {left_out}: {exec_terminal}/{max_terminal} s "
               f"(critical path: {runaway_critical['name']}); "
               f"slowest lane: {slowest['name']}, ran {slowest['duration']} s; verdict: {verdict_type}"
               + "".join(f"; outside the budget: {lane['name']}, ran {lane['duration']} s" for lane in outside)
           )
           print(verdict)
           print("\n".join(table))
+          for note in held_notes:
+              print(note)
           for note in outside_notes:
               print(f"::warning title=Guard lane outside the budget::{note}")
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -3218,6 +3283,7 @@ jobs:
                       + "".join(f"Guard lane outside the budget: {note}\n\n" for note in outside_notes)
                       + "\n".join(table)
                       + "\n"
+                      + "".join(f"\n{note}\n" for note in held_notes)
                   )
           output = os.environ.get("GITHUB_OUTPUT")
           if output:
@@ -3227,6 +3293,7 @@ jobs:
                       f"terminal_seconds={terminal}\n"
                       f"terminal_excluding_queue_seconds={exec_terminal}\n"
                       f"queue_seconds={queued}\n"
+                      f"held_seconds={held}\n"
                       f"budget_verdict={verdict_type}\n"
                       "guard_lanes_outside_budget="
                       + json.dumps(
@@ -3250,6 +3317,12 @@ jobs:
                   f"runners on the critical path (classification included); runner queue is reported, "
                   f"not budgeted."
               )
+          if held >= queue_warn:
+              print(
+                  f"::warning title=CI run held before its first job::attempt {critical['attempt']}'s first "
+                  f"job was created {held} s after the attempt started ({critical['name']} is on the critical "
+                  f"path); the wait is reported, not budgeted."
+              )
           failed = False
           if enforce and exec_path > max_exec:
               print(
@@ -3261,8 +3334,9 @@ jobs:
           if enforce and exec_terminal > max_terminal:
               print(
                   f"::error::CI exceeded the {max_terminal}-second push-to-terminal runaway ceiling "
-                  f"excluding runner queue ({exec_terminal} s; critical path {runaway_critical['name']}, "
-                  f"which also waited {runaway_critical['path_queued']} s for runners, not counted)."
+                  f"excluding {left_out} ({exec_terminal} s; critical path {runaway_critical['name']}, "
+                  f"which also waited {runaway_critical['path_queued']} s for runners"
+                  f"{before_first(runaway_critical)}, not counted)."
               )
               failed = True
           if failed:

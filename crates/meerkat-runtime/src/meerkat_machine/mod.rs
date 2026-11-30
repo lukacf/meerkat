@@ -955,6 +955,7 @@ fn input_terminality_parts(
                 }
                 InputAbandonReason::RequeueExpired => dsl::InputAbandonReason::RequeueExpired,
                 InputAbandonReason::ResumeRefused => dsl::InputAbandonReason::ResumeRefused,
+                InputAbandonReason::ResumedRunFailed => dsl::InputAbandonReason::ResumedRunFailed,
             }),
         ),
     }
@@ -8352,6 +8353,61 @@ impl MeerkatMachine {
         }
     }
 
+    /// Deterministically pause the runtime loop of `session_id` the next
+    /// time it has committed the failure of a resumed run with the run's
+    /// inputs ended and is about to close the run's provisional tail. The
+    /// store then holds what a process that dies there leaves. The first
+    /// receiver resolves when the loop reaches the gate; sending on (or
+    /// dropping) the returned sender lets it go on. Exposed only by test
+    /// builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn arm_runtime_loop_before_failed_resumed_run_tail_close_test_hook(
+        &self,
+        session_id: SessionId,
+    ) -> (
+        crate::tokio::sync::oneshot::Receiver<()>,
+        crate::tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = crate::tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = crate::tokio::sync::oneshot::channel();
+        let mut hook = self
+            .test_runtime_loop_before_failed_resumed_run_tail_close
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            hook.is_none(),
+            "runtime-loop failed-resumed-run tail-close test hook already armed"
+        );
+        *hook = Some((session_id, entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn run_runtime_loop_before_failed_resumed_run_tail_close_test_hook(
+        &self,
+        session_id: &SessionId,
+    ) {
+        let armed = {
+            let mut hook = self
+                .test_runtime_loop_before_failed_resumed_run_tail_close
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if hook
+                .as_ref()
+                .is_some_and(|(armed_session_id, _, _)| armed_session_id == session_id)
+            {
+                hook.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, entered_tx, release_rx)) = armed {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+    }
+
     /// Deterministically pause the runtime loop's next terminal run commit
     /// of `session_id` after the store commit landed and before the
     /// committed boundary is acknowledged to the session executor. The
@@ -12311,6 +12367,18 @@ pub struct MeerkatMachineShared {
     /// that misses a session's lock and finds nothing unsettled answers with
     /// it. A cache of one published number: nothing branches on it.
     unsettled_run_last_completed_count: std::sync::atomic::AtomicUsize,
+    /// One-shot deterministic gate after the runtime loop committed the
+    /// failure of a resumed run with the run's inputs ended, and before it
+    /// closes the run's provisional tail: the state a process that dies
+    /// there leaves in the store.
+    #[cfg(any(test, feature = "test-support"))]
+    test_runtime_loop_before_failed_resumed_run_tail_close: StdMutex<
+        Option<(
+            SessionId,
+            crate::tokio::sync::oneshot::Sender<()>,
+            crate::tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// One-shot deterministic gate after the runtime loop's terminal run
     /// commit landed in the store but before the committed boundary is
     /// acknowledged to the session executor (the turn-finalization boundary
@@ -14305,6 +14373,8 @@ impl MeerkatMachine {
                 #[cfg(any(test, feature = "test-support"))]
                 test_retained_run_settle_before_gate: StdMutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
+                test_runtime_loop_before_failed_resumed_run_tail_close: StdMutex::new(None),
+                #[cfg(any(test, feature = "test-support"))]
                 test_runtime_loop_before_boundary_acknowledgement: StdMutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
                 test_attachment_interrupted_notice_handoff: StdMutex::new(None),
@@ -14575,6 +14645,8 @@ impl MeerkatMachine {
                 test_runtime_loop_before_terminal_commit: StdMutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
                 test_retained_run_settle_before_gate: StdMutex::new(None),
+                #[cfg(any(test, feature = "test-support"))]
+                test_runtime_loop_before_failed_resumed_run_tail_close: StdMutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
                 test_runtime_loop_before_boundary_acknowledgement: StdMutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]

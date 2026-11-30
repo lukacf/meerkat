@@ -3073,3 +3073,166 @@ async fn deliveries_drained_before_the_host_binds_its_services_stay_pending_unti
         );
     }
 }
+
+/// A parked consent whose admitted notice input ended with a failed resumed
+/// run stays parked: the delivery owner's round reads the input's end and
+/// withdraws nothing, moves nothing and owes no `Withdrawn` notice. That
+/// end (abandoned, reason `resumed_run_failed`) says the run's committed
+/// rounds may have taken the input, so it proves neither that a run took
+/// the consent nor that none can; the consent is left to its own expiry and
+/// to its owner.
+///
+/// Real here: the parked custody, through the approval owner's own paths;
+/// the queued notice input of a persistent host runtime and the receipt its
+/// admission records; the session's graceful requeue stop, after which the
+/// runtime answers for the input from its stored row; and the next owner's
+/// arming round, which reads that row.
+///
+/// Stood by the test: the notice input's stored row, rewritten to the end a
+/// failed resumed run gives its own inputs. No executor serves this
+/// fixture's session, so no run of it resumes or fails here; that the
+/// runtime writes this end for such an input is shown by the runtime
+/// crate's rows, staged and applied apart.
+///
+/// The neighbour that exists today and stays as it is: a notice input a
+/// run consumed, whose run a crash interrupted, also leaves its consent
+/// parked, because the close that would settle it runs with the agent's
+/// run scope, which no later process opens.
+#[tokio::test]
+async fn a_notice_input_that_ended_with_a_failed_resumed_run_leaves_its_consent_parked() {
+    use meerkat_runtime::store::RuntimeStore as _;
+    let here = domain("realm-a/hosting");
+    let session = SessionId::new();
+    let origin = origin_work("runtime-a");
+    let store = Arc::new(InMemoryRuntimeStore::new());
+    let fixture = Fixture::on_runtime(
+        ApprovalService::with_store(store_with(&[])).expect("service"),
+        here.clone(),
+        MeerkatMachine::persistent_without_blobs(store.clone()).expect("persistent runtime"),
+        GovernedSink::admitting_into,
+    );
+    fixture
+        .runtime
+        .register_session(session.clone())
+        .await
+        .expect("register the destination session");
+    let scope = ApprovalConsentScope {
+        domain: here,
+        session_id: session.clone(),
+    };
+    let consent = ParkedRoutedConsent::park(&fixture.approvals, scope, origin)
+        .await
+        .expect("the consent is parked through the owner's paths");
+    let approval_id = consent.approval_id().clone();
+
+    let first = fixture
+        .owner()
+        .arm(fixture.host())
+        .expect("arm the first owner");
+    let mut passes = first.subscribe_passes();
+    tokio::time::timeout(EVENT_GUARD, async {
+        while !matches!(
+            fixture.status(&session, &approval_id).await,
+            ContinuationStatus::Applied { .. }
+        ) {
+            passes.changed().await.expect("owner pass channel open");
+        }
+    })
+    .await
+    .expect("the arming round admitted the approved notice");
+    let notice_input = match fixture.status(&session, &approval_id).await {
+        ContinuationStatus::Applied { input, .. } => input,
+        other => panic!("the approved notice was not admitted: {other:?}"),
+    };
+    let _stopped = first
+        .retire()
+        .join(EVENT_GUARD)
+        .await
+        .expect("the first owner stops");
+
+    // The session's graceful requeue stop: the notice input stays in the
+    // store, and the runtime answers for it from its stored row.
+    let registration = fixture
+        .runtime
+        .current_session_registration_witness(&session)
+        .await
+        .expect("the session is registered");
+    assert!(
+        fixture
+            .runtime
+            .unregister_session_registration_until_terminal_with_queued_inputs_if_current(
+                &registration,
+                meerkat_runtime::UnregisterQueuedInputs::Requeue {
+                    max_age: Duration::from_mins(10),
+                },
+            )
+            .await
+            .expect("the requeue stop completes"),
+        "the exact registration is torn down"
+    );
+
+    // The stored row, stood as the end a failed resumed run gives its own
+    // inputs.
+    let runtime_id = meerkat_runtime::LogicalRuntimeId::for_session(&session);
+    let mut row = store
+        .load_input_state(&runtime_id, &notice_input)
+        .await
+        .expect("read the notice input's row")
+        .expect("the notice input keeps its row");
+    let ended_with_a_failed_resumed_run = InputTerminalOutcome::Abandoned {
+        reason: InputAbandonReason::ResumedRunFailed,
+    };
+    row.seed.phase = meerkat_runtime::InputLifecycleState::Abandoned;
+    row.seed.terminal_outcome = Some(ended_with_a_failed_resumed_run.clone());
+    row.seed.last_run_id = Some(meerkat_core::lifecycle::RunId::new());
+    // An ended input waits in no lane, and its run counted one attempt.
+    row.seed.recovery_lane = None;
+    row.seed.attempt_count = 1;
+    store
+        .persist_input_state(
+            &runtime_id,
+            &meerkat_runtime::input_state::InputStatePersistenceRecord::stored_row_for_test(row)
+                .expect("a row ended with a failed resumed run"),
+        )
+        .await
+        .expect("stand the notice input's row");
+    assert_eq!(
+        native_terminal(&fixture.runtime, &session, &notice_input).await,
+        Some(ended_with_a_failed_resumed_run),
+        "the runtime reads the notice input as ended with a failed resumed run"
+    );
+
+    // The next owner's arming round reads that end and concludes nothing.
+    let next = fixture
+        .owner()
+        .arm(fixture.host())
+        .expect("arm the next owner");
+    let mut passes = next.subscribe_passes();
+    let armed = wait_for_pass(&mut passes, "the arming round", |pass| pass.generation >= 1).await;
+    assert!(armed.failures.is_empty(), "{armed:?}");
+    assert_eq!(
+        fixture
+            .approvals
+            .get(&approval_id)
+            .expect("row")
+            .consent
+            .and_then(|consent| consent.withdrawal)
+            .map(|withdrawal| withdrawal.reason),
+        None,
+        "the failure withdrew nothing"
+    );
+    assert_eq!(
+        custody(&fixture.approvals, &approval_id),
+        Some(ApprovalConsentCustody::Parked),
+        "the consent stays parked: not withdrawn, not moved"
+    );
+    assert_eq!(
+        consent
+            .notices()
+            .iter()
+            .filter(|kind| **kind == ConsentNoticeKind::Withdrawn)
+            .count(),
+        0,
+        "no Withdrawn notice is owed"
+    );
+}

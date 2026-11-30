@@ -1317,6 +1317,10 @@ The engine parses the command into an executable and arguments, canonicalizes
 that complete invocation, and matches the full canonical string against the
 pattern set.
 
+The policy judges the command line only, never the text a call gives on
+`stdin`: an allowed interpreter (`sh -s`, `python3 -`) runs whatever script it
+is given there, exactly as it runs a script file.
+
 **Source:** `crates/meerkat-tools/src/builtin/shell/security.rs`
 </Accordion>
 
@@ -1329,8 +1333,33 @@ Execute a shell command. Uses POSIX-style parsing for policy checks; runs via Nu
   The command to execute (POSIX-style parsing for policy checks).
 </ParamField>
 
+<ParamField body="stdin" type="String" default="None">
+  Text written to the command's standard input, which is then closed: a script
+  for `sh -s` or `python3 -`, or data for a filter. It saves quoting a
+  multi-line script into `command`. At most 1 MiB; a longer text is refused
+  before anything runs and belongs in a file. Without `stdin` the command reads
+  end of input at once. The command never reads the host's own standard input.
+  The text is written while the command runs. It is passed on by sh, bash, zsh
+  and Nushell, the default `[shell] program`; under Nushell an external command
+  reads it and it is also the command's `$in` (an empty string for a call that
+  gives empty text, nothing for a call without `stdin`; shown with Nushell
+  0.117.0). With any other shell program a call that gives `stdin` is refused
+  as invalid arguments and runs nothing. That includes a fallback: where
+  Nushell is not installed the tool uses the host's `SHELL`, then bash, zsh and
+  sh, so a host whose `SHELL` is outside the four (fish, for one) refuses
+  `stdin` until `[shell] program` names one of them.
+  With `background: true` the text is stored with the job's specification, like
+  the command, and a text that contains the resolved value of one of the
+  shell's environment variables is refused. The security mode judges `command`
+  only, never the text on `stdin`, exactly as for a script file the command
+  runs.
+</ParamField>
+
 <ParamField body="working_dir" type="String" default="Project root">
-  Working directory (relative to project root).
+  Working directory (relative to project root). The file tools (`apply_patch`,
+  `view_image`, `blob_save_file`, `blob_load_file`) resolve their paths against
+  the same project root, so without `working_dir` a relative path names the
+  same file for them and for the command.
 </ParamField>
 
 <ParamField body="timeout_secs" type="u64" default="Config default (30)">
@@ -1416,6 +1445,9 @@ the tool.
 | `max_notifications_per_window` | `60` | Notification rate limit. |
 | `notification_window_ms` | `60000` | Rate-limit window. |
 | `max_retained_diagnostic_bytes` | `262144` | Retained non-frame diagnostics cap. |
+
+`monitor_start` takes no `stdin`: the monitor's command reads end of input. A
+call that names `stdin` is refused as invalid arguments and starts nothing.
 
 ```json
 {

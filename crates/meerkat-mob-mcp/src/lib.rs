@@ -527,16 +527,32 @@ pub struct UnloadedMobMember {
 #[non_exhaustive]
 pub struct BridgeSessionOwnedMobs {
     /// The mobs whose owner record names the session, each with that
-    /// record: the owner session, whether the mob is destroyed when the
-    /// session is archived, and whether it is the session's implicit
-    /// delegation mob. In mob id order.
-    pub owned: Vec<(
-        MobId,
-        meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority,
-    )>,
+    /// record. In mob id order.
+    pub owned: Vec<OwnedMob>,
     /// The mobs the state knows whose owner record could not be read, each
     /// with the cause. In mob id order.
     pub not_known: Vec<OwnerNotKnown>,
+}
+
+/// One mob [`MobMcpState::mobs_owned_by_bridge_session`] read as the
+/// session's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OwnedMob {
+    /// The mob.
+    pub mob_id: MobId,
+    /// Its owner record: the owner session, whether the mob is destroyed
+    /// when the session is archived, and whether it is the session's
+    /// implicit delegation mob.
+    pub owner: meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority,
+    /// The class of the mob's quarantine, when its store is quarantined:
+    /// the owner record was read from the store all the same, and the mob
+    /// has no actor. A lookup of such a mob is answered its quarantine, a
+    /// destroy by its owner's own mob tools included, with one exception:
+    /// a lookup that names a mob whose store only could not serve
+    /// (`store_unavailable`) has the store's restore tried again first, for
+    /// a caller with authority over the mob.
+    pub quarantined: Option<meerkat_mob::MobQuarantineClass>,
 }
 
 /// One mob whose owner record [`MobMcpState::mobs_owned_by_bridge_session`]
@@ -15044,9 +15060,10 @@ impl MobMcpState {
     ///   ([`MobStorage::read_stored_owner_bridge_binding`]): the file is
     ///   opened read-only and nothing is created, migrated, leased or
     ///   fenced. It is the record a restore reads to decide whether the mob
-    ///   ends with its owner's archive. A store filed under another id than
-    ///   its mob's is not counted: its load refuses it, so its mob is never
-    ///   served from it.
+    ///   ends with its owner's archive. A quarantined mob that is read so
+    ///   says that it is quarantined ([`OwnedMob::quarantined`]). A store
+    ///   filed under another id than its mob's is not counted: its load
+    ///   refuses it, so its mob is never served from it.
     ///
     /// A record that cannot be read is never read as "the session does not
     /// own this mob": the mob is listed in
@@ -15082,19 +15099,24 @@ impl MobMcpState {
                         .owner_bridge_session_lifecycle_authority()
                         .filter(|owner| owner.bridge_session_id == *bridge_session_id)
                     {
-                        read.owned.push((mob_id, owner));
+                        read.owned.push(OwnedMob {
+                            mob_id,
+                            owner,
+                            quarantined: None,
+                        });
                     }
                 }
                 hosted_set::OwnerSource::Held(owner) => {
                     if owner == *bridge_session_id {
-                        read.owned.push((
+                        read.owned.push(OwnedMob {
                             mob_id,
-                            meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority {
+                            owner: meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority {
                                 bridge_session_id: owner,
                                 destroy_on_owner_archive: true,
                                 implicit_delegation_mob: false,
                             },
-                        ));
+                            quarantined: None,
+                        });
                     }
                 }
                 hosted_set::OwnerSource::Stored { path, quarantined } => {
@@ -15152,7 +15174,11 @@ impl MobMcpState {
                 {
                     return;
                 }
-                read.owned.push((stored.mob_id, owner));
+                read.owned.push(OwnedMob {
+                    mob_id: stored.mob_id,
+                    owner,
+                    quarantined,
+                });
                 return;
             }
             Err(error) => error,
@@ -46472,12 +46498,16 @@ mod tests {
 
         /// What [`MobMcpState::mobs_owned_by_bridge_session`] reads for
         /// `session`: each mob it owns with whether the mob is destroyed
-        /// with its owner and whether it is the owner's delegation mob, and
-        /// each mob whose owner is not known with the cause.
+        /// with its owner, whether it is the owner's delegation mob and the
+        /// class of its quarantine if it is quarantined, and each mob whose
+        /// owner is not known with the cause.
         async fn owned_by(
             state: &MobMcpState,
             session: &SessionId,
-        ) -> (Vec<(MobId, bool, bool)>, Vec<(MobId, OwnerNotKnownCause)>) {
+        ) -> (
+            Vec<(MobId, bool, bool, Option<meerkat_mob::MobQuarantineClass>)>,
+            Vec<(MobId, OwnerNotKnownCause)>,
+        ) {
             let read = state
                 .mobs_owned_by_bridge_session(session)
                 .await
@@ -46485,11 +46515,12 @@ mod tests {
             (
                 read.owned
                     .into_iter()
-                    .map(|(mob_id, owner)| {
+                    .map(|owned| {
                         (
-                            mob_id,
-                            owner.destroy_on_owner_archive,
-                            owner.implicit_delegation_mob,
+                            owned.mob_id,
+                            owned.owner.destroy_on_owner_archive,
+                            owned.owner.implicit_delegation_mob,
+                            owned.quarantined,
                         )
                     })
                     .collect(),
@@ -46530,7 +46561,7 @@ mod tests {
 
             assert_eq!(
                 owned_by(&lazy, &owner).await,
-                (vec![(mob_id.clone(), true, false)], Vec::new()),
+                (vec![(mob_id.clone(), true, false, None)], Vec::new()),
                 "the owner's mobs"
             );
             assert_eq!(
@@ -46577,7 +46608,7 @@ mod tests {
                 )
                 .await
                 .expect("create the owned mob");
-            let owned = (vec![(mob_id.clone(), true, false)], Vec::new());
+            let owned = (vec![(mob_id.clone(), true, false, None)], Vec::new());
             assert_eq!(
                 owned_by(&lazy, &owner).await,
                 owned,
@@ -46670,7 +46701,7 @@ mod tests {
 
             assert_eq!(
                 while_loading,
-                (vec![(mob_id.clone(), true, false)], Vec::new()),
+                (vec![(mob_id.clone(), true, false, None)], Vec::new()),
                 "while its load is in flight"
             );
             assert!(!loaded_meanwhile, "the mob was not served yet");
@@ -46681,10 +46712,11 @@ mod tests {
         }
 
         /// A quarantined store whose journal reads is read for its mob's
-        /// owner as it is: the mob is counted among its owner's mobs, and
-        /// the read does not re-attempt the store's restore. The store is
-        /// quarantined by the sweep's own load of it, which meets a store
-        /// that does not serve; no lookup re-attempted it.
+        /// owner as it is: the mob is counted among its owner's mobs with
+        /// the class of its quarantine, and the read does not re-attempt
+        /// the store's restore. The store is quarantined by the sweep's own
+        /// load of it, which meets a store that does not serve; no lookup
+        /// re-attempted it.
         #[tokio::test]
         async fn a_quarantined_mob_whose_store_reads_is_counted_among_its_owners_mobs() {
             let svc = Arc::new(MockSessionSvc::new());
@@ -46733,8 +46765,16 @@ mod tests {
 
             assert_eq!(
                 owned_by(&lazy, &owner).await,
-                (vec![(mob_id, true, false)], Vec::new()),
-                "the quarantined mob is its owner's"
+                (
+                    vec![(
+                        mob_id,
+                        true,
+                        false,
+                        Some(meerkat_mob::MobQuarantineClass::StoreUnavailable)
+                    )],
+                    Vec::new()
+                ),
+                "the quarantined mob is its owner's, and the read says it is quarantined"
             );
             assert_eq!(
                 (quarantined(inventory(&lazy).await), activations(&activated)),
@@ -46798,7 +46838,7 @@ mod tests {
 
             assert_eq!(
                 owned_by(&lazy, &owner).await,
-                (vec![(owned, true, false)], not_known.clone()),
+                (vec![(owned, true, false, None)], not_known.clone()),
                 "the owner of a readable mob beside the two"
             );
             assert_eq!(
@@ -46848,7 +46888,7 @@ mod tests {
 
             assert_eq!(
                 owned_by(&lazy, &owner).await,
-                (vec![(mob_id, true, false)], Vec::new()),
+                (vec![(mob_id, true, false, None)], Vec::new()),
                 "the held mob is its owner's"
             );
             assert_eq!(inventory(&lazy).await.held, held, "and it stays held");

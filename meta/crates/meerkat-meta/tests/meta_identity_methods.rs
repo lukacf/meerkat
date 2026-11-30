@@ -10382,13 +10382,16 @@ async fn a_refused_archive_leaves_the_agent_managing_its_mob_after_a_turn_and_a_
 /// there is one, no archive is made on a read that left it out, and every
 /// answer says so:
 ///
-/// - an agent that owns nothing that was read is refused retryable
-///   (`admission_unsettled`), also when it has nothing to do with the mob:
+/// - an agent that owns nothing that was read is refused
+///   `admission_unsettled`, also when it has nothing to do with the mob:
 ///   the answer names the mob and why its owner could not be read, so an
-///   operator can act on it;
+///   operator can act on it. The store here is quarantined as unreadable,
+///   which stays until an operator resolves it: the sentence says so, and
+///   the typed `retryable` is false with it;
 /// - an agent that owns a mob that was read is refused `owns_mobs`, as it
 ///   is when every mob was read, with the mobs that were read, and the
-///   answer adds that the list may be incomplete and what was not read.
+///   answer adds what the list leaves out and that an operator must
+///   resolve it.
 ///
 /// The host is given the names. An agent that asks is given how many mobs
 /// there are of each cause, and no mob's id anywhere in its answer. Nothing
@@ -10453,12 +10456,13 @@ async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_w
         json!({
             "kind": "admission_unsettled",
             "correlation": "owned_mobs",
-            "retryable": true,
+            "retryable": false,
             "detail": format!(
-                "Which mobs the agent owns could not be read, so the agent was not archived \
-                 or removed: nothing was changed. Not read: {unread}. An operator must \
-                 resolve the stores that are quarantined or that this build does not read \
-                 before the request can pass: asking it again does not help until then."
+                "The mobs the agent owns could not all be read or reached, so the agent was \
+                 not archived or removed: nothing was changed. In the way: {unread}. An \
+                 operator must resolve the stores that are quarantined or that this build \
+                 does not read before the request can pass: asking it again does not help \
+                 until then."
             ),
         })
     };
@@ -10489,8 +10493,9 @@ async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_w
             owns(
                 Some(&kept),
                 &format!(
-                    "The list may be incomplete: the owner of 1 other mob could not be read: \
-                     {named}."
+                    "The list leaves out 1 other mob that could not be read or reached: \
+                     {named}. An operator must resolve the stores that are quarantined or \
+                     that this build does not read before the request can pass."
                 ),
             ),
         ),
@@ -10501,8 +10506,9 @@ async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_w
             owns(
                 None,
                 &format!(
-                    "The count may be incomplete: the owner of 1 other mob could not be read: \
-                     {counted}."
+                    "The count leaves out 1 other mob that could not be read or reached: \
+                     {counted}. An operator must resolve the stores that are quarantined or \
+                     that this build does not read before the request can pass."
                 ),
             ),
         ),

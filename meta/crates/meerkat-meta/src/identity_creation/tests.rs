@@ -3733,38 +3733,48 @@ fn every_refusal_token_is_the_closed_vocabulary() {
     assert_eq!(takers, ["identity", "removed", "worker", "unreadable"]);
 }
 
-/// While the launch knows mobs whose owner it could not read, an archive and
-/// a removal are refused retryable under the correlation of the unread mobs,
-/// and the answer names each mob with its cause and says who can make the
-/// request pass. A caller that is not given lists is told how many mobs
-/// there are of each cause and no name.
+/// While mobs stand in the way that a destroy by the agent does not settle,
+/// and the agent owns no mob it can destroy, an archive and a removal are
+/// refused under the correlation of the unread mobs, and the answer names
+/// each mob with its cause and says who can make the request pass. The
+/// typed `retryable` agrees with that sentence: false when a cause among
+/// them stays until an operator resolves it. A caller that is not given
+/// lists is told how many mobs there are of each cause and no name.
 #[test]
-fn the_answer_for_mobs_whose_owner_is_not_known_names_them_and_their_causes() {
-    use super::executor::{OwnedMobNotKnown, OwnedMobNotKnownCause, owned_mobs_not_known};
+fn the_answer_for_mobs_in_the_way_names_them_and_an_operators_cause_is_not_retryable() {
+    use super::executor::{OwnedMobNotKnown, OwnedMobNotKnownCause, owned_mobs_not_settled};
 
     let unread = |mob: &str, cause| OwnedMobNotKnown::new(meerkat_mob::MobId::from(mob), cause);
-    let refusal = owned_mobs_not_known(&[
-        unread("team-b", OwnedMobNotKnownCause::ReadFailed),
-        unread(
-            "team-a",
-            OwnedMobNotKnownCause::Quarantined {
-                class: meerkat_mob::MobQuarantineClass::StoreUnreadable,
-            },
-        ),
-        unread("team-c", OwnedMobNotKnownCause::ForeignSchema),
-        unread("team-d", OwnedMobNotKnownCause::ReadFailed),
-    ]);
+    let refusal = owned_mobs_not_settled(
+        &[
+            unread("team-b", OwnedMobNotKnownCause::ReadFailed),
+            unread(
+                "team-a",
+                OwnedMobNotKnownCause::Quarantined {
+                    class: meerkat_mob::MobQuarantineClass::StoreUnreadable,
+                },
+            ),
+            unread("team-c", OwnedMobNotKnownCause::ForeignSchema),
+            unread("team-d", OwnedMobNotKnownCause::ReadFailed),
+        ],
+        &[],
+    )
+    .expect("mobs stand in the way");
+    assert!(
+        !refusal.is_retryable(),
+        "a cause that needs an operator is not retryable"
+    );
     assert_eq!(
         refusal.to_refused(),
         json!({
             "kind": "admission_unsettled",
             "correlation": "owned_mobs",
-            "retryable": true,
-            "detail": "Which mobs the agent owns could not be read, so the agent was not \
-                       archived or removed: nothing was changed. Not read: the mob `team-a` \
-                       (its store is quarantined: store_unreadable); the mob `team-b` (its \
-                       store could not be read); the mob `team-c` (its store is not one this \
-                       build reads); the mob `team-d` (its store could not be read). An \
+            "retryable": false,
+            "detail": "The mobs the agent owns could not all be read or reached, so the agent \
+                       was not archived or removed: nothing was changed. In the way: the mob \
+                       `team-a` (its store is quarantined: store_unreadable); the mob `team-b` \
+                       (its store could not be read); the mob `team-c` (its store is not one \
+                       this build reads); the mob `team-d` (its store could not be read). An \
                        operator must resolve the stores that are quarantined or that this \
                        build does not read before the request can pass: asking it again does \
                        not help until then.",
@@ -3775,53 +3785,207 @@ fn the_answer_for_mobs_whose_owner_is_not_known_names_them_and_their_causes() {
         json!({
             "kind": "admission_unsettled",
             "correlation": "owned_mobs",
-            "retryable": true,
-            "detail": "Which mobs the agent owns could not be read, so the agent was not \
-                       archived or removed: nothing was changed. Not read: 1 mob whose store \
-                       is quarantined (store_unreadable); 2 mobs whose store could not be \
-                       read; 1 mob whose store is not one this build reads. An operator must \
-                       resolve the stores that are quarantined or that this build does not \
-                       read before the request can pass: asking it again does not help until \
-                       then.",
+            "retryable": false,
+            "detail": "The mobs the agent owns could not all be read or reached, so the agent \
+                       was not archived or removed: nothing was changed. In the way: 1 mob \
+                       whose store is quarantined (store_unreadable); 2 mobs whose store could \
+                       not be read; 1 mob whose store is not one this build reads. An operator \
+                       must resolve the stores that are quarantined or that this build does \
+                       not read before the request can pass: asking it again does not help \
+                       until then.",
         })
     );
+    assert_eq!(owned_mobs_not_settled(&[], &[]), None, "nothing in the way");
+}
 
-    // Stores that only could not be read now, or that the launch tries
-    // again by itself: the same request may pass later. More than five mobs
-    // are named by the first five and counted.
-    let later = owned_mobs_not_known(&[
-        unread("m-1", OwnedMobNotKnownCause::ReadFailed),
-        unread("m-2", OwnedMobNotKnownCause::ReadFailed),
-        unread("m-3", OwnedMobNotKnownCause::ReadFailed),
-        unread("m-4", OwnedMobNotKnownCause::ReadFailed),
-        unread("m-5", OwnedMobNotKnownCause::ReadFailed),
-        unread("m-6", OwnedMobNotKnownCause::ReadFailed),
-        unread(
-            "m-7",
-            OwnedMobNotKnownCause::Quarantined {
-                class: meerkat_mob::MobQuarantineClass::StoreUnavailable,
-            },
-        ),
-    ]);
+/// Causes that pass by themselves leave the answer retryable: a store that
+/// only could not be read now, and a quarantined store the launch tries
+/// again (`store_unavailable`). The sentence says to ask again later. More
+/// than five mobs are named by the first five and counted.
+#[test]
+fn the_answer_for_mobs_in_the_way_is_retryable_when_every_cause_passes_by_itself() {
+    use super::executor::{OwnedMobNotKnown, OwnedMobNotKnownCause, owned_mobs_not_settled};
+
+    let unread = |mob: &str, cause| OwnedMobNotKnown::new(meerkat_mob::MobId::from(mob), cause);
+    let later = owned_mobs_not_settled(
+        &[
+            unread("m-1", OwnedMobNotKnownCause::ReadFailed),
+            unread("m-2", OwnedMobNotKnownCause::ReadFailed),
+            unread("m-3", OwnedMobNotKnownCause::ReadFailed),
+            unread("m-4", OwnedMobNotKnownCause::ReadFailed),
+            unread("m-5", OwnedMobNotKnownCause::ReadFailed),
+            unread("m-6", OwnedMobNotKnownCause::ReadFailed),
+            unread(
+                "m-7",
+                OwnedMobNotKnownCause::Quarantined {
+                    class: meerkat_mob::MobQuarantineClass::StoreUnavailable,
+                },
+            ),
+        ],
+        &[],
+    )
+    .expect("mobs stand in the way");
+    assert!(later.is_retryable(), "every cause passes by itself");
     assert_eq!(
-        later.to_refused()["detail"],
-        json!(
-            "Which mobs the agent owns could not be read, so the agent was not archived or \
-             removed: nothing was changed. Not read: the mob `m-1` (its store could not be \
-             read); the mob `m-2` (its store could not be read); the mob `m-3` (its store \
-             could not be read); the mob `m-4` (its store could not be read); the mob `m-5` \
-             (its store could not be read); and 2 more. Ask the same request again later; if \
-             it is refused so again, an operator must look at the stores."
-        )
+        later.to_refused(),
+        json!({
+            "kind": "admission_unsettled",
+            "correlation": "owned_mobs",
+            "retryable": true,
+            "detail": "The mobs the agent owns could not all be read or reached, so the agent \
+                       was not archived or removed: nothing was changed. In the way: the mob \
+                       `m-1` (its store could not be read); the mob `m-2` (its store could not \
+                       be read); the mob `m-3` (its store could not be read); the mob `m-4` \
+                       (its store could not be read); the mob `m-5` (its store could not be \
+                       read); and 2 more. Ask the same request again later; if it is refused \
+                       so again, an operator must look at the stores.",
+        })
     );
     assert_eq!(
         later.without_mob_list().to_refused()["detail"],
         json!(
-            "Which mobs the agent owns could not be read, so the agent was not archived or \
-             removed: nothing was changed. Not read: 6 mobs whose store could not be read; 1 \
-             mob whose store is quarantined (store_unavailable). Ask the same request again \
-             later; if it is refused so again, an operator must look at the stores."
+            "The mobs the agent owns could not all be read or reached, so the agent was not \
+             archived or removed: nothing was changed. In the way: 6 mobs whose store could \
+             not be read; 1 mob whose store is quarantined (store_unavailable). Ask the same \
+             request again later; if it is refused so again, an operator must look at the \
+             stores."
         )
+    );
+}
+
+/// A mob of the agent's own whose store is quarantined for a class that
+/// stays (here a refused resume) is out of the reach of the agent's tools:
+/// its destroy is answered the quarantine. When it is all the agent owns,
+/// the answer does not tell the agent to destroy anything. It names the mob
+/// as the agent's own with the class of its quarantine, says that an
+/// operator must resolve it, and is not retryable.
+#[test]
+fn an_agent_is_not_told_to_destroy_its_own_mob_whose_quarantine_an_operator_must_resolve() {
+    use super::executor::{OwnedMobQuarantined, OwnedMobsJudgement, OwnedMobsRead, judgement_of};
+
+    let read =
+        OwnedMobsRead::all_read(Vec::new()).with_quarantined(vec![OwnedMobQuarantined::new(
+            meerkat_mob::MobId::from("team-q"),
+            meerkat_mob::MobQuarantineClass::ResumeRefused,
+        )]);
+    let OwnedMobsJudgement::NotSettled(refusal) = judgement_of(read) else {
+        panic!("the agent owns no mob it can destroy, and its own mob stands in the way");
+    };
+    assert_eq!(
+        refusal.to_refused(),
+        json!({
+            "kind": "admission_unsettled",
+            "correlation": "owned_mobs",
+            "retryable": false,
+            "detail": "The mobs the agent owns could not all be read or reached, so the agent \
+                       was not archived or removed: nothing was changed. In the way: the mob \
+                       `team-q` (the agent's own, its store quarantined: resume_refused). An \
+                       operator must resolve the stores that are quarantined or that this \
+                       build does not read before the request can pass: asking it again does \
+                       not help until then.",
+        })
+    );
+    let unlisted = refusal.without_mob_list().to_refused();
+    assert_eq!(
+        unlisted["detail"],
+        json!(
+            "The mobs the agent owns could not all be read or reached, so the agent was not \
+             archived or removed: nothing was changed. In the way: 1 mob of the agent's own \
+             whose store is quarantined (resume_refused). An operator must resolve the stores \
+             that are quarantined or that this build does not read before the request can \
+             pass: asking it again does not help until then."
+        )
+    );
+    let written = unlisted.to_string();
+    assert!(
+        !written.contains("team-q") && !written.contains("destroy"),
+        "no mob's id and no advice to destroy: {written}"
+    );
+}
+
+/// The mobs an agent is told to destroy are the ones its own destroy
+/// reaches: a mob that is served or can be loaded, and a mob whose store
+/// only could not serve (`store_unavailable`), whose restore the agent's own
+/// destroy tries again. They are the count and the list of `owns_mobs`. A
+/// mob of the agent's own whose quarantine stays is left out of both, and
+/// the sentence says so, with the cause and that an operator must resolve
+/// it. A caller that is not given lists reads counts and no mob's name.
+#[test]
+fn owns_mobs_counts_the_mobs_the_agents_destroy_reaches_and_says_what_it_leaves_out() {
+    use super::executor::{OwnedMobQuarantined, OwnedMobsJudgement, OwnedMobsRead, judgement_of};
+    const OWNS: &str = "The agent still owns mobs it created, and an archive or a removal \
+                        would remove them: have the agent destroy its mobs first, or keep the \
+                        agent. Nothing was changed.";
+
+    let own = |mob: &str, class| OwnedMobQuarantined::new(meerkat_mob::MobId::from(mob), class);
+
+    // A store that only could not serve is the agent's to destroy.
+    let only_unavailable = OwnedMobsRead::all_read(Vec::new()).with_quarantined(vec![own(
+        "team-u",
+        meerkat_mob::MobQuarantineClass::StoreUnavailable,
+    )]);
+    let OwnedMobsJudgement::Owns(refusal) = judgement_of(only_unavailable) else {
+        panic!("a mob whose store only could not serve is one the agent can destroy");
+    };
+    assert_eq!(
+        refusal.to_refused(),
+        json!({
+            "kind": "owns_mobs",
+            "field": "name",
+            "count": 1,
+            "mobs": ["team-u"],
+            "retryable": false,
+            "detail": OWNS,
+        })
+    );
+
+    // Beside mobs the agent can destroy, one whose quarantine stays.
+    let mixed =
+        OwnedMobsRead::all_read(vec![meerkat_mob::MobId::from("team-a")]).with_quarantined(vec![
+            own("team-u", meerkat_mob::MobQuarantineClass::StoreUnavailable),
+            own("team-q", meerkat_mob::MobQuarantineClass::StoreUnreadable),
+        ]);
+    let OwnedMobsJudgement::Owns(refusal) = judgement_of(mixed) else {
+        panic!("the agent owns mobs it can destroy");
+    };
+    assert_eq!(
+        refusal.to_refused(),
+        json!({
+            "kind": "owns_mobs",
+            "field": "name",
+            "count": 2,
+            "mobs": ["team-a", "team-u"],
+            "retryable": false,
+            "detail": format!(
+                "{OWNS} The list leaves out 1 other mob that could not be read or reached: the \
+                 mob `team-q` (the agent's own, its store quarantined: store_unreadable). An \
+                 operator must resolve the stores that are quarantined or that this build does \
+                 not read before the request can pass."
+            ),
+        })
+    );
+    let unlisted = refusal.without_mob_list().to_refused();
+    assert_eq!(
+        unlisted,
+        json!({
+            "kind": "owns_mobs",
+            "field": "name",
+            "count": 2,
+            "retryable": false,
+            "detail": format!(
+                "{OWNS} The count leaves out 1 other mob that could not be read or reached: 1 \
+                 mob of the agent's own whose store is quarantined (store_unreadable). An \
+                 operator must resolve the stores that are quarantined or that this build does \
+                 not read before the request can pass."
+            ),
+        })
+    );
+
+    // A session that owns nothing, with every owner read, is Core's to
+    // answer.
+    assert_eq!(
+        judgement_of(OwnedMobsRead::all_read(Vec::new())),
+        OwnedMobsJudgement::OwnsNone
     );
 }
 

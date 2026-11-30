@@ -2666,13 +2666,18 @@ impl OwnedMobs for HostedOwnedMobs {
                 read.not_known.len()
             )));
         }
-        Ok(read.ending_with_archive)
+        // A quarantined mob of the session's ends with its archive as the
+        // others do: this method answers every such mob.
+        let mut owned = read.ending_with_archive;
+        owned.extend(read.quarantined.into_iter().map(|own| own.mob));
+        Ok(owned)
     }
 
     async fn read_ending_with_archive_of(
         &self,
         session: &meerkat_core::SessionId,
     ) -> Result<super::executor::OwnedMobsRead, MobError> {
+        use super::executor::{OwnedMobNotKnown, OwnedMobNotKnownCause, OwnedMobQuarantined};
         // One read of every mob the mob tools know. It fails, and never
         // answers an empty list, when the restore of the persisted mobs
         // failed. A mob that is not loaded is read from its store and stays
@@ -2681,18 +2686,25 @@ impl OwnedMobs for HostedOwnedMobs {
         let read = self.0.mobs_owned_by_bridge_session(session).await?;
         // The mob's own record says whether it ends with its owner's
         // archive, and whether it is the mob the owner's delegated helpers
-        // run in, which the owner cannot destroy.
-        let ending_with_archive = read
-            .owned
-            .into_iter()
-            .filter(|(_, owner)| owner.destroy_on_owner_archive && !owner.implicit_delegation_mob)
-            .map(|(mob_id, _)| mob_id)
-            .collect();
+        // run in, which the owner cannot destroy. A mob whose store is
+        // quarantined is told apart, with the class of its quarantine: the
+        // seam decides by the class whether the agent's own destroy reaches
+        // the mob.
+        let mut ending_with_archive = Vec::new();
+        let mut quarantined = Vec::new();
+        for owned in read.owned {
+            if !owned.owner.destroy_on_owner_archive || owned.owner.implicit_delegation_mob {
+                continue;
+            }
+            match owned.quarantined {
+                None => ending_with_archive.push(owned.mob_id),
+                Some(class) => quarantined.push(OwnedMobQuarantined::new(owned.mob_id, class)),
+            }
+        }
         let not_known = read
             .not_known
             .into_iter()
             .map(|unread| {
-                use super::executor::{OwnedMobNotKnown, OwnedMobNotKnownCause};
                 use meerkat_mob_mcp::OwnerNotKnownCause;
                 let cause = match unread.cause {
                     OwnerNotKnownCause::Quarantined { class } => {
@@ -2704,10 +2716,10 @@ impl OwnedMobs for HostedOwnedMobs {
                 OwnedMobNotKnown::new(unread.mob_id, cause)
             })
             .collect();
-        Ok(super::executor::OwnedMobsRead::new(
-            ending_with_archive,
-            not_known,
-        ))
+        Ok(
+            super::executor::OwnedMobsRead::new(ending_with_archive, not_known)
+                .with_quarantined(quarantined),
+        )
     }
 }
 

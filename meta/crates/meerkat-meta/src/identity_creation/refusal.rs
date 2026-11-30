@@ -41,6 +41,10 @@ pub struct IdentityRefusal {
     /// [`Self::detail`] names what such a caller is not told
     /// ([`Self::with_unlisted_detail`]).
     unlisted_detail: Option<String>,
+    /// Whether an operator must act before the same request can succeed,
+    /// for a refusal of a kind whose requests otherwise may succeed later
+    /// unchanged ([`Self::needing_an_operator`]).
+    needs_an_operator: bool,
 }
 
 impl IdentityRefusal {
@@ -51,6 +55,7 @@ impl IdentityRefusal {
             field: None,
             detail: None,
             unlisted_detail: None,
+            needs_an_operator: false,
         }
     }
 
@@ -93,16 +98,29 @@ impl IdentityRefusal {
         self
     }
 
+    /// This refusal, of a kind the same request may outlive, for a cause
+    /// that stays until an operator resolves it: asking the same request
+    /// again does not help before that, so the refusal is not retryable
+    /// ([`Self::is_retryable`]).
+    #[must_use]
+    pub(crate) fn needing_an_operator(mut self) -> Self {
+        self.needs_an_operator = true;
+        self
+    }
+
     /// The kind's stable token (`reserved_key`, ...).
     pub fn kind_token(&self) -> &'static str {
         self.kind.token()
     }
 
-    /// Whether the same request may succeed later unchanged
-    /// ([`IdentityRefusalKind::is_retryable`]). Every other kind is
-    /// permanent.
+    /// Whether the same request may succeed later unchanged, with nobody
+    /// acting in between: the refusal is of a kind that settles by itself
+    /// ([`IdentityRefusalKind::is_retryable`]), and its cause is not one
+    /// that stays until an operator resolves it. An `admission_unsettled`
+    /// for mobs whose stores an operator must resolve is the one refusal of
+    /// such a kind that is not retryable. Every other kind is permanent.
     pub fn is_retryable(&self) -> bool {
-        self.kind.is_retryable()
+        self.kind.is_retryable() && !self.needs_an_operator
     }
 
     /// What was wrong and what to send instead: the sentence the refusal's

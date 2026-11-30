@@ -497,16 +497,19 @@ pub trait OwnedMobs: Send + Sync {
 
     /// What the launch read of the mobs the session `session` owns
     /// ([`OwnedMobsRead`]): the mobs [`Self::ending_with_archive_of`]
-    /// answers, and beside them the mobs the launch knows whose owner it
-    /// could not read, each with the cause. Such a mob may be the
-    /// session's, so the seam does not make the change while there is one,
-    /// and its answer names them. The seam asks this.
+    /// answers that the session's agent can be told to destroy, and beside
+    /// them the mobs that stand in the way of the change and that a destroy
+    /// by the agent does not settle: the session's own mobs whose store is
+    /// quarantined, and the mobs the launch knows whose owner it could not
+    /// read, each with the cause. Such a mob is, or may be, the session's,
+    /// so the seam does not make the change while there is one, and its
+    /// answer names them. The seam asks this.
     ///
     /// A launch reads every mob it knows, also one it has not loaded, and
     /// loads none for the question. As provided, the read is
-    /// [`Self::ending_with_archive_of`] with no mob left unread: a launch
-    /// that implements only that method answers its error for a mob it
-    /// cannot read.
+    /// [`Self::ending_with_archive_of`] with no mob left unread and none
+    /// quarantined: a launch that implements only that method answers its
+    /// error for a mob it cannot read.
     async fn read_ending_with_archive_of(
         &self,
         session: &SessionId,
@@ -522,11 +525,22 @@ pub trait OwnedMobs: Send + Sync {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OwnedMobsRead {
-    /// The mobs whose owner is the session and that end with its archive.
+    /// The mobs whose owner is the session and that end with its archive,
+    /// apart from the quarantined ones.
     pub ending_with_archive: Vec<MobId>,
     /// The mobs the launch knows whose owner it could not read: each may be
     /// the session's.
     pub not_known: Vec<OwnedMobNotKnown>,
+    /// The mobs whose owner is the session and that end with its archive,
+    /// whose store is quarantined, each with the class of its quarantine.
+    /// The agent's own mob tools are answered the quarantine for such a
+    /// mob, its destroy included, with one exception: a call of the agent's
+    /// that names a mob whose store only could not serve
+    /// (`store_unavailable`) has the store's restore tried again first. The
+    /// seam tells the two apart ([`OwnedMobQuarantined::class`]): it tells
+    /// the agent to destroy a mob of the second kind, and never one of the
+    /// first.
+    pub quarantined: Vec<OwnedMobQuarantined>,
 }
 
 impl OwnedMobsRead {
@@ -536,12 +550,41 @@ impl OwnedMobsRead {
         Self {
             ending_with_archive,
             not_known,
+            quarantined: Vec::new(),
         }
     }
 
     /// A read that read the owner of every mob the launch knows.
     pub fn all_read(ending_with_archive: Vec<MobId>) -> Self {
         Self::new(ending_with_archive, Vec::new())
+    }
+
+    /// This read, with `quarantined` as the session's own mobs whose store
+    /// is quarantined.
+    #[must_use]
+    pub fn with_quarantined(mut self, quarantined: Vec<OwnedMobQuarantined>) -> Self {
+        self.quarantined = quarantined;
+        self
+    }
+}
+
+/// One mob of an agent's session whose store is quarantined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OwnedMobQuarantined {
+    /// The mob.
+    pub mob: MobId,
+    /// The class of its quarantine. The restore of a store that only could
+    /// not serve (`store_unavailable`) is tried again by a call of the
+    /// agent's own that names the mob, a destroy included; any other class
+    /// stays, for every caller, until an operator resolves the quarantine.
+    pub class: meerkat_mob::MobQuarantineClass,
+}
+
+impl OwnedMobQuarantined {
+    /// The session's own mob `mob`, whose store is quarantined as `class`.
+    pub fn new(mob: MobId, class: meerkat_mob::MobQuarantineClass) -> Self {
+        Self { mob, class }
     }
 }
 
@@ -582,39 +625,74 @@ pub enum OwnedMobNotKnownCause {
     ReadFailed,
 }
 
-impl OwnedMobNotKnownCause {
+/// Why a mob stands in the way of an archive or a removal without the
+/// agent's own destroy settling it: its owner could not be read, or it is
+/// the agent's own and its store is quarantined for a class the agent's own
+/// call does not get past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InTheWay {
+    /// The mob's owner could not be read.
+    NotKnown(OwnedMobNotKnownCause),
+    /// The mob is the agent's own, and its store is quarantined for a class
+    /// that stays until an operator resolves it.
+    OwnQuarantined(meerkat_mob::MobQuarantineClass),
+}
+
+impl InTheWay {
     /// The cause, as the refusal's sentence says it of one mob.
     fn of_one(self) -> String {
         match self {
-            Self::Quarantined { class } => format!("its store is quarantined: {class}"),
-            Self::ForeignSchema => "its store is not one this build reads".to_owned(),
-            Self::ReadFailed => "its store could not be read".to_owned(),
+            Self::NotKnown(OwnedMobNotKnownCause::Quarantined { class }) => {
+                format!("its store is quarantined: {class}")
+            }
+            Self::NotKnown(OwnedMobNotKnownCause::ForeignSchema) => {
+                "its store is not one this build reads".to_owned()
+            }
+            Self::NotKnown(OwnedMobNotKnownCause::ReadFailed) => {
+                "its store could not be read".to_owned()
+            }
+            Self::OwnQuarantined(class) => {
+                format!("the agent's own, its store quarantined: {class}")
+            }
         }
     }
 
     /// The cause, as the refusal's sentence says it of a count of mobs.
     fn of_some(self) -> String {
         match self {
-            Self::Quarantined { class } => format!("whose store is quarantined ({class})"),
-            Self::ForeignSchema => "whose store is not one this build reads".to_owned(),
-            Self::ReadFailed => "whose store could not be read".to_owned(),
+            Self::NotKnown(OwnedMobNotKnownCause::Quarantined { class }) => {
+                format!("whose store is quarantined ({class})")
+            }
+            Self::NotKnown(OwnedMobNotKnownCause::ForeignSchema) => {
+                "whose store is not one this build reads".to_owned()
+            }
+            Self::NotKnown(OwnedMobNotKnownCause::ReadFailed) => {
+                "whose store could not be read".to_owned()
+            }
+            Self::OwnQuarantined(class) => {
+                format!("of the agent's own whose store is quarantined ({class})")
+            }
         }
     }
 
     /// Whether the cause stays until an operator resolves it: asking the
-    /// same request again does not help before that.
+    /// same request again does not help before that. An owner that could
+    /// not be read is read again by every ask, from the store's file and
+    /// whatever the store's quarantine: a store that only could not serve
+    /// (`store_unavailable`) and a read that failed can pass so, without an
+    /// operator. A store that is unreadable or refused, and one this build
+    /// does not read, cannot. The agent's own mob is in the way only for a
+    /// class that stays ([`judgement_of`]).
     fn needs_an_operator(self) -> bool {
         match self {
-            Self::Quarantined { class } => {
-                class != meerkat_mob::MobQuarantineClass::StoreUnavailable
-            }
-            Self::ForeignSchema => true,
-            Self::ReadFailed => false,
+            Self::NotKnown(OwnedMobNotKnownCause::Quarantined { class }) => !class.is_retryable(),
+            Self::NotKnown(OwnedMobNotKnownCause::ForeignSchema) | Self::OwnQuarantined(_) => true,
+            Self::NotKnown(OwnedMobNotKnownCause::ReadFailed) => false,
         }
     }
 }
 
-/// How many of the mobs a launch could not read the refusal names; the rest
+/// How many of the mobs in the way of a change the refusal names; the rest
 /// are counted.
 const NOT_KNOWN_MOBS_NAMED: usize = 5;
 
@@ -630,14 +708,17 @@ const NOT_KNOWN_MOBS_NAMED: usize = 5;
 /// it, in a run still going when the change commits, is not seen, and ends
 /// as the mobs of any archived session do.
 ///
-/// A launch may know mobs whose owner it could not read, and any of them may
-/// be the session's. When the session owns a mob that was read, the answer
-/// is still `owns_mobs`, of the mobs that were read: one owned mob is enough
-/// to refuse, and the caller can act on it. Its sentence then adds that the
-/// list may be incomplete and what was not read ([`OwnedMobsUnreadSaid`]).
-/// When nothing that was read is the session's, the answer is the refusal
-/// of what could not be read ([`owned_mobs_not_known`]): the change is
-/// never made on a read that left a mob out.
+/// A launch may know mobs that stand in the way of the change and that a
+/// destroy by the agent does not settle: mobs whose owner it could not
+/// read, any of which may be the session's, and the session's own mobs
+/// whose store is quarantined for a class the agent's own call does not get
+/// past. When the session owns a mob the agent can destroy, the answer is
+/// still `owns_mobs`, of those mobs: one is enough to refuse, and the
+/// caller can act on it. Its sentence then adds what the list leaves out
+/// ([`InTheWaySaid`]). When the session owns no such mob, the answer is the
+/// refusal of what stands in the way ([`owned_mobs_not_settled`]): the
+/// change is never made on a read that left a mob out, and the agent is
+/// never told to destroy a mob it cannot reach ([`judgement_of`]).
 pub(crate) async fn refused_while_owning_mobs(
     owned: &dyn OwnedMobs,
     mob: &MobHandle,
@@ -646,7 +727,7 @@ pub(crate) async fn refused_while_owning_mobs(
 ) -> Result<Option<IdentityRefusal>, MobError> {
     Ok(
         match judged_by_owned_mobs(owned, mob, requester, member).await? {
-            OwnedMobsJudgement::Owns(refusal) | OwnedMobsJudgement::NotKnown(refusal) => {
+            OwnedMobsJudgement::Owns(refusal) | OwnedMobsJudgement::NotSettled(refusal) => {
                 Some(refusal)
             }
             OwnedMobsJudgement::OwnsNone => None,
@@ -655,20 +736,38 @@ pub(crate) async fn refused_while_owning_mobs(
 }
 
 /// What the mobs an agent's session owns say of its archive or removal.
-enum OwnedMobsJudgement {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedMobsJudgement {
     /// The agent is not seated, or its session owns no mob that ends with
     /// its archive, and the launch read the owner of every mob it knows.
     OwnsNone,
-    /// The session owns mobs: `owns_mobs`.
+    /// The session owns mobs its agent can destroy: `owns_mobs`.
     Owns(IdentityRefusal),
-    /// The launch knows mobs whose owner it could not read
-    /// ([`owned_mobs_not_known`]): any of them may be the session's.
-    NotKnown(IdentityRefusal),
+    /// The session owns no mob its agent can destroy, and mobs stand in the
+    /// way that a destroy by the agent does not settle
+    /// ([`owned_mobs_not_settled`]).
+    NotSettled(IdentityRefusal),
 }
 
-/// [`refused_while_owning_mobs`], telling a session that owns a mob that
-/// was read from one of which nothing read is owned while something was not
-/// read.
+impl OwnedMobsJudgement {
+    /// The judgement as `requester` is answered it: an agent that asks is
+    /// given no mob's name ([`IdentityRefusal::without_mob_list`]).
+    fn shown_to(self, requester: &ChangeRequester) -> Self {
+        let shown = |refusal: IdentityRefusal| match requester {
+            ChangeRequester::Agent { .. } => refusal.without_mob_list(),
+            _ => refusal,
+        };
+        match self {
+            Self::OwnsNone => Self::OwnsNone,
+            Self::Owns(refusal) => Self::Owns(shown(refusal)),
+            Self::NotSettled(refusal) => Self::NotSettled(shown(refusal)),
+        }
+    }
+}
+
+/// [`refused_while_owning_mobs`], telling a session that owns a mob its
+/// agent can destroy from one that owns none while other mobs stand in the
+/// way.
 async fn judged_by_owned_mobs(
     owned: &dyn OwnedMobs,
     mob: &MobHandle,
@@ -688,21 +787,37 @@ async fn judged_by_owned_mobs(
         return Ok(OwnedMobsJudgement::OwnsNone);
     };
     let read = owned.read_ending_with_archive_of(&session).await?;
-    let shown_to = |refusal: IdentityRefusal| match requester {
-        ChangeRequester::Agent { .. } => refusal.without_mob_list(),
-        _ => refusal,
-    };
+    Ok(judgement_of(read).shown_to(requester))
+}
+
+/// What `read`, of the mobs an agent's session owns, says of the agent's
+/// archive or removal, as a caller that is given lists is answered it.
+///
+/// The mobs the agent can be told to destroy are the session's mobs that
+/// end with its archive and are served or can be: the ones that are not
+/// quarantined, and the ones whose store only could not serve
+/// (`store_unavailable`), whose restore the agent's own destroy tries again
+/// before it answers. They are the `count` and the `mobs` of `owns_mobs`.
+/// A mob of the session's whose store is quarantined for any other class is
+/// answered that quarantine whatever the agent calls: it is never among the
+/// mobs the agent is told to destroy, and stands in the way as a cause an
+/// operator resolves.
+pub(crate) fn judgement_of(read: OwnedMobsRead) -> OwnedMobsJudgement {
+    let (tried_again, out_of_reach): (Vec<OwnedMobQuarantined>, Vec<OwnedMobQuarantined>) = read
+        .quarantined
+        .into_iter()
+        .partition(|own| own.class.is_retryable());
     let mut mobs: Vec<String> = read
         .ending_with_archive
         .iter()
+        .chain(tried_again.iter().map(|own| &own.mob))
         .map(ToString::to_string)
         .collect();
     if mobs.is_empty() {
-        return Ok(if read.not_known.is_empty() {
-            OwnedMobsJudgement::OwnsNone
-        } else {
-            OwnedMobsJudgement::NotKnown(shown_to(owned_mobs_not_known(&read.not_known)))
-        });
+        return match owned_mobs_not_settled(&read.not_known, &out_of_reach) {
+            None => OwnedMobsJudgement::OwnsNone,
+            Some(refusal) => OwnedMobsJudgement::NotSettled(refusal),
+        };
     }
     mobs.sort();
     mobs.dedup();
@@ -711,35 +826,42 @@ async fn judged_by_owned_mobs(
         mobs: Some(mobs),
     })
     .at("name");
-    let refusal = if read.not_known.is_empty() {
-        refusal
-    } else {
-        // One owned mob is enough to refuse. What was not read is said
-        // beside it: the list, and the count, are of the mobs that were
-        // read.
-        let unread = OwnedMobsUnreadSaid::of(&read.not_known);
-        let said = refusal.detail();
-        let others = unread.others();
-        refusal
-            .with_detail(format!(
-                "{said} The list may be incomplete: the owner of {others} could not be read: \
-                 {}.",
-                unread.named
-            ))
-            .with_unlisted_detail(format!(
-                "{said} The count may be incomplete: the owner of {others} could not be read: \
-                 {}.",
-                unread.counted
-            ))
-    };
-    Ok(OwnedMobsJudgement::Owns(shown_to(refusal)))
+    OwnedMobsJudgement::Owns(match InTheWaySaid::of(&read.not_known, &out_of_reach) {
+        None => refusal,
+        // One mob the agent can destroy is enough to refuse. What stands in
+        // the way beside it is said too: the list, and the count, are of
+        // the mobs the agent can destroy, and a cause among the others
+        // that stays until an operator resolves it is said as that.
+        Some(in_the_way) => {
+            let said = refusal.detail();
+            let others = in_the_way.others();
+            let operator = if in_the_way.needs_an_operator {
+                " An operator must resolve the stores that are quarantined or that this \
+                     build does not read before the request can pass."
+            } else {
+                ""
+            };
+            refusal
+                .with_detail(format!(
+                    "{said} The list leaves out {others} that could not be read or reached: \
+                         {}.{operator}",
+                    in_the_way.named
+                ))
+                .with_unlisted_detail(format!(
+                    "{said} The count leaves out {others} that could not be read or \
+                         reached: {}.{operator}",
+                    in_the_way.counted
+                ))
+        }
+    })
 }
 
-/// How a refusal says the mobs a launch could not read the owner of: by
-/// name, for a caller that is given lists, and by count, for one that is
-/// not. No sentence holds where the host keeps a store.
-struct OwnedMobsUnreadSaid {
-    /// How many mobs were not read.
+/// How a refusal says the mobs that stand in the way of a change without
+/// the agent's own destroy settling them: by name, for a caller that is
+/// given lists, and by count, for one that is not. No sentence holds where
+/// the host keeps a store.
+struct InTheWaySaid {
+    /// How many mobs they are.
     mobs: usize,
     /// Each mob with its cause, in mob order: the first
     /// [`NOT_KNOWN_MOBS_NAMED`] of them, and how many more there are.
@@ -750,27 +872,41 @@ struct OwnedMobsUnreadSaid {
     needs_an_operator: bool,
 }
 
-impl OwnedMobsUnreadSaid {
-    fn of(not_known: &[OwnedMobNotKnown]) -> Self {
-        let mut not_known: Vec<&OwnedMobNotKnown> = not_known.iter().collect();
-        not_known.sort_by(|left, right| left.mob.cmp(&right.mob));
-        let named = not_known
+impl InTheWaySaid {
+    /// What is said of the mobs whose owner could not be read (`not_known`)
+    /// and of the agent's own mobs whose store is quarantined
+    /// (`quarantined`): `None` when there is none of either.
+    fn of(not_known: &[OwnedMobNotKnown], quarantined: &[OwnedMobQuarantined]) -> Option<Self> {
+        let mut in_the_way: Vec<(&MobId, InTheWay)> = not_known
+            .iter()
+            .map(|unread| (&unread.mob, InTheWay::NotKnown(unread.cause)))
+            .chain(
+                quarantined
+                    .iter()
+                    .map(|own| (&own.mob, InTheWay::OwnQuarantined(own.class))),
+            )
+            .collect();
+        if in_the_way.is_empty() {
+            return None;
+        }
+        in_the_way.sort_by(|left, right| left.0.cmp(right.0));
+        let named = in_the_way
             .iter()
             .take(NOT_KNOWN_MOBS_NAMED)
-            .map(|unread| format!("the mob `{}` ({})", unread.mob, unread.cause.of_one()))
+            .map(|(mob, cause)| format!("the mob `{mob}` ({})", cause.of_one()))
             .collect::<Vec<_>>()
             .join("; ");
-        let more = not_known.len().saturating_sub(NOT_KNOWN_MOBS_NAMED);
+        let more = in_the_way.len().saturating_sub(NOT_KNOWN_MOBS_NAMED);
         let named = if more == 0 {
             named
         } else {
             format!("{named}; and {more} more")
         };
-        let mut causes: Vec<(OwnedMobNotKnownCause, usize)> = Vec::new();
-        for unread in &not_known {
-            match causes.iter_mut().find(|(cause, _)| *cause == unread.cause) {
+        let mut causes: Vec<(InTheWay, usize)> = Vec::new();
+        for (_, cause) in &in_the_way {
+            match causes.iter_mut().find(|(counted, _)| counted == cause) {
                 Some((_, count)) => *count += 1,
-                None => causes.push((unread.cause, 1)),
+                None => causes.push((*cause, 1)),
             }
         }
         let counted = causes
@@ -781,17 +917,18 @@ impl OwnedMobsUnreadSaid {
             })
             .collect::<Vec<_>>()
             .join("; ");
-        Self {
-            mobs: not_known.len(),
+        Some(Self {
+            mobs: in_the_way.len(),
             named,
             counted,
-            needs_an_operator: not_known
+            needs_an_operator: in_the_way
                 .iter()
-                .any(|unread| unread.cause.needs_an_operator()),
-        }
+                .any(|(_, cause)| cause.needs_an_operator()),
+        })
     }
 
-    /// The mobs that were not read, as a count beside the mobs that were.
+    /// The mobs in the way, as a count beside the mobs the agent can
+    /// destroy.
     fn others(&self) -> String {
         match self.mobs {
             1 => "1 other mob".to_owned(),
@@ -800,36 +937,52 @@ impl OwnedMobsUnreadSaid {
     }
 }
 
-/// The refusal of an archive or a removal while the launch knows mobs whose
-/// owner it could not read (`not_known`, not empty) and nothing it did read
-/// is the agent's: any of those mobs may be the agent's, so the change is
-/// not made (`admission_unsettled`, correlation [`OWNED_MOBS_UNREAD`]). Its
-/// sentence names each mob with the cause, the first
-/// [`NOT_KNOWN_MOBS_NAMED`] of them, and says whether the same request can
-/// pass when it is asked again or an operator must resolve the named stores
-/// first. A caller that is not given lists is told how many mobs there are
-/// of each cause and no name ([`IdentityRefusal::without_mob_list`]). No
-/// sentence holds where the host keeps a store.
-pub(crate) fn owned_mobs_not_known(not_known: &[OwnedMobNotKnown]) -> IdentityRefusal {
-    let unread = OwnedMobsUnreadSaid::of(not_known);
-    let next = if unread.needs_an_operator {
+/// The refusal of an archive or a removal while mobs stand in the way that
+/// a destroy by the agent does not settle, and the agent's session owns no
+/// mob the agent can destroy: the mobs whose owner could not be read
+/// (`not_known`), any of which may be the agent's, and the agent's own mobs
+/// whose store is quarantined for a class that stays (`quarantined`), which
+/// are out of its reach.
+/// `None` when there is none of either. The change is not made
+/// (`admission_unsettled`, correlation [`OWNED_MOBS_UNREAD`]). Its sentence
+/// names each mob with the cause, the first [`NOT_KNOWN_MOBS_NAMED`] of
+/// them, and says whether the same request can pass when it is asked again
+/// or an operator must resolve the named stores first. The typed
+/// `retryable` says the same: it is false when a cause among them stays
+/// until an operator resolves it
+/// ([`IdentityRefusal::needing_an_operator`]), and true when each of them
+/// can pass by itself. A caller that is not given lists is told how many
+/// mobs there are of each cause and no name
+/// ([`IdentityRefusal::without_mob_list`]). No sentence holds where the
+/// host keeps a store.
+pub(crate) fn owned_mobs_not_settled(
+    not_known: &[OwnedMobNotKnown],
+    quarantined: &[OwnedMobQuarantined],
+) -> Option<IdentityRefusal> {
+    let in_the_way = InTheWaySaid::of(not_known, quarantined)?;
+    let next = if in_the_way.needs_an_operator {
         "An operator must resolve the stores that are quarantined or that this build does not \
          read before the request can pass: asking it again does not help until then."
     } else {
         "Ask the same request again later; if it is refused so again, an operator must look at \
          the stores."
     };
-    let sentence = |unread: &str| {
+    let sentence = |mobs: &str| {
         format!(
-            "Which mobs the agent owns could not be read, so the agent was not archived or \
-             removed: nothing was changed. Not read: {unread}. {next}"
+            "The mobs the agent owns could not all be read or reached, so the agent was not \
+             archived or removed: nothing was changed. In the way: {mobs}. {next}"
         )
     };
-    IdentityRefusal::new(IdentityRefusalKind::AdmissionUnsettled {
+    let refusal = IdentityRefusal::new(IdentityRefusalKind::AdmissionUnsettled {
         correlation: OWNED_MOBS_UNREAD.to_owned(),
     })
-    .with_detail(sentence(&unread.named))
-    .with_unlisted_detail(sentence(&unread.counted))
+    .with_detail(sentence(&in_the_way.named))
+    .with_unlisted_detail(sentence(&in_the_way.counted));
+    Some(if in_the_way.needs_an_operator {
+        refusal.needing_an_operator()
+    } else {
+        refusal
+    })
 }
 
 /// The correlation of the `admission_unsettled` that answers an archive or
@@ -923,10 +1076,11 @@ impl CoreChangeExecutor {
     /// ([`refused_while_owning_mobs`]). An operation that committed before
     /// is not judged again: Core answers it from its receipt and writes
     /// nothing. An executor that was given nothing to ask refuses neither.
-    /// When the launch cannot say which mobs it hosts, or knows a mob whose
-    /// owner it could not read while nothing it did read is the agent's,
-    /// the commit ends with no outcome: nothing was written, and the same
-    /// request asked again is judged again.
+    /// When the launch cannot say which mobs it hosts, or mobs stand in the
+    /// way that a destroy by the agent does not settle while the agent owns
+    /// no mob it can destroy ([`owned_mobs_not_settled`]), the commit ends
+    /// with no outcome: nothing was written, and the same request asked
+    /// again is judged again.
     pub(super) async fn refused_while_owning_mobs(
         &self,
         commit: &ChangeCommit<'_>,
@@ -949,8 +1103,9 @@ impl CoreChangeExecutor {
             OwnedMobsJudgement::Owns(refusal) => Ok(Some(refusal)),
             // No outcome, as when the launch cannot say which mobs it hosts:
             // a change that was decided is not settled on what could not be
-            // read, and the sentence that names no mob is the error's.
-            OwnedMobsJudgement::NotKnown(refusal) => Err(ExecutorError::Core(Box::new(
+            // read or reached, and the sentence that names no mob is the
+            // error's.
+            OwnedMobsJudgement::NotSettled(refusal) => Err(ExecutorError::Core(Box::new(
                 MobError::Internal(refusal.without_mob_list().detail()),
             ))),
         }

@@ -2234,6 +2234,26 @@ async fn the_scouts_archive(host: &UnifiedRuntime) -> serde_json::Value {
     }
 }
 
+/// Wait until the start's sweep over the stored mobs has read the store of
+/// the mob `mob_id`, or the mob is loaded: the set's inventory then lists
+/// who created the mob, or lists the mob as managed. That sweep is the one
+/// pass of a start that loads a stored mob nothing addressed, and it reads
+/// each store once. `false` when the inventory says neither within the
+/// bound.
+async fn read_by_the_starts_sweep(host: &UnifiedRuntime, mob_id: &MobId) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let settled = set_of(host).mob_inventory().await.is_ok_and(|inventory| {
+            inventory.dormant_creation.contains_key(mob_id)
+                || inventory.managed.iter().any(|(id, _)| id == mob_id)
+        });
+        if settled || tokio::time::Instant::now() >= deadline {
+            return settled;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// What the archive of [`SCOUT`] answers while its session owns the mob
 /// `owned`: refused `owns_mobs`, one mob, named to the host.
 fn refused_for(owned: &MobId) -> serde_json::Value {
@@ -2308,21 +2328,26 @@ async fn an_archive_of_an_agent_whose_own_mob_is_not_loaded_since_the_start_is_r
     drop(first);
 
     let (host, _sessions) = stored_launch_with_identities(&stored, &roster).await;
-    // The launch, its policy and its driver's first pass had their time.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let (not_loaded_after_the_launch, asked, still_not_loaded) = match &owned {
+    let (swept, not_loaded_after_the_launch, asked, still_not_loaded) = match &owned {
         Some(owned) => (
+            // The start's sweep has read the mob's store: nothing of the
+            // start is still to decide whether it loads the mob.
+            read_by_the_starts_sweep(&host, owned).await,
             not_loaded(&host, owned).await,
             the_scouts_archive(&host).await,
             not_loaded(&host, owned).await,
         ),
-        None => (false, serde_json::Value::Null, false),
+        None => (false, false, serde_json::Value::Null, false),
     };
     let archived = scout_archived_in(&host, None).await;
     shut_down(&host, &[]).await;
 
     assert!(created.is_ok(), "the agent is created: {created:?}");
     let owned = owned.expect("the agent's session owns a mob");
+    assert!(
+        swept,
+        "the start's sweep reads the store of the mob the agent owns"
+    );
     assert!(
         not_loaded_after_the_launch,
         "the launch does not load the mob its agent owns"

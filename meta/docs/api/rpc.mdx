@@ -1902,12 +1902,12 @@ The kinds a caller of these methods meets:
 | `validation_refused` | The host's own check refused the request | `reason` |
 | `not_adoptable` | An adoption does not take this agent | `reason`: `nothing_to_adopt`, `not_an_agent`, `placed`, `no_session`, `hosted_on_first_use`, `awaiting_held_creation`, `awaiting_host_preparation` or `profile_override` |
 | `not_archived` | An unarchive of an agent that is not archived | |
-| `owns_mobs` | An archive or a removal of an agent that still owns mobs it created: have the agent destroy its mobs first, or keep the agent | `count`: how many; `mobs?`: their ids, for the stdio host and a Console administrator |
+| `owns_mobs` | An archive or a removal of an agent that still owns mobs it created: have the agent destroy its mobs first, or keep the agent | `count`: how many, loaded or not; `mobs?`: their ids, for the stdio host and a Console administrator |
 | `self_change_refused`, `private_requester` | An agent asked to change itself; a member private to one person asked for a change | |
 | `approval_unavailable`, `decision_not_found`, `decision_open`, `decision_closed`, `subject_widened` | The change needs a decision nobody can be asked for; no decision is held for the operation; one is already open for the agent; it has ended; the request is no longer what was approved | `decision_id`, `state` |
 | `unsupported` | The request needs something this release does not carry out | `feature` |
 | `changes_held` | The host holds changes for now (retryable) | |
-| `admission_unsettled`, `declared_apply_open` | A step of the agent, or the host's configuration, is still being applied (retryable) | `correlation` |
+| `admission_unsettled`, `declared_apply_open` | A step of the agent, or the host's configuration, is still being applied (retryable). With `correlation` `owned_mobs`, `admission_unsettled` answers an archive or a removal while the mobs the agent owns could not all be read or reached: it is not retryable when an operator must resolve one of them first (see `meta/identity/archive` below) | `correlation` |
 | `storage_unsupported`, `mob_not_running`, `purged` | The mob cannot commit changes of agents | |
 
 The list is closed: a client handles every kind, and the SDKs raise one
@@ -2127,20 +2127,63 @@ An archive and a removal both retire the agent's member, and the mobs the
 agent created end with that. So each is refused while the agent still owns
 one, and nothing is changed: error `-32058` whose `data` is `{"kind":
 "owns_mobs", "field": "name", "count", "mobs", "retryable": false,
-"detail"}`. `count` is how many mobs the agent owns. `mobs` is their ids:
+"detail"}`. `count` is how many mobs the agent owns, among every mob the
+gateway knows: a stored mob that is not loaded counts as a loaded one does
+(one the gateway unloaded once it was idle, and one it has not loaded since
+its start). Its owner is read from its store, and the mob stays not loaded.
+One kind of the agent's own mobs is not counted and is answered apart
+(below): a mob whose store is quarantined as `store_unreadable` or
+`resume_refused`. `mobs` is the ids of the counted mobs:
 the stdio host and a Console caller with `runtime.admin` are given it, and
 every other caller is not. Have the agent destroy its mobs (its
 `mob_destroy` tool) and send the change again, or keep the agent. A plan of
 the change answers the same refusal, and a change that would wait for a
 decision is refused before one is held. An agent whose grant does not admit
-the change is answered by its grant, and is told nothing of the mobs. When
-the gateway cannot read which mobs it hosts at the moment the change is
-asked, the change is refused `admission_unsettled` with `correlation`
+the change is answered by its grant, and is told nothing of the mobs.
+
+The gateway can know a mob that stands in the way of the change and that
+the agent's `mob_destroy` does not settle:
+
+- a mob whose owner could not be read, which may be the agent's: its store
+  is quarantined and does not read, is not a store this release reads, or
+  could not be read at that moment;
+- a mob of the agent's own whose store is quarantined as `store_unreadable`
+  or `resume_refused`: every call that addresses it is answered the
+  quarantine, the agent's `mob_destroy` included. A mob of the agent's own
+  whose store is quarantined as `store_unavailable` is counted as its
+  other mobs are: the agent's `mob_destroy` has the restore of its store
+  tried again.
+
+No archive or removal is made past such a mob, and the answer says so:
+
+- When the agent also owns mobs that count, the answer is `owns_mobs`,
+  and `count` and `mobs` are of those mobs alone. `detail` adds how many
+  mobs they leave out and why, and that an operator must resolve them when
+  one of the causes stays until then.
+- When the agent owns no mob that counts, the answer is
+  `admission_unsettled` with `correlation` `owned_mobs`, and nothing is
+  changed. `retryable` is `false` when one of the causes stays until an
+  operator resolves it (a quarantine as `store_unreadable` or
+  `resume_refused`, a store this release does not read): the same request
+  asked again is refused again until then. It is `true` when every cause
+  can pass by itself (a store that could not be read at that moment, a
+  mob of unknown owner whose store is quarantined as `store_unavailable`):
+  ask the same request again later.
+
+In both answers `detail` names each such mob with its cause to a caller
+that is given `mobs`, the first five of them and a count of the rest, and
+gives every other caller a count by cause and no mob's id. A quarantined
+mob is listed with its `class` under `quarantined_mobs` in `meta/status`;
+see there how one is resolved.
+
+When the gateway cannot read which mobs it hosts at the moment the change
+is asked, the change is refused `admission_unsettled` with `correlation`
 `owned_mobs` (retryable), and nothing is changed. When that read succeeds
-and the one right before the commit fails, the answer is the family's
-`admission_unsettled` for a change that did not finish, with the
-operation's id as its `correlation`: nothing was written then either, and
-the same request asked again is judged again.
+and the one right before the commit fails, or meets a mob that stands in
+the way as above while the agent owns none that counts, the answer is
+the family's `admission_unsettled` for a change that did not finish, with
+the operation's id as its `correlation`: nothing was written then either,
+and the same request asked again is judged again.
 
 What counts is every mob whose owner is the agent's session and that ends
 with that session's archive, whether or not the agent can still manage it;
@@ -2176,9 +2219,10 @@ first limit. Four limits:
   for the agent's session. An agent that has no seated member is not read
   at all: the removal of an archived agent is served unread, so an agent
   that a Rust host archived through Core, or that was archived while a
-  mob appeared after the last read, is removed without this refusal. A
-  mob whose store did not restore (`quarantined_mobs`) is not counted: its
-  owner is not read.
+  mob appeared after the last read, is removed without this refusal. The
+  owner of a mob that is not loaded is the one its store's journal records:
+  the record a mob's creation writes. Each ask reads the whole journal of
+  every such store again, and nothing of it is kept.
 - The refusal is this family's. A Rust host that calls Core's
   `archive_identity` or `remove_identity` itself is not refused, and there
   the mobs the agent created are lost. When the agent is archived or

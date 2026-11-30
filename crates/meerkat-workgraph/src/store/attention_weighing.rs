@@ -18178,6 +18178,79 @@ pub(super) mod tests {
         assert_eq!(answered_for[0] + answered_for[1], 24);
     }
 
+    /// A STORED BINDING OF THE ITEM THAT DOES NOT DECODE IS A MARK THAT CANNOT
+    /// BE MADE, WITH OR WITHOUT A RECORD. Two members pursue one item. The
+    /// stored binding of one is damaged so that it no longer decodes. A
+    /// write that names its writer cannot tell whether that writer pursues
+    /// the item, and is answered `MarkNotMade` naming the damaged binding:
+    /// when the binding has its record; when it has none and its item
+    /// still reads; and when it has none and is not JSON at all, so its
+    /// item cannot be told. Each time nothing is committed: a second store
+    /// object reads the item whole as it stood, and the ledger's rows are
+    /// what they were. A write that names nobody asks nothing of a binding
+    /// with no record, and is made.
+    #[tokio::test]
+    async fn attention_item_write_beside_a_binding_that_does_not_decode_is_not_committed() {
+        async fn two_pursuers(title: &str) -> (Durable, WorkItem, WorkAttentionBinding) {
+            let scene = Durable::new(true);
+            let (item, _) = scene.goal(title).await;
+            let other = scene.bind(&item, session_target()).await;
+            let item = scene.item(&item).await;
+            (scene, item, other)
+        }
+        async fn assert_not_made(scene: &Durable, item: &WorkItem, damaged: &WorkAttentionBinding) {
+            let rows = scene.ledger_rows();
+            let answer = write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                item,
+                Utc::now(),
+                written_by(operator()),
+            )
+            .await;
+            assert!(
+                matches!(
+                    &answer,
+                    Err(AttentionMarkedWriteError::MarkNotMade { binding_id: Some(binding_id), .. })
+                        if binding_id == damaged.binding_id.as_str()
+                ),
+                "{answer:?}"
+            );
+            assert_eq!(&scene.item_read_again(item).await, item);
+            assert_eq!(scene.ledger_rows(), rows);
+        }
+
+        // The damaged binding has its record.
+        let (scene, item, other) = two_pursuers("a binding with a record does not decode").await;
+        damage_binding_keeping_its_item(&scene, &other);
+        assert_not_made(&scene, &item, &other).await;
+
+        // It has no record, and its item still reads.
+        let (scene, item, other) = two_pursuers("a binding with no record does not decode").await;
+        scene.remove_row(&other);
+        damage_binding_keeping_its_item(&scene, &other);
+        assert_not_made(&scene, &item, &other).await;
+
+        // A write that names nobody reads no binding without a record: it
+        // is made, and the record that reads takes the unnamed mark.
+        let written = write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &item,
+            Utc::now(),
+            written_by_nobody_named(),
+        )
+        .await
+        .expect("the unnamed write");
+        assert_eq!(scene.item_read_again(&item).await, written);
+
+        // It has no record and is not JSON at all: its item cannot be told.
+        let (scene, item, other) = two_pursuers("a binding with no record is not json").await;
+        scene.remove_row(&other);
+        damage_binding_beyond_json(&scene, &other);
+        assert_not_made(&scene, &item, &other).await;
+    }
+
     /// A COMMIT CALL THAT FAILS IS ANSWERED "NOT KNOWN", A TYPE APART FROM A
     /// REFUSAL AND FROM A STORAGE FAILURE BEFORE THE COMMIT. The engine is
     /// made to refuse the commit call by means the store's own connection

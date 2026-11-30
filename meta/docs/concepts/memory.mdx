@@ -234,8 +234,10 @@ body with a recall.
 `meta/agent_memory/update` (`update_agent_memory`, `updateAgentMemory`)
 replaces an active record: the new title, body and tags become a new active
 record with its own id, and the replaced one is no longer recalled or
-listed. With the bundled store the new record keeps the kind and the
-description of the one it replaces.
+listed. With the bundled store the new record keeps what the request cannot
+name: the kind and the description of the one it replaces, the tag that
+records how an agent learned the fact (`epistemic:...`), and, while the body
+is unchanged, the evidence and the verification claim that back it.
 
 **A record's id.** `memory_id` names one version of a record, so it changes
 with every update. With the bundled store every answer of the

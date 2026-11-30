@@ -3133,7 +3133,20 @@ fn recall_query_terms(request: &AgentMemoryRecallRequest) -> BTreeSet<String> {
 }
 
 pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AgentMemoryError> {
-    if tags.len() > MAX_MEMORY_TAGS {
+    // A tag that records how a fact was learned is kept across edits
+    // (`MemoryRecordEdit::applied_to`), so it is not one of the tags a writer
+    // names and does not count against their limit: an edit that names the
+    // most tags a request may is taken for a record that holds such a tag
+    // too. The kept tags are bounded on their own.
+    let learned = tags
+        .iter()
+        .filter(|tag| {
+            tag.trim()
+                .to_ascii_lowercase()
+                .starts_with(crate::memory::records::EPISTEMIC_TAG_PREFIX)
+        })
+        .count();
+    if tags.len() - learned > MAX_MEMORY_TAGS || learned > MAX_MEMORY_TAGS {
         return Err(AgentMemoryError::InvalidRecord(format!(
             "tags must contain at most {MAX_MEMORY_TAGS} entries"
         )));

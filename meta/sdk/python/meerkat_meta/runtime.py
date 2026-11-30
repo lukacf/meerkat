@@ -4552,8 +4552,10 @@ class MobHandle:
 
         The new title/body/tags become the active record; the prior record
         stays retrievable with provenance and is no longer recalled. With
-        the bundled store the new record keeps the kind and the description
-        of the one it replaces.
+        the bundled store the new record keeps what the call cannot name: the
+        kind and the description of the one it replaces, the tag that records
+        how an agent learned the fact, and, while the body is unchanged, the
+        evidence and the verification claim that back it.
 
         ``memory_id`` names the active version to replace. ``record_id``
         names the record: its active version is edited, whichever version's

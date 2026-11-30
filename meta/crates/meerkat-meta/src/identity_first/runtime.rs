@@ -6427,23 +6427,84 @@ impl IdentityRuntime {
     }
 
     /// Whether a request that names both a `memory_id` and a `record_id`
-    /// names one record with them.
+    /// names one record of `scope` with them.
+    ///
+    /// Each id is resolved in the requested scope alone
+    /// ([`Self::record_id_in_scope`]), so two ids of another identity's
+    /// record are answered as two ids no record has.
     async fn name_one_record(
         provider: &Arc<dyn AgentMemoryProvider>,
-        realm: &str,
+        scope: &MemoryScope,
         memory_id: &str,
         record_id: &str,
     ) -> Result<(), AgentMemoryTargetError> {
-        let ids = provider
-            .record_ids(realm, &[memory_id.to_string(), record_id.to_string()])
-            .await?;
-        match ids.as_slice() {
-            [of_the_revision, of_the_record] if of_the_revision == of_the_record => Ok(()),
-            _ => Err(AgentMemoryTargetError::Mismatch {
-                memory_id: memory_id.to_string(),
-                record_id: record_id.to_string(),
-            }),
+        let of_the_revision = Self::record_id_in_scope(provider, scope, memory_id).await?;
+        let of_the_record = Self::record_id_in_scope(provider, scope, record_id).await?;
+        if of_the_revision == of_the_record {
+            return Ok(());
         }
+        Err(AgentMemoryTargetError::Mismatch {
+            memory_id: memory_id.to_string(),
+            record_id: record_id.to_string(),
+        })
+    }
+
+    /// The id of the record `id` names in `scope`: the record's id when `id`
+    /// is a revision of `scope`, and `id` itself when it is no revision of
+    /// that scope (no record has it, or a record of another scope does).
+    ///
+    /// The provider's id read follows a record's revisions without looking
+    /// at their scope, so it is asked only for a revision this scope holds:
+    /// the scope-bound whole-record read answers for a record with an active
+    /// revision, and the store's own read of the one revision for the rest
+    /// (a forgotten or held record).
+    async fn record_id_in_scope(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        scope: &MemoryScope,
+        id: &str,
+    ) -> Result<MemoryId, AgentMemoryError> {
+        if let Some(whole) = provider.read_whole(scope, id).await? {
+            return Ok(whole.record_id);
+        }
+        let Some(revisions) = provider.as_memory_panel_store() else {
+            return Ok(id.to_string());
+        };
+        match revisions.record_by_id(scope.realm(), id).await? {
+            Some(revision) if revision.scope == *scope => Ok(provider
+                .record_ids(scope.realm(), &[id.to_string()])
+                .await?
+                .pop()
+                .unwrap_or_else(|| id.to_string())),
+            _ => Ok(id.to_string()),
+        }
+    }
+
+    /// The revision a forget by `record_id` withdrew, read after the store's
+    /// own operation: the store resolves the record's active revision again
+    /// when it forgets, so an update that lands between this runtime's read
+    /// and the forget makes it withdraw a later revision than `read_active`.
+    /// The withdrawn one is the tombstoned revision at the end of the
+    /// `superseded by` steps from `read_active`. `None` when the provider
+    /// cannot read one revision, or the steps end elsewhere.
+    async fn withdrawn_revision(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        realm: &str,
+        read_active: &str,
+    ) -> Option<MemoryId> {
+        use crate::memory::records::RecordStatus;
+
+        /// More updates than can land between one read and one forget.
+        const STEPS: usize = 32;
+        let revisions = provider.as_memory_panel_store()?;
+        let mut revision = read_active.to_string();
+        for _ in 0..STEPS {
+            match revisions.record_by_id(realm, &revision).await.ok()??.status {
+                RecordStatus::Tombstoned => return Some(revision),
+                RecordStatus::Superseded { by } => revision = by,
+                RecordStatus::Active | RecordStatus::Quarantined { .. } => return None,
+            }
+        }
+        None
     }
 
     /// A request by `record_id` needs a provider that keeps record ids.
@@ -6486,7 +6547,7 @@ impl IdentityRuntime {
                 record_id,
             } => {
                 Self::record_ids_kept(&provider)?;
-                Self::name_one_record(&provider, realm, memory_id, record_id).await?;
+                Self::name_one_record(&provider, &scope, memory_id, record_id).await?;
                 memory_id
             }
             AgentMemoryTarget::Record(record_id) => {
@@ -6534,6 +6595,10 @@ impl IdentityRuntime {
         author: MemoryAuthor,
     ) -> Result<ForgottenAgentMemory, AgentMemoryTargetError> {
         let provider = self.agent_memory_for_write(identity).await?;
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
         let memory_id = match target {
             AgentMemoryTarget::Revision(memory_id) => memory_id,
             AgentMemoryTarget::Both {
@@ -6541,15 +6606,11 @@ impl IdentityRuntime {
                 record_id,
             } => {
                 Self::record_ids_kept(&provider)?;
-                Self::name_one_record(&provider, realm, memory_id, record_id).await?;
+                Self::name_one_record(&provider, &scope, memory_id, record_id).await?;
                 memory_id
             }
             AgentMemoryTarget::Record(record_id) => {
                 Self::record_ids_kept(&provider)?;
-                let scope = MemoryScope::Identity {
-                    realm: realm.to_string(),
-                    identity: identity.as_str().to_string(),
-                };
                 // The revision that is active now is the one the forget
                 // reaches; the store resolves it again in its own operation.
                 let active = provider.read_whole(&scope, record_id).await?;
@@ -6563,9 +6624,18 @@ impl IdentityRuntime {
                     });
                 }
                 // A record that was held for review has no active revision:
-                // the store names the held revision it withdrew.
+                // the store names the held revision it withdrew, which is
+                // the record's only one. Otherwise the answer names the
+                // revision the store did withdraw, read back after its
+                // operation, or the id the request named when the provider
+                // cannot say which one that was.
                 let (revision, record) = match active {
-                    Some(whole) => (whole.record.id, whole.record_id),
+                    Some(whole) => (
+                        Self::withdrawn_revision(&provider, realm, &whole.record.id)
+                            .await
+                            .unwrap_or_else(|| record_id.clone()),
+                        whole.record_id,
+                    ),
                     None => (forgotten.memory_id.clone(), forgotten.memory_id),
                 };
                 return Ok(ForgottenAgentMemory {
@@ -6603,9 +6673,20 @@ impl IdentityRuntime {
         }
         match provider.record_ids(realm, revisions).await {
             Ok(record_ids) if record_ids.len() == revisions.len() => Some(record_ids),
-            Ok(_) => None,
+            Ok(record_ids) => {
+                tracing::warn!(
+                    asked = revisions.len(),
+                    answered = record_ids.len(),
+                    "agent memory answer carries no record ids: the provider answered another \
+                     number of ids than it was asked"
+                );
+                None
+            }
             Err(error) => {
-                tracing::debug!(error = %error, "agent memory answer carries no record ids");
+                tracing::warn!(
+                    error = %error,
+                    "agent memory answer carries no record ids: the provider could not read them"
+                );
                 None
             }
         }

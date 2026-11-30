@@ -4006,10 +4006,12 @@ updated, and it is the id the agent's own `memory` tool and the memory index
 in its context name the record by. So an id an agent wrote into a work item
 or a message is a `record_id`.
 
-- Every answer of `remember`, `recall`, `manifest`, `update` and `forget`
+- An answer of `remember`, `recall`, `manifest`, `update` and `forget`
   that names a version carries the `record_id` of its record beside it. The
-  member is optional: a provider that keeps no record ids does not answer
-  it, and neither does a `forget` that withdrew nothing.
+  member is optional, so read it as one: a provider that keeps no record ids
+  does not answer it, neither does a `forget` that withdrew nothing, and an
+  answer is given without it when the store cannot name the record at that
+  moment (its other members are answered all the same).
 - `update`, `forget` and `recall` take an optional `record_id`. A request by
   `record_id` reaches the record's active version, whichever version's id it
   holds (the id of any version of a record is taken as its `record_id`).
@@ -4017,6 +4019,9 @@ or a message is a `record_id`.
   names both must name one record with them and is then served as its
   `memory_id` alone is; one that names two records is refused invalid params
   (`-32602`) with `data.kind` `memory_target_mismatch`, and changes nothing.
+- Every id is read in the memory of the identity the request names. An id of
+  another identity's record is answered as an id no record has, in each of
+  these methods.
 - A provider that keeps no record ids refuses a request by `record_id` as
   unsupported (`-32601`).
 
@@ -4072,7 +4077,10 @@ Replace an active agent memory record. The new title, body and tags become a
 new active record; the replaced one is no longer recalled or listed, and
 with the bundled store its text stays in the store like a forgotten
 record's. With the bundled store the new version keeps what the request
-cannot name: the record's kind and its description. A
+cannot name: the record's kind and its description, the tag that records how
+an agent learned the fact (`epistemic:...`, kept beside the request's tags
+and not counted against their limit), and, while the body is unchanged, the
+evidence and the verification claim that back it. A
 `memory_id` that is unknown, is not active (already replaced or forgotten)
 or belongs to another identity is refused invalid params (`-32602`). A
 request by `record_id` edits the record's active version instead, whichever
@@ -4135,7 +4143,7 @@ stays and how a realm's memory is removed.
 <Accordion title="Result">
 | Field | Type | Description |
 |-------|------|-------------|
-| `memory_id` | `string` | Requested memory id; for a request by `record_id`, the id of the version that was withdrawn, or the requested `record_id` when nothing was |
+| `memory_id` | `string` | Requested memory id; for a request by `record_id`, the id of the version that was withdrawn, or the requested `record_id` when nothing was withdrawn or the store cannot name the version |
 | `record_id` | `string` | With the bundled store and `deleted: true`, the id of the record the withdrawn version belongs to |
 | `deleted` | `boolean` | `true` when this call withdrew the record, `false` when there was nothing to withdraw: an unknown id, a record already forgotten, or a record of another identity. With the bundled store `true` means the record was marked tombstoned; its text stays in the store |
 </Accordion>

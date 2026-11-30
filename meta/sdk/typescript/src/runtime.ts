@@ -5213,7 +5213,10 @@ export class MobHandle {
    * Supersede a durable memory record within its lineage: the new
    * title/body/tags become the active record; the prior stays retrievable
    * with provenance and is no longer recalled. With the bundled store the
-   * new record keeps the kind and the description of the one it replaces.
+   * new record keeps what the call cannot name: the kind and the description
+   * of the one it replaces, the tag that records how an agent learned the
+   * fact, and, while the body is unchanged, the evidence and the
+   * verification claim that back it.
    *
    * `memoryId` names the active version to replace. `memory.recordId` names
    * the record: its active version is edited, whichever version's id is

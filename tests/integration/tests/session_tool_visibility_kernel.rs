@@ -550,6 +550,97 @@ fn session_tool_visibility_kernel_materializes_deferred_authority_in_state() {
     );
 }
 
+/// A deferred request stages; it never writes the active visibility state.
+/// Here one deferred tool is already committed, so the active side is not
+/// the initial one and a request that reset, replaced or advanced it would
+/// show.
+#[test]
+fn session_tool_visibility_kernel_deferred_request_leaves_active_state_untouched() {
+    let kernel = GeneratedMachineKernel::new(meerkat::schema());
+    let attached = prepared_meerkat_state(&kernel);
+    let request = |state: &KernelState, authorities: &KernelValue| {
+        kernel
+            .transition(
+                state,
+                &KernelInput {
+                    variant: input("RequestDeferredTools"),
+                    fields: BTreeMap::from([(field("authorities"), authorities.clone())]),
+                },
+            )
+            .expect("request deferred tools")
+            .next_state
+    };
+
+    // Before: one deferred tool requested and committed, so it is active.
+    let committed_authorities =
+        witness_map(&[("view_image", owner_witness("callback:view-image"))]);
+    let committed = kernel
+        .transition(
+            &request(&attached, &committed_authorities),
+            &KernelInput {
+                variant: input("CommitDeferredNames"),
+                fields: BTreeMap::from([(field("authorities"), committed_authorities.clone())]),
+            },
+        )
+        .expect("commit deferred names")
+        .next_state;
+    let active_state = [
+        (
+            "active_filter",
+            KernelValue::NamedVariant {
+                enum_name: EnumTypeId::parse("ToolFilter").expect("enum type id"),
+                variant: enum_variant("All"),
+            },
+        ),
+        ("active_visibility_revision", KernelValue::U64(0)),
+        ("active_deferred_names", string_set(&["view_image"])),
+        ("active_deferred_authorities", committed_authorities.clone()),
+    ];
+    for (name, value) in &active_state {
+        assert_eq!(
+            committed.fields.get(&field(name)),
+            Some(value),
+            "the active visibility state before the request: {name}"
+        );
+    }
+    assert_eq!(
+        committed.fields.get(&field("staged_visibility_revision")),
+        Some(&KernelValue::U64(1)),
+        "the staged revision before the request"
+    );
+
+    // The request: a second deferred tool beside the committed one.
+    let requested_authorities = witness_map(&[
+        ("search", owner_witness("callback:search")),
+        ("view_image", owner_witness("callback:view-image")),
+    ]);
+    let requested = request(&committed, &requested_authorities);
+
+    assert_eq!(requested.phase, phase("Attached"));
+    for (name, value) in &active_state {
+        assert_eq!(
+            requested.fields.get(&field(name)),
+            Some(value),
+            "an accepted deferred request must leave the active visibility state as it was: {name}"
+        );
+    }
+    assert_eq!(
+        requested.fields.get(&field("staged_deferred_authorities")),
+        Some(&requested_authorities),
+        "the staged side holds the request's authorities"
+    );
+    assert_eq!(
+        requested.fields.get(&field("staged_deferred_names")),
+        Some(&string_set(&["search", "view_image"])),
+        "the staged side holds the request's names"
+    );
+    assert_eq!(
+        requested.fields.get(&field("staged_visibility_revision")),
+        Some(&KernelValue::U64(2)),
+        "the request mints the next staged revision"
+    );
+}
+
 #[test]
 fn session_tool_visibility_kernel_rejects_deferred_names_without_witnesses() {
     let kernel = GeneratedMachineKernel::new(meerkat::schema());

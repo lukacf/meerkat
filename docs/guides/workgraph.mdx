@@ -140,8 +140,10 @@ entries in one call:
 
 The answer adds `links` to the item. A child is a link of kind `parent` with
 direction `incoming`, and carries the child's `id`, `title`, `status`, `owner`,
-`due_at`, `evidence_count` and `ready`: who holds each entry, when it is due,
-how much evidence it has, and whether it can be taken now. The same read
+`due_at`, `evidence_count` and `ready`: who holds each entry, its due time,
+how much evidence it has, and whether it can be taken now. An entry with a due
+time is not ready and cannot be claimed before that time, so `due_at` is a
+"not before", not a deadline. The same read
 answers what any item blocks and what blocks it, also after it is closed.
 
 ## Find Ready Work

@@ -352,7 +352,9 @@ A checklist is a parent item with one child item for each entry: a `parent`
 edge runs from the child to the parent, so the parent's children are its
 `parent` links with direction `incoming`. One `workgraph_get` of the parent
 with `include_links` answers each entry's owner, due time, evidence count and
-readiness.
+readiness. An entry with a `due_at` is not listed by `workgraph_ready` and
+cannot be claimed before that time: a due time is a "not before", not a
+deadline.
 
 Access is checked on every page before the paging options are read. The opaque
 cursor is validated, not authenticated, and binds an item, its realm and

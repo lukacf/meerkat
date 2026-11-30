@@ -6692,10 +6692,13 @@ plain announcement, it is `on_unhandled` in
 - `report` is the default for plain announcements, as in 0.9.4. It only
   records and counts the outcome.
 
-An input bound by a resumed run whose resumed dispatch the runtime refused
-before the session's turn started is stored abandoned with the reason
-`resumed_run_failed`, and its receipt is the failed run's own
-(`abandoned_with_error`, with the run's failure). The public status of such
+An input bound by a run that resumed from its committed rounds after a
+restart is stored abandoned with the reason `resumed_run_failed` when the
+resumed run then fails and the session keeps serving: its dispatch was
+refused before the session's turn started, the executor answered an
+ordinary apply failure, or the request was refused with nothing applied.
+Its receipt is the failed run's own (`abandoned_with_error`, with the run's
+failure). The public status of such
 an input reads `abandoned` and carries neither the reason nor the failure.
 The gateway that serves the member reads the stored reason and the receipt
 in its own process; for a member behind a peer gateway, that gateway

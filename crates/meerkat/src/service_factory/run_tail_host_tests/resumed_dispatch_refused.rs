@@ -1489,7 +1489,9 @@ fn the_public_readings_of_the_settled_session() -> serde_json::Value {
 /// Both read "abandoned", and neither carries the reason. The status's
 /// history never shows the input applied, although run A's committed rounds
 /// took its content: its last step is staged to abandoned, after the steps
-/// in which recovery kept it bound to the resumable run. So the status by
+/// in which recovery kept it bound to the resumable run (the history holds
+/// that step twice; it is pinned as the product prints it, and why it is
+/// recorded twice is not established here). So the status by
 /// itself does not say whether the content was carried out; its last run id
 /// names the run whose own status and transcript say what happened. The
 /// input that ended at the attempt cap (the pin row above) reads the same
@@ -1880,8 +1882,10 @@ async fn wait_for_a_publication(published: &Arc<std::sync::Mutex<Vec<String>>>) 
 /// publication capability here is the step's stand-in, which records what
 /// the runtime hands it and answers with a receipt; no peer and no tracked
 /// turn of a mob listens, and a mob member's own executor is not in the
-/// row. Nor does it show a flow step's input, or a cut between the
-/// hand-over of the terminal and the recording of its receipt.
+/// row. Nor does it show a flow step's input, a cut between the hand-over
+/// of the terminal and the recording of its receipt, or a publication that
+/// fails or is absent and leaves the terminal owed (the stand-in always
+/// answers a receipt).
 async fn a_refused_resumed_dispatch_of_a_directed_input_publishes_its_failed_terminal_once(
     head_canonical: bool,
 ) {

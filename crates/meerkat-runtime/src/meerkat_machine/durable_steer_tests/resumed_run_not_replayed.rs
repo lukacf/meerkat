@@ -1626,6 +1626,13 @@ fn a_stored_reason_no_binary_knows_does_not_decode() {
 /// its authority, so a successor cannot be reached by one. The row also
 /// reads what that reload dispatches: nothing of the run was settled, so the
 /// same run resumes from its tail and goes to an executor again.
+///
+/// Why no row fails on the earlier form of the mark (by the session's id,
+/// after the loop had released its authority): that form reaches a
+/// successor only when the successor registers between the release and the
+/// mark, a window inside one function of the loop that a test cannot open
+/// without a hook at that point in the product. This row therefore pins the
+/// property the present form relies on, and is green before and after.
 #[tokio::test]
 async fn a_reload_mark_of_a_failed_resumed_run_does_not_reach_a_successor_registration() {
     let (restarted, _steer) =

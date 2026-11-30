@@ -3088,9 +3088,6 @@ enum RecoveredTurnRetention {
     TerminalWithoutReceipt,
     /// The receipt could not be read.
     ReceiptUnreadable { error: String },
-    /// Only the receipt of a consumed input is read: the receipt of an input
-    /// that ended any other way is not, whatever it says.
-    ReceiptOfUnconsumedInputNotRead,
 }
 
 /// What the recovery path knows of a directed input's completion, decided
@@ -3098,6 +3095,13 @@ enum RecoveredTurnRetention {
 /// and the read of its finalized receipt
 /// (`SessionServiceRuntimeExt::input_terminal_completion`). `bounded` says
 /// whether the tracked turn reserved a bounded result.
+///
+/// A finalized receipt is the input's completion whatever its terminal: it
+/// is the outcome a live waiter would have been answered with, so the
+/// recovery path reports what the live path reports. An input that ended
+/// abandoned with a receipt (a failed or refused run, a failed resumed run,
+/// a runtime termination) is a failure of its tracked turn, never a
+/// completion and never a turn left Pending. Nothing is dispatched for it.
 fn recovered_completion_read(
     terminal_outcome: Option<&meerkat_runtime::input_state::InputTerminalOutcome>,
     receipt: Result<
@@ -3113,14 +3117,6 @@ fn recovered_completion_read(
         return Err(RecoveredTurnRetention::NotTerminal);
     };
     let consumed = matches!(terminal_outcome, InputTerminalOutcome::Consumed);
-    if !consumed
-        && matches!(
-            receipt,
-            Ok(Some(_)) | Err(RuntimeDriverError::ScopedResultWithheld { .. })
-        )
-    {
-        return Err(RecoveredTurnRetention::ReceiptOfUnconsumedInputNotRead);
-    }
     match receipt {
         Ok(Some(outcome)) => Ok(DirectedCompletionRead::Released(
             CompletionTerminalExpectation::from_completion(outcome),

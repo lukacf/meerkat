@@ -10341,6 +10341,31 @@ impl MobHandle {
         self.work_guards.open_labels()
     }
 
+    /// The mark of this mob's guarded work, for a reader that takes it
+    /// twice and compares: the number of work guards the mob ever handed
+    /// out, when none of them is open now, and `None` while one is open.
+    /// Two equal marks say that no guard was open at either reading and
+    /// none was taken between them, so no guarded work of this mob was in
+    /// flight at any time from the first reading to the second. It is the
+    /// comparison the mob's own idle scan makes between its two passes,
+    /// where a moved total reads as evidence that moved. Nothing is
+    /// decided on it here.
+    #[doc(hidden)]
+    pub fn guarded_work_quiet_mark(&self) -> Option<u64> {
+        let reading = self.work_guards.reading();
+        (reading.open == 0).then_some(reading.total)
+    }
+
+    /// Take a work guard of this mob and settle it at once: guarded work
+    /// that began and ended and leaves nothing open. Test support only: it
+    /// lets a row of another crate move the mob's guarded work between two
+    /// readings. No product path calls it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn take_and_settle_work_guard_for_test(&self, label: &'static str) {
+        self.work_guards.take(label).settle();
+    }
+
     /// Mob ID.
     pub fn mob_id(&self) -> &MobId {
         &self.definition.id

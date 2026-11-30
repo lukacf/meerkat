@@ -76,12 +76,16 @@
 //! moves forward in each of its member sessions is taken down (the
 //! counters of the session's inbox, its registration in the runtime, the
 //! runtime's quiescence generation and the member operations standing
-//! under it), with a mark on the mob machine's published state. In the
-//! second round every mob is observed again and the same facts are taken
-//! again. The answer is `idle` only if, for every mob, the same actor
+//! under it), with a mark on the mob machine's published state and the
+//! mark of the mob's guarded work (the number of work guards its actor ever
+//! handed out, which only grows, taken only while none of them is open). In
+//! the second round every mob is observed again and the same facts are
+//! taken again. The answer is `idle` only if, for every mob, the same actor
 //! answered both rounds and still serves the mob, both observations are
-//! equal, every forward-only fact is equal, and the mob machine published
-//! no state in between. Each mob then held still from its first set of
+//! equal, every forward-only fact is equal, the mob machine published no
+//! state in between, and no work guard was open at either reading or taken
+//! between them (the comparison the mob's own scan makes between its two
+//! passes). Each mob then held still from its first set of
 //! facts to its second, and all those intervals contain the instant
 //! between the two rounds. `busy` needs one witness over a covered tree: a
 //! mob below that reads busy in either round. The tree is covered by the
@@ -352,9 +356,9 @@ struct TreeRead {
     mob_id: MobId,
     mob: TreeMob,
     /// What the second round compares: the actor that answered the first
-    /// round, the mark on the machine's published state, and the member
-    /// sessions with their forward-only facts. `None` when the first round
-    /// could not take them.
+    /// round, the mark on the machine's published state, the mark of the
+    /// mob's guarded work, and the member sessions with their forward-only
+    /// facts. `None` when the first round could not take them.
     held: Option<FirstRound>,
 }
 
@@ -374,6 +378,9 @@ enum MembersRead {
 struct FirstRound {
     actor: MobActorTaskWatch,
     changes: MobMachineStateChanges,
+    /// [`MobHandle::guarded_work_quiet_mark`] at the first round: `None`
+    /// while a work guard of the mob was open.
+    guards: Option<u64>,
     sessions: Vec<SessionId>,
     witness: Vec<SessionWitness>,
 }
@@ -603,12 +610,25 @@ impl MobMcpState {
                 .all(|(again, before)| again.as_ref() == Some(before));
             // `None`: the mob machine published no state since the mark.
             let silent = held.changes.changed().now_or_never().is_none();
-            let same_actor = {
+            // One read of the set: the actor that answered each round still
+            // serves the mob, and the mark of the mob's guarded work as its
+            // handle reads it now.
+            let (same_actor, guards_again) = {
                 let hosted = self.hosted.read().await;
-                hosted.serves_actor(&read.mob_id, &held.actor)
-                    && hosted.serves_actor(&read.mob_id, &actor)
+                let same_actor = hosted.serves_actor(&read.mob_id, &held.actor)
+                    && hosted.serves_actor(&read.mob_id, &actor);
+                let guards_again = match hosted.hosted(&read.mob_id) {
+                    hosted_set::Hosted::Managed(store) => {
+                        store.handle().and_then(MobHandle::guarded_work_quiet_mark)
+                    }
+                    _ => None,
+                };
+                (same_actor, guards_again)
             };
-            read.mob.held_still = unchanged && silent && same_actor;
+            // No work guard was open at either reading and none was taken
+            // between them: both marks are there and equal.
+            let guards_still = held.guards.is_some() && guards_again == held.guards;
+            read.mob.held_still = unchanged && silent && same_actor && guards_still;
         }
         Ok(tree.into_iter().map(|read| read.mob).collect())
     }
@@ -672,6 +692,9 @@ impl MobMcpState {
             // The actor is gone.
             return Vec::new();
         }
+        // The mob's guarded work, before the roster too: a guard taken
+        // from here on moves the mark the second round takes.
+        let guards = handle.guarded_work_quiet_mark();
         let members = handle.list_all_members().await;
         drop(handle);
         let Some(sessions) = members
@@ -713,6 +736,7 @@ impl MobMcpState {
         read.held = Some(FirstRound {
             actor,
             changes,
+            guards,
             sessions,
             witness,
         });
@@ -1063,6 +1087,73 @@ mod tests {
             "{again}"
         );
         assert!(again["counts"].is_object(), "{again}");
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
+    }
+
+    /// GUARDED WORK THAT BEGINS AND ENDS BETWEEN THE TWO ROUNDS. A mob's
+    /// actor hands out a work guard for work that has left its caller and
+    /// that no member session carries. One read is parked after its first
+    /// round; a guard of one mob of the tree is taken and settled; the read
+    /// goes on. Both rounds observed every mob quiet with equal
+    /// observations, no member session moved and no machine published a
+    /// state: only the mark of that mob's guarded work says that it did
+    /// not hold still. The read answers the mob's own `unknown` with the
+    /// cause and no mark, never `idle`, for a guard of the helper mob and
+    /// for a guard of the mob that was asked about; the next read, with
+    /// nothing moving, composes `idle`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guarded_work_that_passes_through_a_mob_between_the_rounds_keeps_the_mob_unknown() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = runtime_backed_state(root.path());
+        let (launch, helper) =
+            planner_owning_a_quiet_helper(&state, "composed-guard", "composed-guard-helper").await;
+
+        for (moved, which) in [(&helper, "the helper mob"), (&launch, "the asked mob")] {
+            let hold = Arc::new(crate::InsertHold::default());
+            let arrived = test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
+            let parked = tokio::spawn({
+                let state = Arc::clone(&state);
+                let launch = launch.clone();
+                async move { composed_words(&state, &launch).await }
+            });
+            tokio::time::timeout(Duration::from_mins(1), arrived.notified())
+                .await
+                .expect("the read reaches the gap between its rounds");
+
+            // Guarded work of one mob, begun and ended in the gap.
+            state
+                .handle_for(moved)
+                .await
+                .expect("the mob's handle")
+                .take_and_settle_work_guard_for_test("row_guard_between_the_rounds");
+
+            hold.release.notify_one();
+            let moved_words = parked.await.expect("the parked read ends");
+            println!(
+                "ROW a work guard of {which} taken and settled between the rounds: {moved_words}"
+            );
+            assert_eq!(
+                moved_words["standing"],
+                json!("unknown"),
+                "{which}: {moved_words}"
+            );
+            assert_eq!(
+                moved_words["causes"],
+                json!(["owned_mob_members_unread"]),
+                "{which}: {moved_words}"
+            );
+            assert!(
+                moved_words.get("composed").is_none(),
+                "{which}: {moved_words}"
+            );
+
+            composed_idle(&state, &launch, "the read after it, nothing moving").await;
+        }
 
         for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
             if state.mob_destroy(&mob_id).await.is_err() {

@@ -43,8 +43,9 @@
 //! (which may still put an item into an object it resolved earlier):
 //! otherwise the mark stands and counts nothing, the mob's own work
 //! answering busy. That accounting is read at steps 1 and 4, before the
-//! marked objects, and once more after them: a hand-over that is not the
-//! actor's own step is raised under a work guard taken before the raise
+//! marked objects, and once more after them: a hand-over that is neither
+//! the actor's own step nor a task its busy counts hold (no such task runs
+//! beside the scan) is raised under a work guard taken before the raise
 //! (`idle_marks`), so a guard taken since step 4, or one still open, may
 //! stand between its raise and its send. Then the attempt ends no
 //! hand-over mark, and where the guard's total moved it is unstable and is
@@ -1119,9 +1120,10 @@ impl MobActor {
             }
         }
         // The accounting's THIRD reading, after every marked object was
-        // read. A hand-over is raised by the actor's own step or under a
-        // work guard taken before the raise (`idle_marks`), and the actor
-        // is inside this observation: so a guard taken since the second
+        // read. A hand-over is raised by the actor's own step, by a task
+        // the busy counts hold (none runs beside the scan) or under a work
+        // guard taken before the raise (`idle_marks`), and the actor is
+        // inside this observation: so a guard taken since the second
         // reading, or one that is open, may stand between its raise and its
         // send, and an object this attempt read empty may still be handed
         // its item. Then the attempt ends no hand-over mark; where the

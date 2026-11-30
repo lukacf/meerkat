@@ -23,15 +23,30 @@
 //! item": one mark per session and object. The scan reads the marked
 //! object itself (see `actor::idle_scan`).
 //!
-//! WHO RAISES A HAND-OVER MARK. The actor's own step, which never runs
-//! beside the scan (the actor is inside the observation), or work that
-//! holds a work guard (`work_guard`) taken BEFORE the raise and held until
-//! the send is done: a task of the actor's work set, a delegation's run,
-//! and a delegation that seats and wires its helper in its caller's own
-//! future. The scan ends a mark on an empty read only when no guard was
-//! taken, and none was open, between its readings of the guard on both
-//! sides of that read. A new site that raises a mark from anywhere else
-//! takes a guard first.
+//! WHO RAISES A HAND-OVER MARK. Three ways; every site is one of them, and
+//! none lets the scan end a mark whose item is still to come.
+//!
+//! - The actor's own step: the two resolvers of a hosted member's endpoint
+//!   and the lookup of the orchestrator's injector. It never runs beside
+//!   the scan (the actor is inside the observation).
+//! - A task the actor started and holds in a set its released busy counts
+//!   read: a member's turn admission in flight and a spawn's activation
+//!   (the direct turn's injected event), a flow run (its step), a
+//!   retirement's effect task (its notices), and the resume's post-commit
+//!   member work (its notification), whose observer is a task of the work
+//!   set besides. The scan runs only while those counts are idle, and only
+//!   the actor's own step puts a task into those sets: none runs beside
+//!   the scan either. (The build's resume notification is raised before
+//!   the actor exists.)
+//! - Work the actor did not start, in a caller's own future or a task of a
+//!   handle: it holds a work guard (`work_guard`) taken BEFORE the raise
+//!   and held until the send is done. That is a delegation's run, and a
+//!   delegation that seats and wires its helper in its caller's own
+//!   future. The scan ends a mark on an empty read only when no guard was
+//!   taken, and none was open, between its readings of the guard on both
+//!   sides of that read.
+//!
+//! A new site that raises a mark from anywhere else takes a guard first.
 //!
 //! NOT MARKED, a hand-over: the notice a helper's wiring sends to a PARENT
 //! that is not a member of this mob hosted here (`delegation.rs`). The

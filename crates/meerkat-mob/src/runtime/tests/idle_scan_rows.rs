@@ -1765,6 +1765,100 @@ async fn a_hand_over_raised_beside_the_scans_read_of_its_marks_keeps_its_mark() 
     assert_eq!(after.accounted.member_work, 1, "{after:?}");
 }
 
+/// A GUARD TAKEN AND ENDED BESIDE EVERY ATTEMPT'S READ OF THE MARKS. Work
+/// that takes a guard and ends it between an attempt's second reading and
+/// its read of the marks moves the guard's total with nothing open at
+/// either end. Such an attempt is unstable and is repeated; here every
+/// attempt meets one, so the attempts run out. The observation answers
+/// unknown with `unstable` alone, never idle, and the mark raised beside
+/// the first read, whose object reads empty, has ended in no attempt. With
+/// no such work beside it, the next observation ends the mark and stands
+/// idle.
+#[tokio::test]
+async fn a_guard_beside_every_attempts_read_of_the_marks_answers_unstable_never_idle() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("beside-all").await;
+    scene.observed_idle().await;
+    let marks = Arc::clone(&scene.handle.idle_marks);
+    let mob_id = scene.handle.mob_id().clone();
+    let object: Arc<dyn CoreCommsRuntime> = Arc::new(
+        meerkat_comms::CommsRuntime::inproc_only("scan-guard-beside-every-attempt")
+            .expect("create a comms runtime"),
+    );
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let hook = {
+        let guards = scene.handle.work_guards.clone();
+        let marks = Arc::clone(&marks);
+        let object = Arc::clone(&object);
+        let session = scene.second_session.clone();
+        let attempts = Arc::clone(&attempts);
+        test_seam::before_marks(&mob_id, move |attempt| {
+            attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(attempt);
+            // A guard, the mark under it (once), and the guard's end: all
+            // before this attempt reads its marks.
+            let guard = guards.take("row_hand_over");
+            if attempt == 1 {
+                marks.note_inbox_handover(&session, &object, None, HandoverSite::Row);
+            }
+            guard.settle();
+            Box::pin(async {})
+        })
+    };
+    let beside = scene.handle.observe_idle().await.expect("observe");
+    drop(hook);
+    let attempts = attempts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    eprintln!(
+        "ROW a guard taken and ended beside every attempt's read of the marks: attempts \
+         {attempts:?}; the answer: {beside:?}"
+    );
+    assert!(
+        matches!(beside.standing(), MobStanding::Unknown(_)),
+        "never idle, and nothing was open to count as busy: {beside:?}"
+    );
+    if attempts == [1, 2, 3] {
+        assert_eq!(
+            causes_of(&beside),
+            [MobUnknownCause::Unstable],
+            "the attempts ran out on the moved total alone: {beside:?}"
+        );
+    } else {
+        // A member read that was not available ends the attempts early:
+        // the scan does not repeat such an attempt. A correct unknown too.
+        assert!(
+            unknown_for_an_unavailable_read(&beside, &[]),
+            "{attempts:?} {beside:?}"
+        );
+    }
+    assert!(
+        marks
+            .inbox_handovers()
+            .iter()
+            .any(|mark| mark.session_id == scene.second_session),
+        "no attempt ended the mark raised beside its read"
+    );
+
+    let after = idle_on_a_direct_ask(
+        &scene.handle,
+        "the mark's object reads empty beside no guard",
+        &[],
+    )
+    .await;
+    eprintln!("ROW with no guard beside the read the mark ends: {after:?}");
+    assert!(
+        marks
+            .inbox_handovers()
+            .iter()
+            .all(|mark| mark.session_id != scene.second_session),
+        "the mark has ended"
+    );
+}
+
 /// A CANCELLED FLOW RUN NAMES THE MEMBERS IT DROVE. Two members; a flow run
 /// dispatches a turn to one of them (the other's role is not the step's)
 /// and the turn is held, so the run's cancel passes its grace and the actor

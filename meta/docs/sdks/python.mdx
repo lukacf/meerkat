@@ -471,13 +471,13 @@ pair to the same identity starts no second turn in its session, and a
 dispatch that carries one of the two without the other is refused with
 nothing delivered (`invalid delivery identity (... (half-pair))`).
 
-In the **development SDK (not 0.9.19)**, `DispatchInput.connector` accepts
-both keys or neither; supplying only one raises `ValueError` in the helper.
+In the **development SDK (not 0.9.19)**, `DispatchInput.connector` also takes
+`idempotency_key`, so a keyed connector input can be built with the helper.
 It sends the supplied values as given.
 
 Different deliveries may use distinct idempotency keys with the same
 correlation ID. The full constructor and `dispatch_text` also accept the
-pair; the gateway refuses their half-pairs. On a dispatch without
+pair; the gateway refuses a half pair from any of the three. On a dispatch without
 `expected_scope`, with the connector or system origin a correlation id
 that is not a canonical UUID is turned into one deterministically, and the
 gateway carries that UUID, not the source string; with another origin give

@@ -1090,6 +1090,7 @@ not establish that no identities are registered.
 | `meta/respawn_member` | `{member_id}` | acceptance acknowledgement; identity-first: resets the identity like `meta/reset` (a fresh session at a new generation); a side chat is refused (`-32602`, `side_chat_restart_refused`; see `meta/fork_member` below) |
 | `meta/reload_member` | `{member_id}` | `{reloaded, disposition, session_id?, generation?, identity, identity_first}`; non-destructive cold reload, same bound session and generation (identity-first only). A session bridge without Core's registration reload falls back to retiring the member and waking it onto the same session at a new generation; Core's retirement ends the member's wiring, so Meta then wires the identity's managed edges again, bounded, and a re-wire that fails is logged and the next reconcile retries it |
 | `meta/member_health` | `{member_id}` | `MemberHealthReport`: lifecycle state, materialization in flight, last delivery error class, actor-loop verdict and open `stall_id`; in-process reads only, so it answers during an actor stall |
+| `meta/mob_status` (Console only) | `{members?: string[]}` | for the members of one mob, each member's work in flight, the deliveries parked behind its admission and its health class, with the limit that bounds the parked deliveries; see [`meta/mob_status`](#meta%2Fmob_status-console) |
 | `meta/reconcile_edges` | none | `UnifiedRuntimeReconcileEdgesReport`; the definition's wiring leaves out every member exempt from it, a Console side chat among them, and a host's own edge discovery policy is never handed one |
 | `meta/rediscover` (SDK/stdin only) | none | `RediscoverReport`, or `{status: "no_discovery_configured"}` |
 | `meta/reconcile_identity` (SDK/stdin only) | none | `{outcomes: {identity: {outcome, ...}}, managed_edges}` (identity-first runtimes only). `outcome` is `created` (with `agent_runtime_id` and `session_id`: the identity was seated, or created by a held pass, on a fresh session; `replaced_session_id` is always `null`), `resumed` (with `agent_runtime_id` and `session_id`: the identity is bound to its own committed session), `dormant`, or `refused` with an `error` object: the `code`, `message` and `data` the same refusal answers as a JSON-RPC error |
@@ -1104,6 +1105,67 @@ so it cannot be continued; a conversation a human continues is a side chat
 source the console's visibility policy hides as unknown (`-32001`,
 `data.kind` `identity_hidden_by_policy`) before its conversation is read, as
 `meta/fork_member` does.
+
+### `meta/mob_status` (Console)
+
+One read of the members of one mob: for each member the work it has in
+flight, the deliveries parked behind its admission and its health class,
+beside the limit that bounds the parked deliveries. Served on
+`POST /console/rpc` only, per mob: `mob_id` selects a mob the caller may
+address, as on every Console method served per mob, and a mob the gateway
+does not serve to the caller is refused like an id no mob has. The read
+enters no actor queue, reads no session and wakes no member.
+
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `members` | `string[]` | no | The members to answer, at most 256 names. Without it the answer lists the members the caller may view, by the rule of `meta/list_members` |
+
+```json
+{
+  "view": "may_be_incomplete",
+  "limits": { "member_admission_lane_capacity": 256 },
+  "members": [
+    {
+      "identity": "router",
+      "answer": "facts",
+      "in_flight_work": { "state": "observed", "value": 0 },
+      "admission_parked": { "state": "observed", "value": 0 },
+      "health": { "state": "observed", "value": "healthy" }
+    },
+    { "identity": "delivery", "answer": "hidden" }
+  ]
+}
+```
+
+- `answer` is `facts`, `hidden` or `unknown`. A named member reads `hidden`
+  when the access rules refuse the caller the view of that name: the row
+  holds the name and nothing else, and a name no member holds reads the same
+  for that caller. A named member reads `unknown` when the caller may view
+  the name and the mob holds no member under it. A member private to another
+  person is answered exactly as a name no member holds, `hidden` or `unknown`
+  by the same rule, and is on no list. A request that names no member has no
+  `hidden` or `unknown` row.
+- Each fact is `{"state": "observed", "value": ...}` or
+  `{"state": "not_observed", "cause": ...}`. An observed `0` is a zero; a
+  fact that was not read is never spelled as one. The one cause is
+  `never_observed`: the mob records a member's work in flight and health
+  class when the member's status is read (`meta/member_status`), and holds
+  none for this member yet. Both facts are as fresh as that last read.
+  `admission_parked` is read as the request is answered.
+- `in_flight_work` is the count `meta/member_status` reports as
+  `progress.in_flight_work`: the member's open run, its pending tool calls
+  and its pending operations. `health` is `healthy`, `degraded`, `wedged` or
+  `unknown`. `admission_parked` is the number of deliveries waiting behind
+  the member's admission; a delivery past
+  `limits.member_admission_lane_capacity` is refused with
+  `mob_member_admission_backlog_full`.
+- `view` is `complete` for a caller entitled to every member of the mob (an
+  access administrator, or the operator of a console that enforces no access
+  rule and keeps nobody apart) and `may_be_incomplete` for every other
+  caller. It states what the caller is entitled to, not what the mob holds:
+  such a caller reads `may_be_incomplete` whether or not a member was left
+  out. The answer carries no count of members left out and no total over
+  members.
 
 ### `meta/fork_member` (Console)
 

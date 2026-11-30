@@ -1685,6 +1685,12 @@ Primary RPC methods on `/console/rpc`:
   `meta/member_health` is the matching read (`agent.view`): lifecycle
   state, last delivery error class, and the actor-loop probe verdict with the
   open `stall_id`, from in-process reads that answer during a stall.
+- `meta/mob_status` - one read of the members of a mob the caller may view:
+  each member's work in flight, the deliveries parked behind its admission
+  and its health class, beside the limit that bounds the parked deliveries.
+  A named member the access rules refuse the caller reads `hidden`, with no
+  fact, and a fact that was not read is never spelled as a zero. See
+  [`meta/mob_status`](/api/rpc#meta%2Fmob_status-console).
 - `meta/identity/warm` - builds one identity's member without a turn and
   writes its tool record, with the result and error codes of the stdio
   gateway's [`meta/identity/warm`](/api/rpc#meta%2Fidentity%2Fwarm). Gated by the

@@ -476,6 +476,7 @@ impl HostOfMobs {
             all_namespaces: true,
             after_seq: None,
             limit: None,
+            ..Default::default()
         };
         match workgraph.store().latest_event_seq(of_the_realm).await {
             Ok(None) => Ok(()),

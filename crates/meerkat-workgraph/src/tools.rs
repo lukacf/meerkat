@@ -134,7 +134,7 @@ impl WorkGraphToolContract {
                 "Read a WorkGraph observability snapshot, most recently updated items first. A snapshot that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`."
             }
             Self::Events => {
-                "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`."
+                "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`. Each event names its `actor`, the caller that wrote it, when the host knew one. `exclude_own: true` leaves out the events you wrote yourself; `labels` keeps only the events of items that carried every named label when the event was written."
             }
             Self::Claim => "Claim a ready WorkGraph item with CAS revision checking.",
             Self::Release => "Release a claimed WorkGraph item.",
@@ -456,6 +456,10 @@ struct WorkGraphEventFilterParams {
     after_seq: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    labels: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    exclude_own: bool,
 }
 
 impl From<WorkGraphEventFilterParams> for WorkGraphEventFilter {
@@ -466,6 +470,10 @@ impl From<WorkGraphEventFilterParams> for WorkGraphEventFilter {
             all_namespaces: value.all_namespaces,
             after_seq: value.after_seq,
             limit: value.limit,
+            labels: value.labels,
+            exclude_own: value.exclude_own,
+            // Whose events are the caller's own is the service's fact.
+            ..Self::default()
         }
     }
 }
@@ -777,6 +785,21 @@ fn events_schema() -> Value {
         (
             "limit".to_string(),
             json!({ "type": "integer", "minimum": 1 }),
+        ),
+        (
+            "labels".to_string(),
+            json!({
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Keep only the events of items that carried every one of these labels when the event was written. An event with no item is in no label's feed."
+            }),
+        ),
+        (
+            "exclude_own".to_string(),
+            json!({
+                "type": "boolean",
+                "description": "Leave out the events you wrote yourself. Events with no actor are kept."
+            }),
         ),
     ]);
     object(properties, &[])

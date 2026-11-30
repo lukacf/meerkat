@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use crate::types::{
     WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionStatus, WorkEdge,
     WorkExecutionBinding, WorkExecutionBindingFilter, WorkExecutionBindingId, WorkGraphEvent,
     WorkGraphEventKind, WorkGraphFact, WorkItem, WorkItemFilter, WorkItemId, WorkNamespace,
+    WorkOwnerKey,
 };
 use crate::types::{WorkAdmission, WorkAdmissionKey, WorkItemAdmissionState};
 use crate::{ChildJoinDisposition, WorkAttentionMachine, WorkGraphMachine};
@@ -62,6 +63,22 @@ pub struct WorkGraphEventFilter {
     pub all_namespaces: bool,
     pub after_seq: Option<i64>,
     pub limit: Option<usize>,
+    /// Keep only the events of items that carried every one of these labels
+    /// when the event was written (the item's snapshot in the event). An
+    /// event with no item matches no label. Empty keeps every event.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub labels: BTreeSet<String>,
+    /// Leave out the events the caller itself wrote. The caller is the one
+    /// the host bound to the service ([`crate::WorkGraphService::caller`]);
+    /// a service value with no caller refuses the request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_own: bool,
+    /// The actor whose events are left out. Never read from a request: the
+    /// service sets it from its bound caller when `exclude_own` is asked.
+    /// An event with no actor is nobody's own and is kept.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub exclude_actor: Option<WorkOwnerKey>,
 }
 
 /// One exact namespace snapshot captured under a single store read boundary.
@@ -149,12 +166,15 @@ pub trait WorkGraphStore: Send + Sync {
     /// Atomically evaluate the current blocker/child graph and admit a claim.
     /// `Ok(None)` means a failed/cancelled child policy must be reconciled by
     /// the service before the caller retries; no claim mutation was committed.
+    /// `_actor` is the caller the host bound to the claiming service, if any:
+    /// the store builds this mutation's events itself and names it on them.
     async fn claim_item_atomically(
         &self,
         _realm_id: &str,
         _namespace: &WorkNamespace,
         _request: ClaimWorkItemRequest,
         _observed_at: DateTime<Utc>,
+        _actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         Err(unsupported(self.kind()))
     }
@@ -465,7 +485,8 @@ pub trait WorkGraphStore: Send + Sync {
             page.extend(
                 batch
                     .into_iter()
-                    .filter(|event| !is_internal_execution_event(event.kind)),
+                    .filter(|event| !is_internal_execution_event(event.kind))
+                    .filter(|event| event_passes_feed_filters(event, &filter)),
             );
             // Continue after the last event read; a batch without a sequence,
             // or one that did not move past the previous position, ends the
@@ -979,6 +1000,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         namespace: &WorkNamespace,
         mut request: ClaimWorkItemRequest,
         observed_at: DateTime<Utc>,
+        actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         let mut guard = self.inner.write().await;
         let key = item_key(realm_id, namespace, &request.id);
@@ -1045,9 +1067,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         )?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(refresh_event);
+            guard.append_event(refresh_event.written_by(actor.as_ref()));
         }
-        guard.append_event(event);
+        guard.append_event(event.written_by(actor.as_ref()));
         Ok(Some(item))
     }
 
@@ -2028,6 +2050,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .iter()
             .filter(|event| event_matches_filter(event, &filter))
             .filter(|event| !is_internal_execution_event(event.kind))
+            .filter(|event| event_passes_feed_filters(event, &filter))
             .take(limit)
             .cloned()
             .collect())
@@ -2540,6 +2563,49 @@ fn is_internal_execution_event(kind: WorkGraphEventKind) -> bool {
     )
 }
 
+/// The labels the event's item carried when the event was written: those of
+/// the item snapshot an item event holds. `None` for an event that holds no
+/// item snapshot.
+fn event_item_labels(event: &WorkGraphEvent) -> Option<BTreeSet<&str>> {
+    let item = event.payload.get("item")?;
+    Some(
+        item.get("labels")
+            .and_then(serde_json::Value::as_array)
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether a public feed read with `filter` keeps `event`, by the two feed
+/// filters: the excluded actor's own events are left out (an event with no
+/// actor is nobody's own), and with labels asked only the events of items
+/// that carried every one of them at the event are kept. The SQLite store
+/// states the same rule in its query (`sqlite_feed_filter_clauses`).
+pub(crate) fn event_passes_feed_filters(
+    event: &WorkGraphEvent,
+    filter: &WorkGraphEventFilter,
+) -> bool {
+    if let Some(excluded) = &filter.exclude_actor
+        && event.actor.as_ref() == Some(excluded)
+    {
+        return false;
+    }
+    if filter.labels.is_empty() {
+        return true;
+    }
+    event_item_labels(event).is_some_and(|carried| {
+        filter
+            .labels
+            .iter()
+            .all(|label| carried.contains(label.as_str()))
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SqliteWorkGraphStore {
     path: PathBuf,
@@ -3002,6 +3068,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         mut request: ClaimWorkItemRequest,
         observed_at: DateTime<Utc>,
+        actor: Option<WorkOwnerKey>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         self.with_connection(|conn| {
             let tx = conn
@@ -3084,9 +3151,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_tx(&tx, &refresh_event)?;
+                insert_event_tx(&tx, &refresh_event.written_by(actor.as_ref()))?;
             }
-            insert_event_tx(&tx, &event)?;
+            insert_event_tx(&tx, &event.written_by(actor.as_ref()))?;
             tx.commit()
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
             Ok(Some(item))
@@ -3367,6 +3434,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                     all_namespaces: false,
                     after_seq: None,
                     limit: Some(1),
+                    ..Default::default()
                 },
             )?;
             Ok(WorkGraphNamespaceRead {
@@ -5427,6 +5495,50 @@ fn list_sqlite_events(
     Ok(events)
 }
 
+/// The two feed filters of a public event read as clauses of its one query:
+/// the rule `event_passes_feed_filters` states for the memory store. They
+/// read the event's own JSON: its actor, and the labels of the item snapshot
+/// it holds. An event whose JSON does not parse is kept by both, so the read
+/// fails on it as it does with no filter instead of leaving it out.
+#[cfg(not(target_arch = "wasm32"))]
+fn sqlite_feed_filter_clauses(
+    filter: &WorkGraphEventFilter,
+    clauses: &mut Vec<String>,
+    params: &mut Vec<Box<dyn rusqlite::ToSql>>,
+) -> Result<(), WorkGraphError> {
+    if let Some(excluded) = &filter.exclude_actor {
+        let kind = serde_json::to_value(&excluded.kind)
+            .ok()
+            .and_then(|kind| kind.as_str().map(str::to_string))
+            .ok_or_else(|| {
+                WorkGraphError::Store(
+                    "the excluded actor's kind has no name to compare with an event's".to_string(),
+                )
+            })?;
+        params.push(Box::new(kind));
+        let kind_param = params.len();
+        params.push(Box::new(excluded.id.clone()));
+        clauses.push(format!(
+            "CASE WHEN json_valid(event_json) THEN NOT (\
+                 COALESCE(json_extract(event_json, '$.actor.kind'), '') = ?{kind_param} \
+                 AND COALESCE(json_extract(event_json, '$.actor.id'), '') = ?{} \
+             ) ELSE 1 END",
+            params.len()
+        ));
+    }
+    for label in &filter.labels {
+        params.push(Box::new(label.clone()));
+        clauses.push(format!(
+            "CASE WHEN json_valid(event_json) THEN EXISTS (\
+                 SELECT 1 FROM json_each(event_json, '$.payload.item.labels') \
+                 WHERE json_each.value = ?{} \
+             ) ELSE 1 END",
+            params.len()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn list_sqlite_public_events(
     conn: &Connection,
@@ -5456,6 +5568,7 @@ fn list_sqlite_public_events(
         params.push(Box::new(after_seq));
         clauses.push(format!("seq > ?{}", params.len()));
     }
+    sqlite_feed_filter_clauses(filter, &mut clauses, &mut params)?;
     params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
     let sql = format!(
         "SELECT seq, event_json FROM workgraph_events WHERE {} ORDER BY seq ASC LIMIT ?{}",
@@ -6165,6 +6278,7 @@ mod tests {
                 all_namespaces: false,
                 after_seq: None,
                 limit: None,
+                ..Default::default()
             })
             .await
             .expect("events");
@@ -7277,6 +7391,7 @@ mod tests {
                 all_namespaces: false,
                 after_seq: None,
                 limit: None,
+                ..Default::default()
             })
             .await
             .expect("events");

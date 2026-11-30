@@ -11499,6 +11499,7 @@ async fn handle_workgraph_command(
                     all_namespaces,
                     after_seq,
                     limit,
+                    ..Default::default()
                 })
                 .await?;
             if json {

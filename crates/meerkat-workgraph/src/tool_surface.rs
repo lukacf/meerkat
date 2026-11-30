@@ -325,6 +325,23 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
         {
             return Err(ToolError::access_denied(call.name));
         }
+        // The caller of this call is the host's fact for the session it is
+        // dispatched in: the member whose session it is, else the session
+        // itself. A dispatch with no runtime identity acts for no caller.
+        let bound;
+        let service = match context.origin_session_id() {
+            Some(session_id) => {
+                bound = self
+                    .service
+                    .for_session_caller(session_id)
+                    .await
+                    .map_err(|error| ToolError::ExecutionFailed {
+                        message: error.to_string(),
+                    })?;
+                &bound
+            }
+            None => &self.service,
+        };
         let mut scoped_close = None;
         if let Some(projection) = projection {
             let allowed = allowed_tools_for_projection(projection);
@@ -363,8 +380,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             }
         }
         if let Some(request) = scoped_close {
-            let result = self
-                .service
+            let result = service
                 .goal_request_close(request)
                 .await
                 .map(|result| serde_json::json!({ "item": result.item }))
@@ -373,7 +389,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
                 })?;
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
-        let result = handle_workgraph_tools_call(&self.service, call.name, &args)
+        let result = handle_workgraph_tools_call(service, call.name, &args)
             .await
             .map_err(|error| ToolError::ExecutionFailed {
                 message: format!("{} (code {})", error.message, error.code),

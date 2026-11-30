@@ -152,6 +152,11 @@ pub struct WorkGraphService {
     default_namespace: WorkNamespace,
     namespace_grant: WorkGraphNamespaceGrant,
     attention_realm_resolver: Option<Arc<dyn AttentionTargetRealmResolver>>,
+    /// The host's key of the caller this copy of the service acts for: the
+    /// actor of every event it writes. `None` on a service value no caller
+    /// is bound to (a host's own value). Set only by [`Self::for_caller`];
+    /// never read from a request.
+    caller: Option<WorkOwnerKey>,
 }
 
 /// Resolves a `Session` attention target to the mob member that owns the
@@ -210,6 +215,7 @@ impl WorkGraphService {
                 namespace: default_namespace.as_str().to_string(),
             },
             attention_realm_resolver: None,
+            caller: None,
         }
     }
 
@@ -230,6 +236,62 @@ impl WorkGraphService {
         self.attention_realm_resolver.clone()
     }
 
+    /// A copy of this service bound to `caller`, the host's key of the
+    /// session or person a call is made for. Every event the copy writes
+    /// names `caller` as its actor.
+    pub async fn for_caller(&self, caller: WorkOwnerKey) -> Result<Self, WorkGraphError> {
+        let mut bound = self.clone();
+        bound.caller = Some(caller);
+        Ok(bound)
+    }
+
+    /// The caller this service value is bound to, if any.
+    pub fn caller(&self) -> Option<&WorkOwnerKey> {
+        self.caller.as_ref()
+    }
+
+    /// A copy of this service bound to the caller whose session `session_id`
+    /// is, by the host's own facts: the member whose session it is, when the
+    /// installed resolver ([`Self::with_attention_realm_resolver`]) knows
+    /// one, and the session itself otherwise. A resolver that cannot answer
+    /// refuses the call.
+    pub async fn for_session_caller(&self, session_id: &SessionId) -> Result<Self, WorkGraphError> {
+        let member = match self.attention_realm_resolver.as_ref() {
+            Some(resolver) => resolver.member_owner_key_for_session(session_id).await?,
+            None => None,
+        };
+        let caller = match member {
+            Some(member) => member,
+            None => WorkOwnerKey::session(session_id.to_string())?,
+        };
+        self.for_caller(caller).await
+    }
+
+    /// `event` as this service value writes it: named for its bound caller.
+    fn written(&self, event: WorkGraphEvent) -> WorkGraphEvent {
+        event.written_by(self.caller.as_ref())
+    }
+
+    /// The actor a feed read leaves out: the bound caller when the filter
+    /// asks for the feed without the caller's own events, nobody otherwise.
+    /// A service value with no caller cannot say whose events are its own
+    /// and refuses the request.
+    fn excluded_actor(
+        &self,
+        filter: &WorkGraphEventFilter,
+    ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
+        if !filter.exclude_own {
+            return Ok(None);
+        }
+        self.caller.clone().map(Some).ok_or_else(|| {
+            WorkGraphError::InvalidInput(
+                "exclude_own leaves out the caller's own events, and this WorkGraph surface has \
+                 no caller bound by the host"
+                    .to_string(),
+            )
+        })
+    }
+
     pub fn with_namespace_grant(
         store: Arc<dyn WorkGraphStore>,
         namespace_grant: WorkGraphNamespaceGrant,
@@ -244,6 +306,7 @@ impl WorkGraphService {
             default_namespace,
             namespace_grant,
             attention_realm_resolver: None,
+            caller: None,
         })
     }
 
@@ -297,7 +360,7 @@ impl WorkGraphService {
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
         let (item, event) = WorkGraphMachine::create_item(request, realm_id, namespace, now)?;
-        self.store.insert_item(item, event).await
+        self.store.insert_item(item, self.written(event)).await
     }
 
     /// Create a work item exactly once under `admission_key`.
@@ -409,12 +472,12 @@ impl WorkGraphService {
         let inserted = match fence {
             Some(fence) => {
                 self.store
-                    .insert_item_admitted_with_fence(item, event, admission, fence)
+                    .insert_item_admitted_with_fence(item, self.written(event), admission, fence)
                     .await?
             }
             None => {
                 self.store
-                    .insert_item_admitted(item, event, admission)
+                    .insert_item_admitted(item, self.written(event), admission)
                     .await?
             }
         };
@@ -517,7 +580,12 @@ impl WorkGraphService {
         );
         let (item, attention) = self
             .store
-            .insert_goal(item, item_event, attention, attention_event)
+            .insert_goal(
+                item,
+                self.written(item_event),
+                attention,
+                self.written(attention_event),
+            )
             .await?;
         Ok(GoalCreateResult { item, attention })
     }
@@ -566,7 +634,11 @@ impl WorkGraphService {
         );
         let attention = self
             .store
-            .insert_attention_for_existing_item(attention, request.expected_item_revision, event)
+            .insert_attention_for_existing_item(
+                attention,
+                request.expected_item_revision,
+                self.written(event),
+            )
             .await?;
         Ok(GoalCreateResult { item, attention })
     }
@@ -688,7 +760,7 @@ impl WorkGraphService {
         let event = attention_updated_event(&paused, now);
         let attention = self
             .store
-            .update_attention_cas(paused, expected_previous_revision, event)
+            .update_attention_cas(paused, expected_previous_revision, self.written(event))
             .await?;
         Ok(AttentionBindingResult { attention })
     }
@@ -724,7 +796,7 @@ impl WorkGraphService {
         let event = attention_updated_event(&resumed, now);
         let attention = self
             .store
-            .update_attention_cas(resumed, expected_previous_revision, event)
+            .update_attention_cas(resumed, expected_previous_revision, self.written(event))
             .await?;
         Ok(AttentionBindingResult { attention })
     }
@@ -889,9 +961,9 @@ impl WorkGraphService {
             .reassign_attention_cas(
                 previous,
                 expected_previous_revision,
-                previous_event,
+                self.written(previous_event),
                 replacement,
-                replacement_event,
+                self.written(replacement_event),
             )
             .await?;
         Ok(AttentionReassignResult {
@@ -1386,7 +1458,7 @@ impl WorkGraphService {
         let expected_revision = request.expected_revision;
         if let Some(claimed) = self
             .store
-            .claim_item_atomically(&realm_id, &namespace, request, now)
+            .claim_item_atomically(&realm_id, &namespace, request, now, self.caller.clone())
             .await?
         {
             return Ok(claimed);
@@ -1417,7 +1489,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::release_item(item, request, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, event)
+            .update_item_cas(item, expected_previous_revision, self.written(event))
             .await
     }
 
@@ -1473,7 +1545,7 @@ impl WorkGraphService {
             ..event
         };
         self.store
-            .update_item_cas(item, expected_previous_revision, event)
+            .update_item_cas(item, expected_previous_revision, self.written(event))
             .await
     }
 
@@ -1492,7 +1564,9 @@ impl WorkGraphService {
             .ok_or_else(|| WorkGraphError::not_found(realm_id, namespace, request.id.clone()))?;
         let expected = item.revision;
         let (item, event) = WorkGraphMachine::observe_lease_expiry(item, request)?;
-        self.store.update_item_cas(item, expected, event).await
+        self.store
+            .update_item_cas(item, expected, self.written(event))
+            .await
     }
 
     /// Trusted host seam for a Schedule-owned readiness sweep. The caller
@@ -1560,7 +1634,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::update_item(item, request, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, event)
+            .update_item_cas(item, expected_previous_revision, self.written(event))
             .await
     }
 
@@ -1602,7 +1676,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::escalate_policy(item, request, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, event)
+            .update_item_cas(item, expected_previous_revision, self.written(event))
             .await
     }
 
@@ -1618,7 +1692,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::block_item(item, expected_revision, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, event)
+            .update_item_cas(item, expected_previous_revision, self.written(event))
             .await
     }
 
@@ -1639,7 +1713,7 @@ impl WorkGraphService {
             .update_item_and_attention_cas(
                 item,
                 expected_previous_revision,
-                event,
+                self.written(event),
                 attention_updates,
             )
             .await?;
@@ -1675,7 +1749,7 @@ impl WorkGraphService {
             .map(|binding| {
                 let expected_previous_revision = binding.machine_state.revision;
                 let stopped = WorkAttentionMachine::stop(binding, expected_previous_revision, now)?;
-                let event = attention_updated_event(&stopped, now);
+                let event = self.written(attention_updated_event(&stopped, now));
                 Ok((stopped, expected_previous_revision, event))
             })
             .collect()
@@ -1700,7 +1774,10 @@ impl WorkGraphService {
             now,
             json!({ "edge": edge }),
         );
-        let inserted = self.store.insert_edge_validated(edge, event).await?;
+        let inserted = self
+            .store
+            .insert_edge_validated(edge, self.written(event))
+            .await?;
         // Link insertion is the complete canonical write. Readiness and child
         // joins are reconciled by a later atomic item observation, so this API
         // cannot return a plain error after the edge already committed.
@@ -1887,7 +1964,7 @@ impl WorkGraphService {
         );
         let binding = self
             .store
-            .insert_execution_binding(commit, expected_item_revision, event)
+            .insert_execution_binding(commit, expected_item_revision, self.written(event))
             .await?;
         Ok(WorkExecutionTransition { binding, effect })
     }
@@ -1924,7 +2001,7 @@ impl WorkGraphService {
         );
         let binding = self
             .store
-            .update_execution_binding_cas(commit, expected_revision, event)
+            .update_execution_binding_cas(commit, expected_revision, self.written(event))
             .await?;
         Ok(WorkExecutionTransition { binding, effect })
     }
@@ -2054,7 +2131,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::add_evidence(item, request, now)?;
         self.store
-            .update_item_cas(item, expected_previous_revision, event)
+            .update_item_cas(item, expected_previous_revision, self.written(event))
             .await
     }
 
@@ -2113,6 +2190,7 @@ impl WorkGraphService {
                 all_namespaces: false,
                 after_seq: None,
                 limit: None,
+                ..Default::default()
             })
             .await
     }
@@ -2174,6 +2252,9 @@ impl WorkGraphService {
         }
         filter.limit = Some(bounded_collection_limit(filter.limit)?);
         self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
+        // Whose events a read leaves out is this service value's own fact:
+        // whatever the filter held is replaced.
+        filter.exclude_actor = self.excluded_actor(&filter)?;
         Ok(filter)
     }
 
@@ -2899,9 +2980,10 @@ mod tests {
             namespace: &WorkNamespace,
             request: crate::ClaimWorkItemRequest,
             observed_at: DateTime<Utc>,
+            actor: Option<WorkOwnerKey>,
         ) -> Result<Option<WorkItem>, crate::WorkGraphError> {
             self.inner
-                .claim_item_atomically(realm_id, namespace, request, observed_at)
+                .claim_item_atomically(realm_id, namespace, request, observed_at, actor)
                 .await
         }
 

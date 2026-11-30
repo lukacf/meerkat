@@ -5771,6 +5771,7 @@ impl From<WorkGraphEventsQuery> for meerkat::WorkGraphEventFilter {
             all_namespaces: value.all_namespaces,
             after_seq: value.after_seq,
             limit: value.limit,
+            ..Self::default()
         }
     }
 }

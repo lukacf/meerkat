@@ -115,6 +115,7 @@ struct Scene {
     a_item: String,
     b_item: String,
     plain_item: String,
+    plain_revision: u64,
     host_item: String,
     _dir: Option<tempfile::TempDir>,
 }
@@ -214,6 +215,7 @@ async fn scene(sqlite: bool) -> Scene {
         a_item,
         b_item,
         plain_item: item_id(&created_plain),
+        plain_revision: revision(&created_plain),
         host_item,
         _dir: dir,
     }
@@ -402,6 +404,47 @@ async fn the_label_feed_reads_the_labels_an_item_carried_at_the_event() {
                 item_event(&scene.a_item, "updated"),
             ],
             "sqlite={sqlite}: the y feed holds b's item and a's item from its relabelling on"
+        );
+    }
+}
+
+/// Binding a caller leaves a claim's owner to the call: the item is claimed
+/// for the owner the call names, and the claim's event names the caller the
+/// host bound as its actor.
+#[tokio::test]
+async fn a_claim_under_a_bound_caller_keeps_the_owner_the_call_names() {
+    for sqlite in [false, true] {
+        let scene = scene(sqlite).await;
+        let owner = json!({ "kind": "agent", "id": "example/logistics-agent" });
+        let claimed = call(
+            &scene.surface,
+            Some(SESSION_A),
+            "workgraph_claim",
+            json!({
+                "id": scene.plain_item,
+                "expected_revision": scene.plain_revision,
+                "owner": { "key": owner },
+            }),
+        )
+        .await;
+        assert_eq!(
+            claimed["item"]["owner"]["key"], owner,
+            "sqlite={sqlite}: the item is claimed for the owner the call names: {claimed}"
+        );
+        let events = events_of(&call(&scene.surface, None, "workgraph_events", json!({})).await);
+        let claim = events
+            .iter()
+            .find(|event| event["kind"] == json!("claimed"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "sqlite={sqlite}: the claim wrote an event: {:?}",
+                    events.iter().map(told).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            claim["actor"],
+            key_json(&member("a")),
+            "sqlite={sqlite}: the claim's event names the bound caller as its actor: {claim}"
         );
     }
 }

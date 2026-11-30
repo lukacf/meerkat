@@ -220,6 +220,7 @@ pub async fn poll_workgraph_facts(
             all_namespaces: false,
             after_seq,
             limit: Some(limit),
+            ..Default::default()
         })
         .await?;
     Ok(project_workgraph_fact_page(&events, after_seq, limit))
@@ -257,6 +258,7 @@ pub async fn latest_workgraph_fact_seq(
             all_namespaces: false,
             after_seq: None,
             limit: None,
+            ..Default::default()
         })
         .await
 }

@@ -3569,6 +3569,126 @@ mod tests {
             .expect_err("legacy system_generated input_type tag must be rejected");
     }
 
+    /// The kind of a stored continuation as the previous release declares
+    /// it: two values and no fallback, so any other string fails the parse.
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ReleasedContinuationKind {
+        #[default]
+        Ordinary,
+        WorkgraphAttention,
+    }
+
+    /// The members of a stored continuation the previous release reads, with
+    /// its kind. Like that release's type it refuses no unknown member.
+    #[derive(Debug, Deserialize)]
+    struct ReleasedContinuation {
+        reason: String,
+        #[serde(default)]
+        continuation_kind: ReleasedContinuationKind,
+        #[serde(default)]
+        handling_mode: HandlingMode,
+        #[serde(default)]
+        turn_append: Option<ConversationAppend>,
+    }
+
+    fn job_end_record(job_id: &str) -> meerkat_core::types::SystemNoticeMessage {
+        meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+            "shell",
+            job_id,
+            meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            "exit code 0".to_string(),
+        )
+    }
+
+    /// The runtime stores every admitted input until its turn ends, so the
+    /// stored form of a job-end continuation is read by whichever release
+    /// opens the state next. The previous release's parse of that form
+    /// succeeds and reads an ordinary continuation on the queue lane that
+    /// carries the job's record.
+    #[test]
+    fn a_stored_job_end_continuation_is_read_by_the_previous_release_as_an_ordinary_one() {
+        let input = Input::Continuation(ContinuationInput::starter_job_ended(
+            job_end_record("job-1"),
+            vec![job_end_record("job-2")],
+        ));
+        let stored = serde_json::to_vec(&input).unwrap();
+        let released: ReleasedContinuation = serde_json::from_slice(&stored)
+            .expect("the previous release parses the stored job-end continuation");
+        assert_eq!(
+            released.continuation_kind,
+            ReleasedContinuationKind::Ordinary
+        );
+        assert_eq!(released.reason, "starter_job_ended");
+        assert_eq!(released.handling_mode, HandlingMode::Queue);
+        assert!(
+            released.turn_append.is_some(),
+            "the job's record is carried"
+        );
+    }
+
+    /// The stored form names the job-end fact by a member of its own, written
+    /// only for such a continuation, and this release reads it back as the
+    /// kind it is in memory, with every record.
+    #[test]
+    fn a_stored_job_end_continuation_carries_the_fact_in_a_member_and_reads_back_as_its_kind() {
+        let input = Input::Continuation(ContinuationInput::starter_job_ended(
+            job_end_record("job-1"),
+            vec![job_end_record("job-2")],
+        ));
+        let stored = serde_json::to_value(&input).unwrap();
+        assert_eq!(stored["continuation_kind"], "ordinary");
+        assert_eq!(stored["starter_job_ended"], true);
+        match serde_json::from_value::<Input>(stored).unwrap() {
+            Input::Continuation(continuation) => {
+                assert_eq!(
+                    continuation.continuation_kind,
+                    ContinuationKind::StarterJobEnded
+                );
+                assert_eq!(continuation.handling_mode, HandlingMode::Queue);
+                assert!(continuation.turn_append.is_some());
+                assert_eq!(continuation.additional_turn_appends.len(), 1);
+            }
+            other => panic!("Expected Continuation, got {other:?}"),
+        }
+
+        // Any other continuation is stored without the member.
+        let ordinary = Input::Continuation(ContinuationInput::detached_background_op_completed());
+        let stored = serde_json::to_value(&ordinary).unwrap();
+        assert_eq!(stored["continuation_kind"], "ordinary");
+        assert!(stored.get("starter_job_ended").is_none());
+        match serde_json::from_value::<Input>(stored).unwrap() {
+            Input::Continuation(continuation) => {
+                assert_eq!(continuation.continuation_kind, ContinuationKind::Ordinary);
+            }
+            other => panic!("Expected Continuation, got {other:?}"),
+        }
+    }
+
+    /// A row that names the kind itself, as a build before the member wrote
+    /// it, still reads as a job-end continuation.
+    #[test]
+    fn a_stored_continuation_that_names_the_job_end_kind_itself_still_reads() {
+        let input = Input::Continuation(ContinuationInput::starter_job_ended(
+            job_end_record("job-1"),
+            Vec::new(),
+        ));
+        let mut stored = serde_json::to_value(&input).unwrap();
+        stored["continuation_kind"] = serde_json::Value::String("starter_job_ended".into());
+        if let Some(members) = stored.as_object_mut() {
+            members.remove("starter_job_ended");
+        }
+        match serde_json::from_value::<Input>(stored).unwrap() {
+            Input::Continuation(continuation) => {
+                assert_eq!(
+                    continuation.continuation_kind,
+                    ContinuationKind::StarterJobEnded
+                );
+            }
+            other => panic!("Expected Continuation, got {other:?}"),
+        }
+    }
+
     #[test]
     fn operation_input_serde() {
         let input = Input::Operation(OperationInput {

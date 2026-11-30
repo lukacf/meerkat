@@ -3544,12 +3544,15 @@ first list on a connection: with the released SDKs a `held` notice that
 arrives while no handler is set is not sent again on that connection; a list
 on a new connection notices the decision again.
 
-**Meta 0.9.19:** three more facts of a list's notices. A notice whose write
-fails ends the notices of that list: the list still answers, the open
-decisions after it on the page get no notice in that list, and nothing is
-marked for them or for the decision whose notice was not written, so a later
-list writes those notices. A host treats a second `held` notice for a
-`decision_id` it has seen as the same decision. A `presented` notice whose
+**Meta 0.9.19:** further facts of a list's notices. A notice whose write
+fails ends the notices of that list: the open decisions after it on the page
+get no notice in that list, and nothing is marked for them or for the
+decision whose notice was not written, so they are noticed again, by a later
+list if the connection still serves, otherwise on a new connection. Treat a
+second notice for a `decision_id` you have seen as the same decision,
+whether it is `held` or `presented`: a notice is written again after a write
+that failed, after a presentation that could not be recorded, and on a new
+connection, each time with a new `notice_id`. A `presented` notice whose
 presentation was recorded is not written again on that connection either:
 with the released SDKs one that arrives while no handler is set is not sent
 again there. On a candidate launch nothing is presented: a decision the

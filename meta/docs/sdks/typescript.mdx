@@ -429,9 +429,9 @@ under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
 With the released **Meta 0.9.19** gateway and SDK, register the handler before
 calling `decisionsList`. As it serves the list, the gateway writes one `held`
 notice for each open decision of the page this connection has not noticed yet
-(for a decision that waits for a person and that the stdio operator may
-decide, a `presented` notice in its place: see
-[Notices on the stdio gateway](/api/rpc#notices-on-the-stdio-gateway));
+(a decision that waits for a person and that the stdio operator may decide
+gets a `presented` notice instead, also where it was noticed `held` before:
+see [Notices on the stdio gateway](/api/rpc#notices-on-the-stdio-gateway));
 registering the handler alone does not report new questions. Register the
 handler before the first list on a connection: a `held` notice that arrives
 while no handler is set is not sent again on that connection, and neither is

@@ -438,9 +438,22 @@ buildbuddy-generate:
 	@echo "$(GREEN)Regenerating optional Bazel BUILD files...$(NC)"
 	@node scripts/generate-bazel-rust-builds.mjs
 
+# Two passes, and a check that the second one hides nothing
+# (scripts/buildbuddy-module-lock-update). The Bazel-only crate set's own
+# Cargo lockfile (tools/bazel/meerkat_live_crates.Cargo.lock, see
+# MODULE.bazel) is a recorded input of the crate extension and also its
+# output: the first evaluation that completes it (a changed crate.spec)
+# rewrites it after its digest was recorded, so the module lock then records
+# the file as it was before. The second pass records the written file. When
+# the first pass did not rewrite that lockfile it was already complete, one
+# pass has to be final, and the command fails unless the second pass left
+# both files byte-equal. It ends with the offline gate
+# (scripts/check_bazel_module_lock_inputs.py), so a refresh that left the
+# module lock and a file it records out of step fails here and not at the
+# next push.
 buildbuddy-lock-update:
 	@echo "$(GREEN)Refreshing Bazel module lockfile...$(NC)"
-	@BB_BIN="$$(scripts/install-buildbuddy-cli)" && "$$BB_BIN" mod deps --lockfile_mode=update
+	@scripts/buildbuddy-module-lock-update
 
 buildbuddy-generate-check:
 	@echo "$(GREEN)Checking generated optional Bazel BUILD files...$(NC)"

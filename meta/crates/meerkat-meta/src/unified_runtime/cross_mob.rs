@@ -4003,6 +4003,7 @@ impl crate::runtime::cross_mob_control::ControlHostedMobRouter for HostedControl
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
@@ -4308,10 +4309,12 @@ mod tests {
 
 /// Rows of the control listener on a host of more than one mob.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "control_listener_mobs_tests.rs"]
 mod control_listener_mobs_tests;
 
 /// Rows of the control channel's member verbs for a member kept apart.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "control_member_verbs_tests.rs"]
 mod control_member_verbs_tests;

@@ -1335,6 +1335,26 @@ jobs:
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
               }
             ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure:
+            # a compile of meerkat-meta grows with the crate (for the unit
+            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
+            # the measured figures and the part count to raise), and a row
+            # that reaches the runner's memory is lost without a log.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
+              }
+            ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"
             cat "${vmstat_log}"
             echo "::endgroup::"
@@ -1503,6 +1523,26 @@ jobs:
               }
               END {
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
+              }
+            ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure:
+            # a compile of meerkat-meta grows with the crate (for the unit
+            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
+            # the measured figures and the part count to raise), and a row
+            # that reaches the runner's memory is lost without a log.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
               }
             ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"
@@ -1734,6 +1774,26 @@ jobs:
               }
               END {
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
+              }
+            ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure:
+            # a compile of meerkat-meta grows with the crate (for the unit
+            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
+            # the measured figures and the part count to raise), and a row
+            # that reaches the runner's memory is lost without a log.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
               }
             ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"
@@ -2462,8 +2522,11 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
-      # The rows that build meerkat-meta (meta, meta[openai-live],
-      # meta[extension-state]). Its library and its library test binary
+      # The rows that build meerkat-meta (the part rows of meta,
+      # meta[openai-live] and meta[extension-state]: each compiles one part
+      # of the library test binary, UNIT_SPLIT_PACKAGES in
+      # scripts/ci-cargo-lanes.mjs; the figures below are of the whole
+      # binary, before the split). Its library and its library test binary
       # compile side by side: two rustc processes that held 17.2 to 17.8 GiB
       # together at their peak, then the test binary alone about 14.2 GiB,
       # measured on another machine. A hosted runner lost the
@@ -2525,7 +2588,8 @@ jobs:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
           # True for a row that builds meerkat-meta: the rows of the swap step
-          # above (meta, meta[openai-live], meta[extension-state]). Such a row
+          # above (the part rows of meta, meta[openai-live] and
+          # meta[extension-state]). Such a row
           # compiles with ONE build job, so that meerkat-meta's library and
           # its library test binary compile one after the other and not side
           # by side (17.2 to 17.8 GiB together when measured, the test binary
@@ -2657,6 +2721,26 @@ jobs:
               }
               END {
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
+              }
+            ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure:
+            # a compile of meerkat-meta grows with the crate (for the unit
+            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
+            # the measured figures and the part count to raise), and a row
+            # that reaches the runner's memory is lost without a log.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
               }
             ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"
@@ -2872,6 +2956,26 @@ jobs:
               }
               END {
                 if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
+              }
+            ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure:
+            # a compile of meerkat-meta grows with the crate (for the unit
+            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
+            # the measured figures and the part count to raise), and a row
+            # that reaches the runner's memory is lost without a log.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
               }
             ' "${vmstat_log}"
             echo "::group::vmstat every 30 seconds"

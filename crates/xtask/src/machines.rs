@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::Write as _,
+    io::{BufRead, BufReader, Write as _},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -4916,7 +4916,13 @@ fn owner_test_specs_for_machine(slug: &str) -> &'static [OwnerTestSpec] {
             package: "meerkat-integration-tests",
             features: &[],
             target: "session_tool_visibility_kernel",
-            filter: "session_tool_visibility_kernel_stages_deferred_requests_without_touching_active_state",
+            filter: "session_tool_visibility_kernel_accepts_deferred_request_without_phase_change",
+        },
+        OwnerTestSpec {
+            package: "meerkat-integration-tests",
+            features: &[],
+            target: "session_tool_visibility_kernel",
+            filter: "session_tool_visibility_kernel_deferred_request_leaves_active_state_untouched",
         },
     ];
     const MOB: &[OwnerTestSpec] = &[OwnerTestSpec {
@@ -4930,6 +4936,63 @@ fn owner_test_specs_for_machine(slug: &str) -> &'static [OwnerTestSpec] {
         "meerkat_machine" => MEERKAT,
         "mob_machine" => MOB,
         _ => &[],
+    }
+}
+
+/// What one owner test's run says about that test.
+///
+/// A listed owner test is required. `cargo test <name> -- --exact` succeeds
+/// when no test has that name ("running 0 tests ... test result: ok. 0
+/// passed"), so the process status alone cannot say that the test passed:
+/// the test binary must also report a passed test. Under `--exact` only a
+/// test of exactly the listed name can be that one. A failed process is a
+/// failure whatever was printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerTestOutcome {
+    /// The process succeeded and its test binary reported a passed test.
+    Passed,
+    /// The process failed.
+    Failed,
+    /// The process succeeded and no test passed: the name selects nothing
+    /// (the test was renamed or removed) or a test that did not run
+    /// (ignored).
+    SelectedNothing,
+}
+
+/// Reads the count from the test binary's `test result: ok. N passed; ...`
+/// lines, which start a line of their own whatever a test wrote before them
+/// (the `test <name> ... ok` line does not: a test that writes to the
+/// process's stdout lands inside it).
+fn owner_test_outcome(process_succeeded: bool, stdout: &str) -> OwnerTestOutcome {
+    if !process_succeeded {
+        return OwnerTestOutcome::Failed;
+    }
+    let passed: u64 = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("test result: ok. "))
+        .filter_map(|rest| rest.split_once(" passed;"))
+        .filter_map(|(count, _)| count.parse::<u64>().ok())
+        .sum();
+    if passed > 0 {
+        OwnerTestOutcome::Passed
+    } else {
+        OwnerTestOutcome::SelectedNothing
+    }
+}
+
+/// Shows a test binary's lines as they come and keeps them in `kept`. A read
+/// error ends the relay with the whole lines read before it shown and kept;
+/// the reader is dropped on return, which closes the pipe it read.
+fn relay_owner_test_output(mut reader: impl BufRead, kept: &mut String) -> std::io::Result<()> {
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw)? == 0 {
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(&raw);
+        print!("{line}");
+        kept.push_str(&line);
     }
 }
 
@@ -4950,25 +5013,61 @@ fn run_machine_owner_tests(root: &Path, machine: &MachineEntry) -> Result<()> {
         } else {
             cmd.arg("--test").arg(spec.target);
         }
+        // `--color never`: the step counts the harness's plain result line
+        // (owner_test_outcome). The harness colours only a terminal by
+        // default and CARGO_TERM_COLOR does not reach it, but the step says
+        // what it reads instead of relying on that.
         cmd.arg("--")
             .arg("--exact")
             .arg("--test-threads=1")
-            .current_dir(root);
+            .arg("--color")
+            .arg("never")
+            .current_dir(root)
+            .stdout(Stdio::piped());
 
-        let status = cmd.status().with_context(|| {
+        let run_context = || {
             format!(
                 "run owner test {}::{}/{}",
                 spec.package, spec.target, spec.filter
             )
+        };
+        let mut child = cmd.spawn().with_context(run_context)?;
+        // The test binary's lines are shown as they come and kept, so the
+        // step can see whether a test passed.
+        let mut stdout = String::new();
+        let relayed = match child.stdout.take() {
+            Some(pipe) => relay_owner_test_output(BufReader::new(pipe), &mut stdout),
+            None => Ok(()),
+        };
+        // The child is waited for whatever the read said, so none is left
+        // behind: after a read error the pipe is closed (the reader is gone),
+        // and the child ends on its next write to it or on its own.
+        let status = child.wait();
+        relayed.with_context(|| {
+            format!(
+                "read the output of owner test {}::{}/{} for {}",
+                spec.package, spec.target, spec.filter, machine.schema.machine
+            )
         })?;
-        if !status.success() {
-            bail!(
+        let status = status.with_context(run_context)?;
+        match owner_test_outcome(status.success(), &stdout) {
+            OwnerTestOutcome::Passed => {}
+            OwnerTestOutcome::Failed => bail!(
                 "owner test failed for {}: {}::{}/{}",
                 machine.schema.machine,
                 spec.package,
                 spec.target,
                 spec.filter
-            );
+            ),
+            OwnerTestOutcome::SelectedNothing => bail!(
+                "owner test selected no test for {}: {}::{}/{} (the test binary succeeded and \
+                 reported no passed test; a renamed owner test is pointed at its present name, \
+                 not dropped)",
+                machine.schema.machine,
+                spec.package,
+                spec.target,
+                spec.filter
+            ),
         }
     }
 

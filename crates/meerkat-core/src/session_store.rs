@@ -9728,12 +9728,22 @@ mod tests {
 
     /// A same-shape durable-row corruption after a valid materialization must
     /// still fail closed instead of being replaced by process-global content.
+    ///
+    /// The corrupt row is the valid row with only its text changed at equal
+    /// length: it carries the valid row's own `created_at`. A row stamped at
+    /// another instant can serialize three characters shorter or longer,
+    /// because the timestamp prints its fraction of a second with as many
+    /// digits as the value needs, and then the two rows are not one shape.
     #[test]
     #[allow(clippy::expect_used)]
     fn session_head_rejects_same_shape_corrupt_row_after_valid_materialization() {
+        let valid_user = UserMessage::text("hello".to_string());
+        let mut corrupt_user = UserMessage::text("jello".to_string());
+        corrupt_user.created_at = valid_user.created_at;
+
         let mut session = Session::new();
         session.push(Message::System(SystemMessage::new("base system")));
-        session.push(Message::User(UserMessage::text("hello".to_string())));
+        session.push(Message::User(valid_user));
         session.push(Message::User(UserMessage::text("world".to_string())));
         let head = SessionHead::from_session(&session, TranscriptStrandId::root(), 0)
             .expect("head projection");
@@ -9752,11 +9762,12 @@ mod tests {
         assert_eq!(loaded.messages(), session.messages());
 
         // Change one durable row without changing its type, serialized length,
-        // row count, or the head row.
+        // row count, or the head row: only its text differs.
         let mut corrupted_rows = valid_rows;
-        let corrupt_message = Message::User(UserMessage::text("jello".to_string()));
-        let corrupt_row = serde_json::to_vec(&corrupt_message).expect("serialize corrupt row");
+        let corrupt_row =
+            serde_json::to_vec(&Message::User(corrupt_user)).expect("serialize corrupt row");
         assert_eq!(corrupt_row.len(), corrupted_rows[1].len());
+        assert_ne!(corrupt_row, corrupted_rows[1]);
         corrupted_rows[1] = corrupt_row;
         assert_eq!(corrupted_rows.len() as u64, head.message_count);
 

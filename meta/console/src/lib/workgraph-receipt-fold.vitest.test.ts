@@ -392,7 +392,7 @@ describe("a work card shows no text it cannot vouch for", () => {
     });
   });
 
-  test("a create's receipt owes the read of the description and the labels it does not carry", () => {
+  test("a create's receipt owes a read of the description and the labels it does not carry", () => {
     expect(rowAfter([CREATE]).detailOwed).toBe(true);
     // Receipts that follow one another keep the short facts and still owe it.
     const row = rowAfter(WRITES);

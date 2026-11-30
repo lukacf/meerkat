@@ -2569,7 +2569,7 @@ mod tests {
         assert_eq!(
             store.namespace_reads(),
             before,
-            "the read of an item with its links asked the store for a whole namespace"
+            "a read of an item with its links asked the store for a whole namespace"
         );
         assert_eq!(read["links_total"], 2, "{read}");
         let ready_of = |id: &str| {

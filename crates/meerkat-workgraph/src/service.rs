@@ -2372,7 +2372,7 @@ pub(crate) struct ItemLink {
 }
 
 /// Per-call indexes over one observation, built once by `ready`, `snapshot`
-/// and the read of an item's links: items by id, the children of each parent
+/// and a read of an item's links: items by id, the children of each parent
 /// (`parent` edges point from the child to the parent) and the blockers of
 /// each blocked item (`blocks` edges), both in edge order. The readiness
 /// inputs are counted from them instead of scanning every item or edge for

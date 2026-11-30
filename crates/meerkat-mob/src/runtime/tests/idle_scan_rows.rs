@@ -1683,6 +1683,13 @@ async fn a_hand_over_raised_beside_the_scans_read_of_its_marks_keeps_its_mark() 
         meerkat_comms::CommsRuntime::inproc_only("scan-raised-beside-the-read")
             .expect("create a comms runtime"),
     );
+    // An inbox admits an item only with the generated peer-ingress
+    // authority of a runtime session: the object gets a real one, as a
+    // session's own comms runtime has, and nothing drains it.
+    let (_peer_comms, finalizer) = meerkat_runtime::test_peer_comms_handle_and_runtime_finalizer();
+    finalizer
+        .install_on(raw.as_ref())
+        .expect("the object takes the generated peer-ingress authority");
     let object: Arc<dyn CoreCommsRuntime> = raw.clone();
     let held: Arc<std::sync::Mutex<Option<crate::runtime::work_guard::WorkGuard>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -1723,12 +1730,23 @@ async fn a_hand_over_raised_beside_the_scans_read_of_its_marks_keeps_its_mark() 
 
     // The item is sent, and the work ends.
     let injector = raw.event_injector();
-    let _ = meerkat_core::EventInjector::inject(
+    let injected = meerkat_core::EventInjector::inject(
         injector.as_ref(),
         ContentInput::Text("the item the mark was raised for".to_string()),
         meerkat_core::config::PlainEventSource::Rpc,
         HandlingMode::Queue,
         None,
+    );
+    let inbox = object
+        .peer_ingress_queue_snapshot()
+        .await
+        .map(|inbox| (inbox.total_count, inbox.outstanding_claim.is_some()));
+    eprintln!("ROW the item is sent: {injected:?}; the marked object's inbox: {inbox:?}");
+    assert!(injected.is_ok(), "the item was admitted: {injected:?}");
+    assert_eq!(
+        inbox.ok(),
+        Some((1, false)),
+        "the item sits in the marked object's inbox"
     );
     let guard = held
         .lock()

@@ -23,6 +23,16 @@
 //! item": one mark per session and object. The scan reads the marked
 //! object itself (see `actor::idle_scan`).
 //!
+//! WHO RAISES A HAND-OVER MARK. The actor's own step, which never runs
+//! beside the scan (the actor is inside the observation), or work that
+//! holds a work guard (`work_guard`) taken BEFORE the raise and held until
+//! the send is done: a task of the actor's work set, a delegation's run,
+//! and a delegation that seats and wires its helper in its caller's own
+//! future. The scan ends a mark on an empty read only when no guard was
+//! taken, and none was open, between its readings of the guard on both
+//! sides of that read. A new site that raises a mark from anywhere else
+//! takes a guard first.
+//!
 //! NOT MARKED, a hand-over: the notice a helper's wiring sends to a PARENT
 //! that is not a member of this mob hosted here (`delegation.rs`). The
 //! parent is wired as an external peer; its inbox is then no member's inbox

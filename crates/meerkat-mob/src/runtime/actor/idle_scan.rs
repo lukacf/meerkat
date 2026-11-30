@@ -25,7 +25,9 @@
 //!    store's answer for that session, under the observation's one bound;
 //! 6. the facts the actor, its tasks and its loops recorded for the scan
 //!    (`idle_marks`): first the inbox hand-over marks, each marked object's
-//!    inbox read itself, then the other marks; and the actor's own tables;
+//!    inbox read itself, and after them the work guard's reading and the
+//!    work set's length a third time; then the other marks; and the actor's
+//!    own tables;
 //! 7. LAST, the commands queued behind the observation.
 //!
 //! WHAT THE MOB HANDED TO A MEMBER'S INBOX. The member read of the two
@@ -40,7 +42,15 @@
 //! mob's own accounting shows no work task and no guarded work in flight
 //! (which may still put an item into an object it resolved earlier):
 //! otherwise the mark stands and counts nothing, the mob's own work
-//! answering busy. Two: the session was read beside the object. A member
+//! answering busy. That accounting is read at steps 1 and 4, before the
+//! marked objects, and once more after them: a hand-over that is not the
+//! actor's own step is raised under a work guard taken before the raise
+//! (`idle_marks`), so a guard taken since step 4, or one still open, may
+//! stand between its raise and its send. Then the attempt ends no
+//! hand-over mark, and where the guard's total moved it is unstable and is
+//! repeated like any other unstable attempt: an observation whose attempts
+//! run out that way answers `unstable`, never idle. Two: the session was
+//! read beside the object. A member
 //! read of the attempt that covered the session counts its work. Where
 //! none covered it, only the runtime's answer NOT REGISTERED ends the
 //! mark: that one read comes after the two passes and is no part of their
@@ -1069,6 +1079,23 @@ impl MobActor {
             {
                 witnessed_handovers.push((mark.id, current));
             }
+        }
+        // The accounting's THIRD reading, after every marked object was
+        // read. A hand-over is raised by the actor's own step or under a
+        // work guard taken before the raise (`idle_marks`), and the actor
+        // is inside this observation: so a guard taken since the second
+        // reading, or one that is open, may stand between its raise and its
+        // send, and an object this attempt read empty may still be handed
+        // its item. Then the attempt ends no hand-over mark; where the
+        // guard's total moved it is unstable too, and is repeated.
+        let guard_at_marks = self.work_guards.reading();
+        let work_at_marks = self.actor_tasks.work_len();
+        let guard_moved = guard_at_marks.total != guard_after.total;
+        if guard_moved {
+            unread.unstable = true;
+        }
+        if guard_moved || guard_at_marks.open != 0 || work_at_marks != 0 {
+            ended_handovers.clear();
         }
         self.idle_marks.settle_inbox_handovers(
             &ended_handovers,

@@ -463,6 +463,24 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
     ) -> OwedPeerEndAnswerPass {
+        let runtime = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .get(session_id)
+                .and_then(|entry| entry.drain_slot.task_runtime())
+        };
+        self.owed_peer_end_answer_pass_through(session_id, runtime)
+            .await
+    }
+
+    /// [`Self::owed_peer_end_answer_pass`] through `runtime`, for an end
+    /// that has already emptied the drain's slot: an unregister reads the
+    /// runtime its drain served before it aborts the drain.
+    pub(super) async fn owed_peer_end_answer_pass_through(
+        &self,
+        session_id: &SessionId,
+        runtime: Option<Arc<dyn meerkat_core::agent::CommsRuntime>>,
+    ) -> OwedPeerEndAnswerPass {
         let sessions = self.sessions.read().await;
         let Some(entry) = sessions.get(session_id) else {
             return OwedPeerEndAnswerPass::default();
@@ -471,7 +489,7 @@ impl MeerkatMachine {
             bound: Some(OwedPeerEndAnswerPassBinding {
                 session_id: session_id.clone(),
                 authority: Arc::clone(&entry.dsl_authority),
-                runtime: entry.drain_slot.task_runtime(),
+                runtime,
                 spawner: MachineCleanupTaskSpawner::acquire().ok(),
             }),
             owed: false,

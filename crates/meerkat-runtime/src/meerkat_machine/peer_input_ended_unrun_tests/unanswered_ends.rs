@@ -46,14 +46,13 @@
 //!   not answered when that start ends it (the like case with a row is the
 //!   degraded reload above: a registration loaded from the store holds no
 //!   record);
-//! - a stop whose cleanup fails runs no pass, and what is still owed then
-//!   is sent only at a retry of the stop or at the registration's next end,
-//!   if one comes (the rows in `failing_ends` run the two failures of its
-//!   sweep on a store-backed session, where the registration then needs a
-//!   durability reload and nothing is sent);
-//! - an unregister that fails after it has stopped the session's comms
-//!   drain has no runtime left to send through, also at its retry (the
-//!   same two failures of its sweep are rowed in `failing_ends`);
+//! - a stop or an unregister that fails for another reason than its
+//!   sweep's commit or the archival after it still runs its pass (the
+//!   stop's cleanup whatever it answered, the unregister's own as the
+//!   failed teardown lets go of it); the rows in `failing_ends` run those
+//!   two failures on a store-backed session. A retry of an unregister that
+//!   failed after it had stopped the session's comms drain finds the
+//!   drain's slot empty and sends nothing;
 //! - a sweep of a retired runtime that is refused before it starts (the
 //!   runtime is not retired, its registration is gone, or the session is
 //!   degraded) ends no input and runs no pass;

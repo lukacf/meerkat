@@ -321,25 +321,24 @@ pub enum InboundIdClaim {
 ///   record until the session ends.
 /// - A session whose comms drain serves no runtime runs no pass: what is
 ///   owed stays owed, unsent.
-/// - A stop whose cleanup fails runs no pass: what is still owed then is
-///   sent at a retry of the stop or at the registration's next end, if one
-///   comes. An unregister that fails after it has stopped the session's
-///   comms drain has no runtime left to send through, also at its retry. On
-///   a session that commits to a store, a stop or an unregister whose sweep
-///   fails at its commit, or at the archival after it, leaves a
-///   registration that needs a durability reload: nothing is sent, and what
-///   it owed is discarded at the reload.
-/// - A destroy or a sweep of a retired runtime whose durable commit does
-///   not land runs no pass, and nothing is sent for the inputs it would
-///   have ended: the store holds them as they were, and a registration
-///   loaded from it may still run them. A session that commits to a store
-///   then needs a durability reload and applies no claim. A sweep that is
+/// - A stop or an unregister that fails still runs its pass. The stop's
+///   cleanup runs it whatever the cleanup answered. An unregister that
+///   fails after it has stopped the session's comms drain starts its own
+///   as it fails, through the runtime that drain served; a retry of that
+///   unregister finds the drain's slot empty and sends nothing.
+/// - An end whose durable commit does not land sends nothing for the
+///   inputs it would have ended: the store holds them as they were, and a
+///   registration loaded from it may still run them. A destroy or a sweep
+///   of a retired runtime runs no pass then. A stop or an unregister runs
+///   one, and on a session that commits to a store the registration, which
+///   then needs a durability reload, refuses its claims. A sweep that is
 ///   refused before it starts (the runtime is not retired, its registration
 ///   is gone, or the session is degraded) ends no input and runs no pass.
-/// - A destroy or a sweep whose step fails after its durable commit (the
-///   archival of the inputs it ended fails, the session's own transition is
-///   not applied, or the publication of those inputs cannot be prepared or
-///   fails) has failed, and its pass still runs. Where the archival failed,
+/// - An end whose step fails after its durable commit (the archival of the
+///   inputs it ended fails; for a destroy or a sweep also when the
+///   session's own transition is not applied, or the publication of those
+///   inputs cannot be prepared or fails) has failed, and its pass still
+///   runs. Where the archival failed,
 ///   a session that commits to a store needs a durability reload; having
 ///   degraded only after a committed end, it still applies the claim of an
 ///   answer it owes, and no other input, so the pass sends. An answer that

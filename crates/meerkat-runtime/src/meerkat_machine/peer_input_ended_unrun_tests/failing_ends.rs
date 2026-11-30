@@ -1,19 +1,23 @@
 //! The failing paths of a stop, an unregister and the sweep of a retired
 //! runtime, on a session that commits to a store.
 //!
-//! Each of these ends sweeps the runtime's inputs and commits that sweep.
-//! Two failures are told apart by where they fall:
+//! Each of these ends sweeps the runtime's inputs and commits that sweep,
+//! and each still runs its pass when it fails. Two failures are told apart
+//! by where they fall:
 //!
 //! - the commit does not land: the store holds the inputs as they were, a
 //!   registration loaded from it may still run them, and nothing is sent
-//!   for them;
+//!   for them. The registration needs a durability reload and refuses the
+//!   claim of an answer its sweep left in memory;
 //! - the commit lands and the archival of the ended inputs then fails: the
-//!   end is in the store and it has failed all the same.
+//!   end is in the store and it has failed all the same. The registration
+//!   needs a durability reload too, but having degraded only after a
+//!   committed end it still applies the claim, so the answer is sent, once.
 //!
-//! Either failure marks a registration that tracks its durability as
-//! needing a durability reload. The rows state, for each end and each
-//! failure, what the end answered, what was sent, what the store holds for
-//! the input and whether an answer is still owed in memory
+//! The rows state, for each end and each failure, the step the end's error
+//! names, what was sent, what the store holds for the input, whether an
+//! answer is still owed in memory, and that a claim tried afterwards is
+//! refused
 //! ([`a_stop_or_an_unregister_that_fails_on_a_store_backed_session`],
 //! [`a_retired_sweep_that_fails_on_a_store_backed_session`]). The same two
 //! failures of a destroy are in `pass_owned_by_the_end`.
@@ -111,26 +115,46 @@ impl StoreBacked {
     }
 }
 
-/// What a failed end left: (the end failed, answers sent, the phase in the
-/// store's row, an answer still owed in memory).
+/// What a failed end left: (the step the end's error names, the outcomes of
+/// the answers sent, the phase in the store's row, an answer still owed in
+/// memory, a claim of the message's answer tried by the row afterwards is
+/// refused).
 type Left = (
-    bool,
-    Vec<(PeerCorrelationId, PeerId, PeerInputEndOutcome)>,
+    Option<String>,
+    Vec<PeerInputEndOutcome>,
     Option<String>,
     bool,
+    bool,
 );
+
+/// The step a failed end's error names: the operation after which the
+/// registration needs its reload, or the whole text where it names none.
+fn failed_step(error: &str) -> String {
+    error
+        .split_once("after `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map_or_else(|| error.to_string(), |(step, _)| step.to_string())
+}
+
+/// How long a row waits for an answer a detached pass sends, and gives one
+/// to run before it reads that none did.
+const PASS_WAIT: Duration = Duration::from_secs(5);
+const PASS_SETTLE: Duration = Duration::from_millis(300);
 
 /// A STOP OR AN UNREGISTER THAT FAILS. A store-backed session holds a
 /// queued plain peer message; the runtime is stopped, or the session is
 /// unregistered, and the sweep's commit does not land, or lands with its
-/// archival failing after it.
+/// archival failing after it. Either way the end has failed and its pass
+/// still runs: the stop's cleanup runs it whatever the cleanup answered,
+/// and the unregister's is the teardown's own and starts as the failed
+/// teardown lets go of it.
 ///
-/// - The commit does not land: nothing is sent, and the store holds the
-///   message queued, as it was.
+/// - The commit does not land: the store holds the message queued, as it
+///   was. The registration needs a durability reload and refuses the claim,
+///   so nothing is sent.
 /// - The archival fails after the commit: the store holds the message
-///   ended. The end failed before its pass, so nothing is sent, and the
-///   answer the sweep made owed stays owed in memory, in a registration
-///   that needs a durability reload.
+///   ended. The registration degraded only after a committed end, so the
+///   claim is applied and the answer is sent, once.
 #[tokio::test]
 async fn a_stop_or_an_unregister_that_fails_on_a_store_backed_session() {
     let mut left: Vec<(FailingEnd, Failure, Left)> = Vec::new();
@@ -166,7 +190,8 @@ async fn a_stop_or_an_unregister_that_fails_on_a_store_backed_session() {
                 )
                 .await
                 .expect("the stop returns")
-                .is_err(),
+                .err()
+                .map(|error| failed_step(&error.to_string())),
                 FailingEnd::Unregister => tokio::time::timeout(
                     BOUND,
                     session
@@ -175,48 +200,93 @@ async fn a_stop_or_an_unregister_that_fails_on_a_store_backed_session() {
                 )
                 .await
                 .expect("the unregister returns")
-                .is_err(),
+                .err()
+                .map(|error| failed_step(&error.to_string())),
             };
+            // An unregister's pass is detached where the teardown failed:
+            // wait for an answer where one is to come, and give a pass time
+            // to run where none is.
+            match failure {
+                Failure::ArchivalAfterTheCommit => {
+                    let _ = tokio::time::timeout(PASS_WAIT, async {
+                        while session.runtime.sent().is_empty() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await;
+                }
+                Failure::CommitDoesNotLand => {}
+            }
+            tokio::time::sleep(PASS_SETTLE).await;
+            let sent = session.runtime.sent();
+            assert!(
+                sent.iter()
+                    .all(|(interaction, peer, _)| (*interaction, *peer) == (message, sender)),
+                "{end:?}/{failure:?}: every answer sent is the message's, to its sender: {sent:?}"
+            );
+            let owed = session.handle.end_answer_owed(message).is_some();
             left.push((
                 end,
                 failure,
                 (
                     failed,
-                    session.runtime.sent(),
+                    sent.into_iter().map(|(_, _, outcome)| outcome).collect(),
                     session.store_row(&input_id).await,
-                    session.handle.end_answer_owed(message).is_some(),
+                    owed,
+                    session.handle.end_answer_claimed(message, sender).is_err(),
                 ),
             ));
         }
     }
     let queued = Some("Queued".to_string());
     let abandoned = Some("Abandoned".to_string());
+    let unrun = vec![PeerInputEndOutcome::EndedWithoutRun];
+    let step = |name: &str| Some(name.to_string());
     assert_eq!(
         left,
         vec![
             (
                 FailingEnd::Stop,
                 Failure::CommitDoesNotLand,
-                (true, Vec::new(), queued.clone(), true),
+                (
+                    step("lifecycle_commit"),
+                    Vec::new(),
+                    queued.clone(),
+                    true,
+                    true,
+                ),
             ),
             (
                 FailingEnd::Stop,
                 Failure::ArchivalAfterTheCommit,
-                (true, Vec::new(), abandoned.clone(), true),
+                (
+                    step("stop_terminal_archive"),
+                    unrun.clone(),
+                    abandoned.clone(),
+                    false,
+                    true,
+                ),
             ),
             (
                 FailingEnd::Unregister,
                 Failure::CommitDoesNotLand,
-                (true, Vec::new(), queued, false),
+                (
+                    step("ordinary_lifecycle_commit"),
+                    Vec::new(),
+                    queued,
+                    false,
+                    true,
+                ),
             ),
             (
                 FailingEnd::Unregister,
                 Failure::ArchivalAfterTheCommit,
-                (true, Vec::new(), abandoned, true),
+                (step("stop_terminal_archive"), unrun, abandoned, false, true),
             ),
         ],
-        "for each end and failure: (the end failed, answers sent, the phase in the store's row, \
-         an answer still owed in memory)"
+        "for each end and failure: (the step the end's error names, the outcomes of the answers \
+         sent, the phase in the store's row, an answer still owed in memory, a claim tried \
+         afterwards is refused)"
     );
 }
 

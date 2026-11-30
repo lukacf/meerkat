@@ -49,7 +49,8 @@ pub(crate) enum DurabilityHealthState {
     /// landed). The session was a verified image until that end committed,
     /// so every answer its machine holds as owed for a peer input comes
     /// from an end the store holds, and the shell makes no new one. The
-    /// claim of such an answer may therefore still be applied
+    /// handle's gate therefore lets exactly one input through in this
+    /// state, `PeerEndAnswerClaimed`, the claim of such an answer
     /// ([`DurabilityHealthHandle::require_ready_or_committed_end`]); every
     /// other input, and every execution, is refused as under
     /// [`Self::ReloadRequired`]. The state is kept until the reload, like

@@ -3619,15 +3619,14 @@ impl PersistentRuntimeDriver {
         };
         self.commit_lifecycle_with_rollback(checkpoint, &changed_input_ids, target_state, "stop")
             .await?;
+        // The stop's sweep is durably committed from here: an archival
+        // that fails below leaves the answers that sweep made owed for
+        // peer inputs claimable.
         if let Err(error) = self
             .archive_archivable_terminal_inputs_with_staged_audit(&changed_input_ids)
             .await
         {
-            return Err(self.post_transition_failure(
-                None,
-                "stop_terminal_archive",
-                error.to_string(),
-            ));
+            return Err(self.committed_end_failure("stop_terminal_archive", error.to_string()));
         }
         self.inner.sync_control_projection_from_dsl_authority();
         Ok(())

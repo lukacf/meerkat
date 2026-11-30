@@ -9581,18 +9581,18 @@ impl MeerkatMachine {
                         // left for such an input. What the stop made owed
                         // is sent by its own cleanup, before any caller is
                         // answered, so a caller that left at its grace
-                        // loses nothing. A failed cleanup sends nothing:
-                        // what is still owed then is sent at a retry of the
-                        // stop or at the registration's next end, if one
-                        // comes.
-                        if result.is_ok() {
-                            worker_machine
-                                .send_owed_peer_end_answers_of_stopped_registration(
-                                    &worker_session_id,
-                                    &worker_epoch_id,
-                                )
-                                .await;
-                        }
+                        // loses nothing. The pass runs whatever the cleanup
+                        // answered: a cleanup that failed after its sweep's
+                        // commit landed has ended those inputs in the
+                        // store, and the claim of each answer is judged by
+                        // the session's durability health, which refuses
+                        // it where the commit did not land.
+                        worker_machine
+                            .send_owed_peer_end_answers_of_stopped_registration(
+                                &worker_session_id,
+                                &worker_epoch_id,
+                            )
+                            .await;
                         result
                     },
                 ));
@@ -11871,6 +11871,20 @@ ControlFlow::Break(()) => return Ok(()),
             ControlFlow::Continue(handles) => handles,
             ControlFlow::Break(()) => return Ok(()),
         };
+        // The pass that sends the answers this teardown comes to owe for
+        // peer inputs is the teardown's own from here. It is bound while the
+        // teardown holds M, to this registration's machine and to the
+        // runtime its drain served, and it runs once: before Phase 7 where
+        // the teardown gets there, and as this owner drops where the
+        // teardown fails or leaves earlier, so an unregister that failed
+        // after its drain's sweep still sends what that sweep made owed.
+        // The claim of each answer is judged by the session's durability
+        // health, which refuses it where the sweep's commit did not land.
+        let mut peer_end_answers = crate::stack_relief::box_in_own_frame(|| {
+            self.owed_peer_end_answer_pass_through(session_id, peer_ingress_runtime)
+        })
+        .await;
+        peer_end_answers.owe();
         match crate::stack_relief::box_in_own_frame(|| async {
         // Phase 3: drop the mutation gate so the in-flight run and the runtime
         // loop can re-acquire it to commit and exit. Phase 4: await quiescence.
@@ -12554,10 +12568,7 @@ ControlFlow::Break(()) => return Ok(()),
         // transition closes the session's handles, so the answers the
         // machine owes for peer inputs this teardown ended unfinished
         // are sent now, bounded, while a claim can still be applied.
-        crate::stack_relief::box_in_own_frame(|| {
-            self.send_owed_peer_end_answers(session_id, peer_ingress_runtime.as_ref())
-        })
-        .await;
+        crate::stack_relief::box_in_own_frame(|| peer_end_answers.release()).await;
         crate::stack_relief::box_in_own_frame(|| async {
         // Phase 7: stage + commit the final UnregisterSession.
         #[cfg(feature = "live")]

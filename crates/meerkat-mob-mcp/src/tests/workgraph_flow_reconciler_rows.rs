@@ -9,8 +9,8 @@
 //! handle hands out, which is why the reconciler has to make each pass's
 //! receiver current itself. One row holds a real Flow binding: the end of
 //! its run is projected onto the work item by a wake, before any safety
-//! tick. Another holds that row's premise: on a host with no reconciler
-//! nothing projects the run's end, and a reconciler's first pass does.
+//! tick. Another holds that row's premise: a host with no reconciler
+//! projects no run's end by itself, and a reconciler's first pass does.
 //!
 //! A pass is counted by its one read of the durable recovery queue. The rows
 //! hold the clock paused where they judge: a paused clock moves only when no
@@ -829,19 +829,22 @@ async fn reconciler_projects_a_bound_runs_end_by_a_wake_before_any_safety_tick()
     );
 }
 
-/// WITHOUT A RECONCILER PASS NOTHING PROJECTS A BOUND RUN'S END. The premise
-/// of the row above, held by a row of its own. The same bound Flow is
-/// launched on a host whose reconciler was never started (no dispatcher and
-/// no public tools call is made, and nothing else starts one). The launch
-/// answers while the run is going; the run ends; and the work item carries
-/// no evidence of it, although the clock is then let run for two safety
-/// ticks with every task of the runtime idle. Then the reconciler is
-/// started, and its first pass puts the evidence on the item.
+/// WITHOUT A RECONCILER PASS A HOST PROJECTS NO BOUND RUN'S END BY ITSELF.
+/// The premise of the row above, held by a row of its own. The same bound
+/// Flow is launched on a host whose reconciler was never started (no
+/// dispatcher and no public tools call is made, and nothing else starts
+/// one). The launch answers while the run is going; the run ends; and the
+/// work item carries no evidence of the run's end, although the clock is
+/// then let run for two safety ticks with every task of the runtime idle.
+/// Then the reconciler is started, and its first pass puts that evidence on
+/// the item.
 ///
-/// So what projects a run that ends after its launch answered is a pass of
-/// the reconciler and nothing else: a reconciler that made no pass for the
-/// run's end would leave the item as this row finds it, until its safety
-/// tick.
+/// So of what a host does by itself, only a pass of the reconciler projects
+/// a run that ends after its launch answered: a reconciler that made no
+/// pass for the run's end would leave the item as this row finds it, until
+/// its safety tick. A caller's own reconcile or abandon call projects it
+/// too; this row makes none. The absence is judged for what runs on this
+/// runtime and by its clock, within two safety ticks.
 #[tokio::test]
 async fn reconciler_pass_alone_projects_a_bound_runs_end() {
     let workgraph = meerkat::WorkGraphService::new(Arc::new(meerkat::MemoryWorkGraphStore::new()));
@@ -950,8 +953,8 @@ async fn reconciler_pass_alone_projects_a_bound_runs_end() {
     tokio::time::sleep(SAFETY_TICK * 2).await;
     assert!(
         !evidence_on_the_item().await,
-        "the run's end is on the work item although no reconciler was started: something \
-         else projects it"
+        "the evidence of the run's end is on the work item although no reconciler was started \
+         and no caller reconciled: something else projects it"
     );
     tokio::time::resume();
 

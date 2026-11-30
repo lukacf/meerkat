@@ -1097,13 +1097,19 @@ impl ContinuationInput {
     /// records, one per ended job (each a `BackgroundJob` notice whose block
     /// is `persisted`, as `SystemNoticeMessage::persisted_background_job`
     /// builds it); they are the turn's content, in order, so the model's next
-    /// request holds each job's id, terminal status and result. Like the
-    /// ordinary detached wake ([`Self::detached_background_op_completed`]) it
-    /// is `Derived` and never replayed after a restart; unlike it, it asks
-    /// for the queue lane and carries the kind
+    /// request holds each job's id, terminal status and result. It is built
+    /// on the ordinary detached wake
+    /// ([`Self::detached_background_op_completed`]) with three differences.
+    /// It asks for the queue lane and carries the kind
     /// [`ContinuationKind::StarterJobEnded`]: admission makes it a queued
     /// content turn of its own, and past the chain bound admits it with the
-    /// policy and semantics of that ordinary wake.
+    /// policy and semantics of that ordinary wake. And it is `Ephemeral`,
+    /// not `Derived`: a restart discards it. Recovery keeps a derived input
+    /// and replays its admission stamp, and refuses a continuation stamped
+    /// as a content turn, so a derived job-end continuation left unfinished
+    /// by a stop would keep its session from loading again, on this release
+    /// and on an earlier one. Discarded, it costs only the wake: the job's
+    /// end is told after the restart by the shell's own notice.
     pub fn starter_job_ended(
         record: meerkat_core::types::SystemNoticeMessage,
         further_records: Vec<meerkat_core::types::SystemNoticeMessage>,
@@ -1122,6 +1128,7 @@ impl ContinuationInput {
         }
         let mut continuation = Self::detached_background_op_completed();
         continuation.reason = "starter_job_ended".to_string();
+        continuation.header.durability = InputDurability::Ephemeral;
         continuation.continuation_kind = ContinuationKind::StarterJobEnded;
         continuation.handling_mode = HandlingMode::Queue;
         continuation.turn_append = Some(append(record));
@@ -3655,9 +3662,11 @@ mod tests {
     }
 
     /// The members of a stored continuation the previous release reads, with
-    /// its kind. Like that release's type it refuses no unknown member.
+    /// its kind and its durability classes (three values there too). Like
+    /// that release's type it refuses no unknown member.
     #[derive(Debug, Deserialize)]
     struct ReleasedContinuation {
+        header: ReleasedHeader,
         reason: String,
         #[serde(default)]
         continuation_kind: ReleasedContinuationKind,
@@ -3665,6 +3674,19 @@ mod tests {
         handling_mode: HandlingMode,
         #[serde(default)]
         turn_append: Option<ConversationAppend>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReleasedHeader {
+        durability: ReleasedDurability,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ReleasedDurability {
+        Durable,
+        Ephemeral,
+        Derived,
     }
 
     fn job_end_record(job_id: &str) -> meerkat_core::types::SystemNoticeMessage {
@@ -3700,6 +3722,9 @@ mod tests {
             released.turn_append.is_some(),
             "the job's record is carried"
         );
+        // The class the previous release's recovery discards: it keeps a
+        // durable and a derived input and replays their admission stamps.
+        assert_eq!(released.header.durability, ReleasedDurability::Ephemeral);
     }
 
     /// The stored form names the job-end fact by a member of its own, written

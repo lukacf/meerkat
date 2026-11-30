@@ -87,7 +87,10 @@ starts no turn of its own:
   session finds its jobs at the first use of its shell at the latest, so an
   agent that does not use the shell again may not be told, and
   `shell_job_status` still answers the job by its id. That notice names the
-  job by its operation id, not by the job id of the start receipt.
+  job by its operation id, not by the job id of the start receipt. A host
+  that is stopped or killed while a job-end turn is queued or running is
+  such a restart: that turn is not kept across it, the session loads, and
+  the job's end is reported by that notice.
 - A cancellation that is only requested, and the cancellation of a job that
   was not running or whose worker was lost. A running job's committed
   cancellation is the end that wakes the agent.

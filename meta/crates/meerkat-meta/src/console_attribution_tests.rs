@@ -315,12 +315,7 @@ async fn console_memory_update_by_record_id_edits_the_record() -> TestResult {
         }),
     )
     .await;
-    if !updated["error"].is_null() {
-        unmet.push(format!(
-            "an update by `record_id` is refused: {}",
-            updated["error"]
-        ));
-    } else {
+    if updated["error"].is_null() {
         if updated["result"]["record_id"] != json!(record_id) {
             unmet.push(format!(
                 "the update does not answer the record's id {record_id}: {updated}"
@@ -331,6 +326,11 @@ async fn console_memory_update_by_record_id_edits_the_record() -> TestResult {
                 "the update does not name the active revision {active} as superseded: {updated}"
             ));
         }
+    } else {
+        unmet.push(format!(
+            "an update by `record_id` is refused: {}",
+            updated["error"]
+        ));
     }
     let actives = memory_store
         .records_page("default", None, None, Some("active"), 8, None)

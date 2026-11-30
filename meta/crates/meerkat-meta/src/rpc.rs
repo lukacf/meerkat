@@ -14152,12 +14152,7 @@ shell = true
             .as_str()
             .unwrap_or_default()
             .to_string();
-        if !updated["error"].is_null() {
-            unmet.push(format!(
-                "an update by `record_id` is refused: {}",
-                updated["error"]
-            ));
-        } else {
+        if updated["error"].is_null() {
             if third.is_empty() || third == record_id || third == second {
                 unmet.push(format!(
                     "the update's `memory_id` is not a new revision's id: {updated}"
@@ -14173,6 +14168,11 @@ shell = true
                     "the update does not answer the record's id {record_id}: {updated}"
                 ));
             }
+        } else {
+            unmet.push(format!(
+                "an update by `record_id` is refused: {}",
+                updated["error"]
+            ));
         }
 
         // A recall by the record's id reads that one record.

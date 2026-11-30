@@ -232,10 +232,14 @@ record even when the process is killed right after the answer, at exactly
 the revision that write made. A path that writes first and marks in a
 commit of its own can lose the mark to a kill between the two. A store
 whose host did not opt in holds no continuity witness and does nothing to
-the ledger this way, and a write that carries no writer does nothing
-either.
+the ledger this way, and a write made through a method without that suffix
+does nothing to it either. A write made through one of those methods whose
+origin names nobody is nobody's own: no record moves for it, and every
+record that stands at a revision is marked, since the store cannot prove
+whose write it was (a record closed by an unacknowledged incomplete end
+stays closed for it, as above).
 
-Such a write does two things to the records of the item:
+A write that names its writer does two things to the records of the item:
 
 - The writer's own records move with the write. A record of a binding
   whose target is the writer, whatever the binding's mode, stands at the
@@ -274,23 +278,23 @@ whether the write and its part in the ledger were committed is not known.
 They went the same way, and the item read again tells which; a caller
 neither reports the write as not made nor makes it again on that answer.
 
-One consequence: while the ledger's head does not read, every write that
-carries a writer through a store that holds a witness is refused as a
-mark that could not be made, until the head reads again. The caller
-refuses its operation and may ask again later. The methods that carry no
-writer are no way around it: a write made through them is committed
+One consequence: while the ledger's head does not read, every write made
+through one of those methods, through a store that holds a witness, is
+refused as a mark that could not be made, until the head reads again. The
+caller refuses its operation and may ask again later. The methods without
+the suffix are no way around it: a write made through them is committed
 without what it owes the ledger.
 
 A second one: nothing that is missing or does not read is taken as
 permission. A weighing record of the item that does not read, the
 writer's own included, refuses the write, naming its binding, and so does
 a stored binding that has a weighing record of the item and does not
-decode. The writes that carry a writer are refused on that one item, each
-time they are asked, for as long as it stands so, and on no other item.
-The methods that carry no writer are no way around the refusal. A stored
-binding with no weighing record is read by no such write, whatever it
-holds: it refuses nothing, and since it has no record no turn is ever
-started for it.
+decode. The writes made through those methods are refused on that one
+item, each time they are asked, for as long as it stands so, and on no
+other item. The methods without the suffix are no way around the refusal.
+A stored binding with no weighing record is read by no such write,
+whatever it holds: it refuses nothing, and since it has no record no turn
+is ever started for it.
 
 A writer whose own binding has no weighing record has nothing to move:
 its write is made, and no record is made for it. A record whose binding

@@ -3068,6 +3068,79 @@ enum DirectedCompletionRead {
     Withheld,
 }
 
+/// Why the watcher's recovery path records nothing for a directed input and
+/// keeps its tracked turn Pending. The recovery path is the watcher without a
+/// live completion waiter: the input was already terminal in the runtime's
+/// ledger when the watcher attached (a host restart, or an earlier watcher
+/// whose journal record failed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecoveredTurnRetention {
+    /// The runtime's ledger holds no terminal for the input.
+    NotTerminal,
+    /// The input is terminal and its receipt is not finalized yet. The
+    /// Pending reconciler attaches a watcher again and reads it then.
+    ReceiptNotFinalized,
+    /// The input ended through a transition that stages no receipt and
+    /// publishes no interaction terminal, by design (a member-host revival
+    /// that silently cancels its predecessor's inputs, a supersession, a
+    /// coalescence). No public completion exists for it, so there is nothing
+    /// to record: the controlling side's timeout is that turn's outcome.
+    TerminalWithoutReceipt,
+    /// The receipt could not be read.
+    ReceiptUnreadable { error: String },
+    /// Only the receipt of a consumed input is read: the receipt of an input
+    /// that ended any other way is not, whatever it says.
+    ReceiptOfUnconsumedInputNotRead,
+}
+
+/// What the recovery path knows of a directed input's completion, decided
+/// from two typed reads alone: the input's terminal in the runtime's ledger,
+/// and the read of its finalized receipt
+/// (`SessionServiceRuntimeExt::input_terminal_completion`). `bounded` says
+/// whether the tracked turn reserved a bounded result.
+fn recovered_completion_read(
+    terminal_outcome: Option<&meerkat_runtime::input_state::InputTerminalOutcome>,
+    receipt: Result<
+        Option<meerkat_runtime::completion::CompletionOutcome>,
+        meerkat_runtime::RuntimeDriverError,
+    >,
+    bounded: bool,
+) -> Result<DirectedCompletionRead, RecoveredTurnRetention> {
+    use meerkat_runtime::RuntimeDriverError;
+    use meerkat_runtime::input_state::InputTerminalOutcome;
+
+    let Some(terminal_outcome) = terminal_outcome else {
+        return Err(RecoveredTurnRetention::NotTerminal);
+    };
+    let consumed = matches!(terminal_outcome, InputTerminalOutcome::Consumed);
+    if !consumed
+        && matches!(
+            receipt,
+            Ok(Some(_)) | Err(RuntimeDriverError::ScopedResultWithheld { .. })
+        )
+    {
+        return Err(RecoveredTurnRetention::ReceiptOfUnconsumedInputNotRead);
+    }
+    match receipt {
+        Ok(Some(outcome)) => Ok(DirectedCompletionRead::Released(
+            CompletionTerminalExpectation::from_completion(outcome),
+        )),
+        // A consumed turn that reserved no bounded result needs no result
+        // payload: its exact terminal is selected by identity.
+        Ok(None) if consumed && !bounded => Ok(DirectedCompletionRead::Unread),
+        Ok(None) => Err(RecoveredTurnRetention::ReceiptNotFinalized),
+        Err(RuntimeDriverError::ScopedResultWithheld { .. }) => {
+            Ok(DirectedCompletionRead::Withheld)
+        }
+        Err(RuntimeDriverError::InputTerminalWithoutReceipt { .. }) => {
+            Err(RecoveredTurnRetention::TerminalWithoutReceipt)
+        }
+        Err(error) => Err(RecoveredTurnRetention::ReceiptUnreadable {
+            error: error.to_string(),
+        }),
+    }
+}
+
 /// The tracked-turn outcome and bounded result recorded for the selected
 /// durable terminal. A withheld result records only the terminal's
 /// body-free completion class: a result is withheld only from a completion
@@ -3349,7 +3422,6 @@ async fn run_directed_turn_watcher(
     _watcher_claim: ActiveTurnWatcherClaim,
 ) {
     use meerkat_runtime::completion::CompletionWaitError;
-    use meerkat_runtime::input_state::InputTerminalOutcome;
 
     let DirectedTurnAdmission {
         input_id,
@@ -3494,44 +3566,39 @@ async fn run_directed_turn_watcher(
             return;
         }
         None => {
-            if !matches!(
-                attribution.terminal_outcome,
-                Some(InputTerminalOutcome::Consumed)
+            // No live waiter: the input was terminal when this watcher
+            // attached. Its terminal and the read of its finalized receipt
+            // decide what is known of its completion.
+            let receipt = if attribution.is_terminal() {
+                adapter
+                    .input_terminal_completion(&session, &attribution.runtime_input_id)
+                    .await
+            } else {
+                Ok(None)
+            };
+            match recovered_completion_read(
+                attribution.terminal_outcome.as_ref(),
+                receipt,
+                bounded_result_spec.is_some(),
             ) {
-                tracing::warn!(
-                    session_id = %session,
-                    input_id = %input_id,
-                    phase = ?attribution.phase,
-                    terminal_outcome = ?attribution.terminal_outcome,
-                    "recovered directed turn has no event-bearing consumed terminal; retaining Pending"
-                );
-                return;
-            }
-            match adapter
-                .input_terminal_completion(&session, &attribution.runtime_input_id)
-                .await
-            {
-                Ok(Some(outcome)) => DirectedCompletionRead::Released(
-                    CompletionTerminalExpectation::from_completion(outcome),
-                ),
-                Ok(None) if bounded_result_spec.is_none() => DirectedCompletionRead::Unread,
-                Err(meerkat_runtime::RuntimeDriverError::ScopedResultWithheld { .. }) => {
-                    DirectedCompletionRead::Withheld
-                }
-                Ok(None) => {
-                    tracing::warn!(
-                        session_id = %session,
-                        input_id = %input_id,
-                        "recovered bounded turn has no exact durable completion yet; retaining Pending"
-                    );
-                    return;
-                }
-                Err(error) => {
+                Ok(read) => read,
+                Err(RecoveredTurnRetention::ReceiptUnreadable { error }) => {
                     tracing::error!(
                         session_id = %session,
                         input_id = %input_id,
                         error = %error,
-                        "recovered bounded turn could not read exact durable completion; retaining Pending"
+                        "recovered directed turn could not read its exact durable completion; retaining Pending"
+                    );
+                    return;
+                }
+                Err(retention) => {
+                    tracing::warn!(
+                        session_id = %session,
+                        input_id = %input_id,
+                        phase = ?attribution.phase,
+                        terminal_outcome = ?attribution.terminal_outcome,
+                        retention = ?retention,
+                        "recovered directed turn has no completion to record; retaining Pending"
                     );
                     return;
                 }
@@ -6141,6 +6208,241 @@ mod tests {
             .expect("published terminal binding authorizes compact recovery");
         assert!(attribution.is_terminal());
         assert_eq!(attribution.last_boundary_sequence, Some(17));
+    }
+
+    // ------------------------------------------------------------------
+    // The recovery path: a terminal input and no live completion waiter
+    // ------------------------------------------------------------------
+
+    const FAILED_RUN_DETAIL: &str = "the member's dispatch was refused before it ran";
+
+    /// A directed flow-step input the runtime ended as abandoned with
+    /// `reason`, as its stored row reads.
+    fn stored_abandoned_directed_turn(
+        reason: meerkat_runtime::input_state::InputAbandonReason,
+    ) -> meerkat_runtime::input_state::StoredInputState {
+        let mut stored = stored_directed_turn(PENDING_ONE);
+        stored.seed.phase = meerkat_runtime::input_state::InputLifecycleState::Abandoned;
+        stored.seed.terminal_outcome =
+            Some(meerkat_runtime::input_state::InputTerminalOutcome::Abandoned { reason });
+        stored
+    }
+
+    /// The finalized receipt of a failed run's input, as the runtime's
+    /// receipt read answers it: the failed run's own, with its detail.
+    fn failed_run_receipt(detail: &str) -> meerkat_runtime::completion::CompletionOutcome {
+        meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+            reason: detail.to_string(),
+            error: meerkat_core::TurnErrorMetadata::runtime_apply_failure(detail.to_string()),
+        }
+    }
+
+    /// The interaction terminal the runtime publishes for `interaction_id`
+    /// from that receipt, as the durable scan classifies its row.
+    fn published_failed_interaction_candidate(
+        terminal_seq: u64,
+        detail: &str,
+        interaction_id: InteractionId,
+    ) -> DurableTerminalCandidate {
+        let event = meerkat_runtime::completion::interaction_terminal_event(
+            interaction_id,
+            failed_run_receipt(detail),
+        );
+        let terminal = meerkat_core::turn_terminal::TurnTerminalClassifier::default()
+            .observe(&event)
+            .expect("the published interaction failure is a terminal");
+        terminal_candidate(terminal_seq, terminal, false, Some(interaction_id))
+    }
+
+    /// An input that ended abandoned with a finalized receipt, met by the
+    /// watcher with no live waiter: the receipt is the failed expectation the
+    /// live path gets from its waiter, the input's published interaction
+    /// terminal is the one bound, and the tracked turn records a failure with
+    /// the receipt's detail. Never a completion, and nothing is retained.
+    fn assert_a_recovered_abandoned_input_reports_the_failure_of_its_receipt(
+        reason: meerkat_runtime::input_state::InputAbandonReason,
+    ) {
+        let stored = stored_abandoned_directed_turn(reason);
+        let attribution = DirectedTurnRuntimeAttribution::from_stored(PENDING_ONE, &stored)
+            .expect("an abandoned directed input keeps its exact attribution");
+        assert!(attribution.is_terminal());
+
+        let read = recovered_completion_read(
+            attribution.terminal_outcome.as_ref(),
+            Ok(Some(failed_run_receipt(FAILED_RUN_DETAIL))),
+            false,
+        );
+        let read = match read {
+            Ok(read) => read,
+            Err(retention) => panic!(
+                "the receipt of an abandoned input is its completion; the turn was kept Pending: {retention:?}"
+            ),
+        };
+        let DirectedCompletionRead::Released(expectation) = &read else {
+            panic!("the receipt is released as the expectation: {read:?}")
+        };
+        assert!(
+            matches!(
+                expectation,
+                CompletionTerminalExpectation::Failed { kind: None, reason }
+                    if reason == FAILED_RUN_DETAIL
+            ),
+            "the receipt is a failed expectation with its own detail: {expectation:?}"
+        );
+
+        let interaction_id = InteractionId(uuid::Uuid::parse_str(PENDING_ONE).unwrap());
+        let scan = DurableTerminalScan {
+            terminals: vec![published_failed_interaction_candidate(
+                21,
+                FAILED_RUN_DETAIL,
+                interaction_id,
+            )],
+            matching_run_starts: 0,
+            watermark: 21,
+        };
+        let TerminalSelection::Selected(candidate) =
+            select_completion_terminal(&scan, expectation, &attribution, interaction_id)
+        else {
+            panic!("the input's published interaction terminal is selected")
+        };
+        assert_eq!(candidate.terminal_seq, 21);
+        let (outcome, bounded_result) = selected_terminal_record(
+            attribution.tracking_kind,
+            candidate,
+            &read,
+            None,
+            &SessionId::new(),
+        )
+        .expect("the selected failure is recordable");
+        assert_eq!(
+            outcome,
+            WireFlowTurnOutcome::InteractionFailed {
+                detail: WireFlowFailureDetail::complete(FAILED_RUN_DETAIL.to_string()),
+            },
+            "the tracked turn records the failure, with the receipt's detail"
+        );
+        assert!(bounded_result.is_none());
+    }
+
+    /// The reason of the 0.9.20 settlement of a failed resumed run. RED before
+    /// the recovery path read a receipt of an input that was not consumed.
+    #[test]
+    fn a_recovered_input_that_ended_with_a_failed_resumed_run_reports_the_failure_of_its_receipt() {
+        assert_a_recovered_abandoned_input_reports_the_failure_of_its_receipt(
+            meerkat_runtime::input_state::InputAbandonReason::ResumedRunFailed,
+        );
+    }
+
+    /// The same for a refused request, which main already ends with a
+    /// receipt: the gap is not the new reason's. RED before, as above.
+    #[test]
+    fn a_recovered_never_executed_input_reports_the_failure_of_its_receipt() {
+        assert_a_recovered_abandoned_input_reports_the_failure_of_its_receipt(
+            meerkat_runtime::input_state::InputAbandonReason::NeverExecuted,
+        );
+    }
+
+    /// PIN, green before and after: an input a member-host revival cancelled
+    /// silently has no receipt and no interaction terminal by design. Its
+    /// receipt read answers that typed, and the tracked turn stays Pending:
+    /// the controlling side's timeout is its outcome.
+    #[test]
+    fn a_recovered_silently_cancelled_input_keeps_its_turn_pending() {
+        let stored = stored_abandoned_directed_turn(
+            meerkat_runtime::input_state::InputAbandonReason::Cancelled,
+        );
+        let attribution = DirectedTurnRuntimeAttribution::from_stored(PENDING_ONE, &stored)
+            .expect("a cancelled directed input keeps its exact attribution");
+        let terminal = attribution
+            .terminal_outcome
+            .clone()
+            .expect("the cancelled input is terminal");
+        let read = recovered_completion_read(
+            attribution.terminal_outcome.as_ref(),
+            Err(
+                meerkat_runtime::RuntimeDriverError::InputTerminalWithoutReceipt {
+                    input_id: attribution.runtime_input_id.clone(),
+                    terminal,
+                },
+            ),
+            false,
+        );
+        assert!(
+            matches!(read, Err(RecoveredTurnRetention::TerminalWithoutReceipt)),
+            "a terminal without a receipt keeps the turn Pending, as a typed branch: {read:?}"
+        );
+    }
+
+    /// PIN, green before and after: a terminal input whose receipt is not
+    /// finalized yet keeps its turn Pending, whatever its terminal, and a
+    /// bounded consumed one too; the reconciler reads it again. Only a
+    /// consumed turn without a bounded result needs no receipt.
+    #[test]
+    fn a_recovered_input_with_a_pending_receipt_keeps_its_turn_pending() {
+        for reason in [
+            meerkat_runtime::input_state::InputAbandonReason::ResumedRunFailed,
+            meerkat_runtime::input_state::InputAbandonReason::NeverExecuted,
+        ] {
+            let terminal = meerkat_runtime::input_state::InputTerminalOutcome::Abandoned {
+                reason: reason.clone(),
+            };
+            let read = recovered_completion_read(Some(&terminal), Ok(None), false);
+            assert!(
+                matches!(read, Err(RecoveredTurnRetention::ReceiptNotFinalized)),
+                "{reason:?}: {read:?}"
+            );
+        }
+        let consumed = meerkat_runtime::input_state::InputTerminalOutcome::Consumed;
+        assert!(matches!(
+            recovered_completion_read(Some(&consumed), Ok(None), true),
+            Err(RecoveredTurnRetention::ReceiptNotFinalized)
+        ));
+        assert!(matches!(
+            recovered_completion_read(Some(&consumed), Ok(None), false),
+            Ok(DirectedCompletionRead::Unread)
+        ));
+        assert!(matches!(
+            recovered_completion_read(None, Ok(None), false),
+            Err(RecoveredTurnRetention::NotTerminal)
+        ));
+    }
+
+    /// PIN, green before and after: the consumed input's recovery is what it
+    /// was. Its receipt is released, a withheld result is withheld, and a
+    /// receipt that cannot be read keeps the turn Pending.
+    #[test]
+    fn a_recovered_consumed_input_reads_its_receipt_as_before() {
+        let consumed = meerkat_runtime::input_state::InputTerminalOutcome::Consumed;
+        assert!(matches!(
+            recovered_completion_read(
+                Some(&consumed),
+                Ok(Some(
+                    meerkat_runtime::completion::CompletionOutcome::CompletedWithoutResult
+                )),
+                false,
+            ),
+            Ok(DirectedCompletionRead::Released(_))
+        ));
+        assert!(matches!(
+            recovered_completion_read(
+                Some(&consumed),
+                Err(meerkat_runtime::RuntimeDriverError::ScopedResultWithheld {
+                    input_id: meerkat_core::lifecycle::InputId::new(),
+                }),
+                false,
+            ),
+            Ok(DirectedCompletionRead::Withheld)
+        ));
+        assert!(matches!(
+            recovered_completion_read(
+                Some(&consumed),
+                Err(meerkat_runtime::RuntimeDriverError::Internal(
+                    "the store cannot serve the read".to_string()
+                )),
+                false,
+            ),
+            Err(RecoveredTurnRetention::ReceiptUnreadable { .. })
+        ));
     }
 
     #[test]

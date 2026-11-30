@@ -2679,3 +2679,292 @@ async fn a_governed_placed_member_takes_supervisor_deliveries_end_to_end() {
     );
     fixture.shutdown().await;
 }
+
+// ==========================================================================
+// A failed member run whose outcome record was lost: the recovery path of the
+// member host's tracked-turn watcher
+// ==========================================================================
+//
+// A tracked flow step runs on a placed member whose session service refuses
+// the step's turn with nothing applied (a refused reasoning effort level, as
+// a session's build refuses one). The member's runtime ends the step's input
+// as never executed, with the failed run's receipt, and publishes its
+// interaction terminal. The member host's watcher binds that terminal and
+// asks the host to record the turn's outcome, and that write is lost before
+// it commits. From there the turn is Pending on the member host behind a
+// terminal input, with no live completion waiter: the state a host that died
+// between the run's commit and the record leaves too.
+//
+// What these rows do not show: a resumed run. No resumed run is dispatched on
+// a real member host here; the reason of a failed resumed run
+// (`resumed_run_failed`) is covered by the watcher's unit rows. And the
+// controlling side still gets a kind and a text, never a typed reason.
+
+const REFUSED_STEP_MEMBER: &str = "refused-b1";
+const REFUSED_STEP_FLOW: &str = "refused-step";
+/// Longer than the member host's Pending reconciler needs to come back (its
+/// retry is bounded at five seconds), shorter than [`RUN_WAIT`]: a turn that
+/// is never recorded ends the step at this timeout.
+const REFUSED_STEP_TIMEOUT_MS: u64 = 40_000;
+
+/// The step of [`a_refused_placed_step_with_its_outcome_record_lost`].
+struct RefusedPlacedStep {
+    fixture: support::HostDaemonFixture,
+    controlling: ControllingMob,
+    mob_id: String,
+    run_id: meerkat_mob::RunId,
+}
+
+/// Run one tracked flow step against a placed member whose session service
+/// refuses the step's turn, on a member host that loses outcome record
+/// writes as `fault` says. Returns once the host lost the first one.
+async fn a_refused_placed_step_with_its_outcome_record_lost(
+    name: &str,
+    fault: &std::sync::Arc<support::TurnOutcomeRecordWriteFault>,
+) -> RefusedPlacedStep {
+    let mut opts = HostFixtureOptions::named(&format!("{name}-host")).with_member_build();
+    // Puts the fixture's wrapper around the member session service; the
+    // wrapper answers the step's turn with the refusal.
+    opts.record_member_creates = true;
+    opts.turn_outcome_record_write_fault = Some(std::sync::Arc::clone(fault));
+    let fixture = spawn_host_daemon_fixture(opts)
+        .await
+        .expect("spawn member-build host fixture");
+    let controlling = create_controlling_mob_with_flows(
+        name,
+        vec![(
+            FlowId::from(REFUSED_STEP_FLOW),
+            single_step_flow_with_timeout("worker", "go", REFUSED_STEP_TIMEOUT_MS),
+        )],
+    )
+    .await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let mob_id = controlling.mob_id.to_string();
+    controlling
+        .spawn_placed("worker", REFUSED_STEP_MEMBER, &report.host_id)
+        .await
+        .expect("the member materializes on the host");
+
+    let member_service = fixture
+        .failing_create
+        .clone()
+        .expect("the member session service sits behind the fixture's wrapper");
+    member_service.refuse_next_runtime_turns(1);
+    let run_id = controlling
+        .handle
+        .run_flow(FlowId::from(REFUSED_STEP_FLOW), serde_json::json!({}))
+        .await
+        .expect("run the flow against the placed member");
+    wait_until(
+        "the member host lost the first outcome record write",
+        || {
+            let fault = std::sync::Arc::clone(fault);
+            async move { fault.lost_writes() >= 1 }
+        },
+    )
+    .await;
+    assert_eq!(
+        member_service.runtime_turns_refused(),
+        1,
+        "the step's turn was refused once, and nothing else ran"
+    );
+    RefusedPlacedStep {
+        fixture,
+        controlling,
+        mob_id,
+        run_id,
+    }
+}
+
+/// While every record write is lost: the member host holds exactly this turn
+/// Pending and has recorded nothing. Returns the turn's input id.
+async fn the_turn_is_pending_with_nothing_recorded(
+    fixture: &support::HostDaemonFixture,
+    mob_id: &str,
+) -> String {
+    let record = fixture.host_binding_record(mob_id).await;
+    let pending = record
+        .turn_outcome_pending
+        .get(REFUSED_STEP_MEMBER)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        pending.len(),
+        1,
+        "the tracked turn is Pending on the member host: {pending:?}"
+    );
+    assert!(
+        record
+            .turn_outcomes
+            .get(REFUSED_STEP_MEMBER)
+            .is_none_or(Vec::is_empty),
+        "no outcome is recorded: {:?}",
+        record.turn_outcomes
+    );
+    assert!(
+        record
+            .turn_outcome_acknowledged
+            .get(REFUSED_STEP_MEMBER)
+            .is_none_or(Vec::is_empty),
+        "no outcome was consumed: {:?}",
+        record.turn_outcome_acknowledged
+    );
+    pending[0].input_id.clone()
+}
+
+/// The step reports the member's refused run as a failure, with the
+/// refusal's own text and not its timeout, once: one ledger entry, and on
+/// the member host one consumed outcome of that turn and nothing Pending.
+/// `input_id` is the turn's input id where the row read it while Pending.
+async fn assert_the_step_reports_the_refused_run_once(
+    controlling: &ControllingMob,
+    fixture: &support::HostDaemonFixture,
+    mob_id: &str,
+    run_id: &meerkat_mob::RunId,
+    input_id: Option<&str>,
+) {
+    let run = wait_for_flow_run_terminal(&controlling.handle, run_id, RUN_WAIT).await;
+    assert_eq!(
+        run.status,
+        MobRunStatus::Failed,
+        "a refused member run never completes the step; failures={:?}",
+        run.failure_ledger
+    );
+    let refusal = support::FailingOnceSessionService::refused_runtime_turn().to_string();
+    let reasons = run
+        .failure_ledger
+        .iter()
+        .map(|entry| entry.reason.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        !reasons.iter().any(|reason| reason.contains("timeout")),
+        "the step ends with the member's failure, not at its timeout: {reasons:?}"
+    );
+    assert_eq!(
+        reasons
+            .iter()
+            .filter(|reason| reason.contains(&refusal))
+            .count(),
+        1,
+        "the step reports the member's refused run once, with the refusal's text: {reasons:?}"
+    );
+
+    wait_for_obligations_resolved(controlling).await;
+    wait_until(
+        "the one outcome of the turn is consumed and nothing is Pending",
+        || async {
+            let record = fixture.host_binding_record(mob_id).await;
+            let consumed = record
+                .turn_outcome_acknowledged
+                .get(REFUSED_STEP_MEMBER)
+                .cloned()
+                .unwrap_or_default();
+            record
+                .turn_outcome_pending
+                .get(REFUSED_STEP_MEMBER)
+                .is_none_or(Vec::is_empty)
+                && record
+                    .turn_outcomes
+                    .get(REFUSED_STEP_MEMBER)
+                    .is_none_or(Vec::is_empty)
+                && consumed.len() == 1
+                && input_id.is_none_or(|input_id| consumed[0].input_id == input_id)
+        },
+    )
+    .await;
+}
+
+/// The first outcome record write is lost and the member host keeps
+/// running: its reconciler comes back to the Pending turn with no live
+/// waiter, reads the input's receipt and records the failure. RED before the
+/// recovery path read the receipt of an input that was not consumed: the
+/// turn stayed Pending and the step ended at its timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_placed_step_whose_first_outcome_record_was_lost_reports_the_refusal() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fault = support::TurnOutcomeRecordWriteFault::losing_first(1);
+    let step = a_refused_placed_step_with_its_outcome_record_lost("xhf-lost-record", &fault).await;
+
+    assert_the_step_reports_the_refused_run_once(
+        &step.controlling,
+        &step.fixture,
+        &step.mob_id,
+        &step.run_id,
+        None,
+    )
+    .await;
+    assert_eq!(
+        fault.lost_writes(),
+        1,
+        "one record write was lost; the next one recorded the outcome"
+    );
+
+    step.fixture.shutdown().await;
+}
+
+/// Every outcome record write is lost, and the member host is stopped and
+/// started again over what it left: the turn is still Pending, its input
+/// ended before the stop. The restored host records the failure once and
+/// the step reports it. RED before, as above.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_host_restarted_after_a_refused_run_records_its_lost_outcome_once() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fault = support::TurnOutcomeRecordWriteFault::losing_every_write();
+    let step =
+        a_refused_placed_step_with_its_outcome_record_lost("xhf-lost-record-host", &fault).await;
+    let input_id = the_turn_is_pending_with_nothing_recorded(&step.fixture, &step.mob_id).await;
+
+    // The restore composes the ordinary persistence: nothing is lost there.
+    let fixture = step.fixture.restart().await;
+    assert_the_step_reports_the_refused_run_once(
+        &step.controlling,
+        &fixture,
+        &step.mob_id,
+        &step.run_id,
+        Some(&input_id),
+    )
+    .await;
+
+    fixture.shutdown().await;
+}
+
+/// Every outcome record write is lost, and the controlling mob crashes and
+/// starts again while the turn is Pending on the member host. Then the
+/// writes go through: the member host records the failure, and the
+/// recovered controller resolves its obligation once, from that row. RED
+/// before, as above.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_controller_restarted_while_a_refused_turn_is_pending_resolves_it_once() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fault = support::TurnOutcomeRecordWriteFault::losing_every_write();
+    let step =
+        a_refused_placed_step_with_its_outcome_record_lost("xhf-lost-record-ctl", &fault).await;
+    let input_id = the_turn_is_pending_with_nothing_recorded(&step.fixture, &step.mob_id).await;
+    assert_eq!(
+        step.controlling
+            .handle
+            .remote_turn_obligations_observation()
+            .len(),
+        1,
+        "the controlling mob holds the turn's obligation Pending"
+    );
+
+    let controlling = step.controlling.crash_restart().await;
+    assert_eq!(
+        the_turn_is_pending_with_nothing_recorded(&step.fixture, &step.mob_id).await,
+        input_id,
+        "the same turn is still Pending on the member host"
+    );
+    fault.heal();
+    assert_the_step_reports_the_refused_run_once(
+        &controlling,
+        &step.fixture,
+        &step.mob_id,
+        &step.run_id,
+        Some(&input_id),
+    )
+    .await;
+
+    step.fixture.shutdown().await;
+}

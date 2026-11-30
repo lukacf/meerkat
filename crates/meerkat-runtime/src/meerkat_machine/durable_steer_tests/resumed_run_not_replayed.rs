@@ -1,11 +1,18 @@
-//! A resumed run never replays its inputs.
+//! A resumed run's failure is not replayed: the runtime stops.
 //!
 //! A run that resumes after a restart continues from its provisional tail,
 //! so a call of its committed rounds may already have run. When its dispatch
 //! is refused before it ran, or it fails in a way the runtime replays for an
-//! ordinary run, the run's inputs are never queued for another attempt: the
-//! runtime stops with the run's round commits kept, and the next start
-//! repairs the run as interrupted.
+//! ordinary run, the run's inputs are not queued for another attempt: the
+//! runtime stops with the run's tail kept, and the next start repairs the
+//! run as interrupted.
+//!
+//! Two failures keep their own route, on which the failed-run realization
+//! still hands the run's inputs back before they end: a failure that
+//! requires the runtime's teardown (its unregister then ends them), and a
+//! lost store fence (the store keeps them as last committed for the new
+//! owner). The teardown pin below reads the end state only; no row here
+//! reaches a lost fence.
 //!
 //! The session service answers a stop itself for a failure inside its own
 //! apply. These rows are about the failures that reach the runtime loop as
@@ -14,9 +21,18 @@
 //!
 //! The rows reconstruct the restart as `waits_across_a_restart` does: the
 //! first runtime is abandoned with its run open, and a fresh runtime
-//! registers the session over the same store and resumes the same run.
+//! registers the session over the same store and resumes the same run. The
+//! tail that makes the run resumable is stood by the rig, and no executor of
+//! these rows writes a session document: where a row reads that tail after
+//! the stop, it shows that the stop left it in the store, not that a real
+//! round commit survived.
+//!
+//! Not rowed here: the loop takes the same stop when it fails a resumed
+//! run's turn state before it calls the executor. No fixture makes that
+//! step fail for a resumed run without a test hook in the loop.
 use super::waits_across_a_restart::{
     Abandoned, Restarted, abandon_with_waiting_steers, restart_with_waiting_steers,
+    settle_live_boundary_work,
 };
 use super::*;
 
@@ -114,11 +130,11 @@ fn scripted_dispatches(
 
 /// A resumed run that fails as an ordinary run's turn fails (the executor
 /// answers a runtime-turn apply failure after the run began) is not
-/// dispatched again: the runtime stops, the run's round commits stay in the
-/// store, and the run's input ends as stopped instead of being queued for
-/// another attempt. RED before: the loop realized the failure as a replay,
-/// queued the input again and dispatched it as a new ordinary run, beside
-/// the first run's standing tail.
+/// dispatched again: the runtime stops, the run's input ends as stopped
+/// instead of being queued for another attempt, and the tail still stands
+/// once the stop has committed. RED before: the loop realized the failure as
+/// a replay, queued the input again and dispatched it as a new ordinary run,
+/// beside the first run's standing tail.
 async fn a_failed_resumed_run_stops_the_runtime(store: Arc<dyn crate::store::RuntimeStore>) {
     let restarted = restart_with_waiting_steers(store, &[], true).await;
     let rig = &restarted.rig;
@@ -140,14 +156,14 @@ async fn a_failed_resumed_run_stops_the_runtime(store: Arc<dyn crate::store::Run
     );
     assert!(stopped, "the failure of a resumed run stops the executor");
     assert_eq!(
-        standing_tail_run(&restarted.store, &rig.session_id).await,
-        Some(restarted.crashed_run.clone()),
-        "the resumed run's round commits are kept"
-    );
-    assert_eq!(
         settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
         stopped_row(),
         "the run's input ends with the stop: it is never queued for another attempt"
+    );
+    assert_eq!(
+        standing_tail_run(&restarted.store, &rig.session_id).await,
+        Some(restarted.crashed_run.clone()),
+        "the stop's commit leaves the run's tail in the store"
     );
 }
 
@@ -173,9 +189,25 @@ enum ResumedDispatchAnswer {
     /// Refused before anything ran, as a surface executor's step ahead of
     /// the session service's apply refuses a primitive.
     RefusedBeforeItRan,
+    /// The request is refused with nothing applied: a failure whose typed
+    /// reason is a refused reasoning effort level, which the machine records
+    /// as a refused request.
+    RequestRefused,
     /// The session is unavailable: a failure that requires the runtime's
     /// teardown.
     SessionUnavailable,
+}
+
+/// A refused reasoning effort level, the typed reason of a request refused
+/// with nothing applied.
+fn refused_reasoning_effort() -> meerkat_core::ReasoningEffortRefusal {
+    serde_json::from_value(serde_json::json!({
+        "requested": "max", "provider": "anthropic", "model": "claude-opus-4-5",
+        "route": {"backend": "anthropic_api", "api": "messages"},
+        "reason": "unsupported_level", "supported": ["low", "medium", "high"],
+        "facts": "catalog",
+    }))
+    .expect("a reasoning effort refusal")
 }
 
 /// One dispatch an [`AnsweringExecutor`] received.
@@ -188,6 +220,8 @@ struct AnsweringExecutor {
     answer: ResumedDispatchAnswer,
     dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
     stopped: Arc<Notify>,
+    /// The reason of each stop the runtime asked of this executor.
+    stop_reasons: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -210,6 +244,19 @@ impl CoreExecutor for AnsweringExecutor {
                 ResumedDispatchAnswer::RefusedBeforeItRan => {
                     CoreExecutorError::apply_failed_primitive_rejected(
                         "the resumed dispatch is refused before it runs",
+                    )
+                }
+                ResumedDispatchAnswer::RequestRefused => {
+                    let refusal = refused_reasoning_effort();
+                    CoreExecutorError::apply_failed(
+                        meerkat_core::lifecycle::core_executor::CoreApplyFailureCause::runtime_turn(
+                            refusal.to_string(),
+                        )
+                        .with_reason(
+                            meerkat_core::event::AgentErrorReason::ReasoningEffortRefused {
+                                refusal: Box::new(refusal),
+                            },
+                        ),
                     )
                 }
                 ResumedDispatchAnswer::SessionUnavailable => {
@@ -236,7 +283,8 @@ impl CoreExecutor for AnsweringExecutor {
         Ok(())
     }
 
-    async fn stop_runtime_executor(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+    async fn stop_runtime_executor(&mut self, reason: String) -> Result<(), CoreExecutorError> {
+        self.stop_reasons.lock().unwrap().push(reason);
         self.stopped.notify_one();
         Ok(())
     }
@@ -252,8 +300,22 @@ struct AnsweredRestart {
     dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
     /// Whether the executor's stop hook ran before a second dispatch.
     stopped: bool,
+    stop_reasons: Arc<std::sync::Mutex<Vec<String>>>,
     /// Kept so the fresh runtime stays in place while the row reads.
     _machine: Arc<MeerkatMachine>,
+}
+
+impl AnsweredRestart {
+    /// Whether a stop the runtime asked of the executor carries the reason
+    /// of the loop's stop of a resumed run's failure, which names the run.
+    fn stopped_as_a_resumed_runs_failure(&self) -> bool {
+        let prefix = format!("resumed run {} failed: ", self.crashed_run);
+        self.stop_reasons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.starts_with(&prefix))
+    }
 }
 
 /// A persistent run with a round commit is abandoned with its process, a
@@ -279,6 +341,7 @@ async fn restart_answering_the_resumed_dispatch(
         .expect("prepare generated runtime bindings");
     let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
     let stop = Arc::new(Notify::new());
+    let stop_reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
     machine
         .ensure_session_with_executor(
             session_id.clone(),
@@ -286,6 +349,7 @@ async fn restart_answering_the_resumed_dispatch(
                 answer,
                 dispatches: Arc::clone(&dispatches),
                 stopped: Arc::clone(&stop),
+                stop_reasons: Arc::clone(&stop_reasons),
             }),
         )
         .await
@@ -299,20 +363,26 @@ async fn restart_answering_the_resumed_dispatch(
         crashed_run,
         dispatches,
         stopped,
+        stop_reasons,
         _machine: machine,
     }
 }
 
-/// A resumed dispatch refused before it ran (the executor answers a rejected
-/// primitive without running anything, as a surface step ahead of the
-/// session service's apply does) is not dispatched again either: the runtime
-/// stops, the run's round commits stay in the store, and the run's input
-/// ends as stopped. RED before: the input was queued again and dispatched as
-/// a new ordinary run.
-async fn a_refused_resumed_dispatch_stops_the_runtime(store: Arc<dyn crate::store::RuntimeStore>) {
-    let restart =
-        restart_answering_the_resumed_dispatch(store, ResumedDispatchAnswer::RefusedBeforeItRan)
-            .await;
+/// A resumed dispatch the executor refuses before anything ran is not
+/// dispatched again either: the runtime stops with the reason of a resumed
+/// run's failure, the run's input ends as stopped, and the tail still stands
+/// once the stop has committed. `answer` is the refusal: a rejected
+/// primitive, as a surface step ahead of the session service's apply
+/// answers, or a request refused with nothing applied. RED before, for the
+/// rejected primitive: the input was queued again and dispatched as a new
+/// ordinary run. RED before, for the refused request: the runtime was kept,
+/// with no stop, and the run's input ended as never executed beside the
+/// standing tail.
+async fn a_refused_resumed_dispatch_stops_the_runtime(
+    store: Arc<dyn crate::store::RuntimeStore>,
+    answer: ResumedDispatchAnswer,
+) {
+    let restart = restart_answering_the_resumed_dispatch(store, answer).await;
 
     assert_eq!(
         restart.dispatches.lock().unwrap().clone(),
@@ -328,23 +398,29 @@ async fn a_refused_resumed_dispatch_stops_the_runtime(store: Arc<dyn crate::stor
         restart.stopped,
         "a refused resumed dispatch stops the executor"
     );
-    assert_eq!(
-        standing_tail_run(&restart.store, &restart.session_id).await,
-        Some(restart.crashed_run.clone()),
-        "the resumed run's round commits are kept"
+    assert!(
+        restart.stopped_as_a_resumed_runs_failure(),
+        "the stop is the loop's stop of a resumed run's failure: {:?}",
+        restart.stop_reasons.lock().unwrap()
     );
     assert_eq!(
         settled_row(&restart.store, &restart.session_id, &restart.batch).await,
         stopped_row(),
         "the run's input ends with the stop: it is never queued for another attempt"
     );
+    assert_eq!(
+        standing_tail_run(&restart.store, &restart.session_id).await,
+        Some(restart.crashed_run.clone()),
+        "the stop's commit leaves the run's tail in the store"
+    );
 }
 
 #[tokio::test]
 async fn a_resumed_dispatch_refused_before_it_ran_is_not_dispatched_again_and_the_runtime_stops() {
-    a_refused_resumed_dispatch_stops_the_runtime(Arc::new(
-        crate::store::InMemoryRuntimeStore::new(),
-    ))
+    a_refused_resumed_dispatch_stops_the_runtime(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        ResumedDispatchAnswer::RefusedBeforeItRan,
+    )
     .await;
 }
 
@@ -353,16 +429,31 @@ async fn a_resumed_dispatch_refused_before_it_ran_is_not_dispatched_again_and_th
 async fn sqlite_a_resumed_dispatch_refused_before_it_ran_is_not_dispatched_again_and_the_runtime_stops()
  {
     let directory = tempfile::tempdir().unwrap();
-    a_refused_resumed_dispatch_stops_the_runtime(Arc::new(
-        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
-    ))
+    a_refused_resumed_dispatch_stops_the_runtime(
+        Arc::new(
+            crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+        ),
+        ResumedDispatchAnswer::RefusedBeforeItRan,
+    )
+    .await;
+}
+
+/// The refusal with nothing applied: see
+/// [`a_refused_resumed_dispatch_stops_the_runtime`].
+#[tokio::test]
+async fn a_resumed_dispatch_refused_with_nothing_applied_is_not_dispatched_again_and_the_runtime_stops()
+ {
+    a_refused_resumed_dispatch_stops_the_runtime(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        ResumedDispatchAnswer::RequestRefused,
+    )
     .await;
 }
 
 /// An input queued behind a resumed run that fails ends with the runtime's
-/// stop, as the run's own input does: it is not dispatched, and its caller
-/// submits it again. RED before: the runtime did not stop; the failed run's
-/// input was dispatched again and the queued input ran after it.
+/// stop, as the run's own input does: it is not dispatched, and its stored
+/// row ends as stopped. RED before: the runtime did not stop, and a second
+/// dispatch carried the queued input.
 #[tokio::test]
 async fn an_input_queued_behind_a_failed_resumed_run_ends_stopped_with_it() {
     let restarted = restart_with_waiting_steers(
@@ -400,10 +491,13 @@ async fn an_input_queued_behind_a_failed_resumed_run_ends_stopped_with_it() {
     );
 }
 
-/// A resumed dispatch that fails with a teardown-required failure (the
-/// session is unavailable) keeps the teardown's own route. Its end is the
-/// same for the run: the run is not dispatched again, its round commits stay
-/// in the store, and its input ends as stopped.
+/// PIN, green before and after: a resumed dispatch that fails with a
+/// teardown-required failure (the session is unavailable) is not dispatched
+/// again, its input ends as stopped, and the tail still stands once that has
+/// committed. The teardown keeps its own route: the stop this executor is
+/// asked for does not carry the reason of the loop's stop of a resumed run's
+/// failure. The row reads the end state and that reason; it does not read
+/// how the teardown's route realized the run before its stop.
 #[tokio::test]
 async fn a_resumed_dispatch_that_requires_teardown_is_not_dispatched_again() {
     let restart = restart_answering_the_resumed_dispatch(
@@ -422,15 +516,20 @@ async fn a_resumed_dispatch_that_requires_teardown_is_not_dispatched_again() {
         "the resumed run is dispatched once, and its input is never dispatched as another run"
     );
     assert!(restart.stopped, "the teardown stops the executor");
-    assert_eq!(
-        standing_tail_run(&restart.store, &restart.session_id).await,
-        Some(restart.crashed_run.clone()),
-        "the resumed run's round commits are kept"
+    assert!(
+        !restart.stopped_as_a_resumed_runs_failure(),
+        "the teardown keeps its own route, not the stop of a resumed run's failure: {:?}",
+        restart.stop_reasons.lock().unwrap()
     );
     assert_eq!(
         settled_row(&restart.store, &restart.session_id, &restart.batch).await,
         stopped_row(),
         "the run's input ends with the teardown's stop"
+    );
+    assert_eq!(
+        standing_tail_run(&restart.store, &restart.session_id).await,
+        Some(restart.crashed_run.clone()),
+        "the teardown leaves the run's tail in the store"
     );
 }
 
@@ -475,6 +574,138 @@ async fn an_ordinary_run_that_fails_is_still_replayed() {
     rig.script.step(RunnerStep::Finish);
     rig.wait_for_phase(&restarted.batch, InputLifecycleState::Consumed)
         .await;
+}
+
+/// The stop of a failed resumed run reached with one steer admitted before
+/// the restart: the rig, the steer, and whether the executor stopped before
+/// a second dispatch. With `joined`, the steer joined the resumed run at a
+/// boundary before the run failed, after the run's last round commit.
+async fn a_failed_resumed_run_beside_a_steer(joined: bool) -> (Restarted, InputId, bool) {
+    let restarted = restart_with_waiting_steers(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        &["admitted before the restart E"],
+        true,
+    )
+    .await;
+    let steer = restarted.waiting[0].clone();
+    if joined {
+        settle_live_boundary_work(&restarted.rig).await;
+        restarted
+            .rig
+            .script
+            .step_and_wait(RunnerStep::BoundaryThenToolCalls)
+            .await;
+        restarted.rig.wait_for_applied_durable(1).await;
+    }
+    restarted.rig.script.step(RunnerStep::FailKeepingImage);
+    let stopped =
+        executor_stopped_before_a_second_dispatch(&restarted.rig.script.runtime_stopped, || {
+            restarted.rig.script.apply_calls.load(Ordering::SeqCst)
+        })
+        .await;
+    (restarted, steer, stopped)
+}
+
+/// A steer that still waits for the resumed run's next boundary when the run
+/// fails ends with the runtime's stop: it joins no boundary, starts no turn,
+/// and its stored row ends as stopped. RED before: the runtime did not stop
+/// and a second dispatch followed the failed run.
+#[tokio::test]
+async fn a_steer_waiting_on_a_failed_resumed_run_ends_stopped_with_it() {
+    let (restarted, steer, stopped) = a_failed_resumed_run_beside_a_steer(false).await;
+    let rig = &restarted.rig;
+
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()]],
+        "nothing is dispatched after the resumed run"
+    );
+    assert!(
+        rig.script.applied_durable().is_empty(),
+        "the steer joined no boundary"
+    );
+    assert!(stopped, "the failure of a resumed run stops the executor");
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &steer).await,
+        stopped_row(),
+        "the waiting steer ends with the stop"
+    );
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        stopped_row(),
+        "and so does the run's own input"
+    );
+}
+
+/// A steer that joined the resumed run after the run's last round commit
+/// ends with the runtime's stop too: it was applied at one boundary, starts
+/// no turn of its own, and its stored row ends as stopped. RED before: the
+/// runtime did not stop and a second dispatch followed the failed run.
+#[tokio::test]
+async fn a_steer_that_joined_a_failed_resumed_run_ends_stopped_with_it() {
+    let (restarted, steer, stopped) = a_failed_resumed_run_beside_a_steer(true).await;
+    let rig = &restarted.rig;
+
+    assert_eq!(
+        rig.script.applied_durable(),
+        vec![steer.clone()],
+        "the steer joined the resumed run at one boundary"
+    );
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()]],
+        "nothing is dispatched after the resumed run"
+    );
+    assert!(stopped, "the failure of a resumed run stops the executor");
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &steer).await,
+        stopped_row(),
+        "the joined steer ends with the stop"
+    );
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        stopped_row(),
+        "and so does the run's own input"
+    );
+}
+
+/// CONTROL, green before and after: a cancelled resumed run is settled as
+/// cancelled, not stopped. Its input ends as cancelled, its tail is closed
+/// in this process, and the runtime keeps serving: the next input runs as a
+/// new run that carries only itself.
+#[tokio::test]
+async fn a_cancelled_resumed_run_is_settled_as_cancelled_and_the_runtime_keeps_serving() {
+    let restarted = restart_with_waiting_steers(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        &[],
+        true,
+    )
+    .await;
+    let rig = &restarted.rig;
+
+    rig.script.step(RunnerStep::Cancel);
+
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        (InputLifecycleState::Abandoned, cancelled_terminal()),
+        "the cancelled run's input ends as cancelled"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while standing_tail_run(&restarted.store, &rig.session_id)
+            .await
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the cancelled run's tail is closed in this process");
+    assert_next_run_carries_only_a_fresh_sentinel(rig).await;
+    assert_eq!(
+        scripted_dispatches(rig).len(),
+        2,
+        "the resumed run and the sentinel's run, nothing else"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -523,6 +754,21 @@ async fn the_next_start_repairs_the_stopped_run_as_interrupted(
         settled_row(&store, &session_id, &batch).await,
         stopped_row(),
         "the stop ends the run's input"
+    );
+    // The stopped runtime is brought to rest before the next start, as when
+    // its surface unregisters the session after the stop: its teardown still
+    // writes after the stop's commit, and a start in another runtime that
+    // raced those writes would not be what a restart meets.
+    restarted
+        .rig
+        .adapter
+        .unregister_session(&session_id)
+        .await
+        .expect("the stopped runtime unregisters");
+    assert_eq!(
+        settled_row(&store, &session_id, &batch).await,
+        stopped_row(),
+        "the unregister leaves the run's input as the stop ended it"
     );
     let kept_rows = standing_tail_rows(&store, &session_id).await;
     // The stopped runtime is never driven again, as when its process ends.
@@ -604,6 +850,7 @@ async fn the_next_start_repairs_the_stopped_run_as_interrupted(
             answer: ResumedDispatchAnswer::RefusedBeforeItRan,
             dispatches: Arc::clone(&dispatches),
             stopped: Arc::new(Notify::new()),
+            stop_reasons: Arc::new(std::sync::Mutex::new(Vec::new())),
         }),
     )
     .await

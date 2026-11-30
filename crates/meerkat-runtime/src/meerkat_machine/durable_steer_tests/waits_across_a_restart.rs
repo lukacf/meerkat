@@ -268,7 +268,7 @@ async fn assert_one_follow_up_turn_delivers(restarted: &Restarted, waiting: &[In
 
 /// Give a live-boundary preparation the time to register, without requiring
 /// one: the boundary step that follows reads what the request carries.
-async fn settle_live_boundary_work(rig: &DurableSteerRig) {
+pub(super) async fn settle_live_boundary_work(rig: &DurableSteerRig) {
     let _ = tokio::time::timeout(Duration::from_millis(500), async {
         while !rig.state.has_waiting_delivery_for_test() {
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -4520,6 +4520,76 @@ mod tests {
         assert_eq!(by_job("job-lost"), None);
     }
 
+    /// The bounded retention of ended operations does not take the end of a
+    /// starter job whose delivery is being made. While its resume is still
+    /// owed, the registration keeps the fact, the work, the record and the
+    /// completion entry together, and the lookup the delivery owner confirms
+    /// a committed row with answers the same end. Once a turn of the agent
+    /// has taken the end, the next eviction releases the operation. A fact
+    /// that was withdrawn is not kept.
+    #[test]
+    fn retention_keeps_a_starter_end_whose_delivery_is_held_until_a_turn_takes_it() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        });
+        let by_job = |job_id: &str| registry.starter_job_end_for_resume(job_id).unwrap();
+        // One more operation that ends: the retention limit is one.
+        let another_ends = |name: &str| {
+            let spec = background_spec(name);
+            let id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&id).unwrap();
+            registry.complete_operation(&id, done(&id)).unwrap();
+        };
+
+        let (own, work) = started_with_retained_work(&registry, "job-held");
+        registry.complete_operation(&own, done(&own)).unwrap();
+        let end = by_job("job-held").expect("the registration owes the end");
+        // The hand-over holds the delivery of this end here.
+
+        another_ends("another-1");
+        let kept = by_job("job-held").expect("the held end outlives the retention count");
+        assert_eq!(kept.retained_work, work);
+        assert_eq!(kept.result_digest, end.result_digest);
+        assert!(
+            registry.snapshot(&own).unwrap().is_some(),
+            "the record is kept with the fact"
+        );
+
+        // A turn of the agent takes the end: the next eviction releases the
+        // operation, record and fact together.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        for consumer in [
+            CompletionCursorConsumer::RuntimeInjected,
+            CompletionCursorConsumer::AgentApplied,
+        ] {
+            registry
+                .advance_completion_cursor(consumer, watermark, Some(&cursor_state))
+                .unwrap();
+        }
+        another_ends("another-2");
+        assert_eq!(by_job("job-held"), None);
+        assert!(
+            registry.snapshot(&own).unwrap().is_none(),
+            "the record is gone once a turn took the end"
+        );
+
+        // Control: a fact that was withdrawn before the retention turned
+        // over is not kept.
+        let (lost, _) = started_with_retained_work(&registry, "job-withdrawn");
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
+        registry
+            .fail_operation(&lost, "non-resumable shell worker was lost".into())
+            .unwrap();
+        another_ends("another-3");
+        assert_eq!(by_job("job-withdrawn"), None);
+        assert!(registry.snapshot(&lost).unwrap().is_none());
+    }
+
     /// A restart keeps no retained work: the record read back names no
     /// starter, so its end can never be asked as a resume, and the lookup by
     /// job answers none. The delivery owner then refuses a row committed

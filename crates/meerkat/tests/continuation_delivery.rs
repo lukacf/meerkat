@@ -8057,3 +8057,102 @@ async fn a_second_starter_job_end_waits_for_the_first_and_gets_its_turn_when_the
     assert_eq!(resumes.len(), 1, "the second end gets one turn");
     assert_eq!(resumes[0].2, second_work);
 }
+
+/// A starter job's end that was committed and not yet admitted is still
+/// resumed after the session's bounded retention of ended operations has
+/// turned over: the live registration keeps what the delivery owner confirms
+/// the row with while the resume is still owed. The registration here is the
+/// runtime's own, with a retention limit of one.
+#[tokio::test]
+async fn a_starter_job_end_committed_before_the_retention_turned_over_is_still_resumed() {
+    use meerkat_core::ops::{OperationId, OperationResult};
+    use meerkat_core::ops_lifecycle::{OperationKind, OperationSpec, OpsLifecycleRegistry};
+
+    let registry = meerkat_runtime::RuntimeOpsLifecycleRegistry::with_config(
+        meerkat_runtime::OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        },
+    );
+    let operation = |name: &str| OperationSpec {
+        id: OperationId::new(),
+        kind: OperationKind::BackgroundToolOp,
+        owner_session_id: SessionId::new(),
+        display_name: name.into(),
+        source_label: "test".into(),
+        operation_source: None,
+        child_session_id: None,
+        expect_peer_channel: false,
+    };
+    let ends = |id: &OperationId| {
+        registry
+            .complete_operation(
+                id,
+                OperationResult {
+                    id: id.clone(),
+                    content: "exit code 0\nresult".into(),
+                    is_error: false,
+                    duration_ms: 1,
+                    tokens_used: 0,
+                },
+            )
+            .expect("the operation ends");
+    };
+
+    // The agent's own job, started in a run that holds retained work, ends.
+    let identity = work_identity("starter");
+    let own = operation("shell background job job-1");
+    let own_id = own.id.clone();
+    registry.register_operation(own).expect("register");
+    registry.provisioning_succeeded(&own_id).expect("running");
+    registry
+        .declare_operation_starter_job_with_retained_work(&own_id, "job-1", identity.clone())
+        .expect("the starter fact");
+    ends(&own_id);
+
+    // The wake hands the end over: the row is committed and not admitted.
+    let end = registry
+        .starter_job_end_for_resume("job-1")
+        .expect("lookup")
+        .expect("the registration owes the end");
+    // The hand-over holds the delivery of this end here.
+    let fixture = Fixture::new();
+    let session = SessionId::new();
+    let (owner, receipt) = committed_starter_end(&fixture, &session, &end).await;
+
+    // Another operation of the session ends before the delivery owner's
+    // first pass: the retention limit is one.
+    let other = operation("another operation");
+    let other_id = other.id.clone();
+    registry.register_operation(other).expect("register");
+    registry.provisioning_succeeded(&other_id).expect("running");
+    ends(&other_id);
+
+    // The delivery owner asks the registration what it still owes.
+    let sink = Arc::new(RecordingSink::governed());
+    if let Some(owed) = registry
+        .starter_job_end_for_resume("job-1")
+        .expect("lookup")
+    {
+        sink.owes_starter_end(owed);
+    }
+    let handle = fixture
+        .owner()
+        .arm(Host::new(Some(sink.clone())))
+        .expect("arm");
+    let mut passes = handle.subscribe_passes();
+    let status = wait_for_status(&fixture, &owner, "shell:job-1", &mut passes, |status| {
+        matches!(
+            status,
+            ContinuationStatus::Applied { .. } | ContinuationStatus::Refused { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(&status, ContinuationStatus::Applied { receipt: applied, .. } if *applied == receipt),
+        "the committed end was not resumed: {status:?}"
+    );
+    let resumes = sink.resumes();
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(resumes[0].2, identity);
+}

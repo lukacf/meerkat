@@ -155,7 +155,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ignores RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3, an arithmetic bug in
   its AVX-512 backend) as not affecting Meta's builds: in that version the
   backend is compiled only by a nightly compiler, and Meta builds on the
-  pinned stable toolchain. The entry states when it is to be removed.
+  pinned stable toolchain. The ignore does not check the compiler: a build
+  with a nightly compiler compiles that backend, the reason does not cover
+  it, and such a build needs `--cfg curve25519_dalek_backend="serial"` (the
+  advisory's workaround for these versions). The entry states when it is to
+  be removed.
 
 ### Upgrade notes
 

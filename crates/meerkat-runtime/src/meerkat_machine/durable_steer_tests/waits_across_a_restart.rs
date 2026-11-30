@@ -27,14 +27,14 @@ fn last_take_ids(rig: &DurableSteerRig) -> Vec<InputId> {
         .collect()
 }
 
-struct Restarted {
-    rig: DurableSteerRig,
-    store: Arc<dyn crate::store::RuntimeStore>,
-    batch: InputId,
+pub(super) struct Restarted {
+    pub(super) rig: DurableSteerRig,
+    pub(super) store: Arc<dyn crate::store::RuntimeStore>,
+    pub(super) batch: InputId,
     /// The run that was open when the process died.
-    crashed_run: RunId,
+    pub(super) crashed_run: RunId,
     /// The steers admitted before the restart, in admission order.
-    waiting: Vec<InputId>,
+    pub(super) waiting: Vec<InputId>,
 }
 
 /// A persistent run is busy; each of `waiting_payloads` is admitted as a peer
@@ -46,7 +46,7 @@ struct Restarted {
 /// leaves (a committed base and the run's provisional tail, whose cursor
 /// binds the batch input), so the restart resumes the SAME run. Without it
 /// the restart finds no run to continue.
-async fn restart_with_waiting_steers(
+pub(super) async fn restart_with_waiting_steers(
     store: Arc<dyn crate::store::RuntimeStore>,
     waiting_payloads: &[&str],
     run_resumes: bool,
@@ -56,18 +56,18 @@ async fn restart_with_waiting_steers(
 }
 
 /// What the abandoned first runtime leaves behind.
-struct Abandoned {
-    session_id: SessionId,
-    batch: InputId,
-    crashed_run: RunId,
-    waiting: Vec<InputId>,
+pub(super) struct Abandoned {
+    pub(super) session_id: SessionId,
+    pub(super) batch: InputId,
+    pub(super) crashed_run: RunId,
+    pub(super) waiting: Vec<InputId>,
     /// Whether the store holds a tail that makes `crashed_run` resumable.
-    run_resumes: bool,
+    pub(super) run_resumes: bool,
 }
 
 /// The first half of [`restart_with_waiting_steers`]: the busy run, the
 /// waiting steers, and the first runtime abandoned.
-async fn abandon_with_waiting_steers(
+pub(super) async fn abandon_with_waiting_steers(
     store: &Arc<dyn crate::store::RuntimeStore>,
     waiting_payloads: &[&str],
     run_resumes: bool,

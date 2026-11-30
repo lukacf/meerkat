@@ -114,6 +114,15 @@ once. The session's state machine bounds the wakes and answers whether a
 starter's work may still be resumed; it does not itself record that an end
 was already handed over.
 
+A committed end waits for the delivery owner. A session keeps a bounded
+number of its ended operations. While the delivery of a job's end is being
+offered or is committed, and no turn has taken that end, the session keeps
+the ended job and its completion past that bound, so the delivery owner can
+still confirm the end however many of the session's other operations end in
+the meantime, and a turn that starts first still reports it. At most two
+ended operations are kept past the bound for this. Each is released once a
+turn has taken its end or the delivery owner has refused it for good.
+
 An end that a turn reports only by the ordinary notice has two limits. If
 the host is killed in that turn, the end is reported again after the restart,
 at the latest once the session's shell is used, and that notice names the job

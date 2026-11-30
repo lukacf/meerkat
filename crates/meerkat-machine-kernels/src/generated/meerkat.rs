@@ -14752,6 +14752,8 @@ pub struct State {
     pub op_sources: std::collections::BTreeMap<String, OperationSource>,
     pub op_starter_jobs: std::collections::BTreeMap<String, String>,
     pub op_starter_work: std::collections::BTreeMap<String, StarterWorkKind>,
+    pub op_starter_delivery_offered: Option<String>,
+    pub op_starter_delivery_committed: Option<String>,
     pub op_peer_ready: std::collections::BTreeMap<String, bool>,
     pub op_progress_counts: std::collections::BTreeMap<String, u64>,
     pub active_op_count: u64,
@@ -15660,6 +15662,14 @@ impl std::fmt::Debug for State {
             .field("op_sources", &self.op_sources)
             .field("op_starter_jobs", &self.op_starter_jobs)
             .field("op_starter_work", &self.op_starter_work)
+            .field(
+                "op_starter_delivery_offered",
+                &self.op_starter_delivery_offered,
+            )
+            .field(
+                "op_starter_delivery_committed",
+                &self.op_starter_delivery_committed,
+            )
             .field("op_peer_ready", &self.op_peer_ready)
             .field("op_progress_counts", &self.op_progress_counts)
             .field("active_op_count", &self.active_op_count)
@@ -19677,6 +19687,19 @@ pub mod inputs {
         pub reservation: u64,
         pub committed: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OfferOperationStarterDelivery {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SettleOperationStarterDeliveryOffer {
+        pub operation_id: String,
+        pub committed: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReleaseOperationStarterDelivery {
+        pub operation_id: String,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20129,6 +20152,9 @@ pub enum Input {
     ClassifyOperationStarterResume(inputs::ClassifyOperationStarterResume),
     ReserveStarterJobEndedTurn(inputs::ReserveStarterJobEndedTurn),
     SettleStarterJobEndedTurnReservation(inputs::SettleStarterJobEndedTurnReservation),
+    OfferOperationStarterDelivery(inputs::OfferOperationStarterDelivery),
+    SettleOperationStarterDeliveryOffer(inputs::SettleOperationStarterDeliveryOffer),
+    ReleaseOperationStarterDelivery(inputs::ReleaseOperationStarterDelivery),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20753,6 +20779,11 @@ impl Input {
             Self::SettleStarterJobEndedTurnReservation(_) => {
                 InputKind::SettleStarterJobEndedTurnReservation
             }
+            Self::OfferOperationStarterDelivery(_) => InputKind::OfferOperationStarterDelivery,
+            Self::SettleOperationStarterDeliveryOffer(_) => {
+                InputKind::SettleOperationStarterDeliveryOffer
+            }
+            Self::ReleaseOperationStarterDelivery(_) => InputKind::ReleaseOperationStarterDelivery,
         }
     }
 }
@@ -21194,6 +21225,9 @@ pub enum InputKind {
     ClassifyOperationStarterResume,
     ReserveStarterJobEndedTurn,
     SettleStarterJobEndedTurnReservation,
+    OfferOperationStarterDelivery,
+    SettleOperationStarterDeliveryOffer,
+    ReleaseOperationStarterDelivery,
 }
 
 pub mod signals {
@@ -23019,6 +23053,10 @@ pub mod effects {
         pub reserved: bool,
         pub reservation: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CompletedOpEvictionHeld {
+        pub operation_id: String,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23306,6 +23344,7 @@ pub enum Effect {
     OperationStarterOutstandingClassified(effects::OperationStarterOutstandingClassified),
     OperationStarterResumeClassified(effects::OperationStarterResumeClassified),
     StarterJobEndedTurnReservation(effects::StarterJobEndedTurnReservation),
+    CompletedOpEvictionHeld(effects::CompletedOpEvictionHeld),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -23580,6 +23619,7 @@ pub enum EffectKind {
     OperationStarterOutstandingClassified,
     OperationStarterResumeClassified,
     StarterJobEndedTurnReservation,
+    CompletedOpEvictionHeld,
 }
 
 pub mod command_capabilities {
@@ -27023,6 +27063,31 @@ pub enum TransitionId {
     SettleStarterJobEndedTurnReservationReleasedIdle,
     SettleStarterJobEndedTurnReservationReleasedAttached,
     SettleStarterJobEndedTurnReservationReleasedRunning,
+    OfferOperationStarterDeliveryIdle,
+    OfferOperationStarterDeliveryAttached,
+    OfferOperationStarterDeliveryRunning,
+    OfferOperationStarterDeliveryRetired,
+    OfferOperationStarterDeliveryStopped,
+    SettleOperationStarterDeliveryOfferCommittedIdle,
+    SettleOperationStarterDeliveryOfferCommittedAttached,
+    SettleOperationStarterDeliveryOfferCommittedRunning,
+    SettleOperationStarterDeliveryOfferCommittedRetired,
+    SettleOperationStarterDeliveryOfferCommittedStopped,
+    SettleOperationStarterDeliveryOfferWithdrawnIdle,
+    SettleOperationStarterDeliveryOfferWithdrawnAttached,
+    SettleOperationStarterDeliveryOfferWithdrawnRunning,
+    SettleOperationStarterDeliveryOfferWithdrawnRetired,
+    SettleOperationStarterDeliveryOfferWithdrawnStopped,
+    ReleaseOperationStarterDeliveryIdle,
+    ReleaseOperationStarterDeliveryAttached,
+    ReleaseOperationStarterDeliveryRunning,
+    ReleaseOperationStarterDeliveryRetired,
+    ReleaseOperationStarterDeliveryStopped,
+    EvictCompletedOpHeldIdle,
+    EvictCompletedOpHeldAttached,
+    EvictCompletedOpHeldRunning,
+    EvictCompletedOpHeldRetired,
+    EvictCompletedOpHeldStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27294,6 +27359,8 @@ pub fn initial_state() -> State {
         op_sources: Default::default(),
         op_starter_jobs: Default::default(),
         op_starter_work: Default::default(),
+        op_starter_delivery_offered: None,
+        op_starter_delivery_committed: None,
         op_peer_ready: Default::default(),
         op_progress_counts: Default::default(),
         active_op_count: 0,

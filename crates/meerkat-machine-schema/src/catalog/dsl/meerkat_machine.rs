@@ -4384,6 +4384,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             // The kind of work the starting run of each such job holds
             // (`DeclareOperationStarterJob`), kept and removed with the fact.
             op_starter_work: Map<String, Enum<StarterWorkKind>>,
+            // The ended starter job the wake is offering to the retained-work
+            // carrier right now (`OfferOperationStarterDelivery`) and the
+            // one whose delivery is committed and not refused
+            // (`SettleOperationStarterDeliveryOffer`), by operation id. The
+            // bounded retention of ended operations does not evict a named
+            // operation while the resume classifier would still answer yes
+            // for it; a name alone keeps nothing. Recovery never writes
+            // either name.
+            op_starter_delivery_offered: Option<String>,
+            op_starter_delivery_committed: Option<String>,
             op_peer_ready: Map<String, bool>,
             op_progress_counts: Map<String, u64>,
             active_op_count: u64,
@@ -5155,6 +5165,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             completion_feed_terminal_outcomes = EmptyMap,
             op_starter_jobs = EmptyMap,
             op_starter_work = EmptyMap,
+            op_starter_delivery_offered = None,
+            op_starter_delivery_committed = None,
             completion_feed_terminal_payload = EmptyMap,
             op_terminal_outcomes = EmptyMap,
             op_terminal_payload = EmptyMap,
@@ -7749,6 +7761,17 @@ macro_rules! meerkat_catalog_machine_dsl {
             // back). `reservation` is the serial the reserve answered: only
             // the reservation that is open now is settled.
             SettleStarterJobEndedTurnReservation { reservation: u64, committed: bool },
+            // The wake is about to offer the end of this ended starter job
+            // to the retained-work carrier: the registry names the operation
+            // on its own instance before the carrier is asked.
+            OfferOperationStarterDelivery { operation_id: String },
+            // The wake settles that offer with one raw fact, the carrier's
+            // answer: a delivery of this end is committed (now or by an
+            // earlier attempt), or none is.
+            SettleOperationStarterDeliveryOffer { operation_id: String, committed: bool },
+            // The delivery owner refused the committed delivery of this
+            // operation's end for good.
+            ReleaseOperationStarterDelivery { operation_id: String },
         }
 
         surface_only [
@@ -9160,6 +9183,10 @@ macro_rules! meerkat_catalog_machine_dsl {
             // The answer to `ReserveStarterJobEndedTurn`.
             // `reservation` is the serial the settle must name.
             StarterJobEndedTurnReservation { reserved: bool, reservation: u64 },
+            // The answer to `EvictCompletedOp` for an operation the bounded
+            // retention does not take yet: the delivery of its end is offered
+            // or committed and its resume is still owed.
+            CompletedOpEvictionHeld { operation_id: String },
         }
 
         // =====================================================================
@@ -9461,6 +9488,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition OperationStarterOutstandingClassified => local seam SurfaceResultAlignment,
         disposition OperationStarterResumeClassified => local seam SurfaceResultAlignment,
         disposition StarterJobEndedTurnReservation => local seam SurfaceResultAlignment,
+        disposition CompletedOpEvictionHeld => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
@@ -29994,6 +30022,80 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
+        // The delivery of an ended starter job's end, as the registry's own
+        // instance knows it. The wake names the operation before it asks the
+        // retained-work carrier (the offer), and settles the offer with the
+        // carrier's answer: a committed delivery keeps the name as the
+        // committed one, anything else drops it. The delivery owner drops
+        // the committed name when it refuses the row for good. An offer is
+        // taken only for an end the resume classifier answers yes for, by
+        // the same three guards. The names decide nothing by themselves:
+        // `EvictCompletedOp` keeps a named operation only while those three
+        // guards still hold for it. A later committed delivery replaces the
+        // committed name; the carrier commits one only after the earlier
+        // delivery was admitted or refused.
+        transition OfferOperationStarterDelivery {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input OfferOperationStarterDelivery { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {
+                self.op_starter_delivery_offered = Some(operation_id);
+            }
+            to Idle
+        }
+
+        // Two arms, so every settle is answered: only the operation that is
+        // offered now changes anything.
+        transition SettleOperationStarterDeliveryOfferCommitted {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterDeliveryOffer { operation_id, committed }
+            guard "committed" { committed == true }
+            update {
+                if self.op_starter_delivery_offered == Some(operation_id) {
+                    self.op_starter_delivery_committed = Some(operation_id);
+                    self.op_starter_delivery_offered = None;
+                }
+            }
+            to Idle
+        }
+
+        transition SettleOperationStarterDeliveryOfferWithdrawn {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterDeliveryOffer { operation_id, committed }
+            guard "not_committed" { committed == false }
+            update {
+                if self.op_starter_delivery_offered == Some(operation_id) {
+                    self.op_starter_delivery_offered = None;
+                }
+            }
+            to Idle
+        }
+
+        transition ReleaseOperationStarterDelivery {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ReleaseOperationStarterDelivery { operation_id }
+            update {
+                if self.op_starter_delivery_committed == Some(operation_id) {
+                    self.op_starter_delivery_committed = None;
+                }
+            }
+            to Idle
+        }
+
         transition ClassifyOperationDurabilityDiscard {
             per_phase [Idle]
             on input ClassifyOperationDurability { operation_id, kind }
@@ -30266,6 +30368,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // The bounded retention of ended operations asks for the oldest one.
+        // Two arms, so the answer is which arm is enabled: the operation is
+        // evicted, or it is held because the delivery of its end is offered
+        // or committed and the resume classifier would still answer yes for
+        // it (the same three guards). The held arm's guards are negated in
+        // the evicting arm as the plain disjunction of their single
+        // negations: the same-trigger exclusivity contract refutes the pair
+        // case by case. A name whose three guards no longer hold (a turn
+        // took the end, the fact is gone) keeps nothing, and the eviction
+        // drops it with the operation.
         transition EvictCompletedOp {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input EvictCompletedOp { operation_id }
@@ -30277,6 +30389,21 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Cancelled)
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
+            }
+            guard "no_delivery_named_or_no_resume_owed" {
+                (self.op_starter_delivery_offered != Some(operation_id)
+                    && self.op_starter_delivery_committed != Some(operation_id))
+                || !self.op_starter_jobs.contains_key(operation_id)
+                || self.op_starter_work.get_copied(operation_id) != Some(StarterWorkKind::Retained)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                || !self.completion_feed_sequences.contains_key(operation_id)
+                || !(self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor)
             }
             update {
                 if self.completion_feed_sequences.contains_key(operation_id) {
@@ -30292,6 +30419,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.completion_feed_terminal_payload.remove(operation_id);
                 self.op_starter_jobs.remove(operation_id);
                 self.op_starter_work.remove(operation_id);
+                if self.op_starter_delivery_offered == Some(operation_id) {
+                    self.op_starter_delivery_offered = None;
+                }
+                if self.op_starter_delivery_committed == Some(operation_id) {
+                    self.op_starter_delivery_committed = None;
+                }
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
@@ -30302,6 +30435,42 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             to Idle
             emit EvictCompletedRecord { operation_id: operation_id }
+        }
+
+        transition EvictCompletedOpHeld {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input EvictCompletedOp { operation_id }
+            guard "op_registered" { self.op_statuses.contains_key(operation_id) }
+            guard "op_terminal" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Completed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Failed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Aborted)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Cancelled)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
+            }
+            guard "delivery_named" {
+                self.op_starter_delivery_offered == Some(operation_id)
+                || self.op_starter_delivery_committed == Some(operation_id)
+            }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit CompletedOpEvictionHeld { operation_id: operation_id }
         }
 
         transition CollectCompletedOp {

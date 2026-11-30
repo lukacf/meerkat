@@ -3589,6 +3589,24 @@ impl MeerkatMachine {
             .map_err(|error| error.to_string())
     }
 
+    /// The committed owner of a starter job's delivery refused the delivery
+    /// of `session_id`'s job `job_id` for good. The session's live
+    /// registration no longer keeps the job's end for that delivery (see
+    /// [`crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::release_starter_job_end_delivery`]).
+    /// A session with no live registration holds nothing to release.
+    pub async fn release_starter_job_end_delivery(
+        &self,
+        session_id: &SessionId,
+        job_id: &str,
+    ) -> Result<(), String> {
+        let Some(registry) = self.ops_lifecycle_registry(session_id).await else {
+            return Ok(());
+        };
+        registry
+            .release_starter_job_end_delivery(job_id)
+            .map_err(|error| error.to_string())
+    }
+
     /// Whether the issuing consent owner's owner-loss settlement was
     /// installed. A composition observation, never a permission decision.
     pub fn has_consent_owner_loss_settlement(&self) -> bool {

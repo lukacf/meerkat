@@ -2107,6 +2107,20 @@ pub trait ContinuationDeliverySink: Send + Sync {
         Ok(None)
     }
 
+    /// The drain refused the committed end of `session`'s starter job
+    /// `job_id` for good: the runtime's live registration no longer keeps
+    /// that end for the delivery
+    /// ([`meerkat_runtime::MeerkatMachine::release_starter_job_end_delivery`]).
+    /// The refusal stands whatever this answers. The default does nothing.
+    async fn starter_job_end_refused(
+        &self,
+        session: &SessionId,
+        job_id: &str,
+    ) -> Result<(), String> {
+        let _ = (session, job_id);
+        Ok(())
+    }
+
     /// Whether this sink admits governed host originals
     /// ([`Self::admit_governed`]). A governed runtime refuses a host original
     /// typed, never leaving it pending, on a sink that answers `false`, the
@@ -2228,6 +2242,16 @@ impl ContinuationDeliverySink for MachineContinuationSink {
     ) -> Result<Option<meerkat_runtime::starter_job_end::StarterJobEnd>, String> {
         self.runtime
             .starter_job_end_for_resume(session, job_id)
+            .await
+    }
+
+    async fn starter_job_end_refused(
+        &self,
+        session: &SessionId,
+        job_id: &str,
+    ) -> Result<(), String> {
+        self.runtime
+            .release_starter_job_end_delivery(session, job_id)
             .await
     }
 
@@ -2477,68 +2501,88 @@ pub(crate) async fn admit_continuation_row(
             // a replaced registration, a withdrawn fact, an end already
             // told) is an immutably missing binding.
             if crate::starter_job_end::is_starter_job_end(&row.delivery) {
-                // A row whose admission is already recorded, or whose input
-                // the session already holds, passed this confirmation at its
-                // first attempt (a crash or a failure before the
-                // acknowledgement left it pending). Its turn may have taken
-                // the end since, so the registration is not asked again: the
-                // admission below finds the same input and the row is
-                // acknowledged as applied, never settled as refused.
-                let admission_key = row.delivery.admission_key(delivery_id);
-                let admitted_before = match inbox
-                    .continuation_admission(address, delivery_id)
-                    .await
-                    .map_err(|error| error.to_string())?
-                {
-                    Some(ContinuationAdmission::Applied { .. }) => true,
-                    Some(ContinuationAdmission::Reserved {
-                        session_id: reserved,
-                        ..
-                    }) => exact_admission(
-                        sink,
-                        &reserved,
-                        &row.delivery,
-                        &admission_key,
-                        Some(&identity),
-                    )
-                    .await?
-                    .is_some(),
-                    None => exact_admission(
-                        sink,
-                        session,
-                        &row.delivery,
-                        &admission_key,
-                        Some(&identity),
-                    )
-                    .await?
-                    .is_some(),
-                };
-                if !admitted_before {
-                    let owed = sink
-                        .starter_job_end(session, &row.delivery.result.producer_id)
+                let job_id = row.delivery.result.producer_id.clone();
+                let admitted = async {
+                    // A row whose admission is already recorded, or whose
+                    // input the session already holds, passed this
+                    // confirmation at its first attempt (a crash or a
+                    // failure before the acknowledgement left it pending).
+                    // Its turn may have taken the end since, so the
+                    // registration is not asked again: the admission below
+                    // finds the same input and the row is acknowledged as
+                    // applied, never settled as refused.
+                    let admission_key = row.delivery.admission_key(delivery_id);
+                    let admitted_before = match inbox
+                        .continuation_admission(address, delivery_id)
                         .await
-                        .map_err(ContinuationAdmitError::Failed)?;
-                    if !crate::starter_job_end::confirms_committed_end(
-                        owed.as_ref(),
-                        &identity,
-                        &row.delivery,
-                    ) {
-                        return Err(ContinuationAdmitError::Refused(
+                        .map_err(|error| error.to_string())?
+                    {
+                        Some(ContinuationAdmission::Applied { .. }) => true,
+                        Some(ContinuationAdmission::Reserved {
+                            session_id: reserved,
+                            ..
+                        }) => exact_admission(
+                            sink,
+                            &reserved,
+                            &row.delivery,
+                            &admission_key,
+                            Some(&identity),
+                        )
+                        .await?
+                        .is_some(),
+                        None => exact_admission(
+                            sink,
+                            session,
+                            &row.delivery,
+                            &admission_key,
+                            Some(&identity),
+                        )
+                        .await?
+                        .is_some(),
+                    };
+                    if !admitted_before {
+                        let owed = sink
+                            .starter_job_end(session, &row.delivery.result.producer_id)
+                            .await
+                            .map_err(ContinuationAdmitError::Failed)?;
+                        if !crate::starter_job_end::confirms_committed_end(
+                            owed.as_ref(),
+                            &identity,
+                            &row.delivery,
+                        ) {
+                            return Err(ContinuationAdmitError::Refused(
                             meerkat_runtime::RuntimeDeliveryRefusalReason::NoAdmissibleWorkBinding,
                         ));
+                        }
                     }
+                    let target = AdmissionTarget {
+                        inbox,
+                        address,
+                        sink,
+                        session,
+                        observer,
+                    };
+                    // No job owner outside the runtime hears this admission: the
+                    // registration's own cursors record that the end was taken.
+                    admit_continuation(&target, record, row.delivery, Some(identity)).await?;
+                    Ok::<(), ContinuationAdmitError>(())
                 }
-                let target = AdmissionTarget {
-                    inbox,
-                    address,
-                    sink,
-                    session,
-                    observer,
-                };
-                // No job owner outside the runtime hears this admission: the
-                // registration's own cursors record that the end was taken.
-                admit_continuation(&target, record, row.delivery, Some(identity)).await?;
-                return Ok(());
+                .await;
+                // A refusal settles the row for good and no turn comes of
+                // it: the registration is told, so it no longer keeps the
+                // end for this delivery past its retention of ended
+                // operations. The refusal stands whether or not the
+                // registration heard it.
+                if matches!(admitted, Err(ContinuationAdmitError::Refused(_)))
+                    && let Err(error) = sink.starter_job_end_refused(session, &job_id).await
+                {
+                    tracing::warn!(
+                        %job_id,
+                        %error,
+                        "the registration was not told that its starter job's end was refused"
+                    );
+                }
+                return admitted;
             }
             let source = job_source.ok_or_else(|| {
                 ContinuationAdmitError::Failed(

@@ -4544,6 +4544,66 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `SettleStarterJobEndedTurnReservationReleasedRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `OfferOperationStarterDeliveryIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OfferOperationStarterDeliveryAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OfferOperationStarterDeliveryRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OfferOperationStarterDeliveryRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OfferOperationStarterDeliveryStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferCommittedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferCommittedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferCommittedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferCommittedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferCommittedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferWithdrawnIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferWithdrawnAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferWithdrawnRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferWithdrawnRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterDeliveryOfferWithdrawnStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ClassifyOperationDurabilityDiscardIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4662,6 +4722,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `EvictCompletedOpStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `CollectCompletedOpIdle`
@@ -9743,6 +9818,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `StarterJobEndedTurnReservation`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CompletedOpEvictionHeld`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

@@ -70,6 +70,8 @@ struct RecordingSink {
     /// The starter job ends the session's live registration still owes, by
     /// job id: the sink's answer to a starter job end's confirmation.
     owed_starter_ends: Mutex<HashMap<String, meerkat_runtime::starter_job_end::StarterJobEnd>>,
+    /// The starter job ends the drain told this sink it refused, in order.
+    refused_starter_ends: Mutex<Vec<(SessionId, String)>>,
 }
 
 /// A scripted native answer to a governed host original admission, with the
@@ -102,6 +104,10 @@ impl RecordingSink {
             governed: true,
             ..Self::default()
         }
+    }
+
+    fn refused_starter_ends(&self) -> Vec<(SessionId, String)> {
+        self.refused_starter_ends.lock().expect("lock").clone()
     }
 
     /// The session's live registration still owes `end`.
@@ -230,6 +236,18 @@ impl ContinuationDeliverySink for RecordingSink {
             .expect("lock")
             .get(job_id)
             .cloned())
+    }
+
+    async fn starter_job_end_refused(
+        &self,
+        session: &SessionId,
+        job_id: &str,
+    ) -> Result<(), String> {
+        self.refused_starter_ends
+            .lock()
+            .expect("lock")
+            .push((session.clone(), job_id.to_string()));
+        Ok(())
     }
 
     fn governs_work_authority(&self) -> bool {
@@ -7722,11 +7740,17 @@ async fn a_starter_job_end_the_live_registration_still_owes_is_resumed() {
     assert!(
         matches!(status, ContinuationStatus::Applied { receipt: applied, .. } if applied == receipt)
     );
+    assert!(
+        sink.refused_starter_ends().is_empty(),
+        "an admitted end was reported as refused"
+    );
 }
 
 /// A starter job's end the registration does not owe exactly is refused for
 /// good and never admitted: nothing owed (a restart, a withdrawn fact, an
-/// end a turn already took), or a different result for the same job.
+/// end a turn already took), or a different result for the same job. The
+/// drain tells the runtime of the refusal, once, so the registration stops
+/// keeping the end for that delivery.
 async fn a_starter_job_end_not_owed_is_refused(
     owed: impl FnOnce(&RetainedWorkIdentity) -> Option<meerkat_runtime::starter_job_end::StarterJobEnd>,
 ) {
@@ -7754,6 +7778,11 @@ async fn a_starter_job_end_not_owed_is_refused(
     );
     assert!(sink.resumes().is_empty(), "a refused end was resumed");
     assert!(sink.admissions().is_empty());
+    assert_eq!(
+        sink.refused_starter_ends(),
+        [(session, "job-1".to_string())],
+        "the runtime hears the refusal once"
+    );
 }
 
 #[tokio::test]
@@ -8115,10 +8144,17 @@ async fn a_starter_job_end_committed_before_the_retention_turned_over_is_still_r
         .starter_job_end_for_resume("job-1")
         .expect("lookup")
         .expect("the registration owes the end");
-    // The hand-over holds the delivery of this end here.
+    // As the hand-over does: the offer before the carrier is asked, and its
+    // settle with the carrier's answer.
+    registry
+        .offer_operation_starter_delivery(&own_id)
+        .expect("the offer");
     let fixture = Fixture::new();
     let session = SessionId::new();
     let (owner, receipt) = committed_starter_end(&fixture, &session, &end).await;
+    registry
+        .settle_operation_starter_delivery_offer(&own_id, true)
+        .expect("the settle");
 
     // Another operation of the session ends before the delivery owner's
     // first pass: the retention limit is one.

@@ -274,7 +274,7 @@ impl FeedBuffer {
         }
     }
 
-    fn push(&self, entry: CompletionEntry) {
+    fn push(&self, entry: CompletionEntry, kept: &[&OperationId]) {
         let mut inner = self
             .inner
             .write()
@@ -283,9 +283,21 @@ impl FeedBuffer {
         inner.entries.push_back(entry);
         inner.watermark = seq;
 
-        // Evict oldest if over capacity.
-        while inner.entries.len() > inner.max_retained {
-            if let Some(dropped) = inner.entries.pop_front() {
+        // Evict oldest if over capacity. The row of an operation the
+        // registry keeps past its own retention bound (`kept`) is passed
+        // over and does not count toward the capacity: the projection and
+        // the generated authority share one retention boundary.
+        let mut passed = 0;
+        while inner.entries.len() > inner.max_retained + passed {
+            if inner
+                .entries
+                .get(passed)
+                .is_some_and(|row| kept.contains(&&row.operation_id))
+            {
+                passed += 1;
+                continue;
+            }
+            if let Some(dropped) = inner.entries.remove(passed) {
                 inner.dropped_through = inner.dropped_through.max(dropped.seq);
                 inner.dropped_count = inner.dropped_count.saturating_add(1);
             }
@@ -355,6 +367,14 @@ impl CompletionFeed for RuntimeCompletionFeed {
             .collect();
         let watermark = inner.watermark;
         let dropped_count = inner.dropped_count;
+        // Rows the projection still holds at or below its dropped prefix:
+        // only a row kept with an operation past the retention bound can be
+        // there. It was not dropped, so it is no part of the gap.
+        let kept_below_dropped = inner
+            .entries
+            .iter()
+            .filter(|entry| entry.seq <= inner.dropped_through)
+            .count() as u64;
         let batch = CompletionBatch {
             entries,
             watermark,
@@ -378,10 +398,11 @@ impl CompletionFeed for RuntimeCompletionFeed {
             // reconstruct.
             return batch;
         };
-        let reconstructed_dropped_count = authority_entries
+        let reconstructed_dropped_count = (authority_entries
             .values()
             .filter(|entry| entry.seq <= batch.dropped_through)
-            .count() as u64;
+            .count() as u64)
+            .saturating_sub(kept_below_dropped);
         if reconstructed_dropped_count != dropped_count {
             // The public projection says more feed entries were evicted than
             // generated authority can reproduce. Keep the gap typed rather
@@ -1231,18 +1252,24 @@ impl ShellState {
             });
         }
 
-        // FIFO retention + eviction.
+        // FIFO retention + eviction. The generated machine answers for each
+        // candidate, oldest first: evicted, or held because the delivery of
+        // its end is offered or committed and its resume is still owed. A
+        // held operation is passed over with its record and its retained
+        // work, and does not count toward the bound; the machine names at
+        // most two operations, so at most two stay past it.
         self.completed_order.push_back(id.clone());
-        while self.completed_order.len() > self.max_completed {
-            if let Some(evicted) = self.completed_order.pop_front() {
-                self.dsl_apply(
-                    mm_dsl::MeerkatMachineInput::EvictCompletedOp {
-                        operation_id: mm_dsl::OperationId::from_domain(&evicted).0,
-                    },
-                    "EvictCompletedOp",
-                )?;
-                self.records.remove(&evicted);
-                self.starter_retained_work.remove(&evicted);
+        let mut held = 0;
+        while self.completed_order.len() > self.max_completed + held {
+            let Some(candidate) = self.completed_order.get(held).cloned() else {
+                break;
+            };
+            if self.evict_completed_unless_held(&candidate)? {
+                self.completed_order.remove(held);
+                self.records.remove(&candidate);
+                self.starter_retained_work.remove(&candidate);
+            } else {
+                held += 1;
             }
         }
 
@@ -1254,9 +1281,58 @@ impl ShellState {
         Ok(completion_entry)
     }
 
+    /// The operations the registry keeps past its retention bound: the
+    /// oldest ended operations the last eviction passed over.
+    fn kept_past_retention_bound(&self) -> impl Iterator<Item = &OperationId> {
+        let over = self
+            .completed_order
+            .len()
+            .saturating_sub(self.max_completed);
+        self.completed_order.iter().take(over)
+    }
+
+    /// Ask the generated machine to evict the ended operation `id`. `true`
+    /// when it was evicted, `false` when the machine holds it (the delivery
+    /// of its end is offered or committed and its resume is still owed).
+    fn evict_completed_unless_held(&mut self, id: &OperationId) -> Result<bool, OpsLifecycleError> {
+        let operation_id_key = mm_dsl::OperationId::from_domain(id).0;
+        let effects = self.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::EvictCompletedOp {
+                operation_id: operation_id_key.clone(),
+            },
+            "EvictCompletedOp",
+        )?;
+        let mut evicted = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::EvictCompletedRecord { operation_id }
+                    if operation_id == operation_id_key =>
+                {
+                    evicted = Some(true);
+                }
+                mm_dsl::MeerkatMachineEffect::CompletedOpEvictionHeld { operation_id }
+                    if operation_id == operation_id_key =>
+                {
+                    evicted = Some(false);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated completed-operation eviction effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        evicted.ok_or_else(|| {
+            OpsLifecycleError::Internal(format!(
+                "generated completed-operation eviction authority emitted no effect for {id}"
+            ))
+        })
+    }
+
     fn publish_completion_entry(&self, entry: Option<CompletionEntry>) {
         if let Some(entry) = entry {
-            self.feed_buffer.push(entry);
+            let kept: Vec<&OperationId> = self.kept_past_retention_bound().collect();
+            self.feed_buffer.push(entry, &kept);
         }
     }
 
@@ -2094,8 +2170,17 @@ impl ShellState {
         epoch_id: meerkat_core::RuntimeEpochId,
         _cursor_state: &meerkat_core::EpochCursorState,
     ) -> Result<PersistedOpsSnapshot, OpsLifecycleError> {
+        // An operation kept past the retention bound (the delivery of its
+        // end is offered or committed) is stored as evicted, and its feed
+        // row as dropped: a restart keeps no retained work, so the recovered
+        // registry would release it at once, and the stored form stays the
+        // one a registry with no such operation writes.
+        let past_bound: HashSet<OperationId> = self.kept_past_retention_bound().cloned().collect();
         let mut operations: HashMap<OperationId, OperationCanonicalState> = HashMap::new();
         for op_id in self.operation_ids()? {
+            if past_bound.contains(&op_id) {
+                continue;
+            }
             let status = self.require_status(&op_id)?;
             let kind = self.require_kind(&op_id)?;
             if Self::operation_durability_class(&op_id, kind)?
@@ -2167,7 +2252,8 @@ impl ShellState {
                 )
             })
             .count();
-        let authority_completion_entries = self.completion_feed_authority_entries()?;
+        let mut authority_completion_entries = self.completion_feed_authority_entries()?;
+        authority_completion_entries.retain(|operation_id, _| !past_bound.contains(operation_id));
         let (published_completion_entries_by_id, completion_feed_retention): (
             HashMap<OperationId, CompletionEntry>,
             PersistedCompletionFeedRetention,
@@ -2178,7 +2264,14 @@ impl ShellState {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut entries = HashMap::new();
+            let mut dropped_through = inner.dropped_through;
+            let mut dropped_count = inner.dropped_count;
             for entry in &inner.entries {
+                if past_bound.contains(&entry.operation_id) {
+                    dropped_through = dropped_through.max(entry.seq);
+                    dropped_count = dropped_count.saturating_add(1);
+                    continue;
+                }
                 if !authority_completion_entries.contains_key(&entry.operation_id) {
                     return Err(OpsLifecycleError::Internal(format!(
                         "public completion feed projection for {} has no generated authority",
@@ -2198,8 +2291,8 @@ impl ShellState {
             (
                 entries,
                 PersistedCompletionFeedRetention {
-                    dropped_through: inner.dropped_through,
-                    dropped_count: inner.dropped_count,
+                    dropped_through,
+                    dropped_count,
                 },
             )
         };
@@ -2805,14 +2898,17 @@ impl RuntimeOpsLifecycleRegistry {
                 .or_else(|| projection.map(|entry| entry.display_name.clone()))
                 .unwrap_or_default();
             let completed_at_ms = projection.and_then(|entry| entry.completed_at_ms);
-            shell.feed_buffer.push(CompletionEntry {
-                seq: entry.seq,
-                operation_id,
-                kind: entry.kind,
-                display_name,
-                terminal_outcome: entry.terminal_outcome,
-                completed_at_ms,
-            });
+            shell.feed_buffer.push(
+                CompletionEntry {
+                    seq: entry.seq,
+                    operation_id,
+                    kind: entry.kind,
+                    display_name,
+                    terminal_outcome: entry.terminal_outcome,
+                    completed_at_ms,
+                },
+                &[],
+            );
         }
 
         // Rebuild shell records from specs (fresh timestamps, no watchers)
@@ -2977,6 +3073,36 @@ impl RuntimeOpsLifecycleRegistry {
             retained_work,
             result_digest,
         }))
+    }
+
+    /// The delivery owner refused the committed delivery of the starter job
+    /// `job_id`'s end for good: the registration no longer names it, so the
+    /// bounded retention of ended operations takes the operation in its
+    /// turn. A job this registration holds no retained starter fact for
+    /// names nothing, and nothing is done.
+    pub fn release_starter_job_end_delivery(&self, job_id: &str) -> Result<(), OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        let named: Option<OperationId> = {
+            let facts = &state.dsl.0.state().op_starter_jobs;
+            state
+                .starter_retained_work
+                .keys()
+                .find(|operation_id| {
+                    facts
+                        .get(&mm_dsl::OperationId::from_domain(operation_id).0)
+                        .is_some_and(|named| named == job_id)
+                })
+                .cloned()
+        };
+        let Some(operation_id) = named else {
+            return Ok(());
+        };
+        state.dsl_apply(
+            mm_dsl::MeerkatMachineInput::ReleaseOperationStarterDelivery {
+                operation_id: mm_dsl::OperationId::from_domain(&operation_id).0,
+            },
+            "ReleaseOperationStarterDelivery",
+        )
     }
 
     /// Snapshot generated completion-consumer cursor state.
@@ -3832,6 +3958,29 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         self.write_state()?.operation_starter_resume(id)
     }
 
+    fn offer_operation_starter_delivery(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
+        self.write_state()?.dsl_apply(
+            mm_dsl::MeerkatMachineInput::OfferOperationStarterDelivery {
+                operation_id: mm_dsl::OperationId::from_domain(id).0,
+            },
+            "OfferOperationStarterDelivery",
+        )
+    }
+
+    fn settle_operation_starter_delivery_offer(
+        &self,
+        id: &OperationId,
+        committed: bool,
+    ) -> Result<(), OpsLifecycleError> {
+        self.write_state()?.dsl_apply(
+            mm_dsl::MeerkatMachineInput::SettleOperationStarterDeliveryOffer {
+                operation_id: mm_dsl::OperationId::from_domain(id).0,
+                committed,
+            },
+            "SettleOperationStarterDeliveryOffer",
+        )
+    }
+
     fn settle_operation_starter_job(
         &self,
         id: &OperationId,
@@ -4546,7 +4695,12 @@ mod tests {
         let (own, work) = started_with_retained_work(&registry, "job-held");
         registry.complete_operation(&own, done(&own)).unwrap();
         let end = by_job("job-held").expect("the registration owes the end");
-        // The hand-over holds the delivery of this end here.
+        // As the hand-over does: the offer before the carrier is asked, and
+        // its settle with the carrier's answer, a committed delivery.
+        registry.offer_operation_starter_delivery(&own).unwrap();
+        registry
+            .settle_operation_starter_delivery_offer(&own, true)
+            .unwrap();
 
         another_ends("another-1");
         let kept = by_job("job-held").expect("the held end outlives the retention count");
@@ -4588,6 +4742,193 @@ mod tests {
         another_ends("another-3");
         assert_eq!(by_job("job-withdrawn"), None);
         assert!(registry.snapshot(&lost).unwrap().is_none());
+    }
+
+    /// A registry with a retention limit of one, and one more operation
+    /// that ends on it.
+    fn retention_of_one() -> RuntimeOpsLifecycleRegistry {
+        RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        })
+    }
+
+    fn another_ends(registry: &RuntimeOpsLifecycleRegistry, name: &str) -> OperationId {
+        let spec = background_spec(name);
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry.complete_operation(&id, done(&id)).unwrap();
+        id
+    }
+
+    /// The retention keeps at most two operations past its bound: the one
+    /// whose delivery is committed and the one the wake is offering. A later
+    /// offer takes the offered name, a withdrawn offer and a refused
+    /// delivery give their names back, and each operation that loses its
+    /// name is evicted in its turn. Only an end the resume classifier
+    /// answers yes for is offered.
+    #[test]
+    fn retention_keeps_at_most_the_committed_and_the_offered_starter_end_past_its_bound() {
+        let registry = retention_of_one();
+        let kept = |id: &OperationId| registry.snapshot(id).unwrap().is_some();
+        let (first, _) = started_with_retained_work(&registry, "job-first");
+        let (second, _) = started_with_retained_work(&registry, "job-second");
+        let (third, _) = started_with_retained_work(&registry, "job-third");
+
+        // An operation that has not ended, and one that is no starter, are
+        // not offered.
+        assert!(registry.offer_operation_starter_delivery(&first).is_err());
+        let plain = another_ends(&registry, "plain");
+        assert!(registry.offer_operation_starter_delivery(&plain).is_err());
+
+        // The first end's delivery is committed; the second end is offered.
+        registry.complete_operation(&first, done(&first)).unwrap();
+        registry.offer_operation_starter_delivery(&first).unwrap();
+        registry
+            .settle_operation_starter_delivery_offer(&first, true)
+            .unwrap();
+        registry.complete_operation(&second, done(&second)).unwrap();
+        registry.offer_operation_starter_delivery(&second).unwrap();
+        registry.complete_operation(&third, done(&third)).unwrap();
+        assert!(!kept(&plain));
+        assert!(kept(&first) && kept(&second) && kept(&third));
+
+        // The wake offers the third end: the second loses the offered name
+        // and is evicted in its turn. Two operations stay past the bound.
+        registry.offer_operation_starter_delivery(&third).unwrap();
+        let fourth = another_ends(&registry, "fourth");
+        assert!(kept(&first) && !kept(&second) && kept(&third) && kept(&fourth));
+
+        // The carrier committed nothing for the third end (the first is
+        // still pending): its offer is withdrawn.
+        registry
+            .settle_operation_starter_delivery_offer(&third, false)
+            .unwrap();
+        let fifth = another_ends(&registry, "fifth");
+        assert!(kept(&first) && !kept(&third) && !kept(&fourth) && kept(&fifth));
+
+        // The delivery owner refuses the first end's row for good.
+        registry
+            .release_starter_job_end_delivery("job-first")
+            .unwrap();
+        let sixth = another_ends(&registry, "sixth");
+        assert!(!kept(&first) && !kept(&fifth) && kept(&sixth));
+        assert_eq!(
+            registry.starter_job_end_for_resume("job-first").unwrap(),
+            None
+        );
+
+        // After the refused first end, the next end is handed over and
+        // committed: it is the one operation kept past the bound.
+        let (next, _) = started_with_retained_work(&registry, "job-next");
+        registry.complete_operation(&next, done(&next)).unwrap();
+        registry.offer_operation_starter_delivery(&next).unwrap();
+        registry
+            .settle_operation_starter_delivery_offer(&next, true)
+            .unwrap();
+        let seventh = another_ends(&registry, "seventh");
+        let eighth = another_ends(&registry, "eighth");
+        assert!(!kept(&sixth) && kept(&next) && !kept(&seventh) && kept(&eighth));
+        assert!(
+            registry
+                .starter_job_end_for_resume("job-next")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// The feed keeps the row of an operation kept past the bound, so a turn
+    /// that reaches its boundary before the resume still tells that end, and
+    /// it still types the gap the rows dropped beside it left: a kept row is
+    /// not counted as a dropped one that the generated authority gave back.
+    #[test]
+    fn the_feed_keeps_the_row_of_an_operation_kept_past_the_bound_and_types_the_gap_beside_it() {
+        let registry = retention_of_one();
+        let feed = registry.completion_feed_handle();
+        let (own, _) = started_with_retained_work(&registry, "job-held");
+        registry.complete_operation(&own, done(&own)).unwrap();
+        registry.offer_operation_starter_delivery(&own).unwrap();
+        registry
+            .settle_operation_starter_delivery_offer(&own, true)
+            .unwrap();
+        let rows = |batch: &meerkat_core::completion_feed::CompletionBatch| {
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry.operation_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // One more end: both rows are there and nothing was dropped.
+        let first = another_ends(&registry, "another-1");
+        let batch = feed.list_since(0);
+        assert_eq!(rows(&batch), [own.clone(), first.clone()]);
+        assert_eq!(batch.gap_after(0), None);
+
+        // A second one: the first one's row is dropped, the kept row stays,
+        // and the gap is typed for a reader behind it.
+        let second = another_ends(&registry, "another-2");
+        let batch = feed.list_since(0);
+        assert_eq!(rows(&batch), [own.clone(), second.clone()]);
+        let gap = batch
+            .gap_after(0)
+            .expect("the dropped row leaves a typed gap");
+        assert_eq!(gap.dropped_through, 2);
+
+        // A turn takes the end: the next eviction releases the operation
+        // and its row together.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::AgentApplied,
+                feed.watermark(),
+                Some(&cursor_state),
+            )
+            .unwrap();
+        let third = another_ends(&registry, "another-3");
+        assert_eq!(rows(&feed.list_since(0)), [third]);
+        assert!(registry.snapshot(&own).unwrap().is_none());
+    }
+
+    /// The persisted snapshot stores an operation kept past the bound as
+    /// evicted and its feed row as dropped: a restart keeps no retained
+    /// work, and the stored form is the one a registry with no such
+    /// operation writes, so it recovers as before.
+    #[test]
+    fn a_persisted_snapshot_stores_an_operation_kept_past_the_bound_as_evicted() {
+        let registry = retention_of_one();
+        let (own, _) = started_with_retained_work(&registry, "job-held");
+        registry.complete_operation(&own, done(&own)).unwrap();
+        registry.offer_operation_starter_delivery(&own).unwrap();
+        registry
+            .settle_operation_starter_delivery_offer(&own, true)
+            .unwrap();
+        another_ends(&registry, "another-1");
+        let last = another_ends(&registry, "another-2");
+        assert!(registry.snapshot(&own).unwrap().is_some());
+
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let snapshot = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(snapshot).unwrap();
+        assert!(recovered.snapshot(&own).unwrap().is_none());
+        assert!(recovered.snapshot(&last).unwrap().is_some());
+        let batch = recovered.completion_feed_handle().list_since(0);
+        assert_eq!(
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry.operation_id.clone())
+                .collect::<Vec<_>>(),
+            [last]
+        );
+        assert_eq!(
+            batch.gap_after(0).map(|gap| gap.dropped_through),
+            Some(2),
+            "the kept row is stored as dropped with the row beside it"
+        );
     }
 
     /// A restart keeps no retained work: the record read back names no
@@ -5518,20 +5859,23 @@ mod tests {
         let buffer = Arc::new(FeedBuffer::new(1));
         for seq in 1..=2 {
             let operation_id = OperationId::new();
-            buffer.push(CompletionEntry {
-                seq,
-                operation_id: operation_id.clone(),
-                kind: OperationKind::BackgroundToolOp,
-                display_name: format!("completion-{seq}"),
-                terminal_outcome: OperationTerminalOutcome::Completed(OperationResult {
-                    id: operation_id,
-                    content: "done".into(),
-                    is_error: false,
-                    duration_ms: 1,
-                    tokens_used: 0,
-                }),
-                completed_at_ms: None,
-            });
+            buffer.push(
+                CompletionEntry {
+                    seq,
+                    operation_id: operation_id.clone(),
+                    kind: OperationKind::BackgroundToolOp,
+                    display_name: format!("completion-{seq}"),
+                    terminal_outcome: OperationTerminalOutcome::Completed(OperationResult {
+                        id: operation_id,
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    }),
+                    completed_at_ms: None,
+                },
+                &[],
+            );
         }
         let feed = RuntimeCompletionFeed {
             buffer,
@@ -7027,20 +7371,23 @@ mod tests {
         let phantom_id = OperationId::new();
         {
             let state = registry.read_state().unwrap();
-            state.feed_buffer.push(CompletionEntry {
-                seq: 1,
-                operation_id: phantom_id.clone(),
-                kind: OperationKind::BackgroundToolOp,
-                display_name: "phantom".into(),
-                terminal_outcome: OperationTerminalOutcome::Completed(OperationResult {
-                    id: phantom_id,
-                    content: "phantom".into(),
-                    is_error: false,
-                    duration_ms: 1,
-                    tokens_used: 0,
-                }),
-                completed_at_ms: None,
-            });
+            state.feed_buffer.push(
+                CompletionEntry {
+                    seq: 1,
+                    operation_id: phantom_id.clone(),
+                    kind: OperationKind::BackgroundToolOp,
+                    display_name: "phantom".into(),
+                    terminal_outcome: OperationTerminalOutcome::Completed(OperationResult {
+                        id: phantom_id,
+                        content: "phantom".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    }),
+                    completed_at_ms: None,
+                },
+                &[],
+            );
         }
 
         let cursor_state = meerkat_core::EpochCursorState::new();

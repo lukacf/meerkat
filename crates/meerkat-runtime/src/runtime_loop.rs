@@ -7229,6 +7229,9 @@ struct EndedStarterJob {
     /// The job's completion-feed sequence: the order the wake hands ends
     /// over in, and how far its cursors move.
     seq: meerkat_core::completion_feed::CompletionSeq,
+    /// The registry's operation the job is: what the wake names when it
+    /// offers the job's end to the retained-work carrier.
+    operation_id: meerkat_core::ops::OperationId,
     display_name: String,
     job_id: String,
     status: meerkat_core::event::BackgroundJobTerminalStatus,
@@ -7257,6 +7260,7 @@ fn ended_starter_job(
     }
     EndedStarterJob {
         seq: entry.seq,
+        operation_id: entry.operation_id.clone(),
         display_name: entry.display_name.clone(),
         job_id,
         status: meerkat_core::event::BackgroundJobTerminalStatus::from_terminal_outcome(
@@ -7371,11 +7375,22 @@ enum RetainedHandOver {
 /// failed hand-over takes the same place and not a second one). Without a
 /// carrier, and at the bound, the ordinary notice-only continuation is
 /// offered, which a governed runtime refuses as before.
+///
+/// Before the carrier is asked, the wake names the end it offers on the
+/// registry that holds the job's starter fact, and after the carrier
+/// answered it settles that offer with the one fact it read: a delivery of
+/// this end is committed, or none is. From the offer until a turn takes the
+/// end or the delivery owner refuses the row, the registry's bounded
+/// retention of ended operations does not take the operation, so the
+/// delivery owner can still confirm the committed row with it. A registry
+/// that does not take the offer holds no such end any more: the carrier is
+/// not asked, and the wake asks again.
 async fn hand_over_retained_starter_job_end(
     driver: &crate::meerkat_machine::SharedDriver,
     ended: Vec<EndedStarterJob>,
     carrier: Option<Arc<dyn crate::starter_job_end::StarterJobEndCarrier>>,
     session_id: &meerkat_core::types::SessionId,
+    registry: Option<&dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry>,
 ) -> RetainedHandOver {
     use crate::starter_job_end::StarterJobEndDelivery;
     async fn offer_ordinary_wake(driver: &crate::meerkat_machine::SharedDriver) -> bool {
@@ -7417,22 +7432,32 @@ async fn hand_over_retained_starter_job_end(
     };
     let seq = job.seq;
     let job_id = job.job_id.clone();
+    let operation_id = job.operation_id.clone();
+    let offered = match registry {
+        Some(registry) => registry
+            .offer_operation_starter_delivery(&operation_id)
+            .map_err(|error| format!("the registry did not take the offer of its end: {error}")),
+        None => Ok(()),
+    };
     let record = starter_job_record(job);
-    let delivered = match crate::starter_job_end::starter_job_end_result_digest(&record) {
-        Ok(result_digest) => {
-            carrier
-                .deliver(
-                    session_id,
-                    crate::starter_job_end::StarterJobEnd {
-                        job_id: job_id.clone(),
-                        record,
-                        retained_work,
-                        result_digest,
-                    },
-                )
-                .await
-        }
-        Err(error) => Err(format!("its record could not be digested: {error}")),
+    let delivered = match offered {
+        Ok(()) => match crate::starter_job_end::starter_job_end_result_digest(&record) {
+            Ok(result_digest) => {
+                carrier
+                    .deliver(
+                        session_id,
+                        crate::starter_job_end::StarterJobEnd {
+                            job_id: job_id.clone(),
+                            record,
+                            retained_work,
+                            result_digest,
+                        },
+                    )
+                    .await
+            }
+            Err(error) => Err(format!("its record could not be digested: {error}")),
+        },
+        Err(error) => Err(error),
     };
     // Whether this wake committed a new delivery (one governed turn comes
     // of it), and what the wake does next.
@@ -7449,6 +7474,21 @@ async fn hand_over_retained_starter_job_end(
             (false, RetainedHandOver::AskAgain)
         }
     };
+    // The wake settles its offer on the registry: a delivery of this end
+    // is committed (by this wake or by an earlier attempt), or none is.
+    if let Some(registry) = registry {
+        let delivery_committed = matches!(outcome, RetainedHandOver::Through(_));
+        if let Err(error) =
+            registry.settle_operation_starter_delivery_offer(&operation_id, delivery_committed)
+        {
+            tracing::warn!(
+                %job_id,
+                %error,
+                delivery_committed,
+                "the offer of a starter job's end was not settled on its registry"
+            );
+        }
+    }
     // The wake settles the reservation it opened: kept when it committed,
     // given back when it did not.
     let settled = {
@@ -7608,6 +7648,7 @@ async fn maybe_inject_feed_wake(
             ended,
             carrier,
             &authority_binding.session_id,
+            Some(registry),
         )
         .await
         {
@@ -16643,6 +16684,7 @@ mod tests {
         ends.iter()
             .map(|(job_id, seq)| EndedStarterJob {
                 seq: *seq,
+                operation_id: meerkat_core::ops::OperationId::new(),
                 display_name: "shell background job".to_string(),
                 job_id: (*job_id).to_string(),
                 status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
@@ -16668,6 +16710,7 @@ mod tests {
             retained_ends(ends),
             Some(Arc::clone(carrier) as Arc<dyn crate::starter_job_end::StarterJobEndCarrier>),
             &SessionId::new(),
+            None,
         )
         .await
     }
@@ -16710,6 +16753,190 @@ mod tests {
             RetainedHandOver::Ordinary(true)
         );
         assert_eq!(carrier.committed().len(), 8);
+    }
+
+    /// The hand-over names the end it offers on the registry that holds the
+    /// job's starter fact before it asks the carrier, and settles the offer
+    /// with the carrier's answer. The end whose delivery it committed
+    /// outlives the registry's bounded retention of ended operations (here a
+    /// limit of one), so the delivery owner can still confirm the row. An
+    /// end the carrier kept back or failed does not, and takes nothing from
+    /// the committed one.
+    #[tokio::test]
+    async fn the_hand_over_keeps_the_end_it_committed_past_the_registrys_retention() {
+        let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::with_config(
+            crate::ops_lifecycle::OpsLifecycleConfig {
+                max_completed: 1,
+                max_concurrent: None,
+            },
+        );
+        let ends = |name: &str, job_id: Option<&str>| {
+            let spec = background_spec(name);
+            let id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&id).unwrap();
+            if let Some(job_id) = job_id {
+                registry
+                    .declare_operation_starter_job_with_retained_work(
+                        &id,
+                        job_id,
+                        meerkat_core::retained_work::RetainedWorkIdentity::new(
+                            "rt:session:starter",
+                            meerkat_core::lifecycle::RunId::new(),
+                            Vec::new(),
+                            std::collections::BTreeMap::new(),
+                            None,
+                        ),
+                    )
+                    .unwrap();
+            }
+            registry
+                .complete_operation(
+                    &id,
+                    OperationResult {
+                        id: id.clone(),
+                        content: "exit code 0".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .unwrap();
+        };
+        let owed = |job_id: &str| {
+            registry
+                .starter_job_end_for_resume(job_id)
+                .unwrap()
+                .is_some()
+        };
+        let driver = make_shared_ephemeral_driver("retained-hand-over-holds");
+        let carrier = RecordingCarrier::new();
+        let session = SessionId::new();
+        // The wake's batch past `through`, classified by the registry.
+        let hand_over_past = async |through: u64| {
+            let batch = registry.completion_feed_handle().list_since(through);
+            hand_over_retained_starter_job_end(
+                &driver,
+                batch_ended_starter_jobs(&batch, through, &registry),
+                Some(Arc::clone(&carrier) as Arc<dyn crate::starter_job_end::StarterJobEndCarrier>),
+                &session,
+                Some(&registry),
+            )
+            .await
+        };
+
+        // The first end is handed over and committed; another operation
+        // ends, and the registry still owes the first.
+        ends("first", Some("job-first"));
+        assert_eq!(hand_over_past(0).await, RetainedHandOver::Through(1));
+        ends("another-1", None);
+        assert!(
+            owed("job-first"),
+            "the committed end did not outlive the retention"
+        );
+
+        // A second end is kept back while the first delivery is pending:
+        // its offer is withdrawn, the first keeps its place.
+        ends("second", Some("job-second"));
+        carrier.pending(Some("job-first"));
+        assert_eq!(hand_over_past(1).await, RetainedHandOver::AskAgain);
+        ends("another-2", None);
+        assert!(owed("job-first"));
+        assert!(!owed("job-second"), "an end kept back was held");
+
+        // A hand-over the carrier fails holds nothing either.
+        ends("third", Some("job-third"));
+        carrier.pending(None);
+        carrier.fail(&["job-third"]);
+        assert_eq!(hand_over_past(4).await, RetainedHandOver::AskAgain);
+        ends("another-3", None);
+        assert!(owed("job-first"));
+        assert!(!owed("job-third"), "an end that was not committed was held");
+        assert_eq!(carrier.committed(), ["job-first"]);
+    }
+
+    /// A wake that holds two ended starter jobs hands over the first and
+    /// keeps only that one past the registry's retention: the job that
+    /// waits for a later wake is no delivery yet and leaves in its turn.
+    #[tokio::test]
+    async fn the_hand_over_keeps_only_the_end_it_handed_over_while_another_waits() {
+        let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::with_config(
+            crate::ops_lifecycle::OpsLifecycleConfig {
+                max_completed: 2,
+                max_concurrent: None,
+            },
+        );
+        let ends = |name: &str, job_id: Option<&str>| {
+            let spec = background_spec(name);
+            let id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&id).unwrap();
+            if let Some(job_id) = job_id {
+                registry
+                    .declare_operation_starter_job_with_retained_work(
+                        &id,
+                        job_id,
+                        meerkat_core::retained_work::RetainedWorkIdentity::new(
+                            "rt:session:starter",
+                            meerkat_core::lifecycle::RunId::new(),
+                            Vec::new(),
+                            std::collections::BTreeMap::new(),
+                            None,
+                        ),
+                    )
+                    .unwrap();
+            }
+            registry
+                .complete_operation(
+                    &id,
+                    OperationResult {
+                        id: id.clone(),
+                        content: "exit code 0".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .unwrap();
+        };
+        let owed = |job_id: &str| {
+            registry
+                .starter_job_end_for_resume(job_id)
+                .unwrap()
+                .is_some()
+        };
+        let driver = make_shared_ephemeral_driver("retained-hand-over-one-of-two");
+        let carrier = RecordingCarrier::new();
+        ends("first", Some("job-first"));
+        ends("waiting", Some("job-waiting"));
+        let batch = registry.completion_feed_handle().list_since(0);
+        let ended = batch_ended_starter_jobs(&batch, 0, &registry);
+        assert_eq!(ended.len(), 2, "the wake holds both ends");
+        assert_eq!(
+            hand_over_retained_starter_job_end(
+                &driver,
+                ended,
+                Some(Arc::clone(&carrier) as Arc<dyn crate::starter_job_end::StarterJobEndCarrier>),
+                &SessionId::new(),
+                Some(&registry),
+            )
+            .await,
+            RetainedHandOver::Through(1)
+        );
+        assert_eq!(carrier.committed(), ["job-first"]);
+        // Two more operations end: the limit is two, the handed-over end is
+        // kept past it, and the waiting one is evicted as the oldest.
+        ends("another-1", None);
+        assert!(owed("job-first") && owed("job-waiting"));
+        ends("another-2", None);
+        assert!(
+            owed("job-first"),
+            "the handed-over end did not outlive the retention"
+        );
+        assert!(
+            !owed("job-waiting"),
+            "an end that was never offered was held"
+        );
     }
 
     /// One wake starts one governed turn and strands no end. Of the
@@ -16778,7 +17005,8 @@ mod tests {
                 &driver,
                 retained_ends(&[("x", 1)]),
                 None,
-                &SessionId::new()
+                &SessionId::new(),
+                None
             )
             .await,
             RetainedHandOver::Ordinary(true)

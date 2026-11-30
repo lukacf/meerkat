@@ -1610,6 +1610,14 @@ meerkat_machine_runtime_internal_inputs!(
     InputQueueLifecycle => [
         SettleStarterJobEndedTurnReservation,
     ],
+    // The delivery of an ended starter job's end as the operations registry
+    // names it on its own instance: the wake's offer, the settle of that
+    // offer with the carrier's answer, and the delivery owner's refusal.
+    OperationLifecycle => [
+        OfferOperationStarterDelivery,
+        SettleOperationStarterDeliveryOffer,
+        ReleaseOperationStarterDelivery,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

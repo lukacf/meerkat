@@ -2218,6 +2218,58 @@ async fn a_member_reads_completed_active_or_unknown_from_the_machine() {
     assert!(retired.is_final);
 }
 
+/// THE OBSERVATION GATE (test support).
+/// `MobHandle::arm_idle_observation_test_gate` holds the next observation
+/// of one mob before its actor is asked. While it is held the mob's actor
+/// serves other commands and another mob's observation is not held;
+/// released, the held observation answers. The gate fires once.
+#[tokio::test]
+async fn the_observation_gate_holds_one_mobs_next_observation_and_no_other() {
+    let mut held_definition = sample_definition();
+    held_definition.id = MobId::from("observation-gate-held");
+    let mut free_definition = sample_definition();
+    free_definition.id = MobId::from("observation-gate-free");
+    let (handle, _service) = create_test_mob(held_definition).await;
+    let (other, _other_service) = create_test_mob(free_definition).await;
+
+    let (entered, release) = MobHandle::arm_idle_observation_test_gate(handle.mob_id().clone());
+    let held = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.observe_idle().await }
+    });
+    tokio::time::timeout(STEP, entered)
+        .await
+        .expect("an observation of the mob reaches the gate")
+        .expect("the gate was armed");
+
+    tokio::time::timeout(STEP, other.observe_idle())
+        .await
+        .expect("another mob's observation is not held")
+        .expect("observe the other mob");
+    tokio::time::timeout(STEP, actor_round_trip(&handle))
+        .await
+        .expect("the mob's actor serves other commands meanwhile");
+    assert!(
+        !held.is_finished(),
+        "the held observation has not been answered"
+    );
+
+    release
+        .send(())
+        .expect("the held observation still waits at the gate");
+    let observed = tokio::time::timeout(STEP, held)
+        .await
+        .expect("the released observation answers")
+        .expect("join")
+        .expect("observe");
+    assert!(observed.is_idle(), "{observed:?}");
+
+    tokio::time::timeout(STEP, handle.observe_idle())
+        .await
+        .expect("the gate fired once: the next observation is not held")
+        .expect("observe again");
+}
+
 #[test]
 fn live_control_is_classified_by_verb() {
     use super::super::bridge_protocol::BridgeLiveControlVerb;

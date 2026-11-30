@@ -6904,6 +6904,8 @@ impl MobHandle {
     pub async fn observe_idle(
         &self,
     ) -> Result<super::admission_close::MobIdleObservation, MobError> {
+        #[cfg(any(test, feature = "test-support"))]
+        run_idle_observation_test_gate(&self.definition.id).await;
         self.send_actor_command(|reply_tx| MobCommand::ObserveIdle { reply_tx })
             .await?
     }
@@ -19495,6 +19497,36 @@ impl MobHandle {
         (entered_rx, release_tx)
     }
 
+    /// Hold the next [`Self::observe_idle`] of the mob `mob_id`, through any
+    /// handle in this process, before the mob's actor is asked. The first
+    /// receiver resolves when an observation reaches the gate; sending on
+    /// (or dropping) the returned sender lets it go on. Nothing else of the
+    /// mob is held: its actor serves every other command meanwhile. It lets
+    /// a row make one mob late for a read that asks several mobs. Exposed
+    /// only by test builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn arm_idle_observation_test_gate(
+        mob_id: MobId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        // Keyed by mob: concurrently running tests each hold their own
+        // mob's observation.
+        let replaced = IDLE_OBSERVATION_TEST_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(mob_id, (entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "idle observation test gate already armed for this mob"
+        );
+        (entered_rx, release_tx)
+    }
+
     /// Hold the next member turn admission of `identity` at `stage`. The
     /// first receiver resolves when an admission reaches the gate; sending on
     /// (or dropping) the returned sender lets it go on. Test builds only.
@@ -26170,6 +26202,25 @@ type MemberStatusReadTestGate = (
 static MEMBER_STATUS_READ_TEST_GATE: std::sync::Mutex<
     std::collections::BTreeMap<AgentIdentity, MemberStatusReadTestGate>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Armed gates of [`MobHandle::arm_idle_observation_test_gate`], one per
+/// mob.
+#[cfg(any(test, feature = "test-support"))]
+static IDLE_OBSERVATION_TEST_GATE: std::sync::Mutex<
+    std::collections::BTreeMap<MobId, MemberStatusReadTestGate>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "test-support"))]
+async fn run_idle_observation_test_gate(mob_id: &MobId) {
+    let armed = IDLE_OBSERVATION_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(mob_id);
+    if let Some((entered_tx, release_rx)) = armed {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+    }
+}
 
 /// Where a test holds one member turn admission (see
 /// [`MobHandle::arm_member_turn_admission_test_gate`]).

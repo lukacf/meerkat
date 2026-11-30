@@ -19301,6 +19301,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // of the live registry. Keep the lease in this outer scope so cleanup
         // runs after drain, export, document-authority, and realization
         // outcomes alike.
+        //
+        // The session as this archive read it, kept once its archive is
+        // known to be durable: this attempt committed it, or the document
+        // authority answered that an earlier attempt had. The background
+        // work it left running is ended below, after the gates are released.
+        let mut durably_archived_session: Option<Session> = None;
         let archive_result = async {
             let archived_snapshot = match self.export_session_with_labels(id).await {
                 Ok(session) => Some(session),
@@ -19420,6 +19426,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     )))
                 })?;
             if disposition == SessionArchiveDisposition::AlreadyArchived {
+                // An earlier attempt committed this archive. If it stopped
+                // before it ended the session's background work, this is the
+                // attempt that does; ending it again changes nothing.
+                durably_archived_session.clone_from(&archived_snapshot);
                 if (archive_lease_has_attached_publisher
                     || post_commit_hook.is_some()
                     || !owed_handoff_facts.is_empty())
@@ -19570,7 +19580,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 // At least one side had the session - success. A realized machine
                 // action vector implies both realizations landed (failures above
                 // returned early).
-                (Ok(()), _) | (_, true) => Ok(()),
+                (Ok(()), _) | (_, true) => {
+                    durably_archived_session.clone_from(&archived_snapshot);
+                    Ok(())
+                }
                 // Neither side had it - propagate NotFound from the live service.
                 _ => live_result,
             }
@@ -19612,7 +19625,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         } else {
             Ok(())
         };
-        match (archive_result, cleanup_result) {
+        let result = match (archive_result, cleanup_result) {
             (result, Ok(())) => result,
             (Ok(()), Err(cleanup_error)) => Err(cleanup_error),
             (Err(archive_error), Err(cleanup_error)) => {
@@ -19620,7 +19633,23 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     "archive failed for session {id}: {archive_error}; quiescent runtime cleanup also failed: {cleanup_error}"
                 ))))
             }
+        };
+        // Nothing of an archived session reads the result of work it
+        // started, so the work it left running is asked to end. The archive
+        // stands whatever this answers: its own result is returned unchanged.
+        if let Some(session) = durably_archived_session.as_ref()
+            && let Err(error) = self
+                .inner
+                .end_archived_session_background_work(session)
+                .await
+        {
+            tracing::warn!(
+                session_id = %id,
+                error = %error,
+                "the background work of an archived session could not be asked to end"
+            );
         }
+        result
     }
 
     /// Apply a live hard cancel from a `MeerkatMachine` executor handle.

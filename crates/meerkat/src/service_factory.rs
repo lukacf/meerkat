@@ -2035,6 +2035,65 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
         })
         .await
     }
+
+    async fn end_archived_session_background_work(
+        &self,
+        session: &Session,
+    ) -> Result<(), SessionError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // A shell-capable build records its background jobs in this
+            // builder's detached-job store, under the realm the build
+            // resolved, which the session's metadata keeps. Where either is
+            // absent, no build of the session recorded a job to end.
+            let Some(job_store) = self.default_detached_job_store.clone() else {
+                return Ok(());
+            };
+            let Some(realm_id) = session
+                .session_metadata()
+                .and_then(|metadata| metadata.realm_id)
+            else {
+                return Ok(());
+            };
+            let session_id = session.id();
+            let end = meerkat_tools::builtin::shell::end_session_shell_jobs(
+                job_store,
+                realm_id.as_str(),
+                session_id,
+            )
+            .await
+            .map_err(|error| {
+                SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
+                    "the background shell jobs of archived session {session_id} could not be listed: {error}"
+                )))
+            })?;
+            if !end.cancelled.is_empty() || !end.cancel_requested.is_empty() {
+                tracing::info!(
+                    session_id = %session_id,
+                    cancelled = end.cancelled.len(),
+                    cancel_requested = end.cancel_requested.len(),
+                    "the background shell jobs an archived session left running were asked to end"
+                );
+            }
+            if !end.unanswered.is_empty() {
+                let refused = end
+                    .unanswered
+                    .iter()
+                    .map(|(job_id, error)| format!("{job_id}: {error}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(SessionError::Agent(
+                    meerkat_core::error::AgentError::InternalError(format!(
+                        "{} background shell jobs of archived session {session_id} could not be asked to end ({refused})",
+                        end.unanswered.len()
+                    )),
+                ));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = session;
+        Ok(())
+    }
 }
 
 impl FactoryAgentBuilder {

@@ -2989,6 +2989,74 @@ async fn own_stored_job(
         }))
 }
 
+/// What became of the shell jobs of a session that is over, when their end
+/// was requested ([`end_session_shell_jobs`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionShellJobsEnd {
+    /// Jobs no attempt was running: each is cancelled now.
+    pub cancelled: Vec<meerkat_jobs::JobId>,
+    /// Jobs an attempt is running: each now holds a durable cancel request.
+    /// The attempt reads it on its next lease heartbeat, ends the job's
+    /// process group and commits the cancellation. Until that commit the job
+    /// is not ended: a job that keeps a cancel request without a terminal
+    /// result has an attempt that did not stop it.
+    pub cancel_requested: Vec<meerkat_jobs::JobId>,
+    /// Jobs whose request the store refused, each with the store's error.
+    /// Nothing was requested for these.
+    pub unanswered: Vec<(meerkat_jobs::JobId, String)>,
+}
+
+/// Request the end of every shell job and monitor the session
+/// `origin_session_id` started under the realm tag `realm_id` that is not
+/// ended yet.
+///
+/// For a session that is over (archived): nothing of it reads a job's
+/// result any more, so a job it left running is ended instead of running on
+/// without an owner. The jobs are found as [`own_stored_job`] finds one: the
+/// same realm tag, the same origin session, a runner this module starts. A
+/// job of another session, realm tag or kind is not touched.
+///
+/// The request is the durable one a `shell_job_cancel` call makes, so it
+/// reaches an attempt whichever process runs it. One job's refused request
+/// does not stop the others: it is listed and the rest are still asked.
+///
+/// # Errors
+///
+/// The store could not list the session's jobs. Nothing was requested.
+pub async fn end_session_shell_jobs(
+    job_store: Arc<dyn DetachedJobStore>,
+    realm_id: &str,
+    origin_session_id: &SessionId,
+) -> Result<SessionShellJobsEnd, ShellError> {
+    let jobs = job_store
+        .list_for_origin(realm_id, origin_session_id, usize::MAX)
+        .await
+        .map_err(shell_job_error)?;
+    let service = DetachedJobService::new(job_store);
+    let mut end = SessionShellJobsEnd::default();
+    for job in jobs {
+        if job.terminal_result.is_some()
+            || !matches!(
+                job.spec.runner.name(),
+                SHELL_RUNNER_NAME | MONITOR_RUNNER_NAME
+            )
+        {
+            continue;
+        }
+        match service.request_cancel(&job.job_id).await {
+            Ok(snapshot) => match snapshot.terminal_result {
+                Some(JobTerminalResult::Cancelled) => end.cancelled.push(job.job_id),
+                // The job ended by itself between the listing and the request.
+                Some(_) => {}
+                None => end.cancel_requested.push(job.job_id),
+            },
+            Err(error) => end.unanswered.push((job.job_id, error.to_string())),
+        }
+    }
+    Ok(end)
+}
+
 async fn hydrate_job(
     durable: &DurableShellJobRuntime,
     stored: meerkat_jobs::StoredJob,

@@ -66,7 +66,7 @@ function subscriptionWitness(seen: readonly string[], lastEventIds: ReadonlyArra
     },
     lastSeen(): string {
       const requests = lastEventIds.map((id) => id ?? "none");
-      return `frames ${JSON.stringify(seen)}; ${requests.length} stream requests with Last-Event-ID ${JSON.stringify(requests)}; `
+      return `frames ${JSON.stringify(seen)}; stream requests: ${requests.length}, their Last-Event-ID ${JSON.stringify(requests)}; `
         + `transport states: ${states.join(", ") || "none reported"}`;
     },
   };

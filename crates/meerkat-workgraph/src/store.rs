@@ -316,7 +316,9 @@ pub trait WorkGraphStore: Send + Sync {
     /// The answer keeps four things apart. `Ok` is the write, made: every
     /// weighing record of the item took the mark, or was left on purpose
     /// (the writer itself pursues the item, which means that it holds a
-    /// Pursue binding of it that is active or paused; or the ledger's
+    /// Pursue binding of it that is active or paused; or the record is of
+    /// a binding whose target is the writer itself, which no write of that
+    /// writer marks, whatever the binding's mode; or the ledger's
     /// machine has no arm for the mark). `AttentionMarkedWriteError::Write`
     /// is the write's own refusal or a storage failure before its commit
     /// call, as the method without the suffix answers it: nothing was

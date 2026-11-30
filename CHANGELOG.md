@@ -189,7 +189,10 @@ them.
   item. It pursues when it holds a Pursue binding of the item that is
   active or paused, as a member or as the host's operator that is the
   binding's target; a holder of bindings of other modes only is another
-  writer, and its write is marked. A mark records that another wrote: it
+  writer, and its write is marked for every record of the item but its own.
+  No write marks the record of a binding whose target is the writer itself,
+  whatever the binding's mode; that record is left as it is stored. A mark
+  records that another wrote: it
   gives no binding a right to act and proves nothing about who is entitled
   when a turn is later asked for. The claim and the readiness observation
   keep the answer `Ok(None)` of the methods they are named after: nothing

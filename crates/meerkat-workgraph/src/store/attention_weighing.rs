@@ -2804,6 +2804,10 @@ impl MemoryWorkGraphState {
             let Some(binding) = as_written(key) else {
                 continue;
             };
+            // The writer's own record is never marked by its own write.
+            if record_is_the_writers_own(binding, written_by)? {
+                continue;
+            }
             if let Some(next) =
                 mark_row_for_item_write(binding, item, row, ledger_epoch, written_by, *now)?
             {
@@ -4074,7 +4078,8 @@ pub(super) fn initialize_in_creating_transaction(
 /// the item in the Pursue mode that is active or paused
 /// (`writer_pursues_through`), as the bindings read in this transaction,
 /// after the write's own binding updates. A writer that holds only
-/// bindings of other modes on the item is another writer. A mark records
+/// bindings of other modes on the item is another writer for every record
+/// of the item but its own. A mark records
 /// that another wrote: it gives no binding a right to act and proves
 /// nothing about who is entitled when a turn is later asked for. The
 /// ledger's
@@ -4085,10 +4090,23 @@ pub(super) fn initialize_in_creating_transaction(
 /// What such a write owes its pursuers is the pursuer-write weighing, a
 /// call of its own.
 ///
+/// A marked write never marks the record of a binding whose target is the
+/// writer itself, whatever that binding's mode or status and whatever the
+/// record says (`record_is_the_writers_own`): the writer does not owe
+/// itself a weighing of its own write. The record is left out before the
+/// machine is asked, so it stays as it is stored, byte for byte; a record
+/// of the writer's own that does not read owes no mark either and fails
+/// no write of its writer. Leaving it out says nothing else of it and
+/// moves it nowhere: a record that stood at a revision then stands behind
+/// the item, exactly as after a write that carries no mark, and a turn
+/// start asked for that binding answers as for any record behind its
+/// item. The pursuer-write weighing takes such a record to the written
+/// revision, for a binding of any mode.
+///
 /// For any other write it runs the machine's mark arms for each ledger
-/// row of the item, as `mark_attention_unweighed_at` does for one binding,
-/// and writes the row with the same compare-and-set. A binding with no
-/// row gets none here.
+/// row of the item that is not the writer's own, as
+/// `mark_attention_unweighed_at` does for one binding, and writes the row
+/// with the same compare-and-set. A binding with no row gets none here.
 ///
 /// Three answers, kept apart:
 ///
@@ -4100,7 +4118,8 @@ pub(super) fn initialize_in_creating_transaction(
 /// - `MarkNotMade`: whether the write owes a mark could not be told, or
 ///   the mark could not be recorded: the ledger's head does not read
 ///   (every write that carries a mark is then answered so until it reads
-///   again); a record of a binding that is not terminal does not read; a
+///   again); a record of a binding that is not terminal, and is not the
+///   writer's own, does not read; a
 ///   stored binding that is known to be this item's does not decode, does
 ///   not recover into the machine, or has a target whose key cannot be
 ///   read. The caller lets the transaction go: a write that owes a mark
@@ -4233,9 +4252,9 @@ fn writer_pursues_through(
     )
 }
 
-/// What a live binding of the item says of the writer, from the reading
-/// of its target: the writer pursues through it, or does not, or it
-/// cannot be told, which is a mark that cannot be made.
+/// What a binding of the item says of the writer, from the reading of
+/// its target: it is the writer's, or it is not, or it cannot be told,
+/// which is a mark that cannot be made.
 fn pursuit_of(
     target_is_the_writer: Option<bool>,
     binding_id: &str,
@@ -4243,9 +4262,32 @@ fn pursuit_of(
     target_is_the_writer.ok_or_else(|| {
         AttentionMarkedWriteError::mark_not_made(
             Some(binding_id),
-            "the binding's target key cannot be read, so whether the writer pursues the item cannot be told",
+            "the binding's target key cannot be read, so whether the binding is the writer's cannot be told",
         )
     })
+}
+
+/// Whether a record is the writer's own: its binding's target is the
+/// named writer, whatever the binding's mode or status and whatever the
+/// record says. A marked write never marks such a record: the writer does
+/// not owe itself a weighing of its own write. The machine's named arms
+/// say so on a started record from this same comparison; its arms that
+/// take a record standing at a revision back to never weighed do not ask
+/// who wrote. So the record is left out here, before the machine is
+/// asked, from the comparison the store already makes for every mark: no
+/// fact of the machine is repeated. A write that names nobody has no
+/// writer and leaves no record out.
+fn record_is_the_writers_own(
+    binding: &WorkAttentionBinding,
+    written_by: &AttentionWriteAttribution,
+) -> Result<bool, AttentionMarkedWriteError> {
+    let Some(writer) = written_by.writer() else {
+        return Ok(false);
+    };
+    pursuit_of(
+        target_is_the_writer(binding.target.owner_key(), writer),
+        binding.binding_id.as_str(),
+    )
 }
 
 /// The stored binding a ledger row of `item` names, or `None` when it was
@@ -4374,6 +4416,10 @@ fn mark_binding_in_item_write_transaction(
     now: DateTime<Utc>,
 ) -> Result<(), AttentionMarkedWriteError> {
     let binding_id = binding.binding_id.as_str();
+    // The writer's own record is never marked by its own write.
+    if record_is_the_writers_own(binding, written_by)? {
+        return Ok(());
+    }
     let Some(row) = row else {
         // A binding that stopped or was superseded takes no mark whatever
         // its record says, so a record of it that does not read owes none.
@@ -19025,12 +19071,17 @@ pub(super) mod tests {
         }
     }
 
-    /// ONLY A PURSUE BINDING MAKES ITS HOLDER A PURSUER. A named writer that
-    /// holds a binding of the item in another mode, Review or Judge,
-    /// is another writer: its write is made and marks the pursuer's
-    /// record, in the write's own transaction. A writer that holds a
-    /// Pursue binding and a Review binding of the item marks none, and the
-    /// Pursue binding counts while it is paused.
+    /// ONLY A PURSUE BINDING MAKES ITS HOLDER A PURSUER, AND NO WRITE MARKS
+    /// ITS WRITER'S OWN RECORD. A named writer that holds a binding of the
+    /// item in another mode, Review or Judge, is another writer for the
+    /// pursuer: at each of the four sites its write is made and marks the
+    /// pursuer's record, in the write's own transaction, and its own record
+    /// is as it was stored, whether it stood at a revision or at "started".
+    /// The pursuer's write marks no record, the holder's neither. A third
+    /// member's write, the operator's, and a write that names nobody mark
+    /// every record, the holder's too. A writer that holds a Pursue binding
+    /// and a Review binding of the item marks none, and the Pursue binding
+    /// counts while it is paused.
     #[tokio::test]
     async fn attention_item_write_by_a_holder_of_another_mode_marks_the_pursuers() {
         use attention_dsl::AttentionWeighingRecord as Record;
@@ -19061,49 +19112,298 @@ pub(super) mod tests {
                 .expect("bind")
                 .attention
         }
+
+        /// One member pursues an item that waits for `gate` and another
+        /// holds a binding of it in `mode`; both records are baselined at
+        /// the item's revision.
+        async fn pursued_and_attended(
+            mode: WorkAttentionMode,
+            gate: DateTime<Utc>,
+        ) -> (
+            Durable,
+            WorkItem,
+            WorkAttentionBinding,
+            WorkAttentionBinding,
+        ) {
+            let scene = Durable::new(true);
+            let (item, pursuer) = scene
+                .gated_goal("pursued by one, attended by another", gate)
+                .await;
+            let holder = bind_as(&scene, &item, session_target(), mode).await;
+            assert_eq!(holder.mode, mode);
+            let item = scene.item(&item).await;
+            for binding in [&pursuer, &holder] {
+                assert_eq!(
+                    scene.row(binding).expect("row").weighing,
+                    baselined_at(item.revision)
+                );
+            }
+            (scene, item, pursuer, holder)
+        }
+        /// The binding's ledger row as it is stored.
+        fn stored(scene: &Durable, binding: &WorkAttentionBinding) -> Option<StoredLedgerRow> {
+            scene
+                .ledger_rows()
+                .into_iter()
+                .find(|row| row.0 == binding.binding_id.as_str())
+        }
         let gate = Utc::now() + Duration::hours(1);
 
         for mode in [WorkAttentionMode::Review, WorkAttentionMode::Judge] {
-            let scene = Durable::new(true);
-            let (item, pursuer) = scene.goal("pursued by one, attended by another").await;
-            let other = bind_as(&scene, &item, session_target(), mode).await;
-            assert_eq!(other.mode, mode);
-            let item = scene.item(&item).await;
+            // The holder of that mode writes, at each site: the pursuer's
+            // record is marked, and the holder's own record is as it was
+            // stored.
+            for site in ITEM_WRITE_SITES {
+                let (scene, item, pursuer, holder) = pursued_and_attended(mode, gate).await;
+                let own = stored(&scene, &holder);
+                assert!(own.is_some(), "{mode:?}: the holder has a record");
+                let written = write_item_through(
+                    scene.store.as_ref(),
+                    site,
+                    &item,
+                    gate,
+                    written_by(member(&holder)),
+                )
+                .await;
+                assert!(written.is_ok(), "{mode:?} {site:?}: the write: {written:?}");
+                let written = written.expect("the write");
+                assert_eq!(written.revision, item.revision + 1);
+                assert_eq!(
+                    scene.row(&pursuer).expect("row").weighing.record,
+                    Record::NeverWeighed,
+                    "{mode:?} {site:?}: the write of a holder of that mode is another's for the pursuer"
+                );
+                assert_eq!(
+                    stored(&scene, &holder),
+                    own,
+                    "{mode:?} {site:?}: the write marks no record of its own writer"
+                );
+            }
+
+            // What the record left as it was says afterwards. It stands at
+            // the revision before the write, behind the item, exactly as
+            // after a write that carried no mark: the entry writes nothing
+            // into it, so it does not move it forward either. A decision
+            // asked for the holder's binding then answers as it does for
+            // any record behind its item, mark or no mark. What weighs the
+            // holder's own write is the call that weighs a pursuer's: it
+            // takes the record to the written revision, and nothing is owed.
+            let (scene, item, _, holder) = pursued_and_attended(mode, gate).await;
             assert_eq!(
-                scene.row(&pursuer).expect("row").weighing,
-                baselined_at(item.revision)
+                scene.decide(&holder, &item, 0),
+                AttentionTurnStartDecision::UpToDate,
+                "{mode:?}: the holder's record before its write"
             );
             let written = write_item_through(
                 scene.store.as_ref(),
                 ItemWriteSite::Update,
                 &item,
                 gate,
-                written_by(member(&other)),
+                written_by(member(&holder)),
             )
             .await
             .expect("the write");
-            assert_eq!(written.revision, item.revision + 1);
+            assert_eq!(
+                scene.row(&holder).expect("row").weighing,
+                baselined_at(item.revision)
+            );
+            let weighed = scene
+                .store
+                .weigh_attention_pursuer_write_at(
+                    &holder.work_ref.realm_id,
+                    &holder.work_ref.namespace,
+                    &holder.binding_id,
+                    holder.machine_state.revision,
+                    written.revision,
+                    Utc::now(),
+                )
+                .expect("the weighing of the holder's own write");
+            assert_eq!(weighed, baselined_at(written.revision));
+            assert_eq!(
+                scene.decide(&holder, &written, 0),
+                AttentionTurnStartDecision::UpToDate,
+                "{mode:?}: the holder's own write, weighed"
+            );
+            // Without that call the record is behind the item, and a
+            // decision asked for the binding starts a turn: the same answer
+            // as after an item write that carried no mark at all.
+            for marked in [true, false] {
+                let (scene, item, _, holder) = pursued_and_attended(mode, gate).await;
+                let mark = if marked {
+                    written_by(member(&holder))
+                } else {
+                    AttentionItemWriteMark::none()
+                };
+                let written = write_item_through(
+                    scene.store.as_ref(),
+                    ItemWriteSite::Update,
+                    &item,
+                    gate,
+                    mark,
+                )
+                .await
+                .expect("the write");
+                assert_eq!(
+                    scene.row(&holder).expect("row").weighing,
+                    baselined_at(item.revision)
+                );
+                assert_eq!(
+                    scene.decide(&holder, &written, 0),
+                    AttentionTurnStartDecision::Started { starts: 1 },
+                    "{mode:?}, marked {marked}: the holder's record behind its item, asked"
+                );
+            }
+
+            // The holder's record is left out whatever it says: a started
+            // record of the holder is as it was stored after its write too.
+            let (scene, item, pursuer, holder) = pursued_and_attended(mode, gate).await;
+            let item = scene.start_a_turn(&holder, &item).await;
+            let own = stored(&scene, &holder);
+            assert_eq!(
+                scene.row(&holder).expect("row").weighing.record,
+                Record::Started
+            );
+            write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                gate,
+                written_by(member(&holder)),
+            )
+            .await
+            .expect("the write of a holder whose turn runs");
+            assert_eq!(
+                stored(&scene, &holder),
+                own,
+                "{mode:?}: a started record of the writer"
+            );
             assert_eq!(
                 scene.row(&pursuer).expect("row").weighing.record,
                 Record::NeverWeighed,
-                "{mode:?}: the write of a holder of that mode is another's for the pursuer"
+                "{mode:?}: the pursuer's record beside it"
             );
-            // Every record of the item is offered the mark, the holder's
-            // own included: it stood at a revision and is taken back too.
+
+            // A record of the writer's own that does not read owes no mark
+            // and fails no write of its writer: the write is made, the
+            // pursuer's record is marked, and the damaged record is as it
+            // was. For a third member it is a mark that cannot be made.
+            let (scene, item, pursuer, holder) = pursued_and_attended(mode, gate).await;
+            let damaged = scene
+                .raw()
+                .execute(
+                    "UPDATE workgraph_attention_weighing SET weighing_json = '{'
+                      WHERE binding_id = ?1",
+                    rusqlite::params![holder.binding_id.as_str()],
+                )
+                .expect("the record");
+            assert_eq!(damaged, 1);
+            let own = stored(&scene, &holder);
+            let written = write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                gate,
+                written_by(member(&holder)),
+            )
+            .await
+            .expect("the write beside the writer's own damaged record");
+            assert_eq!(written.revision, item.revision + 1);
+            assert_eq!(stored(&scene, &holder), own);
             assert_eq!(
-                scene.row(&other).expect("row").weighing.record,
-                Record::NeverWeighed,
-                "{mode:?}: the holder's own record"
+                scene.row(&pursuer).expect("row").weighing.record,
+                Record::NeverWeighed
             );
-            // What that costs, as the store answers today: a decision asked
-            // for the holder's own binding after its own write starts a
-            // turn. The mark grants nothing by itself; whether a decision
-            // is ever asked for a binding of that mode is the host's.
+            let not_made = write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &written,
+                gate,
+                written_by(another_member()),
+            )
+            .await;
+            assert!(
+                matches!(
+                    &not_made,
+                    Err(AttentionMarkedWriteError::MarkNotMade { binding_id: Some(binding_id), .. })
+                        if binding_id == holder.binding_id.as_str()
+                ),
+                "{mode:?}: {not_made:?}"
+            );
+
+            // The pursuer writes: no record is marked, the holder's neither.
+            let (scene, item, pursuer, _) = pursued_and_attended(mode, gate).await;
+            let rows = scene.ledger_rows();
+            write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                gate,
+                written_by(member(&pursuer)),
+            )
+            .await
+            .expect("the pursuer's write");
             assert_eq!(
-                scene.decide(&other, &written, 0),
-                AttentionTurnStartDecision::Started { starts: 1 },
-                "{mode:?}: the holder's own record, asked"
+                scene.ledger_rows(),
+                rows,
+                "{mode:?}: a pursuer's write marks no record of the item"
             );
+
+            // A third member writes: every record is marked, the holder's
+            // too.
+            let (scene, item, pursuer, holder) = pursued_and_attended(mode, gate).await;
+            write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                gate,
+                written_by(another_member()),
+            )
+            .await
+            .expect("a third member's write");
+            for binding in [&pursuer, &holder] {
+                assert_eq!(
+                    scene.row(binding).expect("row").weighing.record,
+                    Record::NeverWeighed,
+                    "{mode:?}: a third member's write marks every record"
+                );
+            }
+
+            // The operator's write marks every record as well, and a write
+            // that names nobody leaves no record out for a writer.
+            let (scene, item, pursuer, holder) = pursued_and_attended(mode, gate).await;
+            write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                gate,
+                written_by(operator()),
+            )
+            .await
+            .expect("the operator's write");
+            for binding in [&pursuer, &holder] {
+                assert_eq!(
+                    scene.row(binding).expect("row").weighing.record,
+                    Record::NeverWeighed,
+                    "{mode:?}: the operator's write marks every record"
+                );
+            }
+            let (scene, item, pursuer, holder) = pursued_and_attended(mode, gate).await;
+            write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                gate,
+                written_by_nobody_named(),
+            )
+            .await
+            .expect("a write that names nobody");
+            for binding in [&pursuer, &holder] {
+                assert_eq!(
+                    scene.row(binding).expect("row").weighing.record,
+                    Record::NeverWeighed,
+                    "{mode:?}: a write that names nobody marks every record"
+                );
+            }
         }
 
         // One writer holds a Pursue binding, paused, and a Review binding of
@@ -19140,7 +19440,9 @@ pub(super) mod tests {
     /// every site the operator's write is marked at its revision beside
     /// the operator's name while a start is outstanding; a write that
     /// carries no mark marks nothing; and a store that holds no witness
-    /// marks nothing.
+    /// marks nothing. No write marks its writer's own record: the holder of
+    /// a Review or a Judge binding marks the pursuer's record and leaves
+    /// its own as it was, at every site; a third member marks both.
     #[tokio::test]
     async fn attention_item_write_in_the_memory_store_follows_the_same_rules() {
         use attention_dsl::AttentionWeighingRecord as Record;
@@ -19359,24 +19661,126 @@ pub(super) mod tests {
                 .expect("bind")
                 .attention
         }
+        async fn stored_row_of(
+            scene: &Scene,
+            binding: &WorkAttentionBinding,
+        ) -> AttentionLedgerRow {
+            let key = super::attention_key(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                &binding.binding_id,
+            );
+            scene
+                .store
+                .inner
+                .read()
+                .await
+                .attention_weighing
+                .get(&key)
+                .cloned()
+                .expect("row")
+        }
+        // No write marks its writer's own record, in this store too. The
+        // holder of a Review binding only, and of a Judge binding only,
+        // writes: the pursuer's record is marked and the holder's own is as
+        // it was. The pursuer writes: no record is marked. A third member
+        // writes: every record is marked, the holder's too.
         for mode in [WorkAttentionMode::Review, WorkAttentionMode::Judge] {
-            let scene = Scene::new("attended in another mode").await;
+            for site in ITEM_WRITE_SITES {
+                let scene = Scene::new("attended in another mode").await;
+                let other = bind_in_memory(&scene, session_target(), mode).await;
+                assert_eq!(stored_row(&scene).await.weighing.record, Record::Baselined);
+                let own = stored_row_of(&scene, &other).await;
+                assert_eq!(own.weighing.record, Record::Baselined);
+                let mut item = scene.item.clone();
+                if site == ItemWriteSite::Readiness {
+                    // The item waits for the gate from here on. The write
+                    // carries no mark and marks nothing.
+                    item = scene
+                        .service
+                        .update(UpdateWorkItemRequest {
+                            id: item.id.clone(),
+                            realm_id: None,
+                            namespace: None,
+                            expected_revision: item.revision,
+                            title: None,
+                            description: None,
+                            priority: None,
+                            completion_policy: None,
+                            labels: None,
+                            due_at: None,
+                            not_before: Some(gate),
+                            snoozed_until: None,
+                            finish_by: None,
+                            external_refs: Vec::new(),
+                        })
+                        .await
+                        .expect("the gate");
+                    assert_eq!(stored_row_of(&scene, &other).await, own);
+                }
+                let holder = AttentionWriter::Member(other.target.owner_key().expect("target key"));
+                let written =
+                    write_item_through(scene.store.as_ref(), site, &item, gate, written_by(holder))
+                        .await;
+                assert!(written.is_ok(), "{mode:?} {site:?}: the write: {written:?}");
+                assert_eq!(
+                    stored_row(&scene).await.weighing.record,
+                    Record::NeverWeighed,
+                    "{mode:?} {site:?}: the write of a holder of that mode is another's for the pursuer"
+                );
+                assert_eq!(
+                    stored_row_of(&scene, &other).await,
+                    own,
+                    "{mode:?} {site:?}: the write marks no record of its own writer"
+                );
+            }
+
+            let scene = Scene::new("attended in another mode, written by the pursuer").await;
             let other = bind_in_memory(&scene, session_target(), mode).await;
-            assert_eq!(stored_row(&scene).await.weighing.record, Record::Baselined);
-            let holder = AttentionWriter::Member(other.target.owner_key().expect("target key"));
+            let before = (
+                stored_row(&scene).await,
+                stored_row_of(&scene, &other).await,
+            );
+            let pursuer =
+                AttentionWriter::Member(scene.binding.target.owner_key().expect("target key"));
             write_item_through(
                 scene.store.as_ref(),
                 ItemWriteSite::Update,
                 &scene.item,
                 gate,
-                written_by(holder),
+                written_by(pursuer),
             )
             .await
-            .expect("the write");
+            .expect("the pursuer's write");
+            assert_eq!(
+                (
+                    stored_row(&scene).await,
+                    stored_row_of(&scene, &other).await
+                ),
+                before,
+                "{mode:?}: a pursuer's write marks no record of the item"
+            );
+
+            let scene = Scene::new("attended in another mode, written by a third").await;
+            let other = bind_in_memory(&scene, session_target(), mode).await;
+            write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &scene.item,
+                gate,
+                written_by(another_member()),
+            )
+            .await
+            .expect("a third member's write");
             assert_eq!(
                 stored_row(&scene).await.weighing.record,
                 Record::NeverWeighed,
-                "{mode:?}: the write of a holder of that mode is another's for the pursuer"
+                "{mode:?}: a third member's write marks the pursuer's record"
+            );
+            assert_eq!(
+                stored_row_of(&scene, &other).await.weighing.record,
+                Record::NeverWeighed,
+                "{mode:?}: a third member's write marks the holder's record too"
             );
         }
         let scene = Scene::new("pursued and reviewed by one member").await;

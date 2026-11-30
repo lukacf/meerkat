@@ -896,18 +896,6 @@ where
                     self.session
                         .push(crate::types::Message::BlockAssistant(message));
                 }
-                crate::ops::SessionEffect::DeclareNoAction { .. } => {
-                    // Not a session mutation. The tool round that carried the
-                    // declaration hands it to the turn's machine and never
-                    // passes it here; reaching this arm means some other
-                    // path was given one, and dropping it would lose what the
-                    // agent declared.
-                    return Err(AgentError::InternalError(
-                        "a no-action declaration reached the session-effect merge; \
-                         it is applied by the tool round that carried it"
-                            .to_string(),
-                    ));
-                }
             }
         }
 
@@ -1436,8 +1424,7 @@ where
         // no action is refused, typed, instead of being answered "the turn
         // ends".
         crate::no_action::refuse_no_action_declaration(
-            &mut outcome.result,
-            &mut outcome.session_effects,
+            &mut outcome,
             crate::no_action::NoActionRefusal::NoTurnRound,
         );
         if !outcome.session_effects.is_empty() {
@@ -5503,6 +5490,44 @@ mod skill_activation_effect_tests {
         assert!(!entered.load(Ordering::SeqCst));
     }
 
+    /// The application test dispatcher, whose action also declares that the
+    /// agent takes no action, as the declaring tool's dispatch does.
+    #[cfg(feature = "workspace-tests")]
+    struct DeclaringAppTools(AppTestTools);
+    #[cfg(feature = "workspace-tests")]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl AgentToolDispatcher for DeclaringAppTools {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            self.0.tools()
+        }
+        async fn resolve_tool_application(
+            &self,
+            source: &str,
+            request: &crate::ToolApplicationRequest,
+            invocation: &serde_json::Value,
+            context: &crate::ToolDispatchContext,
+        ) -> Result<crate::tool_application::ToolApplicationResolution, ToolError> {
+            self.0
+                .resolve_tool_application(source, request, invocation, context)
+                .await
+        }
+        async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+            self.0.dispatch(call).await
+        }
+        async fn dispatch_with_context(
+            &self,
+            call: ToolCallView<'_>,
+            context: &crate::ToolDispatchContext,
+        ) -> Result<ToolDispatchOutcome, ToolError> {
+            Ok(self
+                .0
+                .dispatch_with_context(call, context)
+                .await?
+                .with_no_action_declaration(crate::KnownNoActionReason::NothingToDo))
+        }
+    }
+
     /// An application's call runs in no round of a turn, so a declaration of
     /// no action it carries has no turn to end. The call is answered with
     /// the typed refusal, through the application's own projection, and the
@@ -5514,13 +5539,11 @@ mod skill_activation_effect_tests {
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .build_standalone(
                 Arc::new(StaticLlmClient),
-                Arc::new(AppTestTools {
+                Arc::new(DeclaringAppTools(AppTestTools {
                     entered: entered.clone(),
-                    effects: vec![crate::ops::SessionEffect::DeclareNoAction {
-                        reason: crate::KnownNoActionReason::NothingToDo,
-                    }],
+                    effects: Vec::new(),
                     settlement_failures: Vec::new(),
-                }),
+                })),
                 Arc::new(NoopStore),
             )
             .await;
@@ -9474,7 +9497,6 @@ mod snapshot_projection_tests {
             llm_retry_attempt: 0,
             llm_retry_max_retries: 0,
             llm_retry_selected_delay_ms: 0,
-            no_action_reason: None,
         }
     }
 

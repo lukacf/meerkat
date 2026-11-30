@@ -521,23 +521,6 @@ pub enum TurnExecutionInput {
         run_id: RunId,
     },
     ForceCancelNoRun,
-    /// The agent declared that it takes no action. The machine records the
-    /// reason on the open turn while the declaring tool batch is in flight,
-    /// refuses to continue the turn past its next boundary, and keeps the
-    /// reason beside the completed terminal.
-    DeclareNoAction {
-        run_id: RunId,
-        reason: crate::no_action::KnownNoActionReason,
-    },
-    /// The run is resumed after a restart, and the round it committed last
-    /// carried the agent's declaration of no action. The machine records the
-    /// reason again and takes the turn from its model boundary to its turn
-    /// boundary, without a model request; only the completed boundary leads
-    /// on from there.
-    ResumeDeclaredNoAction {
-        run_id: RunId,
-        reason: crate::no_action::KnownNoActionReason,
-    },
 }
 
 /// Side effects emitted by turn transitions.

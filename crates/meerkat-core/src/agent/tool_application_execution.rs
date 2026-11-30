@@ -317,8 +317,7 @@ impl<T: AgentToolDispatcher + ?Sized + 'static> AppExecution<T> {
         // An application's call runs in no round of a turn: a declaration of
         // no action has no turn to end, and the call is answered so.
         crate::no_action::refuse_no_action_declaration(
-            &mut outcome.result,
-            &mut outcome.session_effects,
+            &mut outcome,
             crate::no_action::NoActionRefusal::NoTurnRound,
         );
         // Transfer effects immediately, before any post-hook await can fail.

@@ -4,13 +4,13 @@
 //! nothing calls this tool with a reason from a closed set. The call ends the
 //! turn: no further model request follows, and the run completes carrying the
 //! declared reason as typed data. The reason travels as the tool's typed
-//! arguments and as a typed session effect; nothing is read from the agent's
-//! prose.
+//! arguments and, typed, on the dispatch's outcome beside the tool's answer;
+//! nothing is read from the agent's prose.
 
 use crate::builtin::{BuiltinTool, BuiltinToolError, ToolOutput};
 use async_trait::async_trait;
 use meerkat_core::types::{ToolProvenance, ToolSourceKind};
-use meerkat_core::{KnownNoActionReason, NO_ACTION_TOOL_NAME, SessionEffect, ToolDef};
+use meerkat_core::{KnownNoActionReason, NO_ACTION_TOOL_NAME, ToolDef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -114,15 +114,30 @@ impl BuiltinTool for NoActionTool {
         // where it cannot (the turn is suspended, the run owes an answer in
         // a required form, the call is in no round of a turn), the owner
         // replaces this answer with a typed refusal.
-        Ok(ToolOutput::JsonWithEffects {
-            value: json!({
-                "declared": "no_action",
-                "reason": reason.as_str(),
-                "turn": "ends"
-            }),
-            session_effects: vec![SessionEffect::DeclareNoAction { reason }],
-        })
+        Ok(ToolOutput::Json(declared_answer(reason)))
     }
+
+    /// The declaration this tool's answer states: the reason of an answer it
+    /// authored, and nothing for any other output.
+    fn no_action_declaration_for_output(&self, output: &ToolOutput) -> Option<KnownNoActionReason> {
+        match output {
+            ToolOutput::Json(value) => KnownNoActionReason::ALL
+                .into_iter()
+                .find(|reason| *value == declared_answer(*reason)),
+            ToolOutput::Blocks(_)
+            | ToolOutput::JsonWithEffects { .. }
+            | ToolOutput::JsonRenderedAsText { .. } => None,
+        }
+    }
+}
+
+/// The tool's answer for a declared `reason`.
+fn declared_answer(reason: KnownNoActionReason) -> Value {
+    json!({
+        "declared": "no_action",
+        "reason": reason.as_str(),
+        "turn": "ends"
+    })
 }
 
 #[cfg(test)]
@@ -131,23 +146,38 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn every_reason_is_declared_as_one_typed_effect() {
+    async fn every_reason_is_declared_typed_beside_the_answer() {
         for reason in KnownNoActionReason::ALL {
-            let output = NoActionTool::new()
+            let tool = NoActionTool::new();
+            let output = tool
                 .call(json!({ "reason": reason.as_str() }))
                 .await
                 .unwrap();
-            let ToolOutput::JsonWithEffects {
-                value,
-                session_effects,
-            } = output
-            else {
-                panic!("the declaration is a typed effect");
+            assert_eq!(tool.no_action_declaration_for_output(&output), Some(reason));
+            let ToolOutput::Json(value) = output else {
+                panic!("the answer is plain JSON: the declaration is no session effect");
             };
             assert_eq!(value["reason"], json!(reason.as_str()));
+        }
+    }
+
+    /// Only an answer this tool authored states a declaration.
+    #[test]
+    fn another_output_states_no_declaration() {
+        let tool = NoActionTool::new();
+        for output in [
+            ToolOutput::Json(json!({ "declared": "no_action", "reason": "did_nothing" })),
+            ToolOutput::Json(json!({ "reason": "nothing_to_do" })),
+            ToolOutput::Json(json!("nothing_to_do")),
+            ToolOutput::JsonRenderedAsText {
+                value: declared_answer(KnownNoActionReason::NothingToDo),
+                text: "nothing_to_do".into(),
+            },
+        ] {
             assert_eq!(
-                session_effects,
-                vec![SessionEffect::DeclareNoAction { reason }]
+                tool.no_action_declaration_for_output(&output),
+                None,
+                "{output:?}"
             );
         }
     }

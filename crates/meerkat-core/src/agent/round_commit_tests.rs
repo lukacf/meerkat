@@ -217,16 +217,16 @@ impl AgentToolDispatcher for RecordingTools {
     ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
         match call.name {
             // The declaring tool, answering as the builtin does: its own
-            // answer says the turn ends, and the declaration is a typed
-            // effect.
+            // answer says the turn ends, and the declaration rides typed on
+            // the dispatch's outcome.
             meerkat_core::NO_ACTION_TOOL_NAME => {
                 let args: serde_json::Value = serde_json::from_str(call.args.get()).unwrap();
                 let reason = meerkat_core::KnownNoActionReason::from_word(
                     args["reason"].as_str().expect("a reason"),
                 )
                 .expect("a reason this build knows");
-                Ok(meerkat_core::ToolDispatchOutcome::new(
-                    ToolResult::new(
+                Ok(
+                    meerkat_core::ToolDispatchOutcome::sync_result(ToolResult::new(
                         call.id.to_string(),
                         serde_json::json!({
                             "declared": "no_action",
@@ -235,10 +235,9 @@ impl AgentToolDispatcher for RecordingTools {
                         })
                         .to_string(),
                         false,
-                    ),
-                    Vec::new(),
-                    vec![meerkat_core::SessionEffect::DeclareNoAction { reason }],
-                ))
+                    ))
+                    .with_no_action_declaration(reason),
+                )
             }
             // A call that waits for an external callback: it suspends the
             // turn.

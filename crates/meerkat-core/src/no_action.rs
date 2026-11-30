@@ -29,10 +29,10 @@ pub const NO_ACTION_TOOL_NAME: &str = "no_action";
 /// turn that called other tools before it declared still carries the reason,
 /// and the run's tool-call count says what else ran.
 ///
-/// It has a serialized form only because the session effect that carries it
-/// has one; no stored holder and no wire carries a declaring effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// It has no serialized form: it travels on a tool dispatch's outcome and
+/// through the turn-state handle to the machine, and nothing stores or sends
+/// it. A sixth word is a new variant here and a longer [`Self::ALL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KnownNoActionReason {
     /// What woke the agent needs nothing done.
     NothingToDo,
@@ -103,7 +103,9 @@ pub enum NoActionReason {
     WaitingOnAnother,
     /// Something newer has replaced it.
     Superseded,
-    /// A word this build does not know, as it was written.
+    /// A word this build does not know, as it was written. Decoding never
+    /// builds it around a word this build knows; one built that way by hand
+    /// writes the same word as the known variant and is not equal to it.
     Unrecognized(String),
 }
 
@@ -224,6 +226,7 @@ impl NoActionDeclaration {
 /// Why a declaration was not recorded. The declaring call is answered with
 /// one of these, typed, and the turn does not end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum NoActionRefusal {
     /// A call of the same batch suspended the turn for an external callback:
     /// the turn is suspended, not ended.
@@ -234,6 +237,9 @@ pub enum NoActionRefusal {
     /// The call was dispatched outside a round of an agent's turn: there is
     /// no turn round whose end could end the turn.
     NoTurnRound,
+    /// The turn's authority does not record a declaration: a host's own
+    /// turn-state handle that has no machine field for it.
+    NotSupported,
 }
 
 impl NoActionRefusal {
@@ -244,6 +250,7 @@ impl NoActionRefusal {
             Self::TurnSuspended => "turn_suspended",
             Self::OutputFormRequired => "output_form_required",
             Self::NoTurnRound => "no_turn_round",
+            Self::NotSupported => "not_supported",
         }
     }
 
@@ -264,6 +271,10 @@ impl NoActionRefusal {
                 "not recorded: this call was not made in a round of a turn, so there is no turn \
                  to end"
             }
+            Self::NotSupported => {
+                "not recorded: this host's turn authority does not record a declaration of no \
+                 action; answer in prose instead"
+            }
         }
     }
 
@@ -280,29 +291,26 @@ impl NoActionRefusal {
 }
 
 /// Refuse a declaration that the path it arrived on cannot record: take the
-/// declaration out of the call's effects and answer the call with the typed
+/// declaration out of the call's outcome and answer the call with the typed
 /// refusal, as an error result. Returns whether the call had declared.
 ///
-/// Every consumer of a tool call's effects either hands a declaration to the
+/// Every owner of a tool call's outcome either hands its declaration to the
 /// turn's machine or refuses it here; none drops it and none lets the tool's
 /// own answer ("the turn ends") stand for a turn that does not end.
 pub(crate) fn refuse_no_action_declaration(
-    result: &mut crate::types::ToolResult,
-    effects: &mut Vec<crate::ops::SessionEffect>,
+    outcome: &mut crate::ops::ToolDispatchOutcome,
     refusal: NoActionRefusal,
 ) -> bool {
-    let before = effects.len();
-    effects.retain(|effect| !matches!(effect, crate::ops::SessionEffect::DeclareNoAction { .. }));
-    if effects.len() == before {
+    if outcome.take_no_action_declaration().is_none() {
         return false;
     }
     let mut refused = crate::types::ToolResult::new(
-        result.tool_use_id.clone(),
+        outcome.result.tool_use_id.clone(),
         refusal.answer().to_string(),
         true,
     );
-    refused.settlement_failures = std::mem::take(&mut result.settlement_failures);
-    *result = refused;
+    refused.settlement_failures = std::mem::take(&mut outcome.result.settlement_failures);
+    outcome.result = refused;
     true
 }
 
@@ -373,23 +381,26 @@ mod tests {
 
     #[test]
     fn a_refused_declaration_is_taken_out_and_answered_typed() {
-        let mut result = crate::types::ToolResult::new(
-            "call-1".to_string(),
-            r#"{"declared":"no_action","turn":"ends"}"#.to_string(),
-            false,
+        let mut outcome =
+            crate::ops::ToolDispatchOutcome::sync_result(crate::types::ToolResult::new(
+                "call-1".to_string(),
+                r#"{"declared":"no_action","turn":"ends"}"#.to_string(),
+                false,
+            ))
+            .with_no_action_declaration(KnownNoActionReason::NothingToDo);
+        assert_eq!(
+            outcome.no_action_declaration(),
+            Some(KnownNoActionReason::NothingToDo)
         );
-        let mut effects = vec![crate::ops::SessionEffect::DeclareNoAction {
-            reason: KnownNoActionReason::NothingToDo,
-        }];
         assert!(refuse_no_action_declaration(
-            &mut result,
-            &mut effects,
+            &mut outcome,
             NoActionRefusal::TurnSuspended
         ));
-        assert!(effects.is_empty());
-        assert!(result.is_error);
-        assert_eq!(result.tool_use_id, "call-1");
-        let body: serde_json::Value = serde_json::from_str(&result.text_content()).unwrap();
+        assert_eq!(outcome.no_action_declaration(), None);
+        assert!(outcome.session_effects.is_empty());
+        assert!(outcome.result.is_error);
+        assert_eq!(outcome.result.tool_use_id, "call-1");
+        let body: serde_json::Value = serde_json::from_str(&outcome.result.text_content()).unwrap();
         assert_eq!(body["recorded"], false);
         assert_eq!(body["refusal"], "turn_suspended");
         assert!(
@@ -398,14 +409,13 @@ mod tests {
         );
 
         // A call that declared nothing is left as it is.
-        let mut untouched =
-            crate::types::ToolResult::new("call-2".to_string(), "ok".to_string(), false);
-        let mut none = Vec::new();
+        let mut untouched = crate::ops::ToolDispatchOutcome::sync_result(
+            crate::types::ToolResult::new("call-2".to_string(), "ok".to_string(), false),
+        );
         assert!(!refuse_no_action_declaration(
             &mut untouched,
-            &mut none,
             NoActionRefusal::NoTurnRound
         ));
-        assert!(!untouched.is_error);
+        assert!(!untouched.result.is_error);
     }
 }

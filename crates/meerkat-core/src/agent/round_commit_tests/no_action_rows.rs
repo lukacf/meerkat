@@ -3,8 +3,8 @@
 //! resumed after a restart ends.
 //!
 //! The declaring tool of these rows answers as the builtin does: its own
-//! answer says the turn ends, and the declaration is one typed session
-//! effect.
+//! answer says the turn ends, and the declaration rides typed on the
+//! dispatch's outcome.
 
 use super::*;
 use meerkat_core::{KnownNoActionReason, NO_ACTION_TOOL_NAME, NoActionDeclaration};
@@ -500,8 +500,8 @@ enum ReleasedSessionEffect {
 /// external callback is not recorded, and its call is answered so, typed:
 /// the turn is suspended, not ended. The staged batch, the one stored holder
 /// of a round's session effects, holds the sibling's effect and no value the
-/// released reader does not know; the declaring effect itself is one that
-/// reader refuses.
+/// released reader does not know: a declaration is no session effect and
+/// nothing stores it.
 #[tokio::test]
 async fn a_declaration_beside_a_suspending_call_is_answered_not_recorded_and_never_staged() {
     let client = ScriptedClient::new(vec![
@@ -558,13 +558,6 @@ async fn a_declaration_beside_a_suspending_call_is_answered_not_recorded_and_nev
         ),
         "the batch stages the sibling's effect and nothing else: {effects:?}"
     );
-    // The declaring effect is a value that reader does not know: had it
-    // been staged, the released reader would have refused the record.
-    let declaring = serde_json::to_value(meerkat_core::SessionEffect::DeclareNoAction {
-        reason: KnownNoActionReason::NothingToDo,
-    })
-    .expect("the effect encodes");
-    assert!(serde_json::from_value::<ReleasedSessionEffect>(declaring).is_err());
 }
 
 /// A run that must answer in a required output form cannot end by declaring
@@ -639,9 +632,14 @@ async fn a_declaration_in_a_call_the_host_dispatches_is_refused_typed() {
         .await
         .expect("the host call is answered, not failed");
     assert_refused(&outcome.result, "no_turn_round");
+    assert_eq!(
+        outcome.no_action_declaration(),
+        None,
+        "nothing of the declaration is left on the outcome"
+    );
     assert!(
         outcome.session_effects.is_empty(),
-        "nothing of the declaration is left: {:?}",
+        "and no session effect stands in for it: {:?}",
         outcome.session_effects
     );
     assert_eq!(
@@ -649,4 +647,102 @@ async fn a_declaration_in_a_call_the_host_dispatches_is_refused_typed() {
         vec![("host-1".to_string(), None)],
         "the call ran once, outside any round"
     );
+}
+
+/// An agent on a turn authority that records no declaration, as a host's
+/// own authority without a machine field for one.
+async fn build_agent_recording_no_declaration(
+    session: Session,
+    client: &Arc<ScriptedClient>,
+    tools: &Arc<RecordingTools>,
+    checkpointer: Option<Arc<RecordingCheckpointer>>,
+    content_turn: bool,
+) -> TestAgent {
+    let mut builder = AgentBuilder::new()
+        .resume_session(session)
+        .with_turn_state_handle(Arc::new(
+            crate::agent::test_turn_state_handle::TestTurnStateHandle::recording_no_declaration(),
+        ));
+    if content_turn {
+        builder = builder.with_runtime_execution_kind_for_test(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        );
+    }
+    if let Some(checkpointer) = checkpointer {
+        builder = builder.with_checkpointer(checkpointer);
+    }
+    builder
+        .build_standalone(Arc::clone(client), Arc::clone(tools), Arc::new(NoopStore))
+        .await
+}
+
+/// A turn authority that records no declaration cannot end a turn by one:
+/// the declaring call is answered with the typed refusal, the turn goes on,
+/// and the run ends with the model's own answer and without a declaration.
+#[tokio::test]
+async fn an_authority_that_records_no_declaration_refuses_it_and_the_turn_goes_on() {
+    let client = ScriptedClient::new(vec![
+        Step::Tools(vec![(
+            "call-na",
+            NO_ACTION_TOOL_NAME,
+            r#"{"reason":"nothing_to_do"}"#,
+        )]),
+        Step::Answer("nothing here needs me"),
+    ]);
+    let tools = RecordingTools::new(declaring_tools(), None);
+    let mut agent =
+        build_agent_recording_no_declaration(fresh_session(), &client, &tools, None, true).await;
+    let result = agent
+        .run("start".into())
+        .await
+        .expect("the run completes with the model's answer");
+
+    assert_eq!(
+        client.calls(),
+        2,
+        "the declaring turn and the turn after the refusal"
+    );
+    assert_eq!(result.no_action, None, "the run did not end as declared");
+    assert_eq!(result.text, "nothing here needs me");
+    let results = tool_results(agent.session());
+    assert_refused(result_of(&results, "call-na"), "not_supported");
+}
+
+/// A cursor that carries a declaration, resumed on a turn authority that
+/// records none: the run cannot end as declared there, so it asks the model,
+/// as a run resumed without the member does.
+#[tokio::test]
+async fn a_resumed_run_on_an_authority_that_records_no_declaration_asks_the_model() {
+    let live = declared_run(vec![(
+        "call-na",
+        NO_ACTION_TOOL_NAME,
+        r#"{"reason":"already_done"}"#,
+    )])
+    .await;
+    let (tail, receipt) = live.after_tools.clone();
+    let cursor = cursor_of(&tail).expect("the commit after the tools");
+    assert_eq!(
+        cursor.loop_state.no_action,
+        declared(KnownNoActionReason::AlreadyDone)
+    );
+
+    let client = ScriptedClient::new(vec![Step::Answer("it is done already")]);
+    let tools = RecordingTools::new(declaring_tools(), None);
+    let mut agent = build_agent_recording_no_declaration(
+        tail,
+        &client,
+        &tools,
+        Some(RecordingCheckpointer::new()),
+        false,
+    )
+    .await;
+    let resumed = agent
+        .resume_run(cursor, receipt, None, None, Vec::new())
+        .await
+        .expect("the resumed run completes");
+
+    assert_eq!(client.calls(), 1, "the model is asked");
+    assert!(tools.dispatched().is_empty(), "no tool runs again");
+    assert_eq!(resumed.no_action, None);
+    assert_eq!(resumed.text, "it is done already");
 }

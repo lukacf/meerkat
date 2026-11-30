@@ -256,6 +256,22 @@ pub trait BuiltinTool: Send + Sync {
     fn async_ops_for_output(&self, _output: &ToolOutput) -> Vec<AsyncOpRef> {
         Vec::new()
     }
+
+    /// The declaration that the agent takes no action, when this call's
+    /// output states one.
+    ///
+    /// Default is none: only the declaring tool states a declaration. Its
+    /// registration owner (the composite dispatcher) attaches it to the
+    /// dispatch's outcome
+    /// ([`meerkat_core::ToolDispatchOutcome::with_no_action_declaration`]),
+    /// and the turn's owner records it or answers the call with a typed
+    /// refusal.
+    fn no_action_declaration_for_output(
+        &self,
+        _output: &ToolOutput,
+    ) -> Option<meerkat_core::KnownNoActionReason> {
+        None
+    }
 }
 
 /// The single native entry step of a built-in leaf, spent once immediately

@@ -1008,6 +1008,10 @@ struct CallingLlmToolBatch {
     /// started it, for the round commit's cursor.
     pending_ops_by_call: Vec<crate::session::RoundPendingOperation>,
     accumulated_session_effects: Vec<crate::ops::SessionEffect>,
+    /// The declaration of no action the batch's calls stated, the last one
+    /// standing. `None` in a batch that suspends for an external callback:
+    /// every declaration of such a batch was refused.
+    no_action_declared: Option<crate::no_action::KnownNoActionReason>,
     callback_pending: Vec<crate::error::PendingCallbackToolCall>,
     deferred_failure: Option<crate::session::DeferredToolBatchFailureKind>,
 }
@@ -2203,13 +2207,20 @@ where
                 // The committed round's tools recorded a declaration of no
                 // action: the resumed run ends as declared, at its boundary,
                 // without a model request. A word this build does not know
-                // names no reason its turn machine can record, so the run
-                // continues as one without the member: with its next model
-                // request.
-                self.pending_resumed_no_action = loop_state
+                // names no reason its turn machine can record, and a turn
+                // authority that records no declaration cannot end the turn
+                // by one: either way the run continues as one without the
+                // member, with its next model request.
+                let carried = loop_state
                     .no_action
                     .as_ref()
                     .and_then(|declaration| declaration.reason.known());
+                self.pending_resumed_no_action = match carried {
+                    Some(reason) if self.runtime_turn_authority()?.records_no_action() => {
+                        Some(reason)
+                    }
+                    _ => None,
+                };
                 let lost_calls = loop_state
                     .pending_ops
                     .iter()
@@ -3506,8 +3517,7 @@ where
     ) -> Result<Option<crate::no_action::NoActionDeclaration>, AgentError> {
         Ok(self
             .runtime_turn_authority()?
-            .scalars()
-            .no_action_reason
+            .no_action_reason()
             .map(crate::no_action::NoActionDeclaration::new))
     }
 
@@ -7142,10 +7152,14 @@ where
     ) -> Result<RunResult, AgentError> {
         let declaring_turn = carried_turn_count.saturating_sub(1);
         self.observe_cancel_after_boundary_request(run_id)?;
-        self.apply_turn_input(TurnExecutionInput::ResumeDeclaredNoAction {
-            run_id: run_id.clone(),
-            reason,
-        })?;
+        self.runtime_turn_authority()?
+            .resume_declared_no_action(run_id.clone(), reason)
+            .map_err(|err| {
+                AgentError::InternalError(format!(
+                    "runtime turn-state handle rejected the declaration of no action a resumed \
+                     run carried ({reason}): {err}"
+                ))
+            })?;
         if let Err(error) = self
             .drain_turn_boundary(declaring_turn, event_tx.as_ref())
             .await
@@ -8385,6 +8399,14 @@ where
         let (mut result, mut effects, async_ops) = match dispatched {
             Ok(mut outcome) => {
                 outcome.clear_terminal_cause();
+                // A decided consent's retained attempt runs at a boundary, in
+                // no round of the turn: no batch ends with it, so a
+                // declaration of no action it carries is refused, typed, and
+                // the turn goes on.
+                crate::no_action::refuse_no_action_declaration(
+                    &mut outcome,
+                    crate::no_action::NoActionRefusal::NoTurnRound,
+                );
                 (outcome.result, outcome.session_effects, outcome.async_ops)
             }
             Err(error) => (
@@ -8394,14 +8416,6 @@ where
             ),
         };
         result.tool_use_id.clone_from(&tool_use_id);
-        // A decided consent's retained attempt runs at a boundary, in no
-        // round of the turn: no batch ends with it, so a declaration of no
-        // action it carries is refused, typed, and the turn goes on.
-        crate::no_action::refuse_no_action_declaration(
-            &mut result,
-            &mut effects,
-            crate::no_action::NoActionRefusal::NoTurnRound,
-        );
         let provenance = self
             .tools
             .tools()
@@ -11058,7 +11072,8 @@ where
         // staged: the tool's own answer says the turn ends, and here it does
         // not. A call of the batch that waits for an external callback
         // suspends the turn; a run that owes an answer in a required output
-        // form cannot end without it.
+        // form cannot end without it; a turn authority that records no
+        // declaration cannot end the turn by one.
         let no_action_refusal = if dispatch_results
             .iter()
             .any(|(_, _, result, _)| matches!(result, Err(error) if error.is_callback_pending()))
@@ -11066,20 +11081,26 @@ where
             Some(crate::no_action::NoActionRefusal::TurnSuspended)
         } else if self.config.output_schema.is_some() {
             Some(crate::no_action::NoActionRefusal::OutputFormRequired)
+        } else if !self.runtime_turn_authority()?.records_no_action() {
+            Some(crate::no_action::NoActionRefusal::NotSupported)
         } else {
             None
         };
+        // A declaration that the agent takes no action is not a session
+        // mutation and rides on no effect: it goes to the turn's machine once
+        // the round's effects are applied. The last declaration of a batch
+        // stands.
+        let mut no_action_declared = None;
         for (_, tc, dispatch_result, duration_ms) in dispatch_results {
             let mut tool_session_effects = Vec::new();
             let mut timed_out_ms = None;
             let mut tool_result = match dispatch_result {
                 Ok(mut outcome) => {
                     if let Some(refusal) = no_action_refusal {
-                        crate::no_action::refuse_no_action_declaration(
-                            &mut outcome.result,
-                            &mut outcome.session_effects,
-                            refusal,
-                        );
+                        crate::no_action::refuse_no_action_declaration(&mut outcome, refusal);
+                    }
+                    if let Some(reason) = outcome.take_no_action_declaration() {
+                        no_action_declared = Some(reason);
                     }
                     if let Some(crate::ops::ToolDispatchTerminalCause::RuntimeToolError { error }) =
                         outcome.terminal_cause()
@@ -11309,6 +11330,7 @@ where
             pending_op_refs: all_async_ops,
             pending_ops_by_call,
             accumulated_session_effects,
+            no_action_declared,
             callback_pending,
             deferred_failure,
         })
@@ -11328,6 +11350,7 @@ where
             pending_op_refs,
             pending_ops_by_call,
             accumulated_session_effects,
+            no_action_declared,
             mut callback_pending,
             deferred_failure,
         } = batch;
@@ -11362,29 +11385,12 @@ where
             .iter()
             .any(|r| r.wait_policy == crate::ops::WaitPolicy::Barrier);
 
-        // A declaration that the agent takes no action is not a session
-        // mutation: it goes to the turn's machine once the round's other
-        // effects are applied. The last declaration of a batch stands. A
-        // batch that suspends for an external callback carries none: the
-        // turn does not end there, and the agent can declare when it
-        // resumes.
-        let no_action_declared =
-            accumulated_session_effects
-                .iter()
-                .rev()
-                .find_map(|effect| match effect {
-                    crate::ops::SessionEffect::DeclareNoAction { reason } => Some(*reason),
-                    _ => None,
-                });
-
         // Apply state-mutating effects before ToolResults, but
         // defer transcript-producing assistant blocks until
         // after ToolResults so provider tool-call adjacency is
         // preserved.
-        let (post_tool_effects, pre_tool_effects): (Vec<_>, Vec<_>) = accumulated_session_effects
-            .into_iter()
-            .filter(|effect| !matches!(effect, crate::ops::SessionEffect::DeclareNoAction { .. }))
-            .partition(|effect| {
+        let (post_tool_effects, pre_tool_effects): (Vec<_>, Vec<_>) =
+            accumulated_session_effects.into_iter().partition(|effect| {
                 matches!(
                     effect,
                     crate::ops::SessionEffect::AppendAssistantBlocks { .. }
@@ -11470,10 +11476,14 @@ where
             // The turn's machine owns the declaration: it records the
             // reason and from here on refuses to continue the turn past its
             // next boundary.
-            self.apply_turn_input(TurnExecutionInput::DeclareNoAction {
-                run_id: ctx.run_id.clone(),
-                reason,
-            })?;
+            self.runtime_turn_authority()?
+                .declare_no_action(ctx.run_id.clone(), reason)
+                .map_err(|err| {
+                    AgentError::InternalError(format!(
+                        "runtime turn-state handle rejected the declaration of no action \
+                         ({reason}): {err}"
+                    ))
+                })?;
         }
         let tool_batch_produced_output = tool_results.iter().any(|result| !result.is_error)
             || post_tool_effects.iter().any(|effect| {
@@ -45850,18 +45860,12 @@ mod tests {
                     call: ToolCallView<'_>,
                 ) -> Result<crate::ToolDispatchOutcome, ToolError> {
                     self.0.fetch_add(1, Ordering::SeqCst);
-                    Ok(crate::ToolDispatchOutcome::new(
-                        ToolResult::new(
-                            call.id.into(),
-                            r#"{"declared":"no_action","reason":"nothing_to_do","turn":"ends"}"#
-                                .into(),
-                            false,
-                        ),
-                        Vec::new(),
-                        vec![crate::ops::SessionEffect::DeclareNoAction {
-                            reason: crate::KnownNoActionReason::NothingToDo,
-                        }],
+                    Ok(crate::ToolDispatchOutcome::sync_result(ToolResult::new(
+                        call.id.into(),
+                        r#"{"declared":"no_action","reason":"nothing_to_do","turn":"ends"}"#.into(),
+                        false,
                     ))
+                    .with_no_action_declaration(crate::KnownNoActionReason::NothingToDo))
                 }
             }
 

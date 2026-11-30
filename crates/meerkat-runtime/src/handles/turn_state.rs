@@ -270,18 +270,6 @@ impl RuntimeTurnStateHandle {
                     run_id: mm_dsl::RunId::from_domain(&run_id),
                 }
             }
-            TurnExecutionInput::DeclareNoAction { run_id, reason } => {
-                mm_dsl::MeerkatMachineInput::DeclareNoAction {
-                    run_id: mm_dsl::RunId::from_domain(&run_id),
-                    reason: dsl_no_action_reason(reason),
-                }
-            }
-            TurnExecutionInput::ResumeDeclaredNoAction { run_id, reason } => {
-                mm_dsl::MeerkatMachineInput::ResumeDeclaredNoAction {
-                    run_id: mm_dsl::RunId::from_domain(&run_id),
-                    reason: dsl_no_action_reason(reason),
-                }
-            }
             TurnExecutionInput::LlmReturnedTerminal { run_id } => {
                 mm_dsl::MeerkatMachineInput::LlmReturnedTerminal {
                     run_id: mm_dsl::RunId::from_domain(&run_id),
@@ -517,6 +505,45 @@ impl TurnStateHandle for RuntimeTurnStateHandle {
 
     fn scalars(&self) -> TurnStateScalars {
         self.dsl.with_state_lock(project_turn_scalars)
+    }
+
+    fn records_no_action(&self) -> bool {
+        true
+    }
+
+    fn declare_no_action(
+        &self,
+        run_id: RunId,
+        reason: meerkat_core::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        // intra-machine: no route; dispatcher not applicable (handle targets the meerkat DSL directly, not a CompositionDispatcher seam)
+        self.dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::DeclareNoAction {
+                run_id: mm_dsl::RunId::from_domain(&run_id),
+                reason: dsl_no_action_reason(reason),
+            },
+            "TurnStateHandle::declare_no_action",
+        )
+    }
+
+    fn resume_declared_no_action(
+        &self,
+        run_id: RunId,
+        reason: meerkat_core::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        // intra-machine: no route; dispatcher not applicable (handle targets the meerkat DSL directly, not a CompositionDispatcher seam)
+        self.dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::ResumeDeclaredNoAction {
+                run_id: mm_dsl::RunId::from_domain(&run_id),
+                reason: dsl_no_action_reason(reason),
+            },
+            "TurnStateHandle::resume_declared_no_action",
+        )
+    }
+
+    fn no_action_reason(&self) -> Option<meerkat_core::KnownNoActionReason> {
+        self.dsl
+            .with_state_lock(|state| state.turn_no_action_reason.map(core_no_action_reason))
     }
 
     fn start_conversation_run(
@@ -807,7 +834,6 @@ fn project_turn_scalars(state: &mm_dsl::MeerkatMachineState) -> TurnStateScalars
         terminal_outcome: state.terminal_outcome.map(TurnTerminalOutcome::from),
         terminal_cause_kind: state.terminal_cause_kind.map(Into::into),
         extraction_attempts: state.extraction_attempts,
-        no_action_reason: state.turn_no_action_reason.map(core_no_action_reason),
     }
 }
 
@@ -907,7 +933,6 @@ fn project_turn_state(
             MalformedTurnState("generated MeerkatMachine llm_retry_max_retries must fit u32")
         })?,
         llm_retry_selected_delay_ms: state.llm_retry_selected_delay_ms,
-        no_action_reason: state.turn_no_action_reason.map(core_no_action_reason),
     };
     let current_run_id = state
         .current_run_id
@@ -1961,7 +1986,6 @@ mod tests {
             llm_retry_max_retries: u32::try_from(state.llm_retry_max_retries)
                 .expect("generated MeerkatMachine llm_retry_max_retries must fit u32"),
             llm_retry_selected_delay_ms: state.llm_retry_selected_delay_ms,
-            no_action_reason: state.turn_no_action_reason.map(core_no_action_reason),
         }
     }
 
@@ -2101,18 +2125,14 @@ mod tests {
             OracleStep::TimeBudgetExceeded(n) => handle.time_budget_exceeded(oracle_run(n)),
             OracleStep::TurnLimit(n) => handle.turn_limit_reached(oracle_run(n), 4, 4),
             OracleStep::ForceCancelNoRun => handle.force_cancel_no_run(),
-            OracleStep::DeclareNoAction(n) => handle
-                .apply_turn_input(TurnExecutionInput::DeclareNoAction {
-                    run_id: oracle_run(n),
-                    reason: meerkat_core::KnownNoActionReason::WaitingOnAnother,
-                })
-                .map(|_| ()),
-            OracleStep::ResumeDeclaredNoAction(n) => handle
-                .apply_turn_input(TurnExecutionInput::ResumeDeclaredNoAction {
-                    run_id: oracle_run(n),
-                    reason: meerkat_core::KnownNoActionReason::Superseded,
-                })
-                .map(|_| ()),
+            OracleStep::DeclareNoAction(n) => handle.declare_no_action(
+                oracle_run(n),
+                meerkat_core::KnownNoActionReason::WaitingOnAnother,
+            ),
+            OracleStep::ResumeDeclaredNoAction(n) => handle.resume_declared_no_action(
+                oracle_run(n),
+                meerkat_core::KnownNoActionReason::Superseded,
+            ),
         }
     }
 
@@ -2218,7 +2238,7 @@ mod tests {
     /// projection that inverts or collapses the policy is observable. The
     /// pattern names every field, so a field added to the snapshot must be
     /// added here.
-    fn snapshot_field_witnesses(snapshot: &TurnStateSnapshot) -> [(&'static str, bool); 27] {
+    fn snapshot_field_witnesses(snapshot: &TurnStateSnapshot) -> [(&'static str, bool); 26] {
         let TurnStateSnapshot {
             active_run_id,
             terminal_run_id,
@@ -2244,7 +2264,6 @@ mod tests {
             llm_retry_attempt,
             llm_retry_max_retries,
             llm_retry_selected_delay_ms,
-            no_action_reason,
         } = snapshot;
         let has_policy = |policy| pending_op_refs.iter().any(|op| op.wait_policy == policy);
         [
@@ -2280,7 +2299,6 @@ mod tests {
                 "llm_retry_selected_delay_ms",
                 *llm_retry_selected_delay_ms > 0,
             ),
-            ("no_action_reason", no_action_reason.is_some()),
         ]
     }
 
@@ -2366,9 +2384,11 @@ mod tests {
         assert!(classify_turn_terminal(unrecoverable));
     }
 
-    /// The typed turn input of one oracle step.
-    fn oracle_input(step: OracleStep) -> TurnExecutionInput {
-        match step {
+    /// The typed turn input of one oracle step. `None` for a step the handle
+    /// takes through a method of its own and no typed turn input names: a
+    /// declaration of no action.
+    fn oracle_input(step: OracleStep) -> Option<TurnExecutionInput> {
+        Some(match step {
             OracleStep::Start(n) => TurnExecutionInput::StartConversationRun {
                 run_id: oracle_run(n),
                 primitive_kind: TurnPrimitiveKind::ConversationTurn,
@@ -2459,15 +2479,8 @@ mod tests {
                 max_turns: 4,
             },
             OracleStep::ForceCancelNoRun => TurnExecutionInput::ForceCancelNoRun,
-            OracleStep::DeclareNoAction(n) => TurnExecutionInput::DeclareNoAction {
-                run_id: oracle_run(n),
-                reason: meerkat_core::KnownNoActionReason::WaitingOnAnother,
-            },
-            OracleStep::ResumeDeclaredNoAction(n) => TurnExecutionInput::ResumeDeclaredNoAction {
-                run_id: oracle_run(n),
-                reason: meerkat_core::KnownNoActionReason::Superseded,
-            },
-        }
+            OracleStep::DeclareNoAction(_) | OracleStep::ResumeDeclaredNoAction(_) => return None,
+        })
     }
 
     /// The machine's own rule on a declared reason, through the runtime's
@@ -2481,7 +2494,7 @@ mod tests {
     #[test]
     fn a_recorded_no_action_reason_stands_only_at_a_round_end() {
         use OracleStep::*;
-        let reason = |handle: &RuntimeTurnStateHandle| handle.scalars().no_action_reason;
+        let reason = |handle: &RuntimeTurnStateHandle| handle.no_action_reason();
 
         // A resumed run that had declared.
         let handle = RuntimeTurnStateHandle::ephemeral();
@@ -2578,9 +2591,25 @@ mod tests {
                     reading.snapshot().turn_phase,
                     "before {step:?}"
                 );
-                let observed = observing.apply_turn_input_observing_phase(oracle_input(step));
+                let Some(input) = oracle_input(step) else {
+                    // A declaration has no observing form: both handles take
+                    // it through the same method and must agree on it.
+                    assert_eq!(
+                        apply_oracle_step(&observing, step),
+                        apply_oracle_step(&reading, step),
+                        "declaring {step:?}"
+                    );
+                    assert_eq!(observing.snapshot(), reading.snapshot(), "after {step:?}");
+                    assert_eq!(
+                        observing.no_action_reason(),
+                        reading.no_action_reason(),
+                        "after {step:?}"
+                    );
+                    continue;
+                };
+                let observed = observing.apply_turn_input_observing_phase(input.clone());
                 let read = reading
-                    .apply_turn_input(oracle_input(step))
+                    .apply_turn_input(input)
                     .map(|effects| (effects, reading.snapshot().turn_phase));
                 match (observed, read) {
                     (Ok(observed), Ok(read)) => {
@@ -2652,7 +2681,7 @@ mod tests {
     /// least once, so a field read from the wrong source is observable.
     #[test]
     fn borrowed_scalars_equal_copying_projection_scalars_on_every_input() {
-        let mut seen = [false; 7];
+        let mut seen = [false; 6];
         let mut compared = 0_usize;
         for script in oracle_scripts() {
             let handle = RuntimeTurnStateHandle::ephemeral();
@@ -2669,7 +2698,6 @@ mod tests {
                 seen[3] |= scalars.terminal_outcome.is_some();
                 seen[4] |= scalars.terminal_cause_kind.is_some();
                 seen[5] |= scalars.extraction_attempts > 0;
-                seen[6] |= scalars.no_action_reason.is_some();
                 compared += 1;
             };
             check(None);
@@ -2679,10 +2707,9 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, [true; 7],
+            seen, [true; 6],
             "cancel_after_boundary, has_barrier_ops, extraction_active, terminal_outcome, \
-             terminal_cause_kind, extraction_attempts, no_action_reason must each be \
-             non-default once"
+             terminal_cause_kind, extraction_attempts must each be non-default once"
         );
         assert!(compared >= 50, "only {compared} reads were compared");
     }

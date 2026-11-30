@@ -1077,6 +1077,7 @@ pub fn default_ephemeral_scratch_root() -> PathBuf {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
     use super::*;

@@ -4729,7 +4729,7 @@ mod tests {
         include!("../tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt");
 
         /// Stands in for the 0.9.19 row decoder (its `InputStateSerde`,
-        /// lines 2649-2712 of the same blob). It names four of that
+        /// lines 2649-2716 of the same blob). It names four of that
         /// decoder's members under their released names: the version stamp,
         /// the input id and the lifecycle state, all three required there
         /// as here, and the terminal outcome, optional there as here and
@@ -4749,9 +4749,12 @@ mod tests {
         /// host store adapter's in-memory store (the loop over a scope's
         /// entries, src/store/memory/journal_image.rs lines 746-759 at the
         /// same commit): every entry of the group `is` is decoded with the
-        /// row decoder, and the first that does not decode fails the whole
-        /// import, with the released error's prefix. Entries of the other
-        /// groups are not read here.
+        /// row decoder, and the import returns its error, with the released
+        /// error's prefix, at the first it cannot decode. One difference:
+        /// the released loop places each row in its store as it decodes
+        /// it, so a row decoded before the refused one is already placed
+        /// when the error returns; this stand-in returns no rows with an
+        /// error. Entries of the other groups are not read here.
         pub(super) fn import_body(
             image: &std::collections::BTreeMap<String, std::sync::Arc<Vec<u8>>>,
         ) -> Result<Vec<StoredRow>, String> {
@@ -4836,7 +4839,8 @@ mod tests {
     /// What stands in for what. The rows are this build's own stored form,
     /// built by hand (`abandoned_row_of_a_failed_run`) and serialized as a
     /// store writes them. The reader is `released_v0_9_19_terminal_outcome`:
-    /// the 0.9.19 terminal-outcome enums, byte for byte, behind a stand-in
+    /// the 0.9.19 terminal-outcome enums, byte for byte (the fixture's
+    /// digest is asserted first), behind a stand-in
     /// for the 0.9.19 row decoder that reads four of its members and no
     /// other (see `StoredRow`). The same rows with a reason 0.9.19 knows
     /// (`ResumeRefused`) are the control: the stand-in reads them, so the
@@ -4851,11 +4855,23 @@ mod tests {
     ///
     /// Nothing here was red before a change: the row judges copies of
     /// released types. It turns red when the fixture's `InputAbandonReason`
-    /// is given a `ResumedRunFailed` variant (both refusals then decode),
+    /// is given a `ResumedRunFailed` variant (the digest assert fails; past
+    /// it both refusals would decode, as the row below then shows),
     /// and when this build stops writing the reason as `resumed_run_failed`.
     #[test]
     fn a_released_v0_9_19_decode_refuses_a_settled_and_a_pending_resumed_run_failed_row() {
         use released_v0_9_19_terminal_outcome as released;
+
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(include_bytes!(
+                    "../tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt"
+                ))
+            ),
+            "04599a626855352a51a461810a0f1fbe338af6d7b2db35eb83537eae29fe928b",
+            "the fixture is lines 47-122 of src/input_state.rs at v0.9.19, byte for byte"
+        );
 
         let baseline_version =
             meerkat_core::generated::session_persistence_version_authority::stored_input_state_version_for_row(false);
@@ -4940,9 +4956,9 @@ mod tests {
     /// The third shape: a journal image of one runtime scope that holds a
     /// `ResumedRunFailed` row beside a row 0.9.19 reads, as the host store
     /// adapter keeps a session's input rows (one entry `is/<input id>` per
-    /// row). The 0.9.19 body import decodes every input entry of the image
-    /// and fails whole at the first it cannot decode, so the row it could
-    /// read is not installed either.
+    /// row). The 0.9.19 body import returns its error at the first input
+    /// entry it cannot decode; rows decoded before it are already placed,
+    /// and what the host store does after the error is not shown here.
     ///
     /// What stands in for what. The image is this build's: the two rows are
     /// imported into this build's journaled in-memory store and the scope

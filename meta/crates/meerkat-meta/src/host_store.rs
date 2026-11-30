@@ -1100,6 +1100,7 @@ impl MetaStorageProvider for HostStoreMetaStorageProvider {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 #[path = "host_store_tests.rs"]
 mod tests;

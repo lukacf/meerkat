@@ -6623,6 +6623,7 @@ impl EphemeralRuntimeDriver {
             active_turn_boundary_available,
             without_wake,
         )
+        .for_starter_job_end(input.is_starter_job_end())
         .with_authority_binding(crate::input_authority::generated_binding(input)?);
         let effects = self.dsl_preview(
             Self::resolve_admission_plan_input(&authority),
@@ -6935,6 +6936,7 @@ impl EphemeralRuntimeDriver {
             resolved.authority().active_turn_boundary_available(),
             resolved.authority().without_wake(),
         )
+        .for_starter_job_end(input.is_starter_job_end())
         .with_authority_binding(crate::input_authority::generated_binding(&input)?);
         let effects = self.dsl_apply_effects(
             Self::resolve_admission_plan_input(&authority),
@@ -7184,6 +7186,7 @@ impl EphemeralRuntimeDriver {
             resolved.authority().active_turn_boundary_available(),
             resolved.authority().without_wake(),
         )
+        .for_starter_job_end(input.is_starter_job_end())
         .with_authority_binding(crate::input_authority::generated_binding(input)?);
         let effects = self.dsl_preview(
             Self::resolve_admission_plan_input(&authority),

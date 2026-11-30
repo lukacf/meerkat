@@ -2617,9 +2617,6 @@ pub enum AdmissionContinuationKind {
     #[default]
     Ordinary,
     WorkgraphAttention,
-    /// The end of a background job the session's own agent started: one
-    /// fresh content turn that carries the job's completion record.
-    StarterJobEnded,
 }
 
 /// Typed shape of the runtime-authored transcript appends carried by one
@@ -4272,18 +4269,6 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_runtime_execution_kind: Map<String, Enum<RecoveredRuntimeExecutionKind>>,
             input_runtime_peer_response_terminal_apply_intent: Map<String, Enum<RecoveredPeerResponseTerminalApplyIntent>>,
             input_is_prompt: Map<String, bool>,
-            // Consecutive job-end turns admitted since the last
-            // `ResetStarterContinuationChain` (the chain bound).
-            starter_continuation_chain: u64,
-            // A job-end turn's place is reserved and not settled yet
-            // (`ReserveStarterJobEndedTurn`, then
-            // `SettleStarterJobEndedTurnReservation`): the place the chain
-            // counts for it is kept or given back by that settle alone.
-            starter_turn_reservation_open: bool,
-            // The serial of the last reservation asked (reserved or reused):
-            // a settle names the serial it settles, and only the current one
-            // is taken.
-            starter_turn_reservation_serial: u64,
             // Unified work-lane membership for admitted inputs. Mutual
             // exclusion between Queue and Steer is structural: an input
             // maps to exactly one `InputLane` value by construction.
@@ -4409,24 +4394,6 @@ macro_rules! meerkat_catalog_machine_dsl {
             op_terminal_payload: Map<String, OpTerminalPayload>,
             op_kinds: Map<String, Enum<OperationKind>>,
             op_sources: Map<String, OperationSource>,
-            // The job an operation was started for by the session's own
-            // agent, by operation id: declared right after registration,
-            // withdrawn before an end its producer's live attempt did not
-            // observe, and kept until the completion-feed entry is evicted.
-            // Recovery never writes it: a record read back after a restart
-            // names no starter.
-            op_starter_jobs: Map<String, String>,
-            // The kind of work the starting run of each such job holds
-            // (`DeclareOperationStarterJob`), kept and removed with the fact.
-            op_starter_work: Map<String, Enum<StarterWorkKind>>,
-            // The ended starter jobs whose committed delivery the delivery
-            // owner refused for good (`ReleaseOperationStarterDelivery`), by
-            // operation id: no resume is owed for them any more. A mark is
-            // kept only beside a starter fact and is removed with it. The
-            // bounded retention of ended operations holds an operation
-            // exactly while the resume classifier would answer yes for it and
-            // it is not in this set. Recovery never writes it.
-            op_starter_delivery_refused: Set<String>,
             op_peer_ready: Map<String, bool>,
             op_progress_counts: Map<String, u64>,
             active_op_count: u64,
@@ -5044,6 +5011,42 @@ macro_rules! meerkat_catalog_machine_dsl {
             // earlier batch can come.
             staged_rollback_ended_run: Option<RunId>,
             staged_rollback_ended_inputs: Set<String>,
+
+            // --- A job's end that wakes the agent that started it ---
+            //
+            // Facts of this process, declared last: none is persisted, and
+            // each starts at its default after a restart.
+            //
+            // Consecutive job-end turns admitted since the last
+            // `ResetStarterContinuationChain` (the chain bound).
+            starter_continuation_chain: u64,
+            // A job-end turn's place is reserved and not settled yet
+            // (`ReserveStarterJobEndedTurn`, then
+            // `SettleStarterJobEndedTurnReservation`): the place the chain
+            // counts for it is kept or given back by that settle alone.
+            starter_turn_reservation_open: bool,
+            // The serial of the last reservation asked (reserved or reused):
+            // a settle names the serial it settles, and only the current one
+            // is taken.
+            starter_turn_reservation_serial: u64,
+            // The job an operation was started for by the session's own
+            // agent, by operation id: declared right after registration,
+            // withdrawn before an end its producer's live attempt did not
+            // observe, and kept until the completion-feed entry is evicted.
+            // Recovery never writes it: a record read back after a restart
+            // names no starter.
+            op_starter_jobs: Map<String, String>,
+            // The kind of work the starting run of each such job holds
+            // (`DeclareOperationStarterJob`), kept and removed with the fact.
+            op_starter_work: Map<String, Enum<StarterWorkKind>>,
+            // The ended starter jobs whose committed delivery the delivery
+            // owner refused for good (`ReleaseOperationStarterDelivery`), by
+            // operation id: no resume is owed for them any more. A mark is
+            // kept only beside a starter fact and is removed with it. The
+            // bounded retention of ended operations holds an operation
+            // exactly while the resume classifier would answer yes for it and
+            // it is not in this set. Recovery never writes it.
+            op_starter_delivery_refused: Set<String>,
         }
 
         init(Initializing) {
@@ -7705,10 +7708,6 @@ macro_rules! meerkat_catalog_machine_dsl {
             // Session-owned registration with nothing queued does.
             ResolveEmptyResumeRetirement {
                 queued_input_present: bool,
-                // Whether a job the session's own agent started is still owed
-                // its end's turn: it has not ended, or its end has not been
-                // taken by the wake yet (the operations registry's read).
-                starter_job_outstanding: bool,
             },
             // The composition re-claims residency of a recovered registration
             // it placed: the boot rebind of its signal dispatcher applies no
@@ -7889,6 +7888,25 @@ macro_rules! meerkat_catalog_machine_dsl {
             // ended starter job's end for good, asked by the registry of its
             // own instance.
             ReleaseOperationStarterDelivery { operation_id: String },
+            // The admission plan of the continuation a job's end gives the
+            // agent that started the job, asked in place of
+            // `ResolveAdmissionPlan`: the shell read from the input that it is
+            // that continuation (its typed turn append is the jobs' durable
+            // completion records) and reports nothing else about it. The
+            // other members are the raw facts `ResolveAdmissionPlan` takes.
+            ResolveStarterJobEndAdmissionPlan {
+                input_id: String,
+                authority_binding: Option<String>,
+                authority_batch_key: Option<String>,
+                existing_superseded_input_id: Option<String>,
+                runtime_running: bool,
+                active_turn_boundary_available: bool,
+                without_wake: bool,
+            },
+            // An empty resume while a job of the session's own agent is still
+            // owed its end's turn (the operations registry's own
+            // classification): the registration keeps serving.
+            KeepEmptyResumeForStarterJob,
         }
 
         surface_only [
@@ -16075,16 +16093,11 @@ macro_rules! meerkat_catalog_machine_dsl {
         // queued retires (the standalone recovery teardown). A
         // Composition-owned one keeps serving: the composition owns a mob
         // member's residency, so it stays loaded until its owner releases it.
-        // Queued input always keeps the registration serving, and so does a
-        // job of the session's own agent that is still owed its end's turn:
-        // a notice-only wake for something else (a host's job, a monitor, a
-        // job-end past the chain bound) must not retire the registration
-        // that agent is waiting in.
+        // Queued input always keeps the registration serving.
         transition ResolveEmptyResumeRetirementRetire {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input ResolveEmptyResumeRetirement { queued_input_present, starter_job_outstanding }
+            on input ResolveEmptyResumeRetirement { queued_input_present }
             guard "nothing_queued" { queued_input_present == false }
-            guard "no_starter_job_outstanding" { starter_job_outstanding == false }
             guard "session_owned" { self.residency_owner == SessionResidencyOwner::Session }
             update {}
             to Idle
@@ -16093,12 +16106,28 @@ macro_rules! meerkat_catalog_machine_dsl {
 
         transition ResolveEmptyResumeRetirementKeepServing {
             per_phase [Idle, Attached, Running, Retired, Stopped]
-            on input ResolveEmptyResumeRetirement { queued_input_present, starter_job_outstanding }
+            on input ResolveEmptyResumeRetirement { queued_input_present }
             guard "queued_or_composition_owned" {
                 queued_input_present == true
-                || starter_job_outstanding == true
                 || self.residency_owner == SessionResidencyOwner::Composition
             }
+            update {}
+            to Idle
+            emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
+        }
+
+        // The same verdict for an empty resume while a job of the session's
+        // own agent is still owed its end's turn (it has not ended, or its
+        // end has not been taken by the wake yet). The runtime sends this
+        // input, not `ResolveEmptyResumeRetirement`, when the operations
+        // registry's own classification answers that such a job is
+        // outstanding: a notice-only wake for something else (a host's job,
+        // a monitor, a job-end past the chain bound) must not retire the
+        // registration that agent is waiting in. Whatever is queued and
+        // whoever owns the residency, the registration keeps serving.
+        transition KeepEmptyResumeForStarterJob {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input KeepEmptyResumeForStarterJob
             update {}
             to Idle
             emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
@@ -21729,7 +21758,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         // chain is reset (`ResetStarterContinuationChain`).
         transition ResolveAdmissionPlanStarterJobEndedContinuation {
             per_phase [Idle, Attached]
-            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            on input ResolveStarterJobEndAdmissionPlan { input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
             // requester's, so inputs of different requesters never share a run.
@@ -21757,25 +21786,6 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "runtime_running_matches_phase" {
                 (runtime_running == true && self.lifecycle_phase == Phase::Running)
                 || (runtime_running == false && self.lifecycle_phase != Phase::Running)
-            }
-            guard "turn_append_shape_matches_kind" {
-                ((input_kind == AdmissionInputKind::Prompt
-                    || input_kind == AdmissionInputKind::PeerMessage
-                    || input_kind == AdmissionInputKind::PeerRequest
-                    || input_kind == AdmissionInputKind::ExternalEvent
-                    || input_kind == AdmissionInputKind::FlowStep)
-                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
-                || (input_kind != AdmissionInputKind::Prompt
-                    && input_kind != AdmissionInputKind::PeerMessage
-                    && input_kind != AdmissionInputKind::PeerRequest
-                    && input_kind != AdmissionInputKind::ExternalEvent
-                    && input_kind != AdmissionInputKind::FlowStep
-                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
-            }
-            guard "starter_job_ended_continuation" {
-                input_kind == AdmissionInputKind::Continuation
-                && continuation_kind == AdmissionContinuationKind::StarterJobEnded
-                && silent_intent_match == false
             }
             guard "chain_below_bound" { self.starter_continuation_chain < 8 }
             // A turn of its own only while no turn is active. Below the bound
@@ -21843,7 +21853,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         // refused and kept by its producer as an ordinary continuation is.
         transition ResolveAdmissionPlanStarterJobEndedContinuationWithheld {
             per_phase [Idle, Attached, Running]
-            on input ResolveAdmissionPlan { input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            on input ResolveStarterJobEndAdmissionPlan { input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
             // An ungoverned input carries no binding. It carries a batch key
             // only when its host supplied a requester: the key is that
             // requester's, so inputs of different requesters never share a run.
@@ -21874,25 +21884,6 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "runtime_running_matches_phase" {
                 (runtime_running == true && self.lifecycle_phase == Phase::Running)
                 || (runtime_running == false && self.lifecycle_phase != Phase::Running)
-            }
-            guard "turn_append_shape_matches_kind" {
-                ((input_kind == AdmissionInputKind::Prompt
-                    || input_kind == AdmissionInputKind::PeerMessage
-                    || input_kind == AdmissionInputKind::PeerRequest
-                    || input_kind == AdmissionInputKind::ExternalEvent
-                    || input_kind == AdmissionInputKind::FlowStep)
-                    && turn_append_shape != AdmissionTurnAppendShape::Untyped)
-                || (input_kind != AdmissionInputKind::Prompt
-                    && input_kind != AdmissionInputKind::PeerMessage
-                    && input_kind != AdmissionInputKind::PeerRequest
-                    && input_kind != AdmissionInputKind::ExternalEvent
-                    && input_kind != AdmissionInputKind::FlowStep
-                    && turn_append_shape == AdmissionTurnAppendShape::Untyped)
-            }
-            guard "starter_job_ended_continuation" {
-                input_kind == AdmissionInputKind::Continuation
-                && continuation_kind == AdmissionContinuationKind::StarterJobEnded
-                && silent_intent_match == false
             }
             guard "chain_at_bound" { self.starter_continuation_chain >= 8 }
             update {

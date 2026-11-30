@@ -442,6 +442,7 @@ fn meerkat_queue_to_run_command_plans() -> Vec<CommandPlanSchema> {
             authority_type: "AuthorizedAcceptedInputMaterialization".to_owned(),
             source_inputs: vec![
                 input_variant_id("ResolveAdmissionPlan"),
+                input_variant_id("ResolveStarterJobEndAdmissionPlan"),
                 input_variant_id("QueueAccepted"),
                 input_variant_id("SteerAccepted"),
             ],
@@ -1852,7 +1853,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
             ),
             NamedTypeBinding::string_enum(
                 "AdmissionContinuationKind",
-                &["Ordinary", "WorkgraphAttention", "StarterJobEnded"],
+                &["Ordinary", "WorkgraphAttention"],
             ),
             NamedTypeBinding::string_enum(
                 "AdmissionTurnAppendShape",
@@ -3456,6 +3457,8 @@ runtime_internal_inputs!(
         ReserveStarterJobEndedTurn,
         SettleStarterJobEndedTurnReservation,
         ReleaseOperationStarterDelivery,
+        ResolveStarterJobEndAdmissionPlan,
+        KeepEmptyResumeForStarterJob,
         ClassifyOperationDurability,
         ClassifyRecoveredInputDurability,
         ClassifyStopInputDisposition,

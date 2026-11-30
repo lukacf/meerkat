@@ -54,12 +54,14 @@ pub(crate) fn generated_admission_projection_for_input(
     // The shell mirrors the machine's emitted projection: it threads the typed
     // input facts (kind, requested lane, continuation kind) into
     // `ResolveAdmissionPlan` and returns whatever lane/runtime-semantics the
-    // machine emits. No shell-side reclassification or override.
+    // machine emits. No shell-side reclassification or override. A job-end
+    // continuation is asked as `ResolveStarterJobEndAdmissionPlan`.
     generated_admission_projection(
         input.id().to_string(),
         input.kind(),
         input.handling_mode().map(mm_dsl::InputLane::from),
         mm_dsl::AdmissionContinuationKind::from(input.continuation_kind()),
+        input.is_starter_job_end(),
         crate::input::admission_turn_append_shape(input),
         runtime_idle,
     )
@@ -74,6 +76,7 @@ pub(crate) fn generated_admission_projection_for_kind(
         kind.kind(),
         None,
         mm_dsl::AdmissionContinuationKind::Ordinary,
+        false,
         kind_projection_turn_append_shape(kind.kind()),
         runtime_idle,
     )
@@ -102,6 +105,7 @@ fn generated_admission_projection(
     input_kind: InputKind,
     requested_lane: Option<mm_dsl::InputLane>,
     continuation_kind: mm_dsl::AdmissionContinuationKind,
+    starter_job_end: bool,
     turn_append_shape: mm_dsl::AdmissionTurnAppendShape,
     runtime_idle: bool,
 ) -> Result<GeneratedAdmissionProjection, String> {
@@ -112,6 +116,7 @@ fn generated_admission_projection(
         input_kind,
         requested_lane,
         continuation_kind,
+        starter_job_end,
         turn_append_shape,
         runtime_idle,
     )
@@ -125,11 +130,23 @@ fn generated_admission_projection_on(
     input_kind: InputKind,
     requested_lane: Option<mm_dsl::InputLane>,
     continuation_kind: mm_dsl::AdmissionContinuationKind,
+    starter_job_end: bool,
     turn_append_shape: mm_dsl::AdmissionTurnAppendShape,
     runtime_idle: bool,
 ) -> Result<GeneratedAdmissionProjection, String> {
-    let transition = mm_dsl::MeerkatMachineMutator::apply(
-        authority,
+    // A job-end continuation's plan is asked as its own input; the shell
+    // reports only that the input is one, read from its typed turn append.
+    let question = if starter_job_end {
+        mm_dsl::MeerkatMachineInput::ResolveStarterJobEndAdmissionPlan {
+            authority_binding: None,
+            authority_batch_key: None,
+            input_id: input_id.clone(),
+            existing_superseded_input_id: None,
+            runtime_running: !runtime_idle,
+            active_turn_boundary_available: false,
+            without_wake: false,
+        }
+    } else {
         mm_dsl::MeerkatMachineInput::ResolveAdmissionPlan {
             authority_binding: None,
             authority_batch_key: None,
@@ -143,9 +160,9 @@ fn generated_admission_projection_on(
             runtime_running: !runtime_idle,
             active_turn_boundary_available: false,
             without_wake: false,
-        },
-    )
-    .map_err(|err| {
+        }
+    };
+    let transition = mm_dsl::MeerkatMachineMutator::apply(authority, question).map_err(|err| {
         format!("generated admission authority rejected policy projection for '{input_id}': {err}")
     })?;
 
@@ -268,6 +285,7 @@ mod tests {
                 kind,
                 lane,
                 AdmissionContinuationKind::Ordinary,
+                false,
                 shape,
                 runtime_idle,
             )
@@ -337,12 +355,14 @@ mod tests {
         // (`ContinuationInput::detached_background_op_completed`), the
         // starter continuation for the queue lane
         // (`ContinuationInput::starter_job_ended`), every other input names
-        // no lane.
+        // no lane. `starter_job_end` is what the shell reads from a job-end
+        // continuation's typed turn append: its plan is asked as
+        // `ResolveStarterJobEndAdmissionPlan`.
         fn admit(
             authority: &mut mm_dsl::MeerkatMachineAuthority,
             name: &str,
             kind: InputKind,
-            continuation_kind: AdmissionContinuationKind,
+            starter_job_end: bool,
             runtime_idle: bool,
         ) -> Result<GeneratedAdmissionProjection, String> {
             let shape = match kind {
@@ -357,34 +377,27 @@ mod tests {
                 authority,
                 name.to_string(),
                 kind,
-                match (kind, continuation_kind) {
-                    (InputKind::Continuation, AdmissionContinuationKind::StarterJobEnded) => {
-                        Some(InputLane::Queue)
-                    }
-                    (InputKind::Continuation, _) => Some(InputLane::Steer),
+                match (kind, starter_job_end) {
+                    (InputKind::Continuation, true) => Some(InputLane::Queue),
+                    (InputKind::Continuation, false) => Some(InputLane::Steer),
                     _ => None,
                 },
-                continuation_kind,
+                AdmissionContinuationKind::Ordinary,
+                starter_job_end,
                 shape,
                 runtime_idle,
             )
         }
         let starter = |authority: &mut mm_dsl::MeerkatMachineAuthority, name: &str| {
-            admit(
-                authority,
-                name,
-                InputKind::Continuation,
-                AdmissionContinuationKind::StarterJobEnded,
-                true,
-            )
-            .unwrap_or_else(|error| panic!("{name} was refused: {error}"))
+            admit(authority, name, InputKind::Continuation, true, true)
+                .unwrap_or_else(|error| panic!("{name} was refused: {error}"))
         };
         let ordinary_wake = |runtime_idle: bool| {
             admit(
                 &mut projection_authority(runtime_idle).expect("authority"),
                 "ordinary",
                 InputKind::Continuation,
-                AdmissionContinuationKind::Ordinary,
+                false,
                 runtime_idle,
             )
             .expect("the ordinary wake is admitted")
@@ -413,14 +426,8 @@ mod tests {
                 ("external-event", InputKind::ExternalEvent),
                 ("flow-step", InputKind::FlowStep),
             ] {
-                admit(
-                    &mut authority,
-                    &format!("{name}-{n}"),
-                    kind,
-                    AdmissionContinuationKind::Ordinary,
-                    true,
-                )
-                .unwrap_or_else(|error| panic!("{name}-{n} was refused: {error}"));
+                admit(&mut authority, &format!("{name}-{n}"), kind, false, true)
+                    .unwrap_or_else(|error| panic!("{name}-{n} was refused: {error}"));
             }
         }
         for n in 8..11 {
@@ -534,7 +541,8 @@ mod tests {
                         format!("starter-{n}"),
                         InputKind::Continuation,
                         Some(InputLane::Queue),
-                        AdmissionContinuationKind::StarterJobEnded,
+                        AdmissionContinuationKind::Ordinary,
+                        true,
                         AdmissionTurnAppendShape::Untyped,
                         true,
                     )
@@ -649,7 +657,8 @@ mod tests {
                 name.to_string(),
                 InputKind::Continuation,
                 Some(mm_dsl::InputLane::Queue),
-                mm_dsl::AdmissionContinuationKind::StarterJobEnded,
+                mm_dsl::AdmissionContinuationKind::Ordinary,
+                true,
                 mm_dsl::AdmissionTurnAppendShape::Untyped,
                 true,
             )
@@ -666,6 +675,7 @@ mod tests {
                 InputKind::Prompt,
                 None,
                 mm_dsl::AdmissionContinuationKind::Ordinary,
+                false,
                 mm_dsl::AdmissionTurnAppendShape::FollowUpOnly,
                 true,
             )
@@ -915,21 +925,15 @@ mod tests {
     /// no arm admits it: the feed wake keeps the completion and asks again.
     #[test]
     fn a_starter_job_ended_turn_is_refused_while_a_turn_is_active() {
-        use mm_dsl::{AdmissionContinuationKind, AdmissionTurnAppendShape, InputLane};
         let resolve = |authority: &mut mm_dsl::MeerkatMachineAuthority,
                        runtime_running: bool,
                        active_turn_boundary_available: bool| {
             mm_dsl::MeerkatMachineMutator::apply(
                 authority,
-                mm_dsl::MeerkatMachineInput::ResolveAdmissionPlan {
+                mm_dsl::MeerkatMachineInput::ResolveStarterJobEndAdmissionPlan {
                     authority_binding: None,
                     authority_batch_key: None,
                     input_id: "starter".to_string(),
-                    input_kind: mm_dsl::AdmissionInputKind::Continuation,
-                    requested_lane: Some(InputLane::Queue),
-                    continuation_kind: AdmissionContinuationKind::StarterJobEnded,
-                    turn_append_shape: AdmissionTurnAppendShape::Untyped,
-                    silent_intent_match: false,
                     existing_superseded_input_id: None,
                     runtime_running,
                     active_turn_boundary_available,

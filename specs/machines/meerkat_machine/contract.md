@@ -171,9 +171,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `input_runtime_execution_kind`: `Map<String, RecoveredRuntimeExecutionKind>`
 - `input_runtime_peer_response_terminal_apply_intent`: `Map<String, RecoveredPeerResponseTerminalApplyIntent>`
 - `input_is_prompt`: `Map<String, Bool>`
-- `starter_continuation_chain`: `u64`
-- `starter_turn_reservation_open`: `Bool`
-- `starter_turn_reservation_serial`: `u64`
 - `input_lane`: `Map<String, InputLane>`
 - `input_recovery_lanes`: `Map<String, InputLane>`
 - `admission_authorized_lanes`: `Map<String, InputLane>`
@@ -204,9 +201,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `op_terminal_payload`: `Map<String, OpTerminalPayload>`
 - `op_kinds`: `Map<String, OperationKind>`
 - `op_sources`: `Map<String, OperationSource>`
-- `op_starter_jobs`: `Map<String, String>`
-- `op_starter_work`: `Map<String, StarterWorkKind>`
-- `op_starter_delivery_refused`: `Set<String>`
 - `op_peer_ready`: `Map<String, Bool>`
 - `op_progress_counts`: `Map<String, u64>`
 - `active_op_count`: `u64`
@@ -507,6 +501,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `compaction_requested`: `Bool`
 - `staged_rollback_ended_run`: `Option<RunId>`
 - `staged_rollback_ended_inputs`: `Set<String>`
+- `starter_continuation_chain`: `u64`
+- `starter_turn_reservation_open`: `Bool`
+- `starter_turn_reservation_serial`: `u64`
+- `op_starter_jobs`: `Map<String, String>`
+- `op_starter_work`: `Map<String, StarterWorkKind>`
+- `op_starter_delivery_refused`: `Set<String>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -933,7 +933,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `SuspendRunForStop`(run_id: RunId, durable_session: Bool, cause: RunSuspensionCause)
 - `ReplayAppliedRunContributor`(input_id: String, run_id: RunId, lane: InputLane)
 - `AuthorizeOperatorDurableTailRepair`(session_id: SessionId, candidate_id: String, candidate_run_id: RunId, class: DurableTailRecoveryClass, observed_lifecycle: DurableRecoveryObservedLifecycle, observed_current_run: DurableRecoveryObservedRun, last_committed_sequence: u64, prior_commit: DurableRecoveryPriorCommit, input_evidence: DurableRecoveryInputEvidence)
-- `ResolveEmptyResumeRetirement`(queued_input_present: Bool, starter_job_outstanding: Bool)
+- `ResolveEmptyResumeRetirement`(queued_input_present: Bool)
 - `ClaimCompositionResidency`(session_id: SessionId, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, generation: Option<Generation>)
 - `HoldInputController`(input_id: String)
 - `ReleaseInputController`(input_id: String)
@@ -966,6 +966,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ReserveStarterJobEndedTurn`(runtime_running: Bool)
 - `SettleStarterJobEndedTurnReservation`(reservation: u64, committed: Bool)
 - `ReleaseOperationStarterDelivery`(operation_id: String)
+- `ResolveStarterJobEndAdmissionPlan`(input_id: String, authority_binding: Option<String>, authority_batch_key: Option<String>, existing_superseded_input_id: Option<String>, runtime_running: Bool, active_turn_boundary_available: Bool, without_wake: Bool)
+- `KeepEmptyResumeForStarterJob`
 
 ## Signals
 - `Initialize`
@@ -1292,7 +1294,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ## Command Plans
 ### `AuthorizedAcceptedInputMaterialization`
 - Authority: `AuthorizedAcceptedInputMaterialization`
-- Source Inputs: `ResolveAdmissionPlan`, `QueueAccepted`, `SteerAccepted`
+- Source Inputs: `ResolveAdmissionPlan`, `ResolveStarterJobEndAdmissionPlan`, `QueueAccepted`, `SteerAccepted`
 - Transitions: `ResolveAdmissionPlanRequestedTerminalQueueIdle`, `ResolveAdmissionPlanRequestedTerminalQueueAttached`, `ResolveAdmissionPlanRequestedTerminalQueueRunning`, `ResolveAdmissionPlanRequestedTerminalSteerIdle`, `ResolveAdmissionPlanRequestedTerminalSteerAttached`, `ResolveAdmissionPlanRequestedTerminalSteerRunning`, `ResolveAdmissionPlanRequestedQueueIdle`, `ResolveAdmissionPlanRequestedQueueAttached`, `ResolveAdmissionPlanRequestedQueueRunning`, `ResolveAdmissionPlanRequestedSteerIdle`, `ResolveAdmissionPlanRequestedSteerAttached`, `ResolveAdmissionPlanRequestedSteerRunning`, `ResolveAdmissionPlanDefaultQueueKindIdle`, `ResolveAdmissionPlanDefaultQueueKindAttached`, `ResolveAdmissionPlanDefaultQueueKindRunning`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached`, `ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning`, `ResolveAdmissionPlanPeerResponseProgressIdle`, `ResolveAdmissionPlanPeerResponseProgressAttached`, `ResolveAdmissionPlanPeerResponseProgressRunning`, `ResolveAdmissionPlanDefaultPeerResponseTerminalIdle`, `ResolveAdmissionPlanDefaultPeerResponseTerminalAttached`, `ResolveAdmissionPlanDefaultPeerResponseTerminalRunning`, `ResolveAdmissionPlanDefaultContinuationIdle`, `ResolveAdmissionPlanDefaultContinuationAttached`, `ResolveAdmissionPlanDefaultContinuationRunning`, `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`, `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`, `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`, `ResolveAdmissionPlanStarterJobEndedContinuationIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`, `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`, `ResolveAdmissionPlanOperationIdle`, `ResolveAdmissionPlanOperationAttached`, `ResolveAdmissionPlanOperationRunning`, `QueueAcceptedIdle`, `QueueAcceptedAttached`, `QueueAcceptedRunning`, `QueueAcceptedRetired`, `QueueAcceptedStopped`, `SteerAcceptedIdle`, `SteerAcceptedAttached`, `SteerAcceptedRunning`, `SteerAcceptedRetired`, `SteerAcceptedStopped`
 - Guard Expansion:
   - `ResolveAdmissionPlanRequestedTerminalQueueIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `terminal_queue_override`
@@ -1325,11 +1327,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
   - `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `workgraph_attention_continuation`
-  - `ResolveAdmissionPlanStarterJobEndedContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`, `no_active_turn`
-  - `ResolveAdmissionPlanStarterJobEndedContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_below_bound`, `no_active_turn`
-  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_at_bound`
-  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_at_bound`
-  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `starter_job_ended_continuation`, `chain_at_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `chain_below_bound`, `no_active_turn`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `chain_below_bound`, `no_active_turn`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `chain_at_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `chain_at_bound`
+  - `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `governed_live_steer_unavailable`, `runtime_running_matches_phase`, `chain_at_bound`
   - `ResolveAdmissionPlanOperationIdle`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
   - `ResolveAdmissionPlanOperationAttached`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
   - `ResolveAdmissionPlanOperationRunning`: `exact_input_authority_binding`, `same_authority_supersession`, `runtime_running_matches_phase`, `turn_append_shape_matches_kind`, `operation`
@@ -4601,57 +4603,52 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementRetireIdle`
 - From: `Idle`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `nothing_queued`
-  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Idle`
 
 ### `ResolveEmptyResumeRetirementRetireAttached`
 - From: `Attached`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `nothing_queued`
-  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Attached`
 
 ### `ResolveEmptyResumeRetirementRetireRunning`
 - From: `Running`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `nothing_queued`
-  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Running`
 
 ### `ResolveEmptyResumeRetirementRetireRetired`
 - From: `Retired`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `nothing_queued`
-  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Retired`
 
 ### `ResolveEmptyResumeRetirementRetireStopped`
 - From: `Stopped`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `nothing_queued`
-  - `no_starter_job_outstanding`
   - `session_owned`
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Stopped`
 
 ### `ResolveEmptyResumeRetirementKeepServingIdle`
 - From: `Idle`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `queued_or_composition_owned`
 - Emits: `EmptyResumeRetirementResolved`
@@ -4659,7 +4656,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementKeepServingAttached`
 - From: `Attached`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `queued_or_composition_owned`
 - Emits: `EmptyResumeRetirementResolved`
@@ -4667,7 +4664,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementKeepServingRunning`
 - From: `Running`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `queued_or_composition_owned`
 - Emits: `EmptyResumeRetirementResolved`
@@ -4675,7 +4672,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementKeepServingRetired`
 - From: `Retired`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `queued_or_composition_owned`
 - Emits: `EmptyResumeRetirementResolved`
@@ -4683,9 +4680,39 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveEmptyResumeRetirementKeepServingStopped`
 - From: `Stopped`
-- On: `ResolveEmptyResumeRetirement`(queued_input_present, starter_job_outstanding)
+- On: `ResolveEmptyResumeRetirement`(queued_input_present)
 - Guards:
   - `queued_or_composition_owned`
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Stopped`
+
+### `KeepEmptyResumeForStarterJobIdle`
+- From: `Idle`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Idle`
+
+### `KeepEmptyResumeForStarterJobAttached`
+- From: `Attached`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Attached`
+
+### `KeepEmptyResumeForStarterJobRunning`
+- From: `Running`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Running`
+
+### `KeepEmptyResumeForStarterJobRetired`
+- From: `Retired`
+- On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Retired`
+
+### `KeepEmptyResumeForStarterJobStopped`
+- From: `Stopped`
+- On: `KeepEmptyResumeForStarterJob`()
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Stopped`
 
@@ -10971,13 +10998,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveAdmissionPlanStarterJobEndedContinuationIdle`
 - From: `Idle`
-- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
 - Guards:
   - `exact_input_authority_binding`
   - `same_authority_supersession`
   - `runtime_running_matches_phase`
-  - `turn_append_shape_matches_kind`
-  - `starter_job_ended_continuation`
   - `chain_below_bound`
   - `no_active_turn`
 - Emits: `AdmissionResolved`
@@ -10985,13 +11010,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveAdmissionPlanStarterJobEndedContinuationAttached`
 - From: `Attached`
-- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
 - Guards:
   - `exact_input_authority_binding`
   - `same_authority_supersession`
   - `runtime_running_matches_phase`
-  - `turn_append_shape_matches_kind`
-  - `starter_job_ended_continuation`
   - `chain_below_bound`
   - `no_active_turn`
 - Emits: `AdmissionResolved`
@@ -10999,42 +11022,36 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
 - From: `Idle`
-- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
 - Guards:
   - `exact_input_authority_binding`
   - `same_authority_supersession`
   - `governed_live_steer_unavailable`
   - `runtime_running_matches_phase`
-  - `turn_append_shape_matches_kind`
-  - `starter_job_ended_continuation`
   - `chain_at_bound`
 - Emits: `AdmissionResolved`
 - To: `Idle`
 
 ### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`
 - From: `Attached`
-- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
 - Guards:
   - `exact_input_authority_binding`
   - `same_authority_supersession`
   - `governed_live_steer_unavailable`
   - `runtime_running_matches_phase`
-  - `turn_append_shape_matches_kind`
-  - `starter_job_ended_continuation`
   - `chain_at_bound`
 - Emits: `AdmissionResolved`
 - To: `Attached`
 
 ### `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`
 - From: `Running`
-- On: `ResolveAdmissionPlan`(input_id, authority_binding, authority_batch_key, input_kind, requested_lane, continuation_kind, turn_append_shape, silent_intent_match, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
+- On: `ResolveStarterJobEndAdmissionPlan`(input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake)
 - Guards:
   - `exact_input_authority_binding`
   - `same_authority_supersession`
   - `governed_live_steer_unavailable`
   - `runtime_running_matches_phase`
-  - `turn_append_shape_matches_kind`
-  - `starter_job_ended_continuation`
   - `chain_at_bound`
 - Emits: `AdmissionResolved`
 - To: `Running`

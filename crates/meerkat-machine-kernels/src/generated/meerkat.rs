@@ -33,15 +33,12 @@ pub enum AdmissionContinuationKind {
     Ordinary,
     #[serde(rename = "WorkgraphAttention")]
     WorkgraphAttention,
-    #[serde(rename = "StarterJobEnded")]
-    StarterJobEnded,
 }
 impl AdmissionContinuationKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Ordinary => "Ordinary",
             Self::WorkgraphAttention => "WorkgraphAttention",
-            Self::StarterJobEnded => "StarterJobEnded",
         }
     }
 }
@@ -51,7 +48,6 @@ impl std::convert::TryFrom<&str> for AdmissionContinuationKind {
         match value {
             "Ordinary" => Ok(Self::Ordinary),
             "WorkgraphAttention" => Ok(Self::WorkgraphAttention),
-            "StarterJobEnded" => Ok(Self::StarterJobEnded),
             other => Err(format!("invalid AdmissionContinuationKind value `{other}`")),
         }
     }
@@ -14823,9 +14819,6 @@ pub struct State {
     pub input_runtime_peer_response_terminal_apply_intent:
         std::collections::BTreeMap<String, RecoveredPeerResponseTerminalApplyIntent>,
     pub input_is_prompt: std::collections::BTreeMap<String, bool>,
-    pub starter_continuation_chain: u64,
-    pub starter_turn_reservation_open: bool,
-    pub starter_turn_reservation_serial: u64,
     pub input_lane: std::collections::BTreeMap<String, InputLane>,
     pub input_recovery_lanes: std::collections::BTreeMap<String, InputLane>,
     pub admission_authorized_lanes: std::collections::BTreeMap<String, InputLane>,
@@ -14859,9 +14852,6 @@ pub struct State {
     pub op_terminal_payload: std::collections::BTreeMap<String, OpTerminalPayload>,
     pub op_kinds: std::collections::BTreeMap<String, OperationKind>,
     pub op_sources: std::collections::BTreeMap<String, OperationSource>,
-    pub op_starter_jobs: std::collections::BTreeMap<String, String>,
-    pub op_starter_work: std::collections::BTreeMap<String, StarterWorkKind>,
-    pub op_starter_delivery_refused: std::collections::BTreeSet<String>,
     pub op_peer_ready: std::collections::BTreeMap<String, bool>,
     pub op_progress_counts: std::collections::BTreeMap<String, u64>,
     pub active_op_count: u64,
@@ -15215,6 +15205,12 @@ pub struct State {
     pub compaction_requested: bool,
     pub staged_rollback_ended_run: Option<RunId>,
     pub staged_rollback_ended_inputs: std::collections::BTreeSet<String>,
+    pub starter_continuation_chain: u64,
+    pub starter_turn_reservation_open: bool,
+    pub starter_turn_reservation_serial: u64,
+    pub op_starter_jobs: std::collections::BTreeMap<String, String>,
+    pub op_starter_work: std::collections::BTreeMap<String, StarterWorkKind>,
+    pub op_starter_delivery_refused: std::collections::BTreeSet<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -15696,18 +15692,6 @@ impl std::fmt::Debug for State {
                 &self.input_runtime_peer_response_terminal_apply_intent,
             )
             .field("input_is_prompt", &self.input_is_prompt)
-            .field(
-                "starter_continuation_chain",
-                &self.starter_continuation_chain,
-            )
-            .field(
-                "starter_turn_reservation_open",
-                &self.starter_turn_reservation_open,
-            )
-            .field(
-                "starter_turn_reservation_serial",
-                &self.starter_turn_reservation_serial,
-            )
             .field("input_lane", &self.input_lane)
             .field("input_recovery_lanes", &self.input_recovery_lanes)
             .field(
@@ -15780,12 +15764,6 @@ impl std::fmt::Debug for State {
             .field("op_terminal_payload", &self.op_terminal_payload)
             .field("op_kinds", &self.op_kinds)
             .field("op_sources", &self.op_sources)
-            .field("op_starter_jobs", &self.op_starter_jobs)
-            .field("op_starter_work", &self.op_starter_work)
-            .field(
-                "op_starter_delivery_refused",
-                &self.op_starter_delivery_refused,
-            )
             .field("op_peer_ready", &self.op_peer_ready)
             .field("op_progress_counts", &self.op_progress_counts)
             .field("active_op_count", &self.active_op_count)
@@ -16862,6 +16840,24 @@ impl std::fmt::Debug for State {
             .field(
                 "staged_rollback_ended_inputs",
                 &self.staged_rollback_ended_inputs,
+            )
+            .field(
+                "starter_continuation_chain",
+                &self.starter_continuation_chain,
+            )
+            .field(
+                "starter_turn_reservation_open",
+                &self.starter_turn_reservation_open,
+            )
+            .field(
+                "starter_turn_reservation_serial",
+                &self.starter_turn_reservation_serial,
+            )
+            .field("op_starter_jobs", &self.op_starter_jobs)
+            .field("op_starter_work", &self.op_starter_work)
+            .field(
+                "op_starter_delivery_refused",
+                &self.op_starter_delivery_refused,
             )
             .finish()
     }
@@ -19700,7 +19696,6 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveEmptyResumeRetirement {
         pub queued_input_present: bool,
-        pub starter_job_outstanding: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClaimCompositionResidency {
@@ -19866,6 +19861,18 @@ pub mod inputs {
     pub struct ReleaseOperationStarterDelivery {
         pub operation_id: String,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveStarterJobEndAdmissionPlan {
+        pub input_id: String,
+        pub authority_binding: Option<String>,
+        pub authority_batch_key: Option<String>,
+        pub existing_superseded_input_id: Option<String>,
+        pub runtime_running: bool,
+        pub active_turn_boundary_available: bool,
+        pub without_wake: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct KeepEmptyResumeForStarterJob {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20326,6 +20333,8 @@ pub enum Input {
     ReserveStarterJobEndedTurn(inputs::ReserveStarterJobEndedTurn),
     SettleStarterJobEndedTurnReservation(inputs::SettleStarterJobEndedTurnReservation),
     ReleaseOperationStarterDelivery(inputs::ReleaseOperationStarterDelivery),
+    ResolveStarterJobEndAdmissionPlan(inputs::ResolveStarterJobEndAdmissionPlan),
+    KeepEmptyResumeForStarterJob(inputs::KeepEmptyResumeForStarterJob),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20958,6 +20967,10 @@ impl Input {
                 InputKind::SettleStarterJobEndedTurnReservation
             }
             Self::ReleaseOperationStarterDelivery(_) => InputKind::ReleaseOperationStarterDelivery,
+            Self::ResolveStarterJobEndAdmissionPlan(_) => {
+                InputKind::ResolveStarterJobEndAdmissionPlan
+            }
+            Self::KeepEmptyResumeForStarterJob(_) => InputKind::KeepEmptyResumeForStarterJob,
         }
     }
 }
@@ -21407,6 +21420,8 @@ pub enum InputKind {
     ReserveStarterJobEndedTurn,
     SettleStarterJobEndedTurnReservation,
     ReleaseOperationStarterDelivery,
+    ResolveStarterJobEndAdmissionPlan,
+    KeepEmptyResumeForStarterJob,
 }
 
 pub mod signals {
@@ -27398,6 +27413,11 @@ pub enum TransitionId {
     EvictCompletedOpHeldRunning,
     EvictCompletedOpHeldRetired,
     EvictCompletedOpHeldStopped,
+    KeepEmptyResumeForStarterJobIdle,
+    KeepEmptyResumeForStarterJobAttached,
+    KeepEmptyResumeForStarterJobRunning,
+    KeepEmptyResumeForStarterJobRetired,
+    KeepEmptyResumeForStarterJobStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27635,9 +27655,6 @@ pub fn initial_state() -> State {
         input_runtime_execution_kind: Default::default(),
         input_runtime_peer_response_terminal_apply_intent: Default::default(),
         input_is_prompt: Default::default(),
-        starter_continuation_chain: 0,
-        starter_turn_reservation_open: false,
-        starter_turn_reservation_serial: 0,
         input_lane: Default::default(),
         input_recovery_lanes: Default::default(),
         admission_authorized_lanes: Default::default(),
@@ -27668,9 +27685,6 @@ pub fn initial_state() -> State {
         op_terminal_payload: Default::default(),
         op_kinds: Default::default(),
         op_sources: Default::default(),
-        op_starter_jobs: Default::default(),
-        op_starter_work: Default::default(),
-        op_starter_delivery_refused: Default::default(),
         op_peer_ready: Default::default(),
         op_progress_counts: Default::default(),
         active_op_count: 0,
@@ -27971,5 +27985,11 @@ pub fn initial_state() -> State {
         compaction_requested: false,
         staged_rollback_ended_run: None,
         staged_rollback_ended_inputs: Default::default(),
+        starter_continuation_chain: 0,
+        starter_turn_reservation_open: false,
+        starter_turn_reservation_serial: 0,
+        op_starter_jobs: Default::default(),
+        op_starter_work: Default::default(),
+        op_starter_delivery_refused: Default::default(),
     }
 }

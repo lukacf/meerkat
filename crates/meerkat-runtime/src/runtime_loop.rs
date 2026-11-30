@@ -5611,8 +5611,7 @@ pub(crate) fn try_projected_inputs_to_primitive_with_boundary(
             // bound): it runs as an ordinary resume, which is appends-empty,
             // so the record it carries for a turn of its own stays out. The
             // job's notice still reaches the agent at its next model call.
-            let withheld_starter_turn = input.continuation_kind()
-                == crate::input::ContinuationKind::StarterJobEnded
+            let withheld_starter_turn = input.is_starter_job_end()
                 && semantics.execution_kind
                     == meerkat_core::lifecycle::RuntimeExecutionKind::ResumePending;
             let appends = if withheld_starter_turn {
@@ -17483,7 +17482,11 @@ mod tests {
         };
         assert_eq!(
             continuation.continuation_kind,
-            crate::input::ContinuationKind::StarterJobEnded
+            crate::input::ContinuationKind::Ordinary
+        );
+        assert!(
+            continuation.is_starter_job_end(),
+            "the queued continuation is the job-end continuation, told by its typed turn append"
         );
         assert_eq!(
             continuation.handling_mode,
@@ -17590,13 +17593,14 @@ mod tests {
         assert_eq!(chain(&guard), 0, "an operator's prompt resets the chain");
     }
 
-    /// The job blocks a starter continuation carries, one record notice per
-    /// job in order: (job id, persisted, the block's detail).
+    /// The job records a starter continuation carries, one per job in order,
+    /// as the turn it is applied in gets them: (job id, persisted, the
+    /// block's detail).
     fn carried_records(continuation: &ContinuationInput) -> Vec<(String, bool, Option<String>)> {
         continuation
-            .turn_append
+            .starter_job_end_appends()
+            .expect("the continuation is a job-end continuation")
             .iter()
-            .chain(continuation.additional_turn_appends.iter())
             .map(|append| {
                 let meerkat_core::lifecycle::run_primitive::CoreRenderable::SystemNotice {
                     blocks,

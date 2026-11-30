@@ -11370,12 +11370,14 @@ impl MeerkatMachine {
         Ok(GatedBeginUnregister::Began)
     }
 
-    /// MeerkatMachine's verdict for an empty resume
-    /// (`ResolveEmptyResumeRetirement`): `Retire` when nothing is queued, no
-    /// job of the session's own agent is still owed its end's turn, and the
-    /// registration is session-owned; `KeepServing` when input is queued,
-    /// such a job is outstanding, or the composition owns the registration's
-    /// residency. A pure verdict:
+    /// MeerkatMachine's verdict for an empty resume: `Retire` when nothing is
+    /// queued, no job of the session's own agent is still owed its end's
+    /// turn, and the registration is session-owned; `KeepServing` when input
+    /// is queued, such a job is outstanding, or the composition owns the
+    /// registration's residency. With such a job outstanding the question is
+    /// put as `KeepEmptyResumeForStarterJob`, whose one verdict is
+    /// `KeepServing`; otherwise as `ResolveEmptyResumeRetirement`. A pure
+    /// verdict:
     /// it changes no machine state. The caller holds the session mutation
     /// gate, so the queued-input observation it passes stays true until it
     /// acts on the verdict.
@@ -11385,15 +11387,21 @@ impl MeerkatMachine {
         queued_input_present: bool,
         starter_job_outstanding: bool,
     ) -> Result<crate::meerkat_machine::dsl::EmptyResumeRetirementVerdict, RuntimeDriverError> {
-        let (_, effects) = self
-            .apply_session_dsl_input(
-                session_id,
+        let (input, label) = if starter_job_outstanding {
+            (
+                crate::meerkat_machine::dsl::MeerkatMachineInput::KeepEmptyResumeForStarterJob,
+                "KeepEmptyResumeForStarterJob",
+            )
+        } else {
+            (
                 crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveEmptyResumeRetirement {
                     queued_input_present,
-                    starter_job_outstanding,
                 },
                 "ResolveEmptyResumeRetirement",
             )
+        };
+        let (_, effects) = self
+            .apply_session_dsl_input(session_id, input, label)
             .await
             .map_err(RuntimeDriverError::Internal)?;
         effects

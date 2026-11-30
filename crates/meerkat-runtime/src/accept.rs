@@ -103,6 +103,10 @@ pub(crate) struct MachineAdmissionAuthority {
     runtime_running: bool,
     active_turn_boundary_available: bool,
     without_wake: bool,
+    /// The input is the continuation a job's end gives the agent that
+    /// started the job (`Input::is_starter_job_end`): its plan is asked as
+    /// `ResolveStarterJobEndAdmissionPlan`, not as `ResolveAdmissionPlan`.
+    starter_job_end: bool,
 }
 
 impl MachineAdmissionAuthority {
@@ -132,7 +136,15 @@ impl MachineAdmissionAuthority {
             runtime_running,
             active_turn_boundary_available,
             without_wake,
+            starter_job_end: false,
         }
+    }
+
+    /// Say whether the input is a job-end continuation, as the caller read
+    /// it from the input's typed turn append.
+    pub(crate) fn for_starter_job_end(mut self, starter_job_end: bool) -> Self {
+        self.starter_job_end = starter_job_end;
+        self
     }
 
     pub(crate) fn with_authority_binding(
@@ -157,6 +169,17 @@ impl MachineAdmissionAuthority {
     }
 
     pub(crate) fn to_dsl_input(&self) -> mm_dsl::MeerkatMachineInput {
+        if self.starter_job_end {
+            return mm_dsl::MeerkatMachineInput::ResolveStarterJobEndAdmissionPlan {
+                input_id: self.input_id.clone(),
+                authority_binding: self.authority_binding.clone(),
+                authority_batch_key: self.authority_batch_key.clone(),
+                existing_superseded_input_id: self.existing_superseded_input_id.clone(),
+                runtime_running: self.runtime_running,
+                active_turn_boundary_available: self.active_turn_boundary_available,
+                without_wake: self.without_wake,
+            };
+        }
         mm_dsl::MeerkatMachineInput::ResolveAdmissionPlan {
             input_id: self.input_id.clone(),
             authority_binding: self.authority_binding.clone(),

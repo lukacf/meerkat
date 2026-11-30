@@ -1628,6 +1628,16 @@ meerkat_machine_runtime_internal_inputs!(
     OperationLifecycle => [
         ReleaseOperationStarterDelivery,
     ],
+    // The admission plan of a job-end continuation, asked by the runtime's
+    // admission in place of `ResolveAdmissionPlan`.
+    InputQueueLifecycle => [
+        ResolveStarterJobEndAdmissionPlan,
+    ],
+    // The empty-resume verdict while a job of the session's own agent is
+    // still owed its end's turn: the registration keeps serving.
+    SessionUnregisterDrainLifecycle => [
+        KeepEmptyResumeForStarterJob,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

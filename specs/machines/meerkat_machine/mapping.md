@@ -941,6 +941,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveEmptyResumeRetirementKeepServingStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ClaimCompositionResidencyIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

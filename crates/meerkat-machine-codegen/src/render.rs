@@ -958,6 +958,11 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "EvictCompletedOpHeldRunning",
     "EvictCompletedOpHeldRetired",
     "EvictCompletedOpHeldStopped",
+    "KeepEmptyResumeForStarterJobIdle",
+    "KeepEmptyResumeForStarterJobAttached",
+    "KeepEmptyResumeForStarterJobRunning",
+    "KeepEmptyResumeForStarterJobRetired",
+    "KeepEmptyResumeForStarterJobStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

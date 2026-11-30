@@ -3872,7 +3872,6 @@ pub enum AdmissionContinuationKind {
     #[default]
     Ordinary,
     WorkgraphAttention,
-    StarterJobEnded,
 }
 
 impl From<crate::input::ContinuationKind> for AdmissionContinuationKind {
@@ -3880,7 +3879,6 @@ impl From<crate::input::ContinuationKind> for AdmissionContinuationKind {
         match kind {
             crate::input::ContinuationKind::Ordinary => Self::Ordinary,
             crate::input::ContinuationKind::WorkgraphAttention => Self::WorkgraphAttention,
-            crate::input::ContinuationKind::StarterJobEnded => Self::StarterJobEnded,
         }
     }
 }

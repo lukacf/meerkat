@@ -7,13 +7,13 @@ use meerkat_core::SessionId;
 use meerkat_core::service::WorkGraphNamespaceGrant;
 use serde_json::json;
 
+use crate::feed::{WorkGraphFeedFilter, event_passes_feed};
 use crate::machine::{WorkAttentionMachine, WorkGraphMachine, completion_policy_name};
 use crate::machines::work_item_admission as admission_dsl;
 use crate::machines::workgraph_lifecycle as wg_dsl;
 use crate::read_page::{self, PageCursor, PageRead, ReadyKey, UpdatedKey};
 use crate::store::{
     WorkGraphAdmissionFence, WorkGraphEventFilter, WorkGraphStore, WorkItemAdmissionInsert,
-    event_passes_feed_filters,
 };
 use crate::types::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
@@ -78,6 +78,9 @@ const fn execution_evidence_provenance_kind(kind: WorkExecutionEvidenceKind) -> 
 const EXECUTION_PROJECTION_CAS_ATTEMPTS: usize = 8;
 const MAX_REVIEWER_QUORUM_THRESHOLD: u16 = 64;
 const DEFAULT_COLLECTION_LIMIT: usize = 100;
+/// How many public events one store read of a filtered feed asks for at
+/// least: a filtered page reads on in batches of this size until it is full.
+const FEED_READ_BATCH: usize = 256;
 const MAX_COLLECTION_LIMIT: usize = 1000;
 
 /// Whether `item` is terminal (`completed`, `cancelled`, `failed`). A terminal
@@ -282,9 +285,9 @@ impl WorkGraphService {
     /// own.
     fn excluded_actor(
         &self,
-        filter: &WorkGraphEventFilter,
+        feed: &WorkGraphFeedFilter,
     ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
-        if !filter.exclude_own {
+        if !feed.exclude_own {
             return Ok(None);
         }
         if !self.store.records_event_actors() {
@@ -2146,35 +2149,18 @@ impl WorkGraphService {
 
     /// The public events after the filter's `after_seq`, in sequence order,
     /// cut at its `limit`. See [`Self::events_page`] for the continuation.
-    ///
-    /// The feed filters (`labels`, the caller's own events) are this
-    /// service's to keep: it applies them to what the store returned, so a
-    /// store whose own read applies none never answers an event outside
-    /// them. Such a store cut its answer at the limit before the filters,
-    /// so the answer here can hold fewer events than the limit while more
-    /// match further on; the bundled stores filter inside their read.
     pub async fn events(
         &self,
         filter: WorkGraphEventFilter,
     ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
         let filter = self.normalize_event_filter(filter)?;
-        let mut events = self.store.list_public_events(filter.clone()).await?;
-        events.retain(|event| event_passes_feed_filters(event, &filter));
-        Ok(events)
+        self.store.list_public_events(filter).await
     }
 
     /// One page of [`Self::events`] with `truncated`, the `next_after_seq`
-    /// that continues it and the ledger's `event_high_water_mark`. It reads
-    /// one event past the page to tell whether the page ended early.
-    ///
-    /// `truncated` and `next_after_seq` follow the store's own answer: the
-    /// continuation is the sequence of the last event the store returned
-    /// for the page. On the bundled stores, which apply the feed filters
-    /// inside their read, that is the last event of the page and a page
-    /// that says `truncated` is full. On a store whose read applies none,
-    /// the service leaves out what the filters exclude after the cut: a
-    /// page can then hold fewer events than its limit, or none, and its
-    /// continuation still walks the whole feed.
+    /// that continues it (the last returned `seq`) and the ledger's
+    /// `event_high_water_mark`. It reads one event past the page to tell
+    /// whether the page ended early.
     pub async fn events_page(
         &self,
         filter: WorkGraphEventFilter,
@@ -2184,7 +2170,7 @@ impl WorkGraphService {
             self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
         let limit = filter.limit.unwrap_or(DEFAULT_COLLECTION_LIMIT);
         filter.limit = Some(limit.saturating_add(1));
-        let mut events = self.store.list_public_events(filter.clone()).await?;
+        let mut events = self.store.list_public_events(filter).await?;
         let truncated = events.len() > limit;
         events.truncate(limit);
         let next_after_seq = if truncated {
@@ -2192,10 +2178,87 @@ impl WorkGraphService {
         } else {
             None
         };
-        events.retain(|event| event_passes_feed_filters(event, &filter));
         let event_high_water_mark = self.ledger_high_water_mark(&realm_id, &namespace).await?;
         Ok(WorkGraphEventsResponse {
             events,
+            truncated: Some(truncated),
+            next_after_seq,
+            event_high_water_mark,
+        })
+    }
+
+    /// [`Self::events_page`] narrowed by the feed filters: the events of
+    /// items under the asked labels, without the caller's own events when
+    /// that is asked.
+    ///
+    /// The service keeps both filters itself, on every store: it reads the
+    /// store's public events in sequence order and goes on reading until it
+    /// holds one event past the page or the store has no more. A page that
+    /// says `truncated` is therefore full, its `next_after_seq` is its last
+    /// event, and nothing between two kept events is lost, whatever the
+    /// store's own read does. A feed that asks nothing is one store read,
+    /// as [`Self::events_page`] is.
+    ///
+    /// `exclude_own` is refused where it cannot be kept: by a service value
+    /// with no bound caller, and on a store that does not name the actor on
+    /// the events it builds itself.
+    pub async fn events_page_in_feed(
+        &self,
+        filter: WorkGraphEventFilter,
+        feed: &WorkGraphFeedFilter,
+    ) -> Result<WorkGraphEventsResponse, WorkGraphError> {
+        let excluded = self.excluded_actor(feed)?;
+        if feed.labels.is_empty() && excluded.is_none() {
+            return self.events_page(filter).await;
+        }
+        let filter = self.normalize_event_filter(filter)?;
+        let (realm_id, namespace) =
+            self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
+        let limit = filter.limit.unwrap_or(DEFAULT_COLLECTION_LIMIT);
+        let wanted = limit.saturating_add(1);
+        let batch = wanted.max(FEED_READ_BATCH);
+        let mut kept: Vec<WorkGraphEvent> = Vec::new();
+        let mut after_seq = filter.after_seq;
+        loop {
+            let read = self
+                .store
+                .list_public_events(WorkGraphEventFilter {
+                    after_seq,
+                    limit: Some(batch),
+                    ..filter.clone()
+                })
+                .await?;
+            let exhausted = read.len() < batch;
+            let last_seq = read.last().and_then(|event| event.seq);
+            for event in read {
+                if event_passes_feed(&event, &feed.labels, excluded.as_ref()) {
+                    kept.push(event);
+                    if kept.len() == wanted {
+                        break;
+                    }
+                }
+            }
+            if kept.len() == wanted || exhausted {
+                break;
+            }
+            // Continue after the last event this read examined. A store
+            // whose events carry no sequence, or whose read did not move
+            // forward, cannot be continued.
+            match last_seq {
+                Some(seq) if after_seq.is_none_or(|seen| seq > seen) => after_seq = Some(seq),
+                _ => break,
+            }
+        }
+        let truncated = kept.len() > limit;
+        kept.truncate(limit);
+        let next_after_seq = if truncated {
+            kept.last().and_then(|event| event.seq)
+        } else {
+            None
+        };
+        let event_high_water_mark = self.ledger_high_water_mark(&realm_id, &namespace).await?;
+        Ok(WorkGraphEventsResponse {
+            events: kept,
             truncated: Some(truncated),
             next_after_seq,
             event_high_water_mark,
@@ -2217,7 +2280,6 @@ impl WorkGraphService {
                 all_namespaces: false,
                 after_seq: None,
                 limit: None,
-                ..Default::default()
             })
             .await
     }
@@ -2279,9 +2341,6 @@ impl WorkGraphService {
         }
         filter.limit = Some(bounded_collection_limit(filter.limit)?);
         self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
-        // Whose events a read leaves out is this service value's own fact:
-        // whatever the filter held is replaced.
-        filter.exclude_actor = self.excluded_actor(&filter)?;
         Ok(filter)
     }
 

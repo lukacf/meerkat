@@ -4094,8 +4094,6 @@ export interface WorkAttentionBinding {
 export interface WorkGraphEventFilter {
   after_seq?: number | null;
   all_namespaces?: boolean;
-  exclude_own?: boolean;
-  labels?: string[];
   limit?: number | null;
   namespace?: string | null;
   realm_id?: string | null;

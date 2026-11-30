@@ -53699,18 +53699,6 @@
         "default": false,
         "type": "boolean"
       },
-      "exclude_own": {
-        "description": "Leave out the events the caller itself wrote. The caller is the one\nthe host bound to the service that reads; a service with no bound\ncaller refuses the request.",
-        "type": "boolean"
-      },
-      "labels": {
-        "description": "Keep only the events of items that carried every one of these labels\nbefore the event or after it (the labels the event records from\nbefore a change, and the item's snapshot in the event). An event\nwith no item matches no label. Empty keeps every event.",
-        "items": {
-          "type": "string"
-        },
-        "type": "array",
-        "uniqueItems": true
-      },
       "limit": {
         "format": "uint",
         "minimum": 0,

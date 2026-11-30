@@ -21,8 +21,9 @@ use crate::types::{
 };
 use crate::{
     AttentionTargetRealmResolver, CreateWorkItemRequest, MemoryWorkGraphStore,
-    SqliteWorkGraphStore, WorkGraphError, WorkGraphEventFilter, WorkGraphNamespaceRead,
-    WorkGraphService, WorkGraphStore, WorkGraphStoreKind, WorkGraphToolSurface,
+    SqliteWorkGraphStore, WorkGraphError, WorkGraphEventFilter, WorkGraphFeedFilter,
+    WorkGraphNamespaceRead, WorkGraphService, WorkGraphStore, WorkGraphStoreKind,
+    WorkGraphToolSurface,
 };
 
 const MOB: &str = "feed-mob";
@@ -1350,10 +1351,10 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
         .for_caller(member("a"))
         .await
         .expect("a service value bound to a")
-        .events_page(WorkGraphEventFilter {
-            exclude_own: true,
-            ..Default::default()
-        })
+        .events_page_in_feed(
+            WorkGraphEventFilter::default(),
+            &WorkGraphFeedFilter::default().excluding_own(true),
+        )
         .await;
     assert!(
         matches!(typed, Err(WorkGraphError::UnsupportedBackend(_))),

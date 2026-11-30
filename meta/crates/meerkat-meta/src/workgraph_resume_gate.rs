@@ -1666,7 +1666,6 @@ mod tests {
                     all_namespaces: false,
                     after_seq: None,
                     limit: None,
-                    ..Default::default()
                 })
                 .await
                 .expect("read the ledger")

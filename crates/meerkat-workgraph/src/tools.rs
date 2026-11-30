@@ -9,7 +9,7 @@ use crate::types::{
     LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter, ReleaseWorkItemRequest,
     UpdateWorkItemRequest, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId, WorkNamespace,
 };
-use crate::{CreateWorkItemRequest, WorkGraphError, WorkGraphService};
+use crate::{CreateWorkItemRequest, WorkGraphError, WorkGraphFeedFilter, WorkGraphService};
 
 mod evidence_page;
 
@@ -416,8 +416,13 @@ pub(crate) async fn handle_workgraph_tools_call(
         }
         WorkGraphToolContract::Events => {
             let filter: WorkGraphEventFilterParams = parse(arguments)?;
+            // Whose events are the caller's own is the service's fact: the
+            // arguments say only whether to leave them out.
+            let feed = WorkGraphFeedFilter::default()
+                .with_labels(filter.labels.clone())
+                .excluding_own(filter.exclude_own);
             let page = service
-                .events_page(filter.into())
+                .events_page_in_feed(filter.into(), &feed)
                 .await
                 .map_err(map_error)?;
             page_value(&page)
@@ -470,10 +475,6 @@ impl From<WorkGraphEventFilterParams> for WorkGraphEventFilter {
             all_namespaces: value.all_namespaces,
             after_seq: value.after_seq,
             limit: value.limit,
-            labels: value.labels,
-            exclude_own: value.exclude_own,
-            // Whose events are the caller's own is the service's fact.
-            ..Self::default()
         }
     }
 }

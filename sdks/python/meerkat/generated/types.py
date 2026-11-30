@@ -5454,8 +5454,6 @@ class WorkGraphEventFilter:
     """Request payload for WorkGraphEventFilter."""
     after_seq: Optional[int] = None
     all_namespaces: Optional[bool] = None
-    exclude_own: Optional[bool] = None
-    labels: Optional[list[str]] = None
     limit: Optional[int] = None
     namespace: Optional[str] = None
     realm_id: Optional[str] = None

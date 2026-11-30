@@ -3722,13 +3722,7 @@ Read the public event history of the namespace. Params are a
   Maximum events returned; above 1,000 is `INVALID_PARAMS`.
 </ParamField>
 
-<ParamField body="labels" type="string[]">
-  Keep only the events of items that carried every listed label before the event or after it: the update that takes a label off an item is still in that label's feed. An event with no item is in no label's feed.
-</ParamField>
-
-<ParamField body="exclude_own" type="boolean" default="false">
-  Leave out the events the caller itself wrote. The caller is the one the host bound to the WorkGraph service that reads. This server binds no caller to its `workgraph/*` methods, so `true` is refused here; an agent's `workgraph_events` tool call has its session's caller.
-</ParamField>
+The feed filters of the `workgraph_events` tool (`labels`, `exclude_own`) are not parameters of this method: it reads the whole public feed of the namespace.
 
 The result is `{"events": [...], "truncated": bool, "next_after_seq": N,
 "event_high_water_mark": N}`, in `seq` order. `truncated` is true when

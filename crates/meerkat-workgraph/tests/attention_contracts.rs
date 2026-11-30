@@ -3216,7 +3216,6 @@ async fn break_glass_reassign_moves_non_coordinate_binding_with_audit() {
             all_namespaces: false,
             after_seq: None,
             limit: None,
-            ..Default::default()
         })
         .await
         .expect("events");

@@ -274,13 +274,12 @@ call with no runtime identity, every event an earlier release wrote) has no
   carries the label when it closes has its close in that label's feed. An
   event with no item is in no label's feed.
 
-With the memory and SQLite stores both are applied inside the read: a page
-that says `truncated: true` is full, and `next_after_seq` continues it. On a
-host whose custom store applies no filter in its own event read, WorkGraph
-still leaves out what the filters exclude, after the store's cut: a page can
-then hold fewer events than its limit, or none, and `truncated` with
-`next_after_seq` still walks the whole feed. A filtered read is never
-answered with an event outside its filters.
+Both are kept by WorkGraph itself, on every store: it reads on until a page
+is full, so a page that says `truncated: true` is full, `next_after_seq`
+continues it, and a filtered read is never answered with an event outside
+its filters. The two filters are arguments of the `workgraph_events` tool
+(in Rust, `WorkGraphFeedFilter` with `WorkGraphService::events_page_in_feed`);
+the `workgraph/events` method of the host surfaces reads the whole feed.
 
 The host is asked who the caller is only for a call whose answer depends on
 it: a write, and an event read with `exclude_own`. If the host cannot answer,

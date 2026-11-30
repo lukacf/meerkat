@@ -148135,7 +148135,7 @@
         "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob and the mobs its members own can read them together and\nanswer `idle` or `busy` in that answer's place. Such an answer carries\nthis mark, and an answer that is the mob's own, as its actor observed\nit, never does: the two are told apart by its presence. The mark holds\nwhat the mob's own observation said, so the answer keeps both. It stands\nonly beside a composed `idle` or `busy`.",
         "properties": {
           "own_causes": {
-            "description": "The causes of that own answer.",
+            "description": "The causes of that own answer. They are not causes of the answer\nthat carries the mark: a composed answer has no `causes` of its own.",
             "items": {
               "$ref": "#/$defs/WireMobUnknownCause"
             },
@@ -208653,7 +208653,7 @@
     "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob and the mobs its members own can read them together and\nanswer `idle` or `busy` in that answer's place. Such an answer carries\nthis mark, and an answer that is the mob's own, as its actor observed\nit, never does: the two are told apart by its presence. The mark holds\nwhat the mob's own observation said, so the answer keeps both. It stands\nonly beside a composed `idle` or `busy`.",
     "properties": {
       "own_causes": {
-        "description": "The causes of that own answer.",
+        "description": "The causes of that own answer. They are not causes of the answer\nthat carries the mark: a composed answer has no `causes` of its own.",
         "items": {
           "$ref": "#/$defs/WireMobUnknownCause"
         },

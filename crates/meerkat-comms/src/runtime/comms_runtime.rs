@@ -1643,6 +1643,17 @@ impl CoreCommsRuntime for CommsRuntime {
         })
     }
 
+    async fn peer_ingress_inbox_snapshot(
+        &self,
+    ) -> Result<meerkat_core::PeerIngressInboxSnapshot, meerkat_core::CommsCapabilityError> {
+        let inbox = self.inbox.lock().await;
+        inbox.classified_inbox_snapshot().ok_or_else(|| {
+            meerkat_core::CommsCapabilityError::Unsupported(
+                "peer_ingress_inbox_snapshot: classified inbox not initialized".to_string(),
+            )
+        })
+    }
+
     async fn peer_ingress_runtime_snapshot(
         &self,
     ) -> Result<meerkat_core::PeerIngressRuntimeSnapshot, meerkat_core::CommsCapabilityError> {

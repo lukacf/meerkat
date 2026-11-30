@@ -87,17 +87,17 @@ fn send_message(
     tokio::spawn(async move { CoreCommsRuntime::send(sender.as_ref(), cmd).await })
 }
 
-/// The receiver's queue snapshot once it holds `queued` items.
+/// The receiver's inbox snapshot once its queue holds `queued` items.
 async fn snapshot_with_queued(
     receiver: &Arc<CommsRuntime>,
     queued: usize,
-) -> meerkat_core::PeerIngressQueueSnapshot {
+) -> meerkat_core::PeerIngressInboxSnapshot {
     timeout(Duration::from_secs(30), async {
         loop {
-            let snapshot = CoreCommsRuntime::peer_ingress_queue_snapshot(receiver.as_ref())
+            let snapshot = CoreCommsRuntime::peer_ingress_inbox_snapshot(receiver.as_ref())
                 .await
-                .expect("classified queue snapshot");
-            if snapshot.total_count == queued {
+                .expect("classified inbox snapshot");
+            if snapshot.queue.total_count == queued {
                 return snapshot;
             }
             tokio::task::yield_now().await;
@@ -130,7 +130,9 @@ async fn deliver_head(
 
 /// The queue's owner says when each queued item entered the queue, and keeps
 /// what it handed off as typed rows: the sender, the two clocks and the
-/// outcome, with a count per sender, and none of the content.
+/// outcome, with a count per sender, and none of the content. It says so
+/// through the inbox snapshot; the released queue snapshot answers what it
+/// answered.
 #[tokio::test]
 async fn the_queue_says_when_an_item_was_queued_and_keeps_what_it_delivered_by_sender() {
     let started = meerkat_core::time_compat::SystemTime::now();
@@ -139,33 +141,50 @@ async fn the_queue_says_when_an_item_was_queued_and_keeps_what_it_delivered_by_s
     let first_id = crate::router::peer_id_from_pubkey(&first.public_key());
     let second_id = crate::router::peer_id_from_pubkey(&second.public_key());
 
-    // Queued and not yet taken: the entry names its sender and says when it
-    // entered the queue.
+    // Queued and not yet taken: the entry names its sender and the snapshot
+    // says when it entered the queue.
     let send = send_message(&first, &receiver, &receiver_name, "private text one");
     let queued = snapshot_with_queued(&receiver, 1).await;
-    let entry = &queued.queued_entries[0];
+    let entry = &queued.queue.queued_entries[0];
     assert_eq!(entry.kind, meerkat_core::PeerIngressKind::Message);
     assert_eq!(entry.canonical_peer_id, Some(first_id));
-    let enqueued_at = entry.enqueued_at;
+    assert_eq!(
+        queued.queued_at.len(),
+        1,
+        "one clock for the one queued item"
+    );
+    let enqueued_at = queued
+        .enqueued_at(entry.raw_item_id)
+        .expect("the snapshot says when the queued item entered the queue");
     assert!(
         enqueued_at >= started && enqueued_at <= meerkat_core::time_compat::SystemTime::now(),
         "the entry says when it entered the queue: {enqueued_at:?}, the row started at {started:?}"
     );
-    assert!(queued.recent_delivered.is_empty());
+    assert!(queued.recent_delivered_without_sender.is_empty());
     assert!(queued.delivered_by_sender.is_empty());
     // The queue says its own bound beside its depth.
     assert!(
-        queued.capacity >= queued.total_count && queued.capacity > 0,
+        queued.capacity >= queued.queue.total_count && queued.capacity > 0,
         "depth {} of capacity {}",
-        queued.total_count,
+        queued.queue.total_count,
         queued.capacity
     );
 
-    // Taken by the runtime: the queue is empty, and the hand-off is a row.
+    // Taken by the runtime: the queue is empty, and the hand-off is a row of
+    // its sender's own entry.
     deliver_head(&receiver, &finalizer, send).await;
     let after_one = snapshot_with_queued(&receiver, 0).await;
-    assert_eq!(after_one.recent_delivered.len(), 1, "one hand-off, one row");
-    let delivered = &after_one.recent_delivered[0];
+    assert_eq!(after_one.delivered_by_sender.len(), 1, "one sender");
+    assert_eq!(
+        after_one.delivered_by_sender[0].recent.len(),
+        1,
+        "one hand-off, one row"
+    );
+    assert!(
+        after_one.recent_delivered_without_sender.is_empty(),
+        "an item with a sender is kept with its sender only"
+    );
+    let delivered = &after_one.delivered_by_sender[0].recent[0];
     assert_eq!(delivered.raw_item_id, entry.raw_item_id);
     assert_eq!(delivered.kind, meerkat_core::PeerIngressKind::Message);
     assert_eq!(delivered.canonical_peer_id, Some(first_id));
@@ -181,6 +200,7 @@ async fn the_queue_says_when_an_item_was_queued_and_keeps_what_it_delivered_by_s
     assert_eq!(
         delivered.runtime_input_id,
         after_one
+            .queue
             .last_delivery_correlation
             .as_ref()
             .and_then(|correlation| correlation.runtime_input_id.clone()),
@@ -188,8 +208,8 @@ async fn the_queue_says_when_an_item_was_queued_and_keeps_what_it_delivered_by_s
     );
     assert!(delivered.runtime_input_id.is_some());
 
-    // Two more, one from each sender: the rows stay in hand-off order, and
-    // the counts are per sender, in the order the senders were first seen.
+    // Two more, one from each sender: each sender's rows and counts are its
+    // own, and the senders stand in the order they were first seen.
     let send = send_message(&second, &receiver, &receiver_name, "private text two");
     snapshot_with_queued(&receiver, 1).await;
     deliver_head(&receiver, &finalizer, send).await;
@@ -200,30 +220,61 @@ async fn the_queue_says_when_an_item_was_queued_and_keeps_what_it_delivered_by_s
     let after_three = snapshot_with_queued(&receiver, 0).await;
     assert_eq!(
         after_three
-            .recent_delivered
-            .iter()
-            .map(|row| row.canonical_peer_id)
-            .collect::<Vec<_>>(),
-        vec![Some(first_id), Some(second_id), Some(first_id)]
-    );
-    assert_eq!(
-        after_three
             .delivered_by_sender
             .iter()
-            .map(|counts| (counts.canonical_peer_id, counts.accepted, counts.total()))
+            .map(|counts| (
+                counts.canonical_peer_id,
+                counts.accepted,
+                counts.total(),
+                counts.recent.len()
+            ))
             .collect::<Vec<_>>(),
-        vec![(first_id, 2, 2), (second_id, 1, 1)]
+        vec![(first_id, 2, 2, 2), (second_id, 1, 1, 1)]
+    );
+    assert!(
+        after_three.delivered_by_sender.iter().all(|counts| counts
+            .recent
+            .iter()
+            .all(|row| row.canonical_peer_id == Some(counts.canonical_peer_id))),
+        "a sender's entry holds that sender's rows only"
     );
     assert_eq!(after_three.delivered_from_uncounted_senders, 0);
-    assert_eq!(after_three.terminal_outcomes.accepted, 3);
+    assert_eq!(after_three.queue.terminal_outcomes.accepted, 3);
+
+    // One sender sends more than a sender's bound: its own rows are the most
+    // recent ones up to the bound and its count is whole, and the other
+    // sender's rows and count are exactly what they were.
+    let first_before = after_three.delivered_by_sender[0].clone();
+    let more = meerkat_core::PEER_INGRESS_RECENT_DELIVERED_PER_SENDER + 3;
+    for _ in 0..more {
+        let send = send_message(&second, &receiver, &receiver_name, "private text more");
+        snapshot_with_queued(&receiver, 1).await;
+        deliver_head(&receiver, &finalizer, send).await;
+    }
+    let after_many = snapshot_with_queued(&receiver, 0).await;
+    assert_eq!(
+        after_many.delivered_by_sender[0], first_before,
+        "one sender's traffic takes no row and no count from another sender"
+    );
+    let second_counts = &after_many.delivered_by_sender[1];
+    assert_eq!(second_counts.canonical_peer_id, second_id);
+    assert_eq!(second_counts.total(), 1 + more as u64);
+    assert_eq!(
+        second_counts.recent.len(),
+        meerkat_core::PEER_INGRESS_RECENT_DELIVERED_PER_SENDER
+    );
 
     // No row holds what was said.
-    let said = format!(
-        "{:?} {:?}",
-        after_three.recent_delivered, after_three.delivered_by_sender
-    );
+    let said = format!("{:?}", after_many.delivered_by_sender);
     assert!(
         !said.contains("private text"),
         "a delivered row holds no content: {said}"
     );
+
+    // The released read answers what it answered: the queued surface, which
+    // the inbox snapshot holds unchanged beside the new facts.
+    let released = CoreCommsRuntime::peer_ingress_queue_snapshot(receiver.as_ref())
+        .await
+        .expect("classified queue snapshot");
+    assert_eq!(released, after_many.queue);
 }

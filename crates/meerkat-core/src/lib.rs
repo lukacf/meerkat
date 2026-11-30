@@ -132,6 +132,7 @@ pub mod model_fallback;
 pub mod model_profile;
 pub mod model_registry;
 pub mod oauth_identity;
+pub mod observed;
 pub mod operation_account;
 pub mod ops;
 pub mod ops_lifecycle;
@@ -415,8 +416,10 @@ pub use interaction::{
     render_peer_ingress_admitted_text,
 };
 pub use interaction::{
-    PEER_INGRESS_COUNTED_SENDERS_CAPACITY, PEER_INGRESS_RECENT_DELIVERED_CAPACITY,
-    PeerIngressDeliveredOutcome, PeerIngressDeliveredSnapshot, PeerIngressSenderDeliveryCounts,
+    PEER_INGRESS_RECENT_DELIVERED_CAPACITY, PEER_INGRESS_RECENT_DELIVERED_PER_SENDER,
+    PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED, PeerIngressDeliveredOutcome,
+    PeerIngressDeliveredSnapshot, PeerIngressInboxSnapshot, PeerIngressQueuedAt,
+    PeerIngressSenderDeliveryCounts,
 };
 pub use lifecycle::run_primitive::{
     ProviderParamsCarrier, ProviderParamsMergeError, ProviderParamsOverride, ProviderTag,
@@ -487,6 +490,7 @@ pub use model_registry::{
     UnsupportedModelCapabilityEvidence, UnsupportedModelCapabilityReason,
 };
 pub use oauth_identity::OAuthProviderIdentity;
+pub use observed::Observed;
 pub use operation_account::{
     InvalidQualifiedAccount, MAX_QUALIFIED_ACCOUNT_PART_BYTES, OperationAccount, QualifiedAccount,
 };

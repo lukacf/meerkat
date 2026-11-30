@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Notify, oneshot};
 
+mod delivered;
+
 use crate::classify::{IngressClassificationContext, PeerCommsHandleSlot, PreparedIngressItem};
 use crate::peer_types::PeerIngressState;
 use crate::trust::TrustStore;
@@ -192,16 +194,9 @@ struct ClassifiedInboxQueue {
     runtime_handover_count: u64,
     terminal_outcomes: meerkat_core::interaction::PeerIngressTerminalOutcomeCounts,
     last_delivery_correlation: Option<meerkat_core::interaction::PeerIngressDeliveryCorrelation>,
-    /// The items handed off most recently, oldest first, at most
-    /// `PEER_INGRESS_RECENT_DELIVERED_CAPACITY` of them. Written at the exact
-    /// hand-off and nowhere else.
-    recent_delivered: VecDeque<meerkat_core::PeerIngressDeliveredSnapshot>,
-    /// Hand-offs per sender over the queue's life, in the order the senders
-    /// were first seen, for at most `PEER_INGRESS_COUNTED_SENDERS_CAPACITY`
-    /// distinct senders.
-    delivered_by_sender: Vec<meerkat_core::PeerIngressSenderDeliveryCounts>,
-    /// Hand-offs of items whose sender is beyond the counted ones.
-    delivered_from_uncounted_senders: u64,
+    /// What the queue keeps of the items it handed off: rows and counts per
+    /// sender. Written at the exact hand-off and nowhere else.
+    delivered: delivered::DeliveredRecord,
 }
 
 #[derive(Debug, Clone)]
@@ -303,9 +298,7 @@ impl ClassifiedInboxQueue {
             runtime_handover_count: 0,
             terminal_outcomes: Default::default(),
             last_delivery_correlation: None,
-            recent_delivered: VecDeque::new(),
-            delivered_by_sender: Vec::new(),
-            delivered_from_uncounted_senders: 0,
+            delivered: delivered::DeliveredRecord::default(),
         }
     }
 
@@ -319,68 +312,25 @@ impl ClassifiedInboxQueue {
         runtime_input_id: Option<meerkat_core::lifecycle::InputId>,
         outcome: meerkat_core::PeerIngressDeliveredOutcome,
     ) {
-        use meerkat_core::PeerIngressDeliveredOutcome as Delivered;
-        use meerkat_core::interaction::PeerIngressTerminalOutcomeKind as Kind;
+        let row = meerkat_core::PeerIngressDeliveredSnapshot {
+            raw_item_id: entry.raw_item_id,
+            interaction_id,
+            class: entry.class,
+            kind: entry.kind,
+            canonical_peer_id: entry.ingress_fact.canonical_peer_id,
+            display_name: entry.ingress_fact.display_name.clone(),
+            runtime_input_id,
+            enqueued_at: entry.enqueued_at,
+            delivered_at: meerkat_core::time_compat::SystemTime::now(),
+            outcome,
+        };
 
-        if self.recent_delivered.len() >= meerkat_core::PEER_INGRESS_RECENT_DELIVERED_CAPACITY {
-            self.recent_delivered.pop_front();
-        }
-        self.recent_delivered
-            .push_back(meerkat_core::PeerIngressDeliveredSnapshot {
-                raw_item_id: entry.raw_item_id,
-                interaction_id,
-                class: entry.class,
-                kind: entry.kind,
-                canonical_peer_id: entry.ingress_fact.canonical_peer_id,
-                display_name: entry.ingress_fact.display_name.clone(),
-                runtime_input_id,
-                enqueued_at: entry.enqueued_at,
-                delivered_at: meerkat_core::time_compat::SystemTime::now(),
-                outcome,
-            });
-
-        let Some(sender) = entry.ingress_fact.canonical_peer_id else {
-            return;
-        };
-        let known = self
-            .delivered_by_sender
-            .iter()
-            .position(|counts| counts.canonical_peer_id == sender);
-        let position = match known {
-            Some(position) => position,
-            None if self.delivered_by_sender.len()
-                < meerkat_core::PEER_INGRESS_COUNTED_SENDERS_CAPACITY =>
-            {
-                self.delivered_by_sender
-                    .push(meerkat_core::PeerIngressSenderDeliveryCounts {
-                        canonical_peer_id: sender,
-                        display_name: None,
-                        accepted: 0,
-                        deduplicated: 0,
-                        rejected: 0,
-                        volatile_handed_off: 0,
-                    });
-                self.delivered_by_sender.len().saturating_sub(1)
-            }
-            None => {
-                self.delivered_from_uncounted_senders =
-                    self.delivered_from_uncounted_senders.saturating_add(1);
-                return;
-            }
-        };
-        let Some(counts) = self.delivered_by_sender.get_mut(position) else {
-            return;
-        };
-        if let Some(name) = entry.ingress_fact.display_name.clone() {
-            counts.display_name = Some(name);
-        }
-        let count = match outcome {
-            Delivered::Runtime(Kind::Accepted) => &mut counts.accepted,
-            Delivered::Runtime(Kind::Deduplicated) => &mut counts.deduplicated,
-            Delivered::Runtime(Kind::Rejected) => &mut counts.rejected,
-            Delivered::VolatileHandedOff => &mut counts.volatile_handed_off,
-        };
-        *count = count.saturating_add(1);
+        self.delivered.record(
+            row,
+            entry
+                .admission_diagnostic
+                .is_some_and(PeerIngressAdmissionDiagnostic::trusted_at_admission),
+        );
     }
 
     fn dropped_counter(&self) -> Arc<AtomicU64> {
@@ -868,11 +818,28 @@ impl ClassifiedInboxQueue {
             terminal_outcomes: self.terminal_outcomes,
             last_delivery_correlation: self.last_delivery_correlation.clone(),
             queued_entries,
-            recent_delivered: self.recent_delivered.iter().cloned().collect(),
-            delivered_by_sender: self.delivered_by_sender.clone(),
-            delivered_from_uncounted_senders: self.delivered_from_uncounted_senders,
-            capacity: self.capacity,
         }
+    }
+
+    /// The queue for a reader of a member's inbox, in this one reading under
+    /// the queue's lock: the queued surface as `snapshot` answers it, when
+    /// each queued item entered the queue, the queue's bound and what the
+    /// queue handed off.
+    fn inbox_snapshot(&self) -> meerkat_core::PeerIngressInboxSnapshot {
+        let queued_at = self
+            .entries
+            .iter()
+            .map(|entry| {
+                meerkat_core::PeerIngressQueuedAt::new(entry.raw_item_id, entry.enqueued_at)
+            })
+            .collect();
+        meerkat_core::PeerIngressInboxSnapshot::new(self.snapshot(), queued_at, self.capacity)
+            .with_delivered(
+                self.delivered.without_sender(),
+                self.delivered.lifecycle(),
+                self.delivered.by_sender(),
+                self.delivered.from_uncounted_senders(),
+            )
     }
 
     fn runtime_snapshot(&self) -> (PeerIngressQueueSnapshot, PeerIngressState) {
@@ -1065,6 +1032,16 @@ impl Inbox {
         self.classified_queue
             .as_ref()
             .map(|queue| queue.lock().snapshot())
+    }
+
+    /// Snapshot the classified ingress queue for a reader of a member's
+    /// inbox, without draining it: see `ClassifiedInboxQueue::inbox_snapshot`.
+    pub(crate) fn classified_inbox_snapshot(
+        &self,
+    ) -> Option<meerkat_core::PeerIngressInboxSnapshot> {
+        self.classified_queue
+            .as_ref()
+            .map(|queue| queue.lock().inbox_snapshot())
     }
 
     /// Test-only payload snapshot. Production observers use the typed queue
@@ -1696,7 +1673,6 @@ fn snapshot_entry(entry: &ClassifiedInboxEntry) -> PeerIngressEntrySnapshot {
         },
         admission_diagnostic: entry.admission_diagnostic,
         response_terminality: entry.response_terminality,
-        enqueued_at: entry.enqueued_at,
     }
 }
 

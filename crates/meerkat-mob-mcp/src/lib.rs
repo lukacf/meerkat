@@ -14162,12 +14162,56 @@ impl MobMcpState {
         &self,
         mob_id: &MobId,
     ) -> Result<meerkat_contracts::MobStandingResult, MobError> {
-        match tokio::time::timeout(
-            MOB_STANDING_ANSWER_BOUND,
-            self.mob_standing_over_owned_mobs(mob_id),
-        )
-        .await
-        {
+        self.standing_within_the_bound(mob_id, self.mob_standing_over_owned_mobs(mob_id))
+            .await
+    }
+
+    /// Where the mob `mob_id` stands BY ITSELF: the answer of
+    /// [`Self::mob_standing`] before anything is composed, in the same
+    /// words. The mob's actor is asked once and nothing else is read: no
+    /// mob one of its members owns is observed, asked or waited on, so the
+    /// answer is a function of this mob alone, and it never carries
+    /// `composed`. A mob whose member owns a mob with seated members
+    /// answers `unknown` with the cause `owned_mob_members_unread` here,
+    /// also while [`Self::mob_standing`] answers `idle` or `busy` for it;
+    /// for every other mob the two reads answer the same.
+    ///
+    /// Everything else is as [`Self::mob_standing`] has it: the console
+    /// owner's check as the first statement, the read's own refusals as
+    /// errors, the answers of a mob that is not served, `unknown` with
+    /// `observation_failed` for an actor that refuses the read, and the one
+    /// bound ([`MOB_STANDING_ANSWER_BOUND`]) with its late answer.
+    ///
+    /// It is for a host that shows a standing to a caller who may not view
+    /// the mobs below the one it asks about: that caller's answer must not
+    /// depend on those mobs, not even on how long they take to answer.
+    pub async fn mob_own_standing(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<meerkat_contracts::MobStandingResult, MobError> {
+        let own = async {
+            Ok::<MobStandingWords, MobError>(
+                match self.mob_idle_observation_asked(mob_id).await? {
+                    HostedMobIdleAsked::Answered(observed) => MobStandingWords::of(&observed),
+                    HostedMobIdleAsked::ActorRefused(_) => MobStandingWords::unanswered(
+                        meerkat_contracts::WireMobUnknownCause::ObservationFailed,
+                    ),
+                },
+            )
+        };
+        self.standing_within_the_bound(mob_id, own).await
+    }
+
+    /// One read of a standing, held to the one bound of a standing's answer
+    /// ([`MOB_STANDING_ANSWER_BOUND`]): the words `read` answers, on the
+    /// wire; its refusal, as the error it is; and past the bound `unknown`
+    /// with the cause `observation_timed_out` and no counts.
+    async fn standing_within_the_bound(
+        &self,
+        mob_id: &MobId,
+        read: impl std::future::Future<Output = Result<MobStandingWords, MobError>>,
+    ) -> Result<meerkat_contracts::MobStandingResult, MobError> {
+        match tokio::time::timeout(MOB_STANDING_ANSWER_BOUND, read).await {
             Ok(Ok(words)) => Ok(words.into_wire(mob_id)),
             Ok(Err(refused)) => Err(refused),
             Err(_) => {

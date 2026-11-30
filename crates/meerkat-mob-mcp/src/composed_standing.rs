@@ -826,6 +826,8 @@ mod tests {
     use meerkat_mob::{AgentIdentity, MobState, ProfileName};
     use serde_json::json;
 
+    mod created_mob_rows;
+
     /// A mob definition with the one profile `worker`.
     fn definition(mob_id: &str) -> meerkat_mob::MobDefinition {
         let definition: meerkat_contracts::MobDefinitionInput = serde_json::from_value(json!({
@@ -860,6 +862,20 @@ mod tests {
     /// at once. Members seated on it have an inbox and a runtime
     /// registration a read can witness.
     fn runtime_backed_state(root: &std::path::Path) -> Arc<MobMcpState> {
+        runtime_backed(root).into_shared()
+    }
+
+    /// [`runtime_backed_state`] on a host that unloads idle mobs: the mobs'
+    /// stores under `root` and the on-demand restore policy.
+    fn on_demand_state(root: &std::path::Path) -> Arc<MobMcpState> {
+        runtime_backed(root)
+            .with_persistent_storage_root(Some(root.join("mob-stores")))
+            .with_mob_restore_policy(crate::MobRestorePolicy::OnDemand)
+            .into_shared()
+    }
+
+    /// The state of [`runtime_backed_state`], before it is shared.
+    fn runtime_backed(root: &std::path::Path) -> MobMcpState {
         let project_root = root.join("project-root");
         let context_root = root.join("context-root");
         for dir in [&project_root, &context_root] {
@@ -897,7 +913,6 @@ mod tests {
             meerkat_mob::MobControlPrincipal::Owner,
         )
         .expect("mob state")
-        .into_shared()
     }
 
     /// The composed words of `mob_id`, with no bound on the read.
@@ -1205,6 +1220,18 @@ mod tests {
         launch: &MobId,
         helper: &str,
     ) -> MobId {
+        let tools = seat_a_planner(state, launch).await;
+        let helper = a_quiet_mob_created_with(&tools, helper).await;
+        composed_idle(state, launch, "the planner owns a quiet helper mob").await;
+        helper
+    }
+
+    /// Seat the member `planner` in the mob `launch` this state serves:
+    /// its own mob tools.
+    async fn seat_a_planner(
+        state: &Arc<MobMcpState>,
+        launch: &MobId,
+    ) -> Arc<dyn AgentToolDispatcher> {
         let launch = launch.clone();
         state
             .mob_spawn(
@@ -1235,16 +1262,21 @@ mod tests {
             None,
             None,
         ));
-        let tools = tools
+        tools
             .bind_ops_lifecycle(
                 Arc::new(meerkat_runtime::ops_lifecycle::RuntimeOpsLifecycleRegistry::new()),
                 planner,
             )
             .expect("bind ops lifecycle")
-            .into_dispatcher();
+            .into_dispatcher()
+    }
+
+    /// With a member's own mob tools: create the mob `helper` and seat one
+    /// member in it.
+    async fn a_quiet_mob_created_with(tools: &Arc<dyn AgentToolDispatcher>, helper: &str) -> MobId {
         let helper = MobId::from(helper);
         call(
-            &tools,
+            tools,
             "mob_create",
             json!({ "definition": {
                 "id": helper.as_str(),
@@ -1256,7 +1288,7 @@ mod tests {
         )
         .await;
         call(
-            &tools,
+            tools,
             "mob_spawn_member",
             json!({
                 "mob_id": helper.as_str(),
@@ -1266,7 +1298,6 @@ mod tests {
             }),
         )
         .await;
-        composed_idle(state, &launch, "the planner owns a quiet helper mob").await;
         helper
     }
 

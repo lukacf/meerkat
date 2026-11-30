@@ -6344,7 +6344,7 @@ mod tests {
         // The mob's own answer: no mark, in either direction.
         let own = MobStandingResult {
             composed: None,
-            ..composed.clone()
+            ..composed
         };
         let value = serde_json::to_value(&own).expect("serialize the mob's own standing");
         assert!(value.get("composed").is_none(), "{value}");

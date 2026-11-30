@@ -457,6 +457,156 @@ mod tests {
         );
     }
 
+    /// The five receipts that say a turn ended before completing.
+    const FAILURE_RECEIPTS: [&str; 5] = [
+        "abandoned_with_error",
+        "abandoned",
+        "cancelled",
+        "runtime_terminated",
+        "completed_with_finalization_failure",
+    ];
+
+    /// An input abandoned for `reason`.
+    fn abandoned(reason: &str) -> Value {
+        json!({ "outcome_type": "abandoned", "reason": reason })
+    }
+
+    /// An input whose run failed when it was resumed carries the reason
+    /// `resumed_run_failed`, and its run's failure receipt stays. Such an
+    /// item is held for an operator with the receipt present: the receipt
+    /// still says how the turn ended, and the reason says the turn may have
+    /// run, so a replay could mislead.
+    #[test]
+    fn a_failed_resumed_run_is_held_with_its_receipt_present() {
+        for receipt in FAILURE_RECEIPTS {
+            assert_eq!(
+                classify(&reading(
+                    "abandoned",
+                    abandoned("resumed_run_failed"),
+                    json!(receipt)
+                )),
+                Classified::Unhandled {
+                    cause: receipt.into(),
+                    held: true
+                },
+                "{receipt}"
+            );
+        }
+    }
+
+    /// The control beside it: a failure receipt without that reason reads as
+    /// it always did, owed again unless a policy holds it. That is so for an
+    /// input its run consumed and for an input abandoned for any reason the
+    /// runtime's enum has today: none of them changes its meaning.
+    #[test]
+    fn an_ordinary_failed_receipt_is_owed_again_as_before() {
+        let consumed = json!({ "outcome_type": "consumed" });
+        // Every abandon reason of the runtime's enum, as it serializes: a
+        // unit reason is its name, a reason with fields its one key.
+        let known_reasons = [
+            json!("retired"),
+            json!("reset"),
+            json!("stopped"),
+            json!("destroyed"),
+            json!("cancelled"),
+            json!({ "max_attempts_exhausted": { "attempts": 3 } }),
+            json!("never_executed"),
+            json!("tool_process_interrupted"),
+            json!("requeue_expired"),
+            json!("resume_refused"),
+        ];
+        for receipt in FAILURE_RECEIPTS {
+            assert_eq!(
+                classify(&reading("consumed", consumed.clone(), json!(receipt))),
+                Classified::Unhandled {
+                    cause: receipt.into(),
+                    held: false
+                },
+                "consumed, {receipt}"
+            );
+            for reason in &known_reasons {
+                assert_eq!(
+                    classify(&reading(
+                        "abandoned",
+                        json!({ "outcome_type": "abandoned", "reason": reason }),
+                        json!(receipt)
+                    )),
+                    Classified::Unhandled {
+                        cause: receipt.into(),
+                        held: false
+                    },
+                    "{reason}, {receipt}"
+                );
+            }
+        }
+    }
+
+    /// Without a receipt the reason alone decides, as for every abandon
+    /// reason: held, and named by the reason.
+    #[test]
+    fn a_failed_resumed_run_without_a_receipt_is_held_by_its_reason() {
+        assert_eq!(
+            classify(&reading(
+                "abandoned",
+                abandoned("resumed_run_failed"),
+                Value::Null
+            )),
+            Classified::Unhandled {
+                cause: "resumed_run_failed".into(),
+                held: true
+            }
+        );
+        assert_ne!(
+            ended("resumed_run_failed"),
+            ended("a cause this Meta does not know")
+        );
+    }
+
+    /// A receipt that says the turn completed beside a reason that says its
+    /// resumed run failed: the two contradict each other, and the reading
+    /// is unknown. It never passes for handled and is never owed again.
+    #[test]
+    fn a_completed_receipt_beside_a_failed_resumed_run_is_unknown() {
+        for receipt in ["completed", "completed_without_result"] {
+            assert_eq!(
+                classify(&reading(
+                    "abandoned",
+                    abandoned("resumed_run_failed"),
+                    json!(receipt)
+                )),
+                Classified::Unknown,
+                "{receipt}"
+            );
+        }
+    }
+
+    /// An abandon reason this Meta does not know is read closed, beside a
+    /// failure receipt and without one: unknown, which is final, owes
+    /// nothing again and never passes for handled. The known reasons are
+    /// the runtime's enum and `resumed_run_failed`.
+    #[test]
+    fn an_abandon_reason_this_meta_does_not_know_beside_a_failure_receipt_is_unknown() {
+        for receipt in FAILURE_RECEIPTS {
+            assert_eq!(
+                classify(&reading(
+                    "abandoned",
+                    abandoned("a_reason_of_a_later_runtime"),
+                    json!(receipt)
+                )),
+                Classified::Unknown,
+                "{receipt}"
+            );
+        }
+        assert_eq!(
+            classify(&reading(
+                "abandoned",
+                abandoned("a_reason_of_a_later_runtime"),
+                Value::Null
+            )),
+            Classified::Unknown
+        );
+    }
+
     /// Only a pending handling moves, and a final read settles it.
     #[test]
     fn a_final_handling_is_never_read_again() {

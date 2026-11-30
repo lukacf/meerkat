@@ -17807,6 +17807,163 @@ async fn a_held_cause_or_the_hold_policy_keeps_items_owed_and_escalates() {
     );
 }
 
+/// An input Abandoned for `reason` whose run left the receipt `completion`.
+fn abandoned_with_receipt(reason: &str, completion: &str) -> serde_json::Value {
+    input_reading(
+        "abandoned",
+        serde_json::json!({ "outcome_type": "abandoned", "reason": reason }),
+        serde_json::json!(completion),
+    )
+}
+
+/// A source item whose input's run failed when it was resumed is held for
+/// an operator under the default source policy, with the run's failure
+/// receipt present: the batch reads unhandled with the receipt's cause, its
+/// item is held and not redelivered, and it escalates. A later, distinct
+/// item of the same source is then delivered once, in a batch that carries
+/// no redelivery of the held one.
+#[tokio::test]
+async fn a_failed_resumed_run_holds_its_item_with_the_receipt_present_under_the_default_policy() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(
+        &harness,
+        abandoned_with_receipt("resumed_run_failed", "abandoned_with_error"),
+    )
+    .await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unhandled"),
+        "{handling}"
+    );
+    assert_eq!(
+        handling["cause"],
+        serde_json::json!("abandoned_with_error"),
+        "the run's failure stays the cause: {handling}"
+    );
+    assert_eq!(
+        handling["held"],
+        serde_json::json!(1),
+        "held with the receipt present: {handling}"
+    );
+    assert_eq!(handling["redelivered"], serde_json::json!(0), "{handling}");
+    let unhandled = open_escalations_of(service, "unhandled").await;
+    assert_eq!(unhandled.len(), 1, "{unhandled:?}");
+
+    // Later work of the same source, whose turn completes: delivered once,
+    // and the held item is not offered with it.
+    *harness.native.input_default.lock().unwrap() = Some(consumed_with("completed"));
+    try_host_call(
+        service,
+        SOURCES_ADVANCE,
+        with_items(
+            advance_params("inbox:v2", 1, 2, "c3"),
+            &[upsert("m-2", "v1", "second mail")],
+        ),
+    )
+    .await
+    .unwrap();
+    service.run_round().await.unwrap();
+    for _ in 0..3 {
+        harness.round_after_pause().await;
+    }
+    let batches = batches_of_a(service).await;
+    assert_eq!(
+        batches.len(),
+        2,
+        "the held batch and the later item's: {batches:?}"
+    );
+    let later = &batches[1];
+    assert_eq!(later.items.len(), 1, "{later:?}");
+    assert_ne!(later.items[0].source_key, first.items[0].source_key);
+    assert!(later.body.contains("second mail"), "{}", later.body);
+    assert!(!later.body.contains("first mail"), "{}", later.body);
+    assert!(
+        !later.body.contains("These redeliver announcements"),
+        "{}",
+        later.body
+    );
+    assert_eq!(
+        handling_of(service, later).await["state"],
+        serde_json::json!("handled")
+    );
+    assert_eq!(
+        handling_of(service, &first).await["held"],
+        serde_json::json!(1),
+        "the first item is still held"
+    );
+}
+
+/// The control beside it: the same failure receipt without that reason, on
+/// an input its run consumed, under the same default source policy. The
+/// item is owed again and the member's next batch carries it under the
+/// notice.
+#[tokio::test]
+async fn an_ordinary_failed_receipt_is_redelivered_under_the_default_policy() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(&harness, consumed_with("abandoned_with_error")).await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unhandled"),
+        "{handling}"
+    );
+    assert_eq!(
+        handling["cause"],
+        serde_json::json!("abandoned_with_error"),
+        "{handling}"
+    );
+    assert_eq!(handling["held"], serde_json::json!(0), "{handling}");
+    assert_eq!(handling["redelivered"], serde_json::json!(1), "{handling}");
+    harness.round_after_pause().await;
+    let batches = batches_of_a(service).await;
+    assert_eq!(batches.len(), 2, "{batches:?}");
+    assert_eq!(batches[1].items[0].source_key, first.items[0].source_key);
+    assert!(
+        batches[1].body.contains(&format!(
+            "These redeliver announcements of batch {}",
+            first.id
+        )),
+        "{}",
+        batches[1].body
+    );
+}
+
+/// The same failed resumed run whose input carries no receipt: the reason
+/// alone holds the item, named by the reason.
+#[tokio::test]
+async fn a_failed_resumed_run_without_a_receipt_holds_its_item_under_the_default_policy() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(
+        &harness,
+        abandoned_for(serde_json::json!("resumed_run_failed")),
+    )
+    .await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unhandled"),
+        "{handling}"
+    );
+    assert_eq!(
+        handling["cause"],
+        serde_json::json!("resumed_run_failed"),
+        "{handling}"
+    );
+    assert_eq!(handling["held"], serde_json::json!(1), "{handling}");
+    for _ in 0..3 {
+        harness.round_after_pause().await;
+    }
+    assert_eq!(
+        batches_of_a(service).await.len(),
+        1,
+        "held, not redelivered"
+    );
+}
+
 /// Automatic redeliveries stop at their bound: an item whose turn ends
 /// unhandled a third time is held for an operator.
 #[tokio::test]

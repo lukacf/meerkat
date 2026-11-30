@@ -17,12 +17,13 @@ All notable changes to the Python SDK are documented here.
   own, and holds what the mob said by itself; its causes are not causes of
   the answer.
   `MOB_UNKNOWN_CAUSES` lists `members_not_visible`: the one cause of the
-  answer a Console gives a caller it does not show every member the
-  standing would be read from (`unknown`, no counts). New names:
+  answer a Console gives, for a loaded mob, a caller who is no administrator
+  of its access configuration (`unknown`, no counts). New names:
   `MobStanding`, `MobStandingCounts`, `MobStandingComposed`, `MOB_STANDINGS`,
   `MOB_STANDING_REASONS`, `MOB_UNKNOWN_CAUSES`, `MOB_STANDING` and
   `supports_mob_standing`. The call needs a gateway that lists the feature
-  capabilities `hosted_mobs` and `mob_standing` (0.9.20 and later), as the
+  capabilities `hosted_mobs` and `mob_standing` (a gateway of this release),
+  as the
   stdio gateway does where it serves the hosting calls; without either the call raises
   `CapabilityUnavailableError` and sends nothing.
 

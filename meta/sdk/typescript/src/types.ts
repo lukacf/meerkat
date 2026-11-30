@@ -6553,8 +6553,8 @@ export const MOB_STANDING_REASONS: ReadonlySet<string> = new Set(MOB_STANDING_RE
  * lost, one word per piece of evidence. `observation_timed_out` and
  * `observation_failed` say that the mob's actor did not answer in time or
  * could not be asked. `members_not_visible` is the one cause of the answer a
- * gateway gives a caller it does not show every member the standing would be
- * read from; that answer has no counts. An open list.
+ * Console gives, for a loaded mob, a caller who is no administrator of its
+ * access configuration; that answer has no counts. An open list.
  */
 export const MOB_UNKNOWN_CAUSE_TOKENS = [
   "no_runtime_adapter",
@@ -6611,11 +6611,12 @@ export interface MobStandingComposed {
 
 /**
  * Where one mob of a host stands, as `meta/mobs/standing` answers it:
- * Meerkat's own answer for the mob, handed on by the gateway unchanged to a
- * caller it shows every member the answer was read from. The stdio gateway
- * this SDK starts answers its host so. A Console answers a caller it does
- * not show every such member `unknown` with the one cause
- * `members_not_visible` and no counts, whatever those members are doing.
+ * Meerkat's own answer for the mob, handed on by the gateway unchanged. The
+ * stdio gateway this SDK starts answers its host so, and a Console an
+ * administrator of its access configuration. Every other caller of a Console
+ * reads, for a loaded mob, `unknown` with the one cause
+ * `members_not_visible` and no counts, whatever the mob holds and whatever
+ * its members are doing or own.
  *
  * `standing` is one of {@link MOB_STANDINGS}; a gateway newer than this SDK
  * may send another word, which is kept as its text with `knownStanding`
@@ -6639,10 +6640,7 @@ export interface MobStandingComposed {
  * itself. `counts` stay the asked mob's own, also in a composed answer. When
  * the host could not read them all, the answer stays the mob's own
  * `unknown`, and `composed` is `null`. Read the causes of an answer from
- * `causes` alone: `composed.ownCauses` are not causes of the answer. On a
- * Console a composed answer goes to an administrator of the access
- * configuration only; every other caller reads the `members_not_visible`
- * answer in its place.
+ * `causes` alone: `composed.ownCauses` are not causes of the answer.
  *
  * It is what the gateway said when it was asked: the mob may be busy again
  * at the next call.

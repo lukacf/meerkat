@@ -852,8 +852,9 @@ class MobsHandle:
         each asked once or twice, under the same bound, and the answer may
         then carry ``composed``. The call speaks to
         the stdio gateway as its host, which reads Meerkat's verdict. A
-        Console answers a caller it does not show every member of the mob
-        ``members_not_visible`` without asking the mob.
+        Console answers a caller who is no administrator of its access
+        configuration ``members_not_visible`` for a loaded mob, without
+        asking the mob.
 
         The gateway must advertise the ``mob_standing`` feature capability
         beside ``hosted_mobs``; without it the call raises

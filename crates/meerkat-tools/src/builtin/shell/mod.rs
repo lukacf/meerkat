@@ -71,3 +71,5 @@ pub use types::{BackgroundJob, JobId, JobStatus, JobSummary, JobSummaryStatus};
 mod confinement_tests;
 #[cfg(all(test, unix))]
 mod own_jobs_tests;
+#[cfg(all(test, feature = "integration-real-tests"))]
+mod real_shell_job_fixture;

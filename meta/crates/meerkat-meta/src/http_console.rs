@@ -2915,7 +2915,10 @@ async fn console_attention_rpc(
 /// ([`crate::rpc::mob_hosting`]). This branch answers before the runtime
 /// dispatch, and the route has no entry gate, so it asks the door's access
 /// check itself, first, with the caller's view: every method of the family
-/// needs the admin grant, the reads too. A create, a stop, a resume, a
+/// but the standing needs the admin grant, the reads too. A mob's standing
+/// (`meta/mobs/standing`) needs no grant: its caller addresses the mob, and
+/// reads of its standing what the members this door shows that caller
+/// allow ([`ConsoleMemberSight`]). A create, a stop, a resume, a
 /// redefinition and a destroy are console changes: a read-only console
 /// refuses them, and right before the change is made the caller is checked
 /// again (its login is still current) and its grants are read again under
@@ -3016,6 +3019,33 @@ async fn console_mob_hosting_rpc(
     {
         return response_value(response_id, None, Some(refusal));
     }
+    // A mob's standing is read with the caller's view of the mob's
+    // members: the family asks this door what it shows the caller before
+    // it hands on a word of the answer.
+    if request.method == crate::rpc::mob_hosting::MOBS_STANDING {
+        let sight = ConsoleMemberSight {
+            resolver,
+            caller,
+            launch_mob: launch_mob.as_ref(),
+            told_the_mobs_state: console_rpc_access_violation(
+                Some(caller),
+                crate::rpc::mob_hosting::MOBS_GET,
+                &request.params,
+            )
+            .is_none(),
+        };
+        return match crate::rpc::mob_hosting::handle_mob_standing_for_a_caller(
+            resolver,
+            crate::rpc::mob_addressing::MobRefusalDoor::Callers,
+            &request.params,
+            &sight,
+        )
+        .await
+        {
+            Ok(result) => response_value(response_id, Some(result), None),
+            Err(error) => response_value(response_id, None, Some(error)),
+        };
+    }
     match crate::rpc::mob_hosting::handle_mob_hosting_method_listing(
         resolver,
         crate::rpc::mob_addressing::MobRefusalDoor::Callers,
@@ -3027,6 +3057,84 @@ async fn console_mob_hosting_rpc(
     {
         Ok(result) => response_value(response_id, Some(result), None),
         Err(error) => response_value(response_id, None, Some(error)),
+    }
+}
+
+/// What this console shows one caller of a mob's members, for the family's
+/// read of a mob's standing ([`crate::rpc::mob_hosting::MemberSight`]).
+///
+/// The members are judged as `meta/list_members` judges them for the same
+/// caller and the same mob, by the same code: the rows that method answers
+/// before the caller's view is applied ([`console_listed_member_rows`]),
+/// then the filter it applies ([`retain_visible_member_rows`]) on the
+/// caller's view taken for that mob, over the access cache primed from the
+/// mob's roster as the dispatch primes it. The caller is shown every member
+/// when the filter leaves no row out. Nothing is loaded: the mob is read
+/// only where the host's mob set manages it now
+/// ([`crate::unified_runtime::MobResolver::resolve_if_loaded`]).
+struct ConsoleMemberSight<'a> {
+    resolver: &'a crate::unified_runtime::MobResolver,
+    /// The caller, as the door took its request.
+    caller: &'a AccessView,
+    /// The launch mob's id as the door knows it.
+    launch_mob: Option<&'a meerkat_mob::MobId>,
+    /// Whether the door's access check lets the caller's `meta/mobs/get` of
+    /// the same mob through.
+    told_the_mobs_state: bool,
+}
+
+impl ConsoleMemberSight<'_> {
+    async fn shown(&self, mob_id: &meerkat_mob::MobId) -> crate::rpc::mob_hosting::MembersShown {
+        use crate::rpc::mob_hosting::MembersShown;
+        let Some(mob) = self.resolver.resolve_if_loaded(mob_id) else {
+            return MembersShown::NoRoster;
+        };
+        let Ok(served) = ConsoleRequestMob::resolved(&mob, self.launch_mob.cloned()) else {
+            return MembersShown::NoRoster;
+        };
+        // The caller's view of the mob, as the door hands it to the member
+        // list: taken for the mob when it is not the launch mob.
+        let Ok((_, view)) = crate::rpc::mob_addressing::judge_named_mob(
+            &crate::rpc::mob_addressing::NamedMob::from_query(Some(mob_id.to_string())),
+            self.launch_mob,
+            self.caller.clone(),
+        ) else {
+            return MembersShown::NoRoster;
+        };
+        let controller = view.controller();
+        let stored = served.served.stored.as_ref();
+        prime_access_cache_from_runtime_of(&served.runtime, &controller, stored).await;
+        if let Some(identity_runtime) = served.identity_runtime.as_ref() {
+            prime_current_runtime_aliases_of(identity_runtime, &controller, stored).await;
+        }
+        let (mut rows, entries) =
+            console_listed_member_rows(&served.runtime, served.identity_runtime.as_ref()).await;
+        let listed = rows.len();
+        retain_visible_member_rows(&mut rows, &served.runtime, &entries, Some(&view)).await;
+        if rows.len() == listed {
+            MembersShown::Every
+        } else {
+            MembersShown::NotEvery
+        }
+    }
+}
+
+impl crate::rpc::mob_hosting::MemberSight for ConsoleMemberSight<'_> {
+    fn members_shown<'a>(
+        &'a self,
+        mob_id: &'a meerkat_mob::MobId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::rpc::mob_hosting::MembersShown> + Send + 'a>,
+    > {
+        Box::pin(self.shown(mob_id))
+    }
+
+    fn is_told_the_mobs_state(&self) -> bool {
+        self.told_the_mobs_state
+    }
+
+    fn is_administrator(&self) -> bool {
+        self.caller.is_admin()
     }
 }
 
@@ -9909,6 +10017,35 @@ async fn listed_side_chat_lineages(
     lineages
 }
 
+/// The rows `meta/list_members` answers for `runtime`'s mob before its
+/// caller's view is applied, with the roster entries they were serialized
+/// from: every member of the roster, the retiring ones too, apart from an
+/// entry whose runtime alias is no longer its identity's current one, which
+/// the list shows to nobody. The member list filters these rows for its
+/// caller ([`retain_visible_member_rows`]), and the read of a mob's standing
+/// counts how many of them that filter keeps ([`ConsoleMemberSight`]): one
+/// reading of the roster for both.
+async fn console_listed_member_rows(
+    runtime: &MobRuntime,
+    identity_runtime: Option<&Arc<crate::identity_first::IdentityRuntime>>,
+) -> (Vec<Value>, Vec<meerkat_mob::runtime::MobMemberListEntry>) {
+    let handle = runtime.handle();
+    let entries = handle.list_members_including_retiring().await;
+    let model_registry = console_member_model_registry(runtime);
+    let mut members = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let alias = crate::member_comms_id::runtime_alias_str(entry.agent_identity.as_str());
+        if stale_runtime_alias_json_rpc_error("list_members", identity_runtime, alias.as_ref())
+            .await
+            .is_some()
+        {
+            continue;
+        }
+        members.push(member_entry_to_console_json(runtime, model_registry.as_ref(), entry).await);
+    }
+    (members, entries)
+}
+
 /// Filter serialized member rows (`meta/list_members`, `find_members`)
 /// down to the agents the caller may view, each by [`listed_member_visible`]
 /// with `runtime`'s spawn registry and the side chat lineages of `entries`,
@@ -10364,8 +10501,14 @@ fn console_rpc_access_requirements(
         method if crate::mob_announcements::rpc::is_announcement_method(method) => {
             one(ACTION_RUNTIME_ADMIN, None)
         }
-        // The mobs of the host: every method needs the admin grant, the
-        // reads too. They list the mobs of the host and change which mobs
+        // A mob's standing is no administration of the host's mobs: it
+        // needs no grant at the entry, as the member list needs none. The
+        // mob it names is judged with the caller by the family's door, and
+        // what the caller reads of it follows the members the door shows
+        // that caller ([`ConsoleMemberSight`]).
+        crate::rpc::mob_hosting::MOBS_STANDING => None,
+        // The mobs of the host: every other method needs the admin grant,
+        // the reads too. They list the mobs of the host and change which mobs
         // it has, which no grant on an agent covers. The grant names no
         // mob: the mob a request names is judged with the caller by the
         // family's door ([`console_mob_hosting_rpc`]).
@@ -19999,27 +20142,8 @@ async fn handle_console_runtime_rpc_with_visibility(
         })
         .await,
         "meta/list_members" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
-            let handle = runtime.handle();
-            let entries = handle.list_members_including_retiring().await;
-            let model_registry = console_member_model_registry(runtime);
-            let mut members = Vec::with_capacity(entries.len());
-            for entry in &entries {
-                let alias =
-                    crate::member_comms_id::runtime_alias_str(entry.agent_identity.as_str());
-                if stale_runtime_alias_json_rpc_error(
-                    "list_members",
-                    identity_runtime.as_ref(),
-                    alias.as_ref(),
-                )
-                .await
-                .is_some()
-                {
-                    continue;
-                }
-                members.push(
-                    member_entry_to_console_json(runtime, model_registry.as_ref(), entry).await,
-                );
-            }
+            let (mut members, entries) =
+                console_listed_member_rows(runtime, identity_runtime.as_ref()).await;
             retain_visible_member_rows(&mut members, runtime, &entries, access_view).await;
             response_value(response_id, Some(Value::Array(members)), None)
         })
@@ -44099,14 +44223,20 @@ mod mob_hosting_console_access_tests {
 
     /// The console takes the methods over the mobs of the host and their
     /// split into reads and changes from the family's own module, and
-    /// every method, the reads included, needs the runtime admin grant
-    /// with no resource.
+    /// every method but the standing, the other reads included, needs the
+    /// runtime admin grant with no resource. A mob's standing needs no
+    /// grant at the entry, as the member list needs none.
     #[test]
     fn every_method_over_the_mobs_of_the_host_needs_runtime_admin_on_the_console() {
         for method in crate::rpc::mob_hosting::MOB_HOSTING_METHODS {
+            let required = if *method == crate::rpc::mob_hosting::MOBS_STANDING {
+                None
+            } else {
+                Some(vec![(ACTION_RUNTIME_ADMIN, None)])
+            };
             assert_eq!(
                 console_rpc_access_requirements(method, &json!({"mob_id": "b"})),
-                Some(vec![(ACTION_RUNTIME_ADMIN, None)]),
+                required,
                 "{method}"
             );
             assert_eq!(

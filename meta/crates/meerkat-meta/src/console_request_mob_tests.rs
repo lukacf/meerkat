@@ -10253,10 +10253,12 @@ async fn an_identity_request_of_a_caller_who_is_no_verified_person_states_nothin
 
 /// The methods over the mobs of the host (`meta/mobs/*`) need the runtime
 /// admin grant on a console that requires a sign-in and enforces access
-/// rules. A signed-in person no rule names is refused on each of the seven
-/// with the door's access refusal, the reads too, and nothing is read or
-/// changed. A person a rule gives the grant, and an administrator, are
-/// answered by the family.
+/// rules, all but the standing. A signed-in person no rule names is refused
+/// on each of the other six with the door's access refusal, the reads too,
+/// and nothing is read or changed; the standing of the launch mob, which
+/// every caller addresses, is answered to that person with no grant. A
+/// person a rule gives the grant, and an administrator, are answered by
+/// the family on each of the seven.
 #[tokio::test]
 async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_grant() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -10273,7 +10275,6 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
     for (method, params) in [
         ("meta/mobs/list", json!({})),
         ("meta/mobs/get", json!({"mob_id": launch_mob})),
-        ("meta/mobs/standing", json!({"mob_id": launch_mob})),
         ("meta/mobs/create", json!({"mob_config": config(&second)})),
         (
             "meta/mobs/lifecycle",
@@ -10297,6 +10298,25 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
                 answer.0, answer.2
             ));
         }
+    }
+    // The standing needs no grant: the same person is answered it for the
+    // launch mob, with the mob's id and a word.
+    let answer = ask_as(
+        &app,
+        rpc_request("meta/mobs/standing", &json!({"mob_id": launch_mob})),
+        DOOR_ROWS_WITHOUT_RULES,
+    )
+    .await;
+    let body = body_of(&answer);
+    if body.get("error").is_some()
+        || body["result"]["mob_id"] != json!(launch_mob)
+        || !body["result"]["standing"].is_string()
+    {
+        wrong.push(format!(
+            "meta/mobs/standing: a person without the admin grant is not answered the standing \
+             of the launch mob: {} {:.200}",
+            answer.0, answer.2
+        ));
     }
     let set = launch
         .mob_runtime()

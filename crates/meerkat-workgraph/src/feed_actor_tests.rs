@@ -1025,8 +1025,9 @@ impl WorkGraphStore for ReleasedStyleStore {
     }
 
     /// The public event read as a paging store of the last release wrote
-    /// it: it reads the filter members that release had (the scope, the
-    /// sequence to continue after, the limit) and knows no other.
+    /// it: it builds the filter from the members that release had (the
+    /// scope, the sequence to continue after, the limit), every one named
+    /// and no rest, and applies no feed filter.
     async fn list_public_events(
         &self,
         filter: WorkGraphEventFilter,
@@ -1038,17 +1039,15 @@ impl WorkGraphStore for ReleasedStyleStore {
                 all_namespaces: filter.all_namespaces,
                 after_seq: filter.after_seq,
                 limit: filter.limit,
-                ..Default::default()
             })
             .await
     }
 }
 
 /// A label read is never answered with an event outside the label, also on
-/// a store whose own event read was written before the label filter existed
-/// and so applies none: the service keeps the rule on what the store
-/// returns. There a page can hold fewer events than its limit, and
-/// `truncated` and `next_after_seq` still walk the whole feed.
+/// a store whose own event read knows no feed filter: the service keeps the
+/// rule and reads on until the page is full, so there too a page that says
+/// more follow is full and its continuation walks the whole feed.
 #[tokio::test]
 async fn a_label_read_holds_no_event_outside_the_label_on_a_store_that_applies_no_filter() {
     let store = Arc::new(ReleasedStyleStore::new());
@@ -1089,8 +1088,8 @@ async fn a_label_read_holds_no_event_outside_the_label_on_a_store_that_applies_n
         whole.iter().map(told).collect::<Vec<_>>()
     );
 
-    // The same feed, one event a page: a page whose one event is outside
-    // the label comes back empty, says that more follow and continues.
+    // The same feed, one event a page: every page that says more follow
+    // holds its one event, whatever lies between two events of the label.
     let mut paged = Vec::new();
     let mut after_seq: Option<i64> = None;
     let mut pages = 0;
@@ -1107,8 +1106,20 @@ async fn a_label_read_holds_no_event_outside_the_label_on_a_store_that_applies_n
             events.iter().all(|event| labelled.contains(&told(event).0)),
             "no page holds an event outside the label: {page}"
         );
+        let more = page["truncated"] == json!(true);
+        if more {
+            assert_eq!(
+                events.len(),
+                1,
+                "a page that says more follow is full: {page}"
+            );
+            assert_eq!(
+                page["next_after_seq"], events[0]["seq"],
+                "the continuation is the last event returned: {page}"
+            );
+        }
         paged.extend(events);
-        if page["truncated"] != json!(true) {
+        if !more {
             break;
         }
         let next = page["next_after_seq"]
@@ -1131,6 +1142,7 @@ async fn a_label_read_holds_no_event_outside_the_label_on_a_store_that_applies_n
             .collect::<Vec<_>>(),
         "the paged walk reads the same events as the whole read"
     );
+    assert_eq!(pages, 2, "two events under the label, two pages");
 }
 
 /// A store written against the released methods compiles as it stands and

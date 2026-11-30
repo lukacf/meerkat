@@ -32,6 +32,10 @@ const MAX_MEMORY_ENTRIES: usize = 64;
 const MAX_RECALL_TIMEOUT_MS: u64 = 30_000;
 const MIN_CONTEXTUAL_RELEVANCE_SCORE: usize = 2;
 const MAX_MEMORY_TAGS: usize = 32;
+/// The bound of the `epistemic:` tags of one record, which an edit keeps
+/// beside the tags its request names: the most a record held before plus
+/// the most one request names.
+const MAX_LEARNED_MEMORY_TAGS: usize = 2 * MAX_MEMORY_TAGS;
 const MAX_MEMORY_TAG_BYTES: usize = 64;
 const MAX_MARKDOWN_MEMORY_FILE_BYTES: usize = 8 * 1024 * 1024;
 // Record markers of the retired markdown format, which only the one-shot
@@ -3137,7 +3141,10 @@ pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AgentMemo
     // (`MemoryRecordEdit::applied_to`), so it is not one of the tags a writer
     // names and does not count against their limit: an edit that names the
     // most tags a request may is taken for a record that holds such a tag
-    // too. The kept tags are bounded on their own.
+    // too. The kept tags are bounded on their own, at twice the limit: a
+    // record a released build wrote holds at most the limit of them, and a
+    // request names at most the limit, so the two together are always
+    // taken, and no sequence of requests grows them past that bound.
     let learned = tags
         .iter()
         .filter(|tag| {
@@ -3146,9 +3153,15 @@ pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AgentMemo
                 .starts_with(crate::memory::records::EPISTEMIC_TAG_PREFIX)
         })
         .count();
-    if tags.len() - learned > MAX_MEMORY_TAGS || learned > MAX_MEMORY_TAGS {
+    if tags.len() - learned > MAX_MEMORY_TAGS {
         return Err(AgentMemoryError::InvalidRecord(format!(
             "tags must contain at most {MAX_MEMORY_TAGS} entries"
+        )));
+    }
+    if learned > MAX_LEARNED_MEMORY_TAGS {
+        return Err(AgentMemoryError::InvalidRecord(format!(
+            "tags must contain at most {MAX_LEARNED_MEMORY_TAGS} `{}` entries",
+            crate::memory::records::EPISTEMIC_TAG_PREFIX
         )));
     }
     let mut normalized = BTreeSet::new();

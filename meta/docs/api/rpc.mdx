@@ -4079,7 +4079,8 @@ with the bundled store its text stays in the store like a forgotten
 record's. With the bundled store the new version keeps what the request
 cannot name: the record's kind and its description, the tag that records how
 an agent learned the fact (`epistemic:...`, kept beside the request's tags
-and not counted against their limit), and, while the body is unchanged, the
+and not counted against their limit; a record holds at most 64 such tags),
+and, while the body is unchanged, the
 evidence and the verification claim that back it. A
 `memory_id` that is unknown, is not active (already replaced or forgotten)
 or belongs to another identity is refused invalid params (`-32602`). A

@@ -2218,7 +2218,7 @@ impl SqliteAgentMemoryStore {
                 author,
                 ops: vec![StagedOp::Supersede {
                     id: None,
-                    prior: active.id.clone(),
+                    prior: active.id,
                     record: NewMemoryRecord {
                         title,
                         body,

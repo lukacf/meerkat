@@ -68,6 +68,18 @@ fail() {
   exit 1
 }
 
+# holds_lines WHAT LOG: every line on standard input is a whole line of LOG.
+# A printed sentence is held whole this way, not by its first words: a line
+# that is cut, reworded or dropped fails the case that quotes it.
+holds_lines() {
+  local what="$1" log="$2" line
+  while IFS= read -r line; do
+    if ! grep -qxF -- "$line" "$log"; then
+      fail "${what}: this line is not printed: ${line}" "$(cat "$log")"
+    fi
+  done
+}
+
 # 1. The committed module lock must match the committed workspace files.
 status="$(run_checker "${REPO_ROOT}/MODULE.bazel.lock" "${TEST_ROOT}/committed.log")"
 if [[ "$status" -ne 0 ]]; then
@@ -235,6 +247,26 @@ if ! grep -q "records crate repository \`meerkat_live_crates\`, which this check
   fail "the unread-repository failure does not name the repository" \
     "$(cat "${TEST_ROOT}/unread.log")"
 fi
+#    The gate cannot tell a call it does not read from a repository that
+#    MODULE.bazel no longer declares, and says so: status 1, under a heading
+#    and an advice of its own. The heading and the advice for a repository
+#    without a lockfile ("Give each one ...") cover neither case.
+if [[ "$status" -ne 1 ]]; then
+  fail "a recorded crate repository whose call the gate did not read does not exit 1 (got ${status})"
+fi
+holds_lines "the unread-repository failure" "${TEST_ROOT}/unread.log" <<EOF
+${TEST_ROOT}/unread-MODULE.bazel: the module lock records a crate repository that this check did not read here:
+  - MODULE.bazel.lock records crate repository \`meerkat_live_crates\`, which this check did not read in MODULE.bazel: its call is in a form this check cannot read, or MODULE.bazel does not declare it; which of the two was not judged
+What it needs depends on which of the two it is. A call has to be written as
+\`crate.from_cargo(\` or \`crate.from_specs(\` at the start of a line, one attribute per line,
+closed by \`)\` at the start of a line. A repository that MODULE.bazel does not declare
+needs a module lock written for MODULE.bazel as it is: make buildbuddy-lock-update
+EOF
+if grep -q "a crate repository has no Cargo lockfile, or its call cannot be read" "${TEST_ROOT}/unread.log" ||
+  grep -q "Give each one" "${TEST_ROOT}/unread.log"; then
+  fail "the unread-repository failure is put under the heading and advice of a repository without a lockfile" \
+    "$(cat "${TEST_ROOT}/unread.log")"
+fi
 
 # The refresh command (scripts/buildbuddy-module-lock-update, what
 # `make buildbuddy-lock-update` runs) makes two passes, because the first
@@ -287,13 +319,15 @@ ARCHIVE_RULE = "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive"
 DEMO_CHECKSUM = "ab" * 32
 
 
-def record(answer=None, crate_repositories=("crates__demo-1.0.0-build.1",)):
+def record(answer=None, crate_repositories=("crates__demo-1.0.0-build.1",), stale=None):
     specs = {name: {"repoRuleId": HUB_RULE} for name in ("crates", "meerkat_live_crates")}
     for name in crate_repositories:
         specs[name] = {"repoRuleId": ARCHIVE_RULE, "attributes": {"sha256": DEMO_CHECKSUM}}
     general = {
         "recordedInputs": [
-            "FILE:@@//{} {}".format(path, hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest())
+            "FILE:@@//{} {}".format(
+                path, "0" * 64 if path == stale else hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+            )
             for path in ("Cargo.toml", "Cargo.lock", LIVE.as_posix())
         ],
         "generatedRepoSpecs": specs,
@@ -340,6 +374,17 @@ elif case == "completing-foreign-rows:1":
     LIVE.write_text("complete\n")
 elif case == "completing-foreign-rows:2":
     record(crate_repositories=("crates__demo-2.0.0",))
+elif case in ("stale-record:1", "stale-record:2"):
+    # Both passes record Cargo.lock with a digest that is not the file's,
+    # and neither rewrites the dedicated lockfile.
+    record(stale="Cargo.lock")
+elif case == "completing-unread-lockfile:1":
+    # A row of the Bazel-only set from a first pass that also rewrites its
+    # lockfile, into a file that is still no Cargo lockfile.
+    record(crate_repositories=("crates__demo-1.0.0-build.1", "meerkat_live_crates__demo-1.0.0"))
+    LIVE.write_text("complete\n")
+elif case == "completing-unread-lockfile:2":
+    record(crate_repositories=("crates__demo-1.0.0-build.1", "meerkat_live_crates__demo-1.0.0"))
 elif case in ("unread-lockfile:1", "unread-lockfile:2"):
     # A row of the Bazel-only set, whose lockfile in this checkout is not a
     # Cargo lockfile (the word `partial`): the gate cannot judge the row.
@@ -461,10 +506,39 @@ if ! grep -q "tools/bazel/meerkat_live_crates.Cargo.lock: recorded " \
 fi
 if grep -q "will not" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
   grep -q "running the refresh again" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
-  grep -q "another run" "${TEST_ROOT}/refresh-out-of-step/refresh.log"; then
-  fail "the out-of-step closing says what another run would do, which the command does not judge" \
+  grep -q "another run" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
+  grep -q "still refuses" "${TEST_ROOT}/refresh-out-of-step/refresh.log"; then
+  fail "the out-of-step closing says what another run would do, or that the gate refuses \"still\", neither of which the command judges" \
     "$(cat "${TEST_ROOT}/refresh-out-of-step/refresh.log")"
 fi
+#     The whole closing. The first pass of this run rewrote the dedicated
+#     lockfile, so the closing names both files as not to be committed.
+holds_lines "the closing after status 4, the dedicated lockfile rewritten" \
+  "${TEST_ROOT}/refresh-out-of-step/refresh.log" <<'EOF'
+buildbuddy-module-lock-update: the refresh made its two passes and the offline gate
+  refuses the result (above): MODULE.bazel.lock does not record the workspace as it now
+  is. Two passes did not settle that. The gate's advice above is to run this
+  refresh; it has just run, and this is its result.
+  Do not commit MODULE.bazel.lock or tools/bazel/meerkat_live_crates.Cargo.lock, which the first pass of this run rewrote.
+EOF
+#     Status 4 where neither pass rewrote the dedicated lockfile (both record
+#     Cargo.lock with a digest that is not the file's): the closing names the
+#     module lock alone.
+status="$(run_refresh stale-record)"
+if [[ "$status" -eq 0 ]] ||
+  ! grep -q "Cargo.lock: recorded 000000000000, on disk" "${TEST_ROOT}/refresh-stale-record/refresh.log" ||
+  grep -q "Cargo.lock, which the first pass" "${TEST_ROOT}/refresh-stale-record/refresh.log"; then
+  fail "a refresh that left a stale record of Cargo.lock was accepted, or its closing names a file the run did not rewrite" \
+    "$(cat "${TEST_ROOT}/refresh-stale-record/refresh.log")"
+fi
+holds_lines "the closing after status 4, the dedicated lockfile untouched" \
+  "${TEST_ROOT}/refresh-stale-record/refresh.log" <<'EOF'
+buildbuddy-module-lock-update: the refresh made its two passes and the offline gate
+  refuses the result (above): MODULE.bazel.lock does not record the workspace as it now
+  is. Two passes did not settle that. The gate's advice above is to run this
+  refresh; it has just run, and this is its result.
+  Do not commit MODULE.bazel.lock.
+EOF
 
 # 15. A failed first pass stops the command; no second pass runs.
 status="$(run_refresh failing)"
@@ -546,6 +620,22 @@ fi
 if [[ "$status" -ne 3 ]]; then
   fail "the foreign-row refusal with every recorded input matching does not exit 3 (got ${status})"
 fi
+#     The whole of what status 3 says after its rows, line by line.
+holds_lines "the lines of status 3" "${TEST_ROOT}/foreign-live.log" <<'EOF'
+Every workspace file the module lock records matches the tree. While nothing else that
+Bazel recorded for the crate extension differs either (its other inputs, the extension's
+code, its use in MODULE.bazel), the refresh changes nothing in the module lock, and
+Bazel takes this module lock as it stands, whatever its generated rows name.
+A module lock changed as text, by hand or by a merge of two versions of it, can hold such
+rows. Put back a module lock that an evaluation wrote, then refresh:
+  git restore --source=<commit> MODULE.bazel.lock
+  make buildbuddy-lock-update
+<commit>: one whose module lock an evaluation wrote, such as the commit this branch
+started from, a parent of a merge that changed the file, or origin/main.
+Where something Bazel recorded for the extension differs between that commit and this
+tree, the refresh evaluates the extension; where nothing does, that commit's module lock
+is already the right one.
+EOF
 
 # 17. The same in the main set, against Cargo.lock.
 foreign_main="${TEST_ROOT}/foreign-main-MODULE.bazel.lock"
@@ -579,40 +669,58 @@ fi
 #     without a refresh leaves both. Out of date (status 4), the row listed
 #     after the out-of-date lines under a heading of its own. The refresh is
 #     the advice for the out-of-date lines; of the row the gate says only
-#     what was judged. Where a recorded input differs, the refresh evaluates
-#     the crate extension and writes the rows anew.
+#     what was judged. The row is in the scope `general`, and that scope's
+#     own record of Cargo.lock does not match: list A, the refresh evaluates
+#     the extension of that scope and writes its rows anew. (Case 42 holds
+#     the scopes for which that is not judged.)
 stale_and_foreign="${TEST_ROOT}/stale-and-foreign-MODULE.bazel.lock"
 "$PYTHON" "$MUTATOR" "$foreign_main" "$stale_and_foreign" rehash
 status="$(run_checker "$stale_and_foreign" "${TEST_ROOT}/stale-and-foreign.log")"
 if ! grep -q "is out of date" "${TEST_ROOT}/stale-and-foreign.log" ||
-  ! grep -q "It also generates rows that the Cargo lockfiles do not account for" "${TEST_ROOT}/stale-and-foreign.log" ||
   ! grep -q "has no row in Cargo.lock" "${TEST_ROOT}/stale-and-foreign.log" ||
-  ! grep -q "For the rows: a recorded input does not match the tree, so the refresh evaluates" "${TEST_ROOT}/stale-and-foreign.log" ||
-  ! grep -q 'For the lines under "is out of date":' "${TEST_ROOT}/stale-and-foreign.log" ||
+  grep -q "(list B)" "${TEST_ROOT}/stale-and-foreign.log" ||
   grep -q "was not judged" "${TEST_ROOT}/stale-and-foreign.log" ||
   grep -q "Every workspace file the module lock records matches" "${TEST_ROOT}/stale-and-foreign.log"; then
   fail "a stale module lock with a foreign row is not reported as out of date with the row named and what the refresh does for it" \
     "$(cat "${TEST_ROOT}/stale-and-foreign.log")"
 fi
+holds_lines "status 4, a row in a scope whose own record is stale" "${TEST_ROOT}/stale-and-foreign.log" <<'EOF'
+It also generates rows that the Cargo lockfiles do not account for (list A):
+For the lines under "is out of date":
+Refresh with: make buildbuddy-lock-update
+For list A: these rows are in a `general` scope, and an input that this scope itself
+records does not match the tree. The refresh evaluates the extension of such a scope,
+and an evaluation writes its generated rows anew.
+EOF
 if [[ "$status" -ne 4 ]]; then
   fail "a stale module lock with a foreign row does not exit 4 (got ${status})"
 fi
 #     Where status 4 comes only from a file that is not recorded, no
-#     recorded input differs: whether the refresh evaluates the extension,
-#     and so writes the row anew, was not judged, and the gate says so.
+#     recorded input differs: list B. Whether the refresh evaluates the
+#     extension, and so writes the row anew, was not judged, and the gate
+#     says so.
 unrecorded_and_foreign="${TEST_ROOT}/unrecorded-and-foreign-MODULE.bazel.lock"
 "$PYTHON" "$MUTATOR" "$foreign_main" "$unrecorded_and_foreign" drop
 status="$(run_checker "$unrecorded_and_foreign" "${TEST_ROOT}/unrecorded-and-foreign.log")"
 if [[ "$status" -ne 4 ]] ||
   ! grep -q "Cargo.lock: workspace file is not recorded as an extension input" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
   ! grep -q "has no row in Cargo.lock" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
-  ! grep -q "For the rows: no recorded input was found to differ from its file" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
-  ! grep -q "was not judged" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
-  grep -q "so the refresh evaluates" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
+  grep -q "(list A)" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
+  grep -q "For list A" "${TEST_ROOT}/unrecorded-and-foreign.log" ||
   grep -q "Every workspace file the module lock records matches" "${TEST_ROOT}/unrecorded-and-foreign.log"; then
   fail "an unrecorded file beside a foreign row does not exit 4 with the row named and its advice left unjudged (exit ${status})" \
     "$(cat "${TEST_ROOT}/unrecorded-and-foreign.log")"
 fi
+holds_lines "status 4, a row in a scope with no stale record of its own" "${TEST_ROOT}/unrecorded-and-foreign.log" <<'EOF'
+It also generates rows that the Cargo lockfiles do not account for (list B):
+For the lines under "is out of date":
+Refresh with: make buildbuddy-lock-update
+For list B: whether the refresh evaluates the extension of these rows' scope, and with
+it writes them anew, was not judged. No input that their scope itself records was found
+to differ, or their scope is not `general` and which scopes a refresh evaluates is not
+known to this check.
+The refresh ends with this check, which refuses rows that are still there.
+EOF
 
 # The refresh command ends with the gate, and its closing lines follow the
 # gate's exit status. Each closing may say only what is true of every outcome
@@ -641,13 +749,26 @@ for mode in foreign-rows completing-foreign-rows; do
   if grep -q "Two passes did not settle that" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
     grep -q "did not accept the result (status" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
     grep -q "passes agree" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
-    ! grep -q "the refresh made its two passes and the offline gate" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
-    ! grep -q "This refresh did not put that right. Put back a module lock" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
-    grep -q "another run" "${TEST_ROOT}/refresh-${mode}/refresh.log" ||
-    ! grep -q "then run this command again" "${TEST_ROOT}/refresh-${mode}/refresh.log"; then
-    fail "the refresh's (${mode}) closing lines after a foreign-row refusal say more, or less, than was done and judged" \
+    grep -q "another run" "${TEST_ROOT}/refresh-${mode}/refresh.log"; then
+    fail "the refresh's (${mode}) closing lines after a foreign-row refusal say more than was done and judged" \
       "$(cat "${TEST_ROOT}/refresh-${mode}/refresh.log")"
   fi
+  #   The whole closing. Its last line names what is not to be committed:
+  #   the module lock, and the dedicated lockfile too where the first pass
+  #   of the run rewrote it.
+  if [[ "$mode" == "foreign-rows" ]]; then
+    not_to_commit="  Do not commit MODULE.bazel.lock."
+  else
+    not_to_commit="  Do not commit MODULE.bazel.lock or tools/bazel/meerkat_live_crates.Cargo.lock, which the first pass of this run rewrote."
+  fi
+  holds_lines "the closing after status 3 (${mode})" "${TEST_ROOT}/refresh-${mode}/refresh.log" <<EOF
+buildbuddy-module-lock-update: the refresh made its two passes and the offline gate
+  refuses the result (above): MODULE.bazel.lock records the workspace as it is, yet it
+  generates rows that the Cargo lockfiles do not account for.
+  This refresh did not put that right. Put back a module lock that an evaluation wrote,
+  as the gate says above, then run this command again.
+${not_to_commit}
+EOF
 done
 #     And case 14 (status 4) keeps its own closing.
 if grep -q "This refresh did not put that right" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
@@ -659,18 +780,21 @@ fi
 # The third closing follows every status but 0, 3 and 4: a refusal of another
 # kind, and also a failure of the gate itself. It names neither a cause nor a
 # cure and says nothing about another run: only that the gate did not accept
-# the result.
+# the result, and what is not to be committed until it does.
 refresh_closes_other_refusal() {
-  local mode="$1"
+  local mode="$1" not_to_commit="$2"
   local log="${TEST_ROOT}/refresh-${mode}/refresh.log"
   if grep -q "Two passes did not settle" "$log" ||
     grep -q "This refresh did not put that right" "$log" ||
-    grep -q "will not" "$log" ||
-    ! grep -q "did not accept the result (status 1; its lines are above)" "$log" ||
-    ! grep -q "until the gate accepts it" "$log"; then
+    grep -q "will not" "$log"; then
     fail "the refresh's closing lines after the ${mode} refusal claim more than the gate said" \
       "$(cat "$log")"
   fi
+  holds_lines "the closing after another refusal (${mode})" "$log" <<EOF
+buildbuddy-module-lock-update: the refresh made its two passes, and the offline gate
+  did not accept the result (status 1; its lines are above).
+  Until the gate accepts the result, do not commit ${not_to_commit}.
+EOF
 }
 
 # 21. A Cargo lockfile the gate cannot read, recorded as it is: its rows
@@ -689,7 +813,18 @@ if ! grep -q "tools/bazel/meerkat_live_crates.Cargo.lock: Cargo lockfile of crat
   fail "the unreadable-lockfile failure does not name the lockfile, or calls its rows foreign" \
     "$(cat "${TEST_ROOT}/refresh-unread-lockfile/refresh.log")"
 fi
-refresh_closes_other_refusal unread-lockfile
+refresh_closes_other_refusal unread-lockfile "MODULE.bazel.lock"
+#     The same where the first pass of the run rewrote the dedicated
+#     lockfile (into a file that is still no Cargo lockfile): the closing
+#     names both files.
+status="$(run_refresh completing-unread-lockfile)"
+if [[ "$status" -eq 0 ]] ||
+  ! grep -q "so its generated rows were not checked" "${TEST_ROOT}/refresh-completing-unread-lockfile/refresh.log"; then
+  fail "a refresh that rewrote the dedicated lockfile into a file that cannot be read was accepted" \
+    "$(cat "${TEST_ROOT}/refresh-completing-unread-lockfile/refresh.log")"
+fi
+refresh_closes_other_refusal completing-unread-lockfile \
+  "MODULE.bazel.lock or tools/bazel/meerkat_live_crates.Cargo.lock, which the first pass of this run rewrote"
 
 # 22. A module lock the gate cannot read (a row written twice) at the end of
 #     a refresh whose two passes agree.
@@ -703,7 +838,7 @@ if ! grep -q "cannot be read as a module lock: JSON key 'crates__demo-1.0.0-buil
   fail "the refresh's failure on a row written twice does not name the key" \
     "$(cat "${TEST_ROOT}/refresh-twice-written/refresh.log")"
 fi
-refresh_closes_other_refusal twice-written
+refresh_closes_other_refusal twice-written "MODULE.bazel.lock"
 
 # The other callers treat every nonzero status as a refusal.
 
@@ -1369,8 +1504,9 @@ fi
 #     holding a number the parser does not convert (Python's JSON and TOML
 #     parsers raise errors of other kinds than a syntax error for these). In
 #     case 10's checkout, each file recorded as it is so that it stands
-#     alone: status 1. For the number only the status and the file are
-#     asserted; the parser's own words are not this gate's.
+#     alone: status 1. Each line says in the gate's own words which of the
+#     two it is, and ends with the parser's words. A file that is well
+#     formed is not called "not TOML" or "not valid JSON".
 UNPARSED="${TEST_ROOT}/write_unparsed.py"
 cat > "$UNPARSED" <<'PYEOF'
 """Write a file that is well formed and that a parser does not read through:
@@ -1396,7 +1532,9 @@ pair_refused "a module lock nested deeper than the parser reads" 1 "$root" \
   "MODULE.bazel.lock: cannot be read as a module lock: ${TOO_DEEP}"
 root="$(pair_root number-lock)"
 "$PYTHON" "$UNPARSED" "${root}/MODULE.bazel.lock" json number
-pair_refused "a module lock with a number of 5000 digits" 1 "$root" "MODULE.bazel.lock: "
+pair_refused "a module lock with a number of 5000 digits" 1 "$root" \
+  "MODULE.bazel.lock: cannot be read as a module lock: it holds a value the JSON parser does not convert ("
+pair_silent_of "a module lock with a number of 5000 digits" "is not valid JSON"
 root="$(pair_root deep-manifest)"
 "$PYTHON" "$UNPARSED" "${root}/Cargo.toml" toml deep
 "$PYTHON" "$RERECORD" "$root"
@@ -1406,7 +1544,8 @@ root="$(pair_root number-manifest)"
 "$PYTHON" "$UNPARSED" "${root}/Cargo.toml" toml number
 "$PYTHON" "$RERECORD" "$root"
 pair_refused "a root manifest with a number of 5000 digits" 1 "$root" \
-  "the root manifest cannot be read as a workspace manifest ("
+  "the root manifest cannot be read as a workspace manifest (it holds a value the TOML parser does not convert ("
+pair_silent_of "a root manifest with a number of 5000 digits" "it is not TOML" "conflict markers"
 root="$(pair_root deep-lockfile)"
 "$PYTHON" "$UNPARSED" "${root}/Cargo.lock" toml deep
 "$PYTHON" "$RERECORD" "$root"
@@ -1416,7 +1555,14 @@ root="$(pair_root number-lockfile)"
 "$PYTHON" "$UNPARSED" "${root}/Cargo.lock" toml number
 "$PYTHON" "$RERECORD" "$root"
 pair_refused "a Cargo lockfile with a number of 5000 digits" 1 "$root" \
-  "Cargo.lock: Cargo lockfile of crate repository \`crates\` cannot be read"
+  "Cargo.lock: Cargo lockfile of crate repository \`crates\` cannot be read: it holds a value the TOML parser does not convert ("
+#     A root manifest that is not UTF-8 is called that, and not "not TOML".
+root="$(pair_root manifest-not-text)"
+printf '\377\376\000\001' > "${root}/Cargo.toml"
+"$PYTHON" "$RERECORD" "$root"
+pair_refused "a root manifest that is not UTF-8 text" 1 "$root" \
+  "the root manifest cannot be read as a workspace manifest (it is not UTF-8 text: "
+pair_silent_of "a root manifest that is not UTF-8 text" "it is not TOML" "conflict markers"
 
 # 41. The accepted line names the module lock's path. A character of the
 #     path that the output's encoding cannot write is printed as an escape;
@@ -1432,5 +1578,180 @@ if [[ "$ascii_status" -ne 0 ]] || grep -q "Traceback" "${TEST_ROOT}/ascii-output
   fail "the accepted line is lost when the output cannot write a character of the path (exit ${ascii_status})" \
     "$(cat "${TEST_ROOT}/ascii-output.log")"
 fi
+
+# 42. Under status 4, what the refresh does for a row the lockfiles do not
+#     account for is said only of a row in a `general` scope one of whose OWN
+#     recorded inputs does not match the tree (list A; case 19 holds it). An
+#     input that another extension records, or another scope of the same
+#     extension, says nothing of the row's scope; and of a scope that is not
+#     `general` the gate does not know whether a refresh evaluates it. Those
+#     rows are list B, "was not judged".
+SCOPE_MUTATOR="${TEST_ROOT}/mutate_lock_scopes.py"
+cat > "$SCOPE_MUTATOR" <<'PYEOF'
+"""Write a copy of a module lock with a record or a scope added.
+
+  other-extension-stale  another extension records Cargo.lock with a digest
+                         that is not the file's.
+  other-scope-stale      a second scope of the crate extension, `os:linux`,
+                         records Cargo.lock with such a digest and generates
+                         nothing.
+  platform-scope-rows    `os:linux` records what `general` records, but
+                         Cargo.lock with such a digest, and generates the
+                         crate repositories and one row renamed to a version
+                         no lockfile holds.
+  both-lists             `general` gets such a record of Cargo.lock, and
+                         `os:linux`, every record matching, generates one
+                         renamed row.
+
+Prints the row it made, where it made one."""
+
+import copy
+import json
+import pathlib
+import sys
+
+source, destination, mode = sys.argv[1:4]
+lock = json.loads(pathlib.Path(source).read_text(encoding="utf-8"))
+extension_id = next(
+    key for key in lock["moduleExtensions"] if key.endswith("//crate_universe:extensions.bzl%crate")
+)
+extension = lock["moduleExtensions"][extension_id]
+general = extension["general"]
+specs = general["generatedRepoSpecs"]
+STALE = "FILE:@@//Cargo.lock " + "0" * 64
+
+
+def with_stale_record(inputs):
+    return [STALE if entry.startswith("FILE:@@//Cargo.lock ") else entry for entry in inputs]
+
+
+def second_scope_specs(version):
+    """The crate repositories of `general`, and one of its rows under another version."""
+    second = {
+        name: spec
+        for name, spec in specs.items()
+        if spec.get("repoRuleId", "").endswith("%_generate_repo")
+    }
+    row = next(
+        name
+        for name in sorted(specs)
+        if name.startswith("crates__") and not name.endswith(("-999.0.0", "-998.0.0"))
+    )
+    renamed = row.rsplit("-", 1)[0] + "-" + version
+    second[renamed] = copy.deepcopy(specs[row])
+    return second, renamed
+
+
+named = ""
+if mode == "other-extension-stale":
+    lock["moduleExtensions"]["@@other+//:extensions.bzl%other"] = {"general": {"recordedInputs": [STALE]}}
+elif mode == "other-scope-stale":
+    extension["os:linux"] = {"recordedInputs": [STALE]}
+elif mode == "platform-scope-rows":
+    second, named = second_scope_specs("999.0.0")
+    extension["os:linux"] = {
+        "recordedInputs": with_stale_record(general["recordedInputs"]),
+        "generatedRepoSpecs": second,
+    }
+elif mode == "both-lists":
+    second, named = second_scope_specs("998.0.0")
+    extension["os:linux"] = {
+        "recordedInputs": list(general["recordedInputs"]),
+        "generatedRepoSpecs": second,
+    }
+    general["recordedInputs"] = with_stale_record(general["recordedInputs"])
+else:
+    raise SystemExit(f"no such form: {mode}")
+pathlib.Path(destination).write_text(json.dumps(lock, indent=2), encoding="utf-8")
+print(named)
+PYEOF
+# rows_unjudged LABEL SOURCE MODE: the lock made from SOURCE in MODE exits 4
+# with its rows in list B alone.
+rows_unjudged() {
+  local label="$1" source="$2" mode="$3"
+  local made="${TEST_ROOT}/scopes-${mode}-MODULE.bazel.lock" log="${TEST_ROOT}/scopes-${mode}.log"
+  "$PYTHON" "$SCOPE_MUTATOR" "$source" "$made" "$mode" >/dev/null
+  status="$(run_checker "$made" "$log")"
+  if [[ "$status" -ne 4 ]] || ! grep -q "Cargo.lock: recorded 000000000000, on disk" "$log" ||
+    grep -q "(list A)" "$log" || grep -q "For list A" "$log"; then
+    fail "${label}: the gate does not exit 4 with the stale record named, or says of the row what it judged of another scope (exit ${status})" \
+      "$(cat "$log")"
+  fi
+  holds_lines "$label" "$log" <<'EOF'
+It also generates rows that the Cargo lockfiles do not account for (list B):
+For list B: whether the refresh evaluates the extension of these rows' scope, and with
+it writes them anew, was not judged. No input that their scope itself records was found
+to differ, or their scope is not `general` and which scopes a refresh evaluates is not
+known to this check.
+The refresh ends with this check, which refuses rows that are still there.
+EOF
+}
+rows_unjudged "a stale input that only another extension records, beside a row" "$foreign_main" other-extension-stale
+rows_unjudged "a stale input that only another scope records, beside a row" "$foreign_main" other-scope-stale
+rows_unjudged "a row in a scope of one platform whose own record is stale" "${REPO_ROOT}/MODULE.bazel.lock" platform-scope-rows
+#     Rows of both kinds in one lock: each in its list, each list with its
+#     line.
+both_lists="${TEST_ROOT}/scopes-both-lists-MODULE.bazel.lock"
+second_row="$("$PYTHON" "$SCOPE_MUTATOR" "$foreign_main" "$both_lists" both-lists)"
+status="$(run_checker "$both_lists" "${TEST_ROOT}/scopes-both-lists.log")"
+if [[ "$status" -ne 4 ]] ||
+  ! grep -q "crate repository \`${second_row}\` has no row in Cargo.lock (scope \`os:linux\`)" "${TEST_ROOT}/scopes-both-lists.log"; then
+  fail "rows in a stale general scope and in a second scope do not exit 4 with the second scope's row named (exit ${status})" \
+    "$(cat "${TEST_ROOT}/scopes-both-lists.log")"
+fi
+holds_lines "rows of both kinds" "${TEST_ROOT}/scopes-both-lists.log" <<'EOF'
+It also generates rows that the Cargo lockfiles do not account for (list A):
+It also generates rows that the Cargo lockfiles do not account for (list B):
+For list A: these rows are in a `general` scope, and an input that this scope itself
+records does not match the tree. The refresh evaluates the extension of such a scope,
+and an evaluation writes its generated rows anew.
+For list B: whether the refresh evaluates the extension of these rows' scope, and with
+it writes them anew, was not judged. No input that their scope itself records was found
+EOF
+
+# 43. The lines of status 3 (every workspace file matches, how to put back a
+#     module lock) hold only where every part of the check was made. Beside
+#     any of the four things that leave a part unmade, the rows are listed
+#     and the gate says that what would put them right was not judged.
+#     Cases 28 and 33 hold a file that was not read; these hold the other
+#     three, each beside one row its lockfile does not hold.
+part_unmade() {
+  local label="$1" log="$2"
+  if [[ "$status" -ne 1 ]] || grep -q "Traceback" "$log" ||
+    grep -q "Every workspace file the module lock records matches" "$log" ||
+    grep -q "Bazel takes this module lock as it stands" "$log" ||
+    grep -q "git restore --source" "$log"; then
+    fail "${label}: the gate does not exit 1, or gives the row the lines of status 3 (exit ${status})" "$(cat "$log")"
+  fi
+  holds_lines "$label" "$log" <<'EOF'
+Something else is refused with them (its lines are above or below), and a part of
+this check was not made. What would put these rows right was not judged.
+EOF
+}
+status="$(run_checker "$foreign_main" "${TEST_ROOT}/part-unlocked.log" "$unlocked_module")"
+if ! grep -q "(crate.from_specs) names no cargo_lockfile" "${TEST_ROOT}/part-unlocked.log" ||
+  ! grep -q "has no row in Cargo.lock" "${TEST_ROOT}/part-unlocked.log"; then
+  fail "a crate repository without a lockfile beside a foreign row: one of the two is not named" \
+    "$(cat "${TEST_ROOT}/part-unlocked.log")"
+fi
+part_unmade "a crate repository without a lockfile beside a foreign row" "${TEST_ROOT}/part-unlocked.log"
+status="$(run_checker "$foreign_main" "${TEST_ROOT}/part-unread-call.log" "$unread_module")"
+if ! grep -q "which this check did not read in MODULE.bazel" "${TEST_ROOT}/part-unread-call.log" ||
+  ! grep -q "has no row in Cargo.lock" "${TEST_ROOT}/part-unread-call.log"; then
+  fail "a recorded crate repository that was not read beside a foreign row: one of the two is not named" \
+    "$(cat "${TEST_ROOT}/part-unread-call.log")"
+fi
+part_unmade "a recorded crate repository that was not read beside a foreign row" "${TEST_ROOT}/part-unread-call.log"
+cp -R "${TEST_ROOT}/refresh-unread-lockfile" "${TEST_ROOT}/pair-part-unread-lockfile"
+root="${TEST_ROOT}/pair-part-unread-lockfile"
+printf 'version = 4\n\n[[package]]\nname = "demo"\nversion = "3.0.0"\n' > "${root}/Cargo.lock"
+"$PYTHON" "$RERECORD" "$root"
+status="$(run_checker_at "$root" "${TEST_ROOT}/part-unread-lockfile.log")"
+if ! grep -q "so its generated rows were not checked" "${TEST_ROOT}/part-unread-lockfile.log" ||
+  ! grep -q "crate repository \`crates__demo-1.0.0-build.1\` has no row in Cargo.lock" "${TEST_ROOT}/part-unread-lockfile.log"; then
+  fail "a Cargo lockfile that cannot be read beside a foreign row of the other repository: one of the two is not named" \
+    "$(cat "${TEST_ROOT}/part-unread-lockfile.log")"
+fi
+part_unmade "a Cargo lockfile that cannot be read beside a foreign row" "${TEST_ROOT}/part-unread-lockfile.log"
 
 echo "bazel module lock gate contract holds"

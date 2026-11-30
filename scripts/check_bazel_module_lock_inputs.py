@@ -88,10 +88,15 @@ the module lock is accepted treats every nonzero status as a refusal.
      repository that MODULE.bazel declares. Prints "<module lock> is out of
      date:", each finding, and the refresh command, which is the advice for
      those findings. Rows the Cargo lockfiles do not account for are listed
-     after them under a heading of their own, and a last line says what the
-     refresh does for the rows: it writes them anew where a recorded input
-     does not match the tree (then the crate extension is evaluated); where
-     none was found to differ, that was not judged.
+     after them, in one or two lists, and a last line for each list says
+     what the refresh does for its rows. List A: rows in a `general` scope
+     one of whose own recorded inputs does not match the tree; the refresh
+     evaluates the extension of such a scope, and an evaluation writes its
+     rows anew. List B: every other row; there it was not judged, because
+     no input that the rows' own scope records was found to differ (an
+     input that only another extension or another scope records says
+     nothing of this one), or because the scope is not `general` (one
+     platform's) and which scopes a refresh evaluates is not known here.
   3  Foreign rows only: the module lock records the workspace as it is,
      everything could be read, and generated rows are not accounted for by
      the Cargo lockfiles: a row that is no package of its repository's
@@ -102,13 +107,16 @@ the module lock is accepted treats every nonzero status as a refusal.
   1  Any other refusal, with nothing judged out of date. Something could not
      be read, so a part of the check was not made: the module lock is
      missing, is not JSON, writes a key twice, has another shape, is nested
-     deeper than the parser reads, holds a number the parser does not
+     deeper than the parser reads, holds a value the parser does not
      convert, or records a path that cannot be one; MODULE.bazel, the root
      Cargo.toml, a recorded input or a Cargo lockfile cannot be read, the
      members of the workspace cannot be found (a directory that may not be
      listed or searched, a member pattern this check does not read), or a
      lockfile's `package` is no array of tables. Or a crate repository in
      MODULE.bazel names no lockfile, or its call cannot be read. Or the
+     module lock records a crate repository that this check did not read in
+     MODULE.bazel (a call in another form, or no declaration; which of the
+     two is not judged). Or the
      module lock records no workspace file. Each prints its own line and
      what it needs. Rows the Cargo lockfiles do not account for are listed
      here too, under the heading of status 3, but without its advice: that
@@ -118,7 +126,8 @@ An uncaught error of this script would also end in 1, with a traceback. Every
 file and directory it reads is read under a handler, so one that is missing,
 is a directory where a file is read, may not be read or searched, is not
 UTF-8 text or is not of its format is a refusal with its line; so is a file
-nested deeper than its parser reads. Both output streams write a character
+nested deeper than its parser reads, or holding a value its parser does not
+convert. Both output streams write a character
 their encoding does not have as an escape. Two errors are known to be left:
 running out of memory on a very large file, and an output stream that is
 closed while this check writes to it. And an error in the logic below would
@@ -336,12 +345,13 @@ def scope_label(scope_id: str) -> str:
 
 def generated_crate_repositories(
     scopes: list[tuple[str, str, dict]],
-) -> tuple[list[tuple[str, str, str, str | None]], list[str]]:
+) -> tuple[list[tuple[str, str, str, str, str | None]], list[tuple[str, str, str]]]:
     """Read the generated crate repositories, scope by scope.
 
-    Returns ((hub, scope, generated crate repository, its sha256 if it states
-    one) for every row under a hub of its own scope, and an error for every
-    row of a crate scope that is under none).
+    Returns ((hub, extension, scope, generated crate repository, its sha256
+    if it states one) for every row under a hub of its own scope, and
+    (extension, scope, error) for every row of a crate scope that is under
+    none).
 
     crate_universe names the repository of one crate `<hub>__<crate>-<version>`.
     Each scope is read on its own, and no row of one scope may stand in for a
@@ -353,8 +363,8 @@ def generated_crate_repositories(
     the platform, and the same repository names can then be in each.
     """
 
-    rows: list[tuple[str, str, str, str | None]] = []
-    errors: list[str] = []
+    rows: list[tuple[str, str, str, str, str | None]] = []
+    errors: list[tuple[str, str, str]] = []
     for extension_id, scope_id, scope in scopes:
         specs = scope.get("generatedRepoSpecs", {})
         if not is_crate_scope(extension_id, specs):
@@ -366,12 +376,36 @@ def generated_crate_repositories(
             hub = next((name for name in hubs if repo.startswith(f"{name}__")), None)
             if hub is None:
                 errors.append(
-                    f"generated repository `{repo}` is under no crate repository its scope "
-                    f"records{scope_label(scope_id)}"
+                    (
+                        extension_id,
+                        scope_id,
+                        f"generated repository `{repo}` is under no crate repository its scope "
+                        f"records{scope_label(scope_id)}",
+                    )
                 )
                 continue
-            rows.append((hub, scope_id, repo, spec.get("attributes", {}).get("sha256")))
+            rows.append(
+                (hub, extension_id, scope_id, repo, spec.get("attributes", {}).get("sha256"))
+            )
     return rows, errors
+
+
+class Unparsed(Exception):
+    """A parser stopped short of a syntax error; the message says where, in this check's words."""
+
+
+def parsed_toml(text: str) -> dict:
+    """Parse TOML. A syntax error is the parser's own; the two other ways it stops are `Unparsed`."""
+
+    try:
+        return tomllib.loads(text)
+    except RecursionError:
+        raise Unparsed(NESTED_TOO_DEEP) from None
+    except tomllib.TOMLDecodeError:
+        raise
+    except ValueError as error:
+        # An integer of more digits than Python converts: well-formed TOML.
+        raise Unparsed(f"it holds a value the TOML parser does not convert ({error})") from None
 
 
 class LockfileUnreadable(Exception):
@@ -382,10 +416,11 @@ def cargo_lockfile_packages(path: pathlib.Path) -> dict[str, set[str]]:
     """Map `<crate>-<version>`, as crate_universe writes it, -> the checksums the lockfile holds for it."""
 
     packages: dict[str, set[str]] = {}
+    text = path.read_text(encoding=ENCODING)
     try:
-        table = tomllib.loads(path.read_text(encoding=ENCODING)).get("package", [])
-    except RecursionError:
-        raise LockfileUnreadable(NESTED_TOO_DEEP) from None
+        table = parsed_toml(text).get("package", [])
+    except Unparsed as error:
+        raise LockfileUnreadable(str(error)) from None
     if not isinstance(table, list) or not all(isinstance(package, dict) for package in table):
         raise LockfileUnreadable("`package` is not an array of tables")
     for package in table:
@@ -401,15 +436,16 @@ def cargo_lockfile_packages(path: pathlib.Path) -> dict[str, set[str]]:
 
 def foreign_generated_rows(
     root: pathlib.Path, scopes: list[tuple[str, str, dict]], crate_lockfiles: dict[str, str]
-) -> tuple[list[str], list[str], int]:
+) -> tuple[list[tuple[str, str, str]], list[str], int]:
     """Generated crate repositories that their repository's Cargo lockfile does not hold.
 
-    Returns (the foreign rows, the Cargo lockfiles that could not be read, the
-    number of rows read). The two are kept apart: rows of a lockfile that
-    cannot be read were not judged (status 1), which is another refusal than
-    a row the lockfile does not hold (status 3). A lockfile whose `package`
-    is no array of tables is one that cannot be read, also when that value is
-    empty: its rows are not called foreign.
+    Returns (the foreign rows, each as (extension, scope, its line); the
+    Cargo lockfiles that could not be read; the number of rows read). The
+    two are kept apart: rows of a lockfile that cannot be read were not
+    judged (status 1), which is another refusal than a row the lockfile does
+    not hold (status 3). A lockfile whose `package` is no array of tables is
+    one that cannot be read, also when that value is empty: its rows are not
+    called foreign.
     """
 
     rows, errors = generated_crate_repositories(scopes)
@@ -417,7 +453,9 @@ def foreign_generated_rows(
     packages_of: dict[str, dict[str, set[str]] | None] = {}
     # Two rows can differ only in that one states no checksum; None does not
     # order against a string.
-    for hub, scope_id, repo, digest in sorted(rows, key=lambda row: (*row[:3], row[3] or "")):
+    for hub, extension_id, scope_id, repo, digest in sorted(
+        rows, key=lambda row: (*row[:4], row[4] or "")
+    ):
         lockfile = crate_lockfiles.get(hub)
         # A repository without a readable lockfile is refused elsewhere.
         if lockfile is None:
@@ -430,8 +468,9 @@ def foreign_generated_rows(
                 unreadable.append(
                     f"{lockfile}: Cargo lockfile of crate repository `{hub}` does not exist"
                 )
-            # ValueError: not TOML, not UTF-8, a number the TOML parser does
-            # not convert, or a name MODULE.bazel gives that cannot be a path.
+            # ValueError: not TOML, not UTF-8, or a name MODULE.bazel gives
+            # that cannot be a path. LockfileUnreadable: this check's own
+            # words (the shape of `package`, or where the parser stopped).
             except (OSError, ValueError, LockfileUnreadable) as error:
                 packages_of[lockfile] = None
                 unreadable.append(
@@ -443,25 +482,40 @@ def foreign_generated_rows(
         checksums = packages.get(repo[len(hub) + 2 :])
         if checksums is None:
             errors.append(
-                f"crate repository `{repo}` has no row in {lockfile}{scope_label(scope_id)}"
+                (
+                    extension_id,
+                    scope_id,
+                    f"crate repository `{repo}` has no row in {lockfile}{scope_label(scope_id)}",
+                )
             )
         elif digest is not None and checksums and digest not in checksums:
             errors.append(
-                f"crate repository `{repo}`: sha256 {digest[:12]} is not the checksum "
-                f"{lockfile} holds ({', '.join(sorted(c[:12] for c in checksums))})"
-                f"{scope_label(scope_id)}"
+                (
+                    extension_id,
+                    scope_id,
+                    f"crate repository `{repo}`: sha256 {digest[:12]} is not the checksum "
+                    f"{lockfile} holds ({', '.join(sorted(c[:12] for c in checksums))})"
+                    f"{scope_label(scope_id)}",
+                )
             )
     return errors, unreadable, len(rows)
 
 
-def recorded_main_repo_files(scopes: list[tuple[str, str, dict]]) -> dict[str, set[str]]:
-    """Map repo-relative path -> every sha256 recorded for it as a main-repo file input.
+def recorded_main_repo_files(
+    scopes: list[tuple[str, str, dict]],
+) -> tuple[dict[str, set[str]], dict[tuple[str, str], list[tuple[str, str]]]]:
+    """The main-repo file inputs the module lock records.
 
-    A file can be recorded more than once (by two scopes, or by two
-    extensions); each record is held to the file, none stands in for another.
+    Returns (repo-relative path -> every sha256 recorded for it; (extension,
+    scope) -> the (path, sha256) records of that scope). A file can be
+    recorded more than once (by two scopes, or by two extensions); each
+    record is held to the file, none stands in for another. The second map
+    says whose record a digest is: an input that does not match is an input
+    of the scopes that record it, and of no other.
     """
 
     recorded: dict[str, set[str]] = {}
+    recorders: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for extension_id, scope_id, scope in scopes:
         inputs = scope.get("recordedInputs", [])
         entries = inputs.values() if isinstance(inputs, dict) else inputs
@@ -483,7 +537,8 @@ def recorded_main_repo_files(scopes: list[tuple[str, str, dict]]) -> dict[str, s
                     f"{path!r} cannot be a path ({reason})"
                 )
             recorded.setdefault(path, set()).add(digest)
-    return recorded
+            recorders.setdefault((extension_id, scope_id), []).append((path, digest))
+    return recorded, recorders
 
 
 class WorkspaceUnreadable(Exception):
@@ -552,15 +607,20 @@ def workspace_input_files(root: pathlib.Path) -> list[str]:
     """Workspace files crate_universe must have recorded: root manifest, lock, members."""
 
     try:
-        manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding=ENCODING))
+        text = (root / "Cargo.toml").read_text(encoding=ENCODING)
     except FileNotFoundError:
         raise WorkspaceUnreadable("it does not exist") from None
     except OSError as error:
         raise WorkspaceUnreadable(f"it cannot be read: {error.strerror or error}") from None
-    except RecursionError:
-        raise WorkspaceUnreadable(NESTED_TOO_DEEP) from None
-    except ValueError as error:
-        # Not TOML, not UTF-8, or a number the TOML parser does not convert.
+    except UnicodeDecodeError as error:
+        raise WorkspaceUnreadable(f"it is not UTF-8 text: {error}") from None
+    # Each way the parser stops has its own words: a file that is well formed
+    # and holds a value the parser does not convert is not called "not TOML".
+    try:
+        manifest = parsed_toml(text)
+    except Unparsed as error:
+        raise WorkspaceUnreadable(str(error)) from None
+    except tomllib.TOMLDecodeError as error:
         raise WorkspaceUnreadable(
             f"it is not TOML; a merge can leave conflict markers in it: {error}"
         ) from None
@@ -613,8 +673,15 @@ def main() -> int:
             lock = json.loads(text, object_pairs_hook=reject_duplicate_keys)
         except RecursionError:
             raise LockRefused(NESTED_TOO_DEEP) from None
+        except json.JSONDecodeError:
+            raise
+        except ValueError as error:
+            # An integer of more digits than Python converts: valid JSON.
+            raise LockRefused(
+                f"it holds a value the JSON parser does not convert ({error})"
+            ) from None
         scopes = extension_scopes(lock)
-        recorded = recorded_main_repo_files(scopes)
+        recorded, recorders = recorded_main_repo_files(scopes)
     except FileNotFoundError:
         print(f"{lock_path}: module lockfile is missing", file=sys.stderr)
         print("  Restore it (git restore MODULE.bazel.lock), or write it: make buildbuddy-lock-update", file=sys.stderr)
@@ -623,8 +690,7 @@ def main() -> int:
         print(f"{lock_path}: module lockfile is not valid JSON: {error}", file=sys.stderr)
         print(restore, file=sys.stderr)
         return REFUSED
-    except (LockRefused, ValueError) as error:
-        # ValueError: a number the JSON parser does not convert.
+    except LockRefused as error:
         print(f"{lock_path}: cannot be read as a module lock: {error}", file=sys.stderr)
         print(restore, file=sys.stderr)
         return REFUSED
@@ -654,11 +720,15 @@ def main() -> int:
     # path is a file, not a directory). A file that is there and cannot be
     # read was not judged, and is not called out of date.
     stale: list[str] = []
+    # What each recorded file is on disk: its digest, or None where it does
+    # not exist. A file that could not be read has no entry.
+    on_disk: dict[str, str | None] = {}
     for relative_path, digests in sorted(recorded.items()):
         candidate = root / relative_path
         try:
             actual = hashlib.sha256(candidate.read_bytes()).hexdigest()
         except (FileNotFoundError, NotADirectoryError):
+            on_disk[relative_path] = None
             stale.append(f"{relative_path}: recorded as an extension input but no longer exists")
             continue
         except OSError as error:
@@ -668,9 +738,18 @@ def main() -> int:
                 "  It has to be a file this check can read."
             )
             continue
+        on_disk[relative_path] = actual
         for digest in sorted(digests):
             if actual != digest:
                 stale.append(f"{relative_path}: recorded {digest[:12]}, on disk {actual[:12]}")
+    # The scopes one of whose OWN records does not match the tree. A record
+    # that does not match is an input of the scopes that hold it; what it
+    # makes a refresh do is said of those scopes only.
+    stale_scopes = {
+        scope
+        for scope, records in recorders.items()
+        if any(path in on_disk and on_disk[path] != digest for path, digest in records)
+    }
 
     # What the lock has to record. The root manifest and the root lockfile
     # always; the member manifests as far as the members can be found.
@@ -696,6 +775,7 @@ def main() -> int:
     # The crate repositories MODULE.bazel declares.
     crate_lockfiles: dict[str, str] = {}
     unlocked: list[str] = []
+    unread_recorded: list[str] = []
     unrecorded_locks: list[str] = []
     try:
         module_text = module_path.read_text(encoding=ENCODING)
@@ -714,8 +794,11 @@ def main() -> int:
     else:
         crate_lockfiles, unlocked, names_read = crate_repository_lockfiles(module_text)
         recorded_hubs = recorded_crate_repositories(scopes)
+        # A crate repository the lock records and this check did not read
+        # here is a list of its own: neither the heading nor the advice for a
+        # repository without a lockfile covers its second case.
         for name in sorted(recorded_hubs - names_read):
-            unlocked.append(
+            unread_recorded.append(
                 f"{lock_path.name} records crate repository `{name}`, which this check did not read "
                 "in MODULE.bazel: its call is in a form this check cannot read, or MODULE.bazel "
                 "does not declare it; which of the two was not judged"
@@ -736,8 +819,9 @@ def main() -> int:
     )
     out_of_date = bool(stale or missing or unrecorded_locks)
     # A part of the check was not made: what holds only when every part was
-    # made is not said of the rows beside it.
-    partial = bool(not_read or unlocked or unreadable_lockfiles)
+    # made is not said of the rows beside it. Each of the four leaves rows
+    # unjudged or inputs unread.
+    partial = bool(not_read or unlocked or unread_recorded or unreadable_lockfiles)
 
     for error in not_read:
         print(error, file=sys.stderr)
@@ -753,6 +837,19 @@ def main() -> int:
         print("Give each one (cargo_lockfile = \"//package:file\"), as meerkat_live_crates has in", file=sys.stderr)
         print("tools/bazel/meerkat_live_crates.Cargo.lock, then: make buildbuddy-lock-update", file=sys.stderr)
 
+    if unread_recorded:
+        print(
+            f"{module_path}: the module lock records a crate repository that this check did not read here:",
+            file=sys.stderr,
+        )
+        for error in unread_recorded:
+            print(f"  - {error}", file=sys.stderr)
+        print("", file=sys.stderr)
+        print("What it needs depends on which of the two it is. A call has to be written as", file=sys.stderr)
+        print("`crate.from_cargo(` or `crate.from_specs(` at the start of a line, one attribute per line,", file=sys.stderr)
+        print("closed by `)` at the start of a line. A repository that MODULE.bazel does not declare", file=sys.stderr)
+        print("needs a module lock written for MODULE.bazel as it is: make buildbuddy-lock-update", file=sys.stderr)
+
     if out_of_date:
         print(f"{lock_path} is out of date:", file=sys.stderr)
         for error in stale:
@@ -761,34 +858,55 @@ def main() -> int:
             print(f"  - {path}: workspace file is not recorded as an extension input", file=sys.stderr)
         for error in unrecorded_locks:
             print(f"  - {error}", file=sys.stderr)
-        if foreign_rows:
-            print("It also generates rows that the Cargo lockfiles do not account for:", file=sys.stderr)
-            for error in foreign_rows:
-                print(f"  - {error}", file=sys.stderr)
+        # What the refresh does for rows the lockfiles do not account for
+        # depends on whether it evaluates the extension of the rows' own
+        # scope. That is judged for one kind of scope only: `general`, with a
+        # recorded input of its own that does not match the tree. An input
+        # that only another extension or another scope records says nothing
+        # of this scope, and which of the other scopes (one per platform) a
+        # refresh evaluates this check does not know.
+        rows_evaluated = [
+            line
+            for extension_id, scope_id, line in foreign_rows
+            if scope_id == "general" and (extension_id, scope_id) in stale_scopes
+        ]
+        rows_unjudged = [
+            line
+            for extension_id, scope_id, line in foreign_rows
+            if not (scope_id == "general" and (extension_id, scope_id) in stale_scopes)
+        ]
+        if rows_evaluated:
+            print("It also generates rows that the Cargo lockfiles do not account for (list A):", file=sys.stderr)
+            for line in rows_evaluated:
+                print(f"  - {line}", file=sys.stderr)
+        if rows_unjudged:
+            print("It also generates rows that the Cargo lockfiles do not account for (list B):", file=sys.stderr)
+            for line in rows_unjudged:
+                print(f"  - {line}", file=sys.stderr)
         print("", file=sys.stderr)
-        # The refresh is the advice for the out-of-date lines. What it does
-        # for the rows depends on whether it evaluates the crate extension,
-        # and that was judged only where a recorded input differs.
         if foreign_rows:
             print('For the lines under "is out of date":', file=sys.stderr)
         print("Refresh with: make buildbuddy-lock-update", file=sys.stderr)
         print("Then stage MODULE.bazel.lock (and tools/bazel/meerkat_live_crates.Cargo.lock when", file=sys.stderr)
         print("the refresh changed it). Bazel refuses stale module locks in", file=sys.stderr)
         print("error mode, which is every BuildBuddy release-binary lane.", file=sys.stderr)
-        if foreign_rows and stale:
-            print("For the rows: a recorded input does not match the tree, so the refresh evaluates the", file=sys.stderr)
-            print("crate extension, and an evaluation writes the generated rows anew.", file=sys.stderr)
-        elif foreign_rows:
-            print("For the rows: no recorded input was found to differ from its file, so whether the refresh", file=sys.stderr)
-            print("evaluates the crate extension, and with it writes the rows anew, was not judged.", file=sys.stderr)
+        if rows_evaluated:
+            print("For list A: these rows are in a `general` scope, and an input that this scope itself", file=sys.stderr)
+            print("records does not match the tree. The refresh evaluates the extension of such a scope,", file=sys.stderr)
+            print("and an evaluation writes its generated rows anew.", file=sys.stderr)
+        if rows_unjudged:
+            print("For list B: whether the refresh evaluates the extension of these rows' scope, and with", file=sys.stderr)
+            print("it writes them anew, was not judged. No input that their scope itself records was found", file=sys.stderr)
+            print("to differ, or their scope is not `general` and which scopes a refresh evaluates is not", file=sys.stderr)
+            print("known to this check.", file=sys.stderr)
             print("The refresh ends with this check, which refuses rows that are still there.", file=sys.stderr)
     elif foreign_rows:
         print(
             f"{lock_path} generates rows that the Cargo lockfiles do not account for:",
             file=sys.stderr,
         )
-        for error in foreign_rows:
-            print(f"  - {error}", file=sys.stderr)
+        for _extension_id, _scope_id, line in foreign_rows:
+            print(f"  - {line}", file=sys.stderr)
         print("", file=sys.stderr)
         if partial:
             print("Something else is refused with them (its lines are above or below), and a part of", file=sys.stderr)
@@ -823,7 +941,7 @@ def main() -> int:
 
     if out_of_date:
         return OUT_OF_DATE
-    if not_read or unlocked or unreadable_lockfiles:
+    if partial:
         return REFUSED
     if foreign_rows:
         return FOREIGN_ROWS_ONLY

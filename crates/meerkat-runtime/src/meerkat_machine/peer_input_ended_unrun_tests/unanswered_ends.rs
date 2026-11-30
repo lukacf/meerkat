@@ -119,15 +119,41 @@ async fn a_degraded_registration_is_discarded_and_its_senders_read_nothing() {
         "the successor: (the request on record, the message's sender on record, owed for \
          the request, owed for the message)"
     );
+    // What the successor holds of the two inputs: it recovered both from the
+    // store, queued and never taken by a run.
     let recovered = (
         stored(&machine, &session_id, &request_input).await,
         stored(&machine, &session_id, &message_input).await,
+    );
+    assert_eq!(
+        recovered,
+        (
+            "Queued, attempts 0, run on record false".to_string(),
+            "Queued, attempts 0, run on record false".to_string(),
+        ),
+        "the successor recovered both inputs from the store: (the request, the message)"
     );
     let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
     let reset = crate::traits::RuntimeControlPlane::reset(machine.as_ref(), &runtime_id)
         .await
         .map(|report| format!("reset, {} abandoned", report.inputs_abandoned))
         .unwrap_or_else(|error| format!("reset failed: {error}"));
+    let ended = (
+        stored(&machine, &session_id, &request_input).await,
+        stored(&machine, &session_id, &message_input).await,
+    );
+    assert_eq!(
+        (reset, ended),
+        (
+            "reset, 2 abandoned".to_string(),
+            (
+                "Abandoned, attempts 0, run on record false".to_string(),
+                "Abandoned, attempts 0, run on record false".to_string(),
+            ),
+        ),
+        "the successor ended both recovered inputs: (the reset's answer, (the request, the \
+         message))"
+    );
     assert_eq!(
         (
             runtime.sent(),
@@ -135,8 +161,8 @@ async fn a_degraded_registration_is_discarded_and_its_senders_read_nothing() {
             successor.end_answer_owed(message),
         ),
         (Vec::new(), None, None),
-        "after the successor ended what it recovered ({recovered:?}; {reset}): (answers \
-         sent, owed for the request, owed for the message)"
+        "after the successor ended what it recovered: (answers sent, owed for the request, \
+         owed for the message)"
     );
 }
 

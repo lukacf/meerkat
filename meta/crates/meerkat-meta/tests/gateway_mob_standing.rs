@@ -1023,44 +1023,48 @@ async fn the_launch_mob_stands_composed_over_the_mob_its_agent_owns() {
         "the standing reads made the mob machine publish no state"
     );
 
-    // A turn of the owned mob's member, held open by the model.
-    let child_handle = mob_set(&runtime)
-        .handle_for(&MobId::from(child.as_str()))
-        .await
-        .expect("the runtime's mob set hosts the agent's mob");
-    let spec = BoundedResultSpec::new("standing-row", 4096).expect("bounded result spec");
-    let work = child_handle
-        .start_work_for_identity_bounded(
-            meerkat_mob::AgentIdentity::from(OWNED_WORKER),
-            WorkSpec::new(
-                ContentInput::Text(HELD_TURN.to_string()),
-                WorkOrigin::Internal,
-            ),
-            HandlingMode::Queue,
-            spec.clone(),
+    // A turn of the owned mob's member, held open by the model. The row's
+    // own handle of that mob ends with this block: the agent destroys the
+    // mob below, and a destroy waits for no handle a caller still holds.
+    {
+        let child_handle = mob_set(&runtime)
+            .handle_for(&MobId::from(child.as_str()))
+            .await
+            .expect("the runtime's mob set hosts the agent's mob");
+        let spec = BoundedResultSpec::new("standing-row", 4096).expect("bounded result spec");
+        let work = child_handle
+            .start_work_for_identity_bounded(
+                meerkat_mob::AgentIdentity::from(OWNED_WORKER),
+                WorkSpec::new(
+                    ContentInput::Text(HELD_TURN.to_string()),
+                    WorkOrigin::Internal,
+                ),
+                HandlingMode::Queue,
+                spec.clone(),
+            )
+            .await
+            .expect("start the held turn");
+        model.gate.wait_entered(1).await;
+        let busy = answers_at_last(
+            &runtime,
+            &mob_id,
+            &composed(WireMobStanding::Busy),
+            "a turn of the owned mob's member is held",
+            |_| {},
         )
-        .await
-        .expect("start the held turn");
-    model.gate.wait_entered(1).await;
-    let busy = answers_at_last(
-        &runtime,
-        &mob_id,
-        &composed(WireMobStanding::Busy),
-        "a turn of the owned mob's member is held",
-        |_| {},
-    )
-    .await;
-    eprintln!("ROW the launch's mob while a turn is held in the mob its agent owns: {busy:?}");
-    assert_eq!(
-        own_answer_of(&runtime, &mob_id).await,
-        by_itself,
-        "by itself the mob says the same while the mob below is busy"
-    );
-    model.gate.open();
-    tokio::time::timeout(SETTLE_BOUND, work.wait_bounded(spec))
-        .await
-        .expect("the held turn ends in time")
-        .expect("the held turn ends with its reply");
+        .await;
+        eprintln!("ROW the launch's mob while a turn is held in the mob its agent owns: {busy:?}");
+        assert_eq!(
+            own_answer_of(&runtime, &mob_id).await,
+            by_itself,
+            "by itself the mob says the same while the mob below is busy"
+        );
+        model.gate.open();
+        tokio::time::timeout(SETTLE_BOUND, work.wait_bounded(spec))
+            .await
+            .expect("the held turn ends in time")
+            .expect("the held turn ends with its reply");
+    }
     answers_at_last(
         &runtime,
         &mob_id,

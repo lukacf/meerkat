@@ -779,11 +779,11 @@ learned nothing about its input.
   that is refused before it starts (the runtime is not retired, its
   registration is gone, or the session is degraded) ends no input and runs no
   pass.
-- A destroy whose step fails after its durable commit (the session's own
-  transition is not applied, or the publication of the inputs it ended cannot
-  be prepared or fails), or whose task ends before it answers, runs no pass:
-  what is owed then stays owed, unsent, unless a later end of the same
-  registration runs its pass.
+- A destroy whose step fails after its durable commit (the archival of the
+  inputs it ended fails, the session's own transition is not applied, or the
+  publication of those inputs cannot be prepared or fails), or whose task
+  ends before it answers, runs no pass: what is owed then stays owed, unsent,
+  unless a later end of the same registration runs its pass.
 - A destroy or a sweep of a retired runtime whose calling future is dropped
   before the pass leaves what it ended committed and runs no pass: what is
   owed then stays owed, unsent, unless a later end of the same registration

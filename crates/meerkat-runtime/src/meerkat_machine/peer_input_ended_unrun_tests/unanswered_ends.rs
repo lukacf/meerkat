@@ -51,11 +51,17 @@
 //!   one refused before it starts (the runtime is not retired, its
 //!   registration is gone, or the session is degraded) ends no input and
 //!   runs no pass;
-//! - a destroy whose step fails after its durable commit (the session's
-//!   own transition is not applied, or the publication of the inputs it
-//!   ended cannot be prepared or fails), or whose task ends before it
-//!   answers, returns before its pass: what is owed then stays owed,
-//!   unsent, unless a later end of the same registration runs its pass;
+//! - a destroy whose step fails after its durable commit (the archival of
+//!   the inputs it ended fails, the session's own transition is not
+//!   applied, or the publication of those inputs cannot be prepared or
+//!   fails), or whose task ends before it answers, returns before its
+//!   pass: what is owed then stays owed, unsent, unless a later end of the
+//!   same registration runs its pass. The destroy's sweep runs before its
+//!   commit, so on a failed archival what the sweep made owed is owed in
+//!   memory; a store-backed runtime that tracks its durability is then
+//!   marked as needing a durability reload, and its registration is
+//!   discarded at that reload with what it owed, as in the degraded reload
+//!   above;
 //! - the pass of a destroy and of the sweep of a retired runtime runs in
 //!   the future that called it, once the publication of the inputs it
 //!   ended has returned: a caller dropped before the pass leaves what was
@@ -101,9 +107,10 @@ use super::*;
 /// successor owed. The successor's sends are read from a recording runtime
 /// of its own, installed as the runtime its drain serves. The row shows
 /// that this reading holds what the successor owes: the successor accepts
-/// one more message itself, whose sender it has on record, and the pass of
-/// its destroy sends that input's answer through that runtime, once, and
-/// nothing for the two recovered inputs.
+/// one more message itself, whose sender it has on record; nothing is sent
+/// through that runtime before the destroy, and the pass of the destroy
+/// sends that input's answer through it, once, and nothing for the two
+/// recovered inputs.
 #[tokio::test]
 async fn a_degraded_registration_is_discarded_and_its_senders_read_nothing() {
     let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
@@ -257,9 +264,15 @@ async fn a_degraded_registration_is_discarded_and_its_senders_read_nothing() {
     )
     .await;
     assert_eq!(
-        successor.inbound_message_sender(fresh),
-        Some(sender),
-        "the successor holds the sender of the message it accepted itself"
+        (
+            successor.inbound_message_sender(fresh),
+            successor.end_answer_owed(fresh),
+            successor_runtime.sent(),
+        ),
+        (Some(sender), None, Vec::new()),
+        "before the successor's destroy: (the sender on record for the message the \
+         successor accepted itself, owed for it, answers sent through the successor's own \
+         runtime)"
     );
     // The destroy is an end of the successor's session: its pass sends,
     // through the successor's own runtime, everything the successor owes.

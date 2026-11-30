@@ -1193,18 +1193,66 @@ enum DormantStoreDuty {
     Owes,
     /// A load would do nothing but resume the mob: the store stays dormant.
     Clear,
-    /// A read of the store failed: what a load owes it is not known. It is
-    /// asked again, and is no reason to load the mob by itself.
+    /// The store answered that it could not serve a read now
+    /// ([`meerkat_mob::store::MobStoreError::Unavailable`]): what a load
+    /// owes it is not known. It is asked again, and is no reason to load
+    /// the mob by itself. A read that failed any other way is not this
+    /// answer: it is [`Self::Owes`].
     NotKnown {
-        /// The read that failed.
+        /// The read the store could not serve.
         read: DormantStoreRead,
-        /// What it failed with.
+        /// What the store answered.
         error: String,
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl DormantStoreDuty {
+    /// What a read of a dormant store (`read`) that failed says of the
+    /// store, given whether the failure is the store's own typed answer
+    /// that it could not serve the read now (`unavailable`).
+    ///
+    /// Only that typed answer leaves the judgement not known: the store
+    /// says nothing is known to be wrong with what it holds and a later
+    /// read may pass. Every other failed read is work a load owes the
+    /// store, as every failed read was before: the load quarantines a
+    /// store that cannot be read, at once, and nothing else does. A
+    /// failure the store did not type is given no meaning here.
+    fn of_failed_read(read: DormantStoreRead, unavailable: bool, error: String) -> Self {
+        if unavailable {
+            Self::NotKnown { read, error }
+        } else {
+            Self::Owes
+        }
+    }
+
+    /// [`Self::of_failed_read`] for a failure the store itself answered.
+    fn of_store_error(read: DormantStoreRead, error: &meerkat_mob::store::MobStoreError) -> Self {
+        Self::of_failed_read(
+            read,
+            matches!(error, meerkat_mob::store::MobStoreError::Unavailable(_)),
+            error.to_string(),
+        )
+    }
+
+    /// [`Self::of_failed_read`] for a failure answered as a mob error: the
+    /// typed answer is a storage error that holds the store's
+    /// `Unavailable`, as the store's failures are carried
+    /// (`MobError::from`). No other mob error is it, whatever its class.
+    fn of_mob_error(read: DormantStoreRead, error: &MobError) -> Self {
+        let unavailable = matches!(
+            error,
+            MobError::StorageError(source) if matches!(
+                source.downcast_ref::<meerkat_mob::store::MobStoreError>(),
+                Some(meerkat_mob::store::MobStoreError::Unavailable(_))
+            )
+        );
+        Self::of_failed_read(read, unavailable, error.to_string())
+    }
+}
+
 /// The reads the judgement of a dormant store makes, in their order: which
-/// of them left the judgement not known.
+/// of them the store could not serve, when the judgement is not known.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DormantStoreRead {
@@ -1239,11 +1287,12 @@ impl std::fmt::Display for DormantStoreRead {
 enum DormantSweepLoad {
     /// Its judgement said a load owes it work.
     Owes,
-    /// Its judgement stayed not known for every ask the sweep makes: the
-    /// store is loaded once, because quarantining a store that cannot be
-    /// read is a duty only a load does.
+    /// Its judgement stayed not known for every ask the sweep makes (the
+    /// store answered each time that it could not serve a read now): the
+    /// store is loaded once, so that its load, which is what judges a store
+    /// that stays unavailable, answers for it.
     StayedNotKnown {
-        /// The read that failed at the last ask.
+        /// The read the store could not serve at the last ask.
         read: DormantStoreRead,
         /// How many times the store was asked.
         asks: u8,
@@ -1264,12 +1313,12 @@ struct DormantSweep {
 /// How many times the sweep over the dormant mobs asks one store what a
 /// load owes it before it loads a store whose answer stays not known: the
 /// first ask and four more, after waits of one, two, four and eight units
-/// ([`DORMANT_STORE_REASK_UNIT`], a second: fifteen seconds in all). A
-/// read that fails because the host is busy at its start (a busy database,
-/// a descriptor or watch limit, a maintenance fence) is given that long to
-/// answer; a store that cannot be read at all is still quarantined by its
-/// load within the first minute of the process, and each ask opens the
-/// store, so the asking itself stays bounded.
+/// ([`DORMANT_STORE_REASK_UNIT`], a second: fifteen seconds in all). Only
+/// a store that answers the typed "could not serve this read now"
+/// ([`meerkat_mob::store::MobStoreError::Unavailable`]) is asked again and
+/// given that long to answer; a read that fails any other way is loaded on
+/// at the ask that met it, so a store that cannot be read is quarantined
+/// at once. Each ask opens the store, so the asking itself stays bounded.
 #[cfg(not(target_arch = "wasm32"))]
 const DORMANT_STORE_ASKS: u8 = 5;
 
@@ -3260,10 +3309,17 @@ pub struct MobMcpState {
     /// parks right after it listed them.
     #[cfg(test)]
     sweep_hold: std::sync::Mutex<Option<Arc<InsertHold>>>,
-    /// Test seam: how many of the next judgements of a dormant store
-    /// answer "not known" before any read of the store is made.
+    /// Test seam: how many of the next judgements of a dormant store meet,
+    /// before any read of the store is made, a read of its event log the
+    /// store answers with its typed "could not serve this read now"
+    /// ([`meerkat_mob::store::MobStoreError::Unavailable`]).
     #[cfg(test)]
     dormant_duty_faults: std::sync::atomic::AtomicU8,
+    /// Test seam: as [`Self::dormant_duty_faults`], for a read that fails
+    /// with a failure the store did not type as unavailable
+    /// ([`meerkat_mob::store::MobStoreError::Internal`]).
+    #[cfg(test)]
+    dormant_duty_untyped_faults: std::sync::atomic::AtomicU8,
     /// Test seam: when set, a store restore re-attempt parks after the store
     /// restored (the mob is in its next set) and before its quarantine record
     /// is resolved.
@@ -3521,6 +3577,8 @@ impl MobMcpState {
             sweep_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             dormant_duty_faults: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            dormant_duty_untyped_faults: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             retry_release_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -6544,15 +6602,20 @@ impl MobMcpState {
     /// asks of one store: the mobs it tore down, and each store it loaded
     /// with the reason.
     ///
-    /// A store whose judgement is not known (a read of it failed) is not
-    /// loaded for that: it is asked again, after every other store was
-    /// asked once, up to [`DORMANT_STORE_ASKS`] times with a growing wait.
-    /// The sweep holds no admission while it waits. A store that answers in
+    /// A store whose judgement is not known (the store answered that it
+    /// could not serve a read now, its typed
+    /// [`meerkat_mob::store::MobStoreError::Unavailable`]) is not loaded
+    /// for that: it is asked again, after every other store was asked
+    /// once, up to [`DORMANT_STORE_ASKS`] times with a growing wait. The
+    /// sweep holds no admission while it waits. A store that answers in
     /// that time is treated by its answer. One that stays not known is
-    /// loaded once, as every store whose read failed was before: a store
-    /// that cannot be read is quarantined by its load and by nothing else,
+    /// loaded once: its load is what judges a store that stays unavailable,
     /// and that duty is not dropped. That load and its cause (which read
     /// stayed not known, after how many asks) are logged and answered.
+    ///
+    /// A read that fails any other way is not "not known": it is work a
+    /// load owes, and the store is loaded at the ask that met it, so a
+    /// store that cannot be read is quarantined at once.
     #[cfg(not(target_arch = "wasm32"))]
     async fn sweep_dormant_stores(&self, reask_unit: Duration) -> DormantSweep {
         let mut sweep = DormantSweep::default();
@@ -6607,8 +6670,9 @@ impl MobMcpState {
                             %read,
                             %error,
                             asks,
-                            "what a load owes a dormant mob store is not known: a read of it \
-                             failed; the store is asked again and is not loaded for it"
+                            "what a load owes a dormant mob store is not known: the store \
+                             answered that it could not serve a read now; it is asked again and \
+                             is not loaded for it"
                         );
                         not_known.push((mob_id, path, Some(read)));
                     }
@@ -6635,8 +6699,8 @@ impl MobMcpState {
                         %mob_id,
                         %read,
                         asks,
-                        "a dormant mob store could not be read for the sweep after every ask; \
-                         it is loaded once, so that a store that cannot be read is quarantined"
+                        "a dormant mob store answered that it could not serve a read at every \
+                         ask of the sweep; it is loaded once, so that its load judges it"
                     );
                     self.sweep_load(
                         &mut sweep,
@@ -8329,47 +8393,59 @@ impl MobMcpState {
     /// (a load quarantines it, [`Self::judge_store_name`]), has a history
     /// that leaves a destroy to recover, or is a child mob whose owner is
     /// archived (a load tears it down) or unresolved (a load holds it). A
-    /// store that owes none of these is clear and stays dormant. A read
-    /// that fails says neither: the answer is not known, with the read that
-    /// failed, and the caller asks again
-    /// ([`Self::sweep_dormant_stores`]). A failed read is no reason to load
-    /// a mob by itself: a busy database, a descriptor limit or a fence at a
-    /// loaded start would otherwise load a mob nobody asked for.
+    /// store that owes none of these is clear and stays dormant.
+    ///
+    /// A read that fails is judged by what the store typed
+    /// ([`DormantStoreDuty::of_failed_read`]). The store's own answer that
+    /// it could not serve the read now says neither: the judgement is not
+    /// known, with the read, and the caller asks again
+    /// ([`Self::sweep_dormant_stores`]); that answer is no reason to load a
+    /// mob nobody asked for. Any other failed read is work a load owes:
+    /// the load quarantines a store that cannot be read.
     #[cfg(not(target_arch = "wasm32"))]
     async fn dormant_store_duty(&self, path: &Path) -> DormantStoreDuty {
-        let not_known =
-            |read: DormantStoreRead, error: String| DormantStoreDuty::NotKnown { read, error };
         #[cfg(test)]
         {
-            if self
-                .dormant_duty_faults
-                .fetch_update(
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                    |left| left.checked_sub(1),
-                )
-                .is_ok()
-            {
-                return not_known(
-                    DormantStoreRead::EventLog,
-                    "a failed read a test asked for".to_string(),
-                );
+            use meerkat_mob::store::MobStoreError;
+            use std::sync::atomic::Ordering::SeqCst;
+            let take = |faults: &std::sync::atomic::AtomicU8| {
+                faults
+                    .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                    .is_ok()
+            };
+            let fault = if take(&self.dormant_duty_faults) {
+                Some(MobStoreError::Unavailable(
+                    "a read a test had the store answer unavailable".to_string(),
+                ))
+            } else if take(&self.dormant_duty_untyped_faults) {
+                Some(MobStoreError::Internal(
+                    "a read a test had the store fail".to_string(),
+                ))
+            } else {
+                None
+            };
+            if let Some(error) = fault {
+                return DormantStoreDuty::of_store_error(DormantStoreRead::EventLog, &error);
             }
         }
         let storage = match self.open_mob_store(path) {
             Ok(storage) => self.bind_realm_profile_store(storage),
-            Err(error) => return not_known(DormantStoreRead::Open, error.to_string()),
+            Err(error) => return DormantStoreDuty::of_mob_error(DormantStoreRead::Open, &error),
         };
         match storage.is_event_log_empty().await {
             Ok(false) => {}
             Ok(true) => return DormantStoreDuty::Owes,
-            Err(error) => return not_known(DormantStoreRead::EventLog, error.to_string()),
+            Err(error) => {
+                return DormantStoreDuty::of_store_error(DormantStoreRead::EventLog, &error);
+            }
         }
         // The one read of the store's definition serves the judgement of
         // its name and the child gate below.
         let definition = match storage.created_definition().await {
             Ok(definition) => definition,
-            Err(error) => return not_known(DormantStoreRead::Definition, error.to_string()),
+            Err(error) => {
+                return DormantStoreDuty::of_store_error(DormantStoreRead::Definition, &error);
+            }
         };
         // A store filed under another id than its mob's is its load's to
         // quarantine. Nothing of the other mob is noted beside its record:
@@ -8390,7 +8466,7 @@ impl MobMcpState {
             Ok(false) => {}
             Ok(true) => return DormantStoreDuty::Owes,
             Err(error) => {
-                return not_known(DormantStoreRead::DestroyRecovery, error.to_string());
+                return DormantStoreDuty::of_mob_error(DormantStoreRead::DestroyRecovery, &error);
             }
         }
         match self
@@ -8399,7 +8475,7 @@ impl MobMcpState {
         {
             Ok(ChildMobRestoreGate::Resume) => DormantStoreDuty::Clear,
             Ok(_) => DormantStoreDuty::Owes,
-            Err(error) => not_known(DormantStoreRead::ChildGate, error.to_string()),
+            Err(error) => DormantStoreDuty::of_mob_error(DormantStoreRead::ChildGate, &error),
         }
     }
 
@@ -15595,9 +15671,11 @@ impl MobMcpState {
     /// of scavenged mob IDs.
     ///
     /// On a set that loads its mobs on demand this runs the sweep over the
-    /// dormant stores inline, and that sweep asks a store it could not read
-    /// again before it decides: the call can then take the sweep's waits
-    /// (fifteen seconds in all) before it answers.
+    /// dormant stores inline, and that sweep asks again a store that
+    /// answered that it could not serve a read now (the typed
+    /// `MobStoreError::Unavailable`) before it decides: the call can then
+    /// take the sweep's waits (fifteen seconds in all) before it answers.
+    /// No other failed read makes it wait.
     #[doc(hidden)]
     pub async fn scavenge_orphaned_bridge_session_scoped_mobs(&self) -> Vec<MobId> {
         if !self
@@ -46660,9 +46738,11 @@ mod tests {
         }
 
         /// A dormant store whose judgement is not known at the sweep's
-        /// first ask (a read of it failed) is not loaded for that: the
-        /// sweep asks it again, the second ask reads it as a store a load
-        /// owes nothing, and the mob stays not loaded.
+        /// first ask (the store answered a read with its typed
+        /// `MobStoreError::Unavailable`: it could not serve the read now)
+        /// is not loaded for that: the sweep asks it again, the second ask
+        /// reads it as a store a load owes nothing, and the mob stays not
+        /// loaded.
         #[tokio::test]
         async fn a_dormant_store_the_sweep_could_not_read_once_is_asked_again_and_not_loaded() {
             let svc = Arc::new(MockSessionSvc::new());
@@ -46684,7 +46764,7 @@ mod tests {
 
             assert!(
                 sweep.loaded.is_empty(),
-                "a read that failed once loads no mob: {:?}",
+                "a read the store could not serve once loads no mob: {:?}",
                 sweep.loaded
             );
             assert!(sweep.torn_down.is_empty(), "{:?}", sweep.torn_down);
@@ -46692,7 +46772,7 @@ mod tests {
                 lazy.dormant_duty_faults
                     .load(std::sync::atomic::Ordering::SeqCst),
                 0,
-                "the first ask took the failed read"
+                "the first ask took the read the store could not serve"
             );
             assert_eq!(
                 lazy.store_opens_for_test(),
@@ -46709,10 +46789,156 @@ mod tests {
             );
         }
 
-        /// A dormant store the sweep could not read at its first ask and
-        /// that owes work at its second is loaded for that work: the duty a
-        /// failed read hid is done at the ask that answers. Here the store
-        /// is empty, which its load sweeps away.
+        /// A dormant store whose read fails at the sweep's first ask with a
+        /// failure the store did not type as unavailable is loaded at that
+        /// ask, as every failed read was before: it is not asked again, and
+        /// the failure is given no meaning the store did not type. Here the
+        /// store is sound, so its load serves the mob; a store that cannot
+        /// be read is quarantined by that same load
+        /// (`a_dormant_store_that_cannot_be_read_is_loaded_at_its_first_ask_and_quarantined`).
+        #[tokio::test]
+        async fn a_dormant_store_whose_read_fails_untyped_is_loaded_at_once_and_not_asked_again() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["sweep-untyped"]).await;
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+            let opens = lazy.store_opens_for_test();
+
+            lazy.dormant_duty_untyped_faults
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            let sweep = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
+
+            assert_eq!(
+                sweep.loaded,
+                vec![(mobs[0].clone(), DormantSweepLoad::Owes)],
+                "a read that fails with no typed unavailable answer is work a load owes: the \
+                 store is loaded at the ask that met it"
+            );
+            assert_eq!(
+                lazy.dormant_duty_untyped_faults
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the first ask took the failed read"
+            );
+            assert_eq!(
+                lazy.store_opens_for_test(),
+                opens + 1,
+                "the one open is the load's: the store was not asked a second time"
+            );
+            let after = inventory(&lazy).await;
+            assert_eq!(managed_ids(&after), mobs, "the load served the sound store");
+            assert!(after.dormant.is_empty(), "{:?}", after.dormant);
+        }
+
+        /// A dormant store that cannot be read (its file is no database) is
+        /// loaded at the sweep's first ask and quarantined by that load: the
+        /// sweep does not ask it again, and it is never left listed as
+        /// dormant. The sweep says it loaded the store as one a load owes
+        /// work, not as one whose judgement stayed not known.
+        #[tokio::test]
+        async fn a_dormant_store_that_cannot_be_read_is_loaded_at_its_first_ask_and_quarantined() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let broken = MobId::from("sweep-damaged");
+            let mob_root = MobMcpState::persistent_mob_root(root.path());
+            std::fs::create_dir_all(&mob_root).expect("the mob root");
+            let broken_store = MobMcpState::persistent_storage_path(&mob_root, &broken);
+            std::fs::write(&broken_store, b"not a sqlite database")
+                .expect("write an undecodable mob store");
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(
+                inventory(&lazy).await.dormant,
+                vec![broken.clone()],
+                "before the sweep the store is listed by its name and not read"
+            );
+
+            let sweep = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
+
+            assert_eq!(
+                sweep.loaded,
+                vec![(broken.clone(), DormantSweepLoad::Owes)],
+                "the first ask loads a store that cannot be read; it is not asked again"
+            );
+            let after = inventory(&lazy).await;
+            assert_eq!(
+                after
+                    .quarantined
+                    .iter()
+                    .map(|row| (row.mob_id.clone(), row.class.to_string()))
+                    .collect::<Vec<_>>(),
+                vec![(broken.clone(), "store_unreadable".to_string())],
+                "the load quarantined it"
+            );
+            assert!(
+                after.dormant.is_empty(),
+                "a store that could not be read is not listed as dormant: {:?}",
+                after.dormant
+            );
+        }
+
+        /// Only the store's typed answer that it could not serve a read now
+        /// leaves the judgement of a dormant store not known, whichever of
+        /// the two error types carries it. Every other failed read is work
+        /// a load owes.
+        #[test]
+        fn only_the_stores_typed_unavailable_answer_leaves_a_dormant_store_not_known() {
+            use meerkat_mob::store::MobStoreError;
+            let read = DormantStoreRead::Definition;
+            let unavailable = || MobStoreError::Unavailable("busy".to_string());
+            assert!(matches!(
+                DormantStoreDuty::of_store_error(read, &unavailable()),
+                DormantStoreDuty::NotKnown {
+                    read: DormantStoreRead::Definition,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                DormantStoreDuty::of_mob_error(read, &MobError::from(unavailable())),
+                DormantStoreDuty::NotKnown {
+                    read: DormantStoreRead::Definition,
+                    ..
+                }
+            ));
+            for untyped in [
+                MobStoreError::Internal("a failure".to_string()),
+                MobStoreError::ReadFailed("a failure".to_string()),
+            ] {
+                let shown = untyped.to_string();
+                assert!(
+                    matches!(
+                        DormantStoreDuty::of_store_error(read, &untyped),
+                        DormantStoreDuty::Owes
+                    ),
+                    "{shown}"
+                );
+                assert!(
+                    matches!(
+                        DormantStoreDuty::of_mob_error(read, &MobError::from(untyped)),
+                        DormantStoreDuty::Owes
+                    ),
+                    "{shown}"
+                );
+            }
+            for other in [
+                MobError::StorageError(Box::new(std::io::Error::other("no descriptor left"))),
+                MobError::Internal("a failure".to_string()),
+            ] {
+                assert!(
+                    matches!(
+                        DormantStoreDuty::of_mob_error(read, &other),
+                        DormantStoreDuty::Owes
+                    ),
+                    "{other}"
+                );
+            }
+        }
+
+        /// A dormant store the sweep could not read at its first ask (the
+        /// store's typed unavailable answer) and that owes work at its
+        /// second is loaded for that work: the duty the unanswered read hid
+        /// is done at the ask that answers. Here the store is empty, which
+        /// its load sweeps away.
         #[tokio::test]
         async fn a_dormant_store_that_owes_work_at_a_later_ask_is_loaded_for_it() {
             let svc = Arc::new(MockSessionSvc::new());
@@ -46748,10 +46974,11 @@ mod tests {
         }
 
         /// A dormant store whose judgement stays not known for every ask
-        /// the sweep makes is loaded once, after the last ask and not
-        /// before: a store that cannot be read is quarantined by its load
-        /// and by nothing else. The sweep says which read stayed not known
-        /// and how many times it asked.
+        /// the sweep makes (the store answers each read with its typed
+        /// unavailable answer) is loaded once, after the last ask and not
+        /// before: its load is what judges a store that stays unavailable.
+        /// The sweep says which read stayed not known and how many times it
+        /// asked.
         ///
         /// The waits between two asks are a bound on asking again, not an
         /// assertion by time: the row gives the sweep a unit of one
@@ -46765,8 +46992,8 @@ mod tests {
             let lazy = lazy_state(&svc, root.path());
             assert_eq!(inventory(&lazy).await.dormant, mobs);
 
-            // One fewer failed read than the sweep asks: the last ask reads
-            // the store, and nothing was loaded on the way.
+            // One fewer unavailable answer than the sweep asks: the last ask
+            // reads the store, and nothing was loaded on the way.
             lazy.dormant_duty_faults
                 .store(DORMANT_STORE_ASKS - 1, std::sync::atomic::Ordering::SeqCst);
             let sweep = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
@@ -46777,7 +47004,8 @@ mod tests {
             );
             assert_eq!(inventory(&lazy).await.dormant, mobs);
 
-            // Every ask fails: the store is loaded once, with its cause.
+            // Every ask is answered unavailable: the store is loaded once,
+            // with its cause.
             lazy.dormant_duty_faults
                 .store(DORMANT_STORE_ASKS, std::sync::atomic::Ordering::SeqCst);
             let sweep = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
@@ -46796,8 +47024,9 @@ mod tests {
                 lazy.dormant_duty_faults
                     .load(std::sync::atomic::Ordering::SeqCst),
                 0,
-                "every failed read was taken by an ask: a sixth ask would have read the store, \
-                 found nothing owed and loaded nothing, so the load above is after the fifth"
+                "every unavailable answer was taken by an ask: a sixth ask would have read the \
+                 store, found nothing owed and loaded nothing, so the load above is after the \
+                 fifth"
             );
             let after = inventory(&lazy).await;
             assert_eq!(

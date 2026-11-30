@@ -982,18 +982,20 @@ jobs:
 
   # The shell tool's default program is Nushell, and its real-shell rows are
   # ignored rows behind the feature integration-real-tests: no push or
-  # pull-request lane runs them, and where `nu` is absent a row that needs
-  # it passes without running Nushell (it prints that it skips, or runs on
-  # the shell the tool falls back to). This job runs them to a verdict
-  # against the ONE Nushell release the tree pins (ci/nushell-pin.json): the
-  # rows script fetches that archive (scripts/fetch-pinned-nushell.py verifies
-  # its sha256 before it unpacks the binary), puts the binary's directory in
-  # front of PATH for its one Cargo command and sets MEERKAT_REQUIRE_NUSHELL=1
-  # there, under which a row that needs Nushell and finds no `nu` fails. The
+  # pull-request lane runs them, and where `nu` is absent a row of the shell
+  # tool's own tests that needs it passes without running Nushell (it prints
+  # that it skips, or runs on the shell the tool falls back to). This job
+  # runs them to a verdict against the ONE Nushell release the tree pins
+  # (ci/nushell-pin.json): the rows script fetches that archive
+  # (scripts/fetch-pinned-nushell.py verifies its sha256 before it unpacks
+  # the binary), puts the binary's directory in front of PATH for its one
+  # Cargo command and sets MEERKAT_REQUIRE_NUSHELL=1 there, under which
+  # a row that needs Nushell and finds no `nu` fails. The
   # rows script installs no Nushell on the runner: the binary stays in the
   # job's temporary directory. The rows that set the shell to `sh` are under
-  # the same filter and run too. The same command runs the rows on a
-  # developer's host.
+  # the same filter and run too. So are the composite tests' Nushell
+  # launches, which fail where `nu` is absent with or without the variable.
+  # The same command runs the rows on a developer's host.
   #
   # It is here and not in ci.yml, and no gate reads its result: a red night
   # cannot hold a pull request, a push or a release, and a pull request that
@@ -1007,8 +1009,9 @@ jobs:
   #
   # Not run here: any Nushell version but the pinned one, and the crate's
   # other ignored rows of that feature (the job tools' rows, which launch
-  # `sh`). The time limit is generous on purpose: no hosted run of this
-  # build exists yet, and it is to be set from the first nights.
+  # `sh`, and the composite tests' zsh launch). The time limit is generous
+  # on purpose: no hosted run of this build exists yet, and it is to be set
+  # from the first nights.
   nushell-rows:
     name: Nushell rows of the shell tool
     needs: sdk-host

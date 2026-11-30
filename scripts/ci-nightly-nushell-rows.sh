@@ -23,10 +23,11 @@
 #     --no-tests=fail fails only a run that selects no row at all.
 #
 # MEERKAT_REQUIRE_NUSHELL=1 makes a row that needs Nushell fail where no `nu`
-# is on PATH. Without the variable such a row passes without running
-# Nushell: it prints that it skips, or runs on the shell the tool falls back
-# to. That is right on a developer's host and wrong for a run that asked for
-# these rows.
+# is on PATH. Without the variable such a row of the shell tool's own tests
+# passes without running Nushell: it prints that it skips, or runs on the
+# shell the tool falls back to. That is right on a developer's host and wrong
+# for a run that asked for these rows. The composite tests' launches fail
+# where no `nu` is on PATH with or without the variable.
 #
 # The nightly job nushell-rows runs exactly this command; no gate reads its
 # result. Its contracts: node scripts/ci-nightly-nushell-selftest.mjs

@@ -1449,45 +1449,215 @@ else
   show_tail witness "$witness_out"
 fi
 
-# The lane runs as parts (Bazel runs each as its own target): every hand
-# audit runs in exactly one audit shard, each shard runs at least one, the
-# machine-verify part runs none, and the shards together run exactly the
-# audits of the whole lane (the member audits and the MobMachine arm
-# coverage gate included). Every part runs and keeps its output whatever the
-# others do: a failed part fails this check by name, and no later check
-# reads an output its failure left unset (one such read ended in "a_out:
-# unbound variable").
+# The lane runs as parts (Bazel runs each as its own target). Every part
+# runs here over the stand-in tlc and keeps its output whatever the others
+# do: a failed part fails this check by name, and no later check reads an
+# output its failure left unset (one such read ended in "a_out: unbound
+# variable").
 lane_part_output() {
   PATH="$tlc_env_tmp:$PATH" \
     TLC_JAVA_OPTIONS_CAPTURE="$capture" \
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_lines() {
-  grep -E '^running (bounded .* TLC audit|member [a-z]+ TLC audit|MobMachine arm coverage gate)$' | sort
-}
 audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
-idle_shards=""
 all_out="$(lane_part_output)" || failed_parts+=" all"
 for shard in $audit_shards; do
   lane_part_output --part "$shard" > "$shard_outputs/$shard" || failed_parts+=" $shard"
-  [ -n "$(audit_lines < "$shard_outputs/$shard")" ] || idle_shards+=" $shard"
 done
 mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-verify"
-# A shard without an audit is reported above, so its empty grep must not end
-# the script here.
-shard_audits="$(for shard in $audit_shards; do audit_lines < "$shard_outputs/$shard" || true; done | sort)"
-if [ -z "$failed_parts" ] && [ -z "$idle_shards" ] \
-  && [ -z "$(printf '%s\n' "$mv_out" | audit_lines)" ] \
+
+# The census of the lane: what a part runs is learned by running it, not by
+# reading the lines it prints (a pattern over those lines once left an audit
+# uncounted). The lane, unchanged, runs every part against a stand-in
+# workspace, reached through the runfiles variables the lane already
+# resolves its workspace from, in which each shell file under specs/ is a
+# stand-in that records its own path and arguments. One hand audit is one
+# execution of a file with its arguments (a runner split over shards is one
+# per argument list). The census holds:
+#   - every hand audit runs once, in one audit shard;
+#   - every audit shard runs at least one;
+#   - the machine-verify part runs none;
+#   - the shards together run exactly the hand audits the whole lane runs;
+#   - a part prints a "running " line directly before each hand audit it
+#     runs and no such line that no hand audit follows (hosted logs are
+#     timed between those lines); the machine-verify part and the whole
+#     lane print one more, for the adaptive witness, which the xtask
+#     stand-in leaves without a run;
+#   - the lane refuses as unknown every name of a shard's form that
+#     audit_shards above lacks (audits-<letter>, audits-a<letter>): a name
+#     it runs to its end is a shard this list lacks, and a name it neither
+#     refuses nor completes stops the probe with the lane's last line.
+# What the census does not see:
+#   - a shell file under specs/ that no part runs: nothing here compares
+#     the lane with the tree, so a runner that arrives in the tree and is
+#     run by no shard leaves the census as it was;
+#   - what the xtask binary runs: the stand-in for it is `true`, so the
+#     adaptive witness and `machine-verify --all` of the machine-verify part
+#     are outside it;
+#   - an audit that is not a shell file under specs/ (a tlc call written in
+#     the lane itself, a script elsewhere in the tree);
+#   - one of a runner's several runs dropped from every part while its file
+#     still runs under other arguments (the whole lane is the same gates as
+#     its parts): the rows below hold that for the two runners that have
+#     one, the created identity runner and the durable decision runner;
+#   - a change in the arguments of a runner that runs once (its --mutants
+#     dropped, say);
+#   - a shard the lane accepts under a name of another form;
+#   - whether any CI job or Bazel target runs a shard: the lists of
+#     .github/workflows/ci.yml and crates/xtask/BUILD.bazel are pinned by
+#     crates/xtask/tests/ci_gate_requires_rmat.rs and
+#     crates/xtask/tests/buildbuddy_static_lanes.rs, each against a list
+#     of its own, and nothing compares audit_shards with them.
+# lane_census_run <work dir> <lane script> <tree files>: run every part of
+# <lane script> against a stand-in workspace holding the shell files
+# <tree files> lists; a part's record is <work dir>/rec/<part>, its output
+# <work dir>/out/<part> (a stand-in also prints "census-ran: <record>" there,
+# so that the output shows where each run stands among the lane's lines),
+# the parts that failed are in <work dir>/failed, the shard names the lane
+# accepts beyond audit_shards in <work dir>/unlisted-parts, and a probed
+# name the lane neither refused nor completed in <work dir>/probe-stopped.
+lane_census_run() {
+  local work="$1" lane="$2" tree_files="$3"
+  local shadow="$work/src/tree" rel part letter rc
+  local -a part_args
+  mkdir -p "$shadow/specs/compositions/adaptive_mob_bundle" "$work/rec" "$work/out"
+  : > "$shadow/specs/compositions/adaptive_mob_bundle/model.tla"
+  : > "$shadow/specs/compositions/adaptive_mob_bundle/witness-layer_terminal_feedback.cfg"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'line="${0#"${LANE_CENSUS_ROOT}/"}"' \
+    'for arg in "$@"; do line="${line} ${arg}"; done' \
+    'printf "%s\n" "${line}" >> "${LANE_CENSUS_RECORD}"' \
+    'printf "census-ran: %s\n" "${line}"' \
+    > "$work/stand-in"
+  chmod +x "$work/stand-in"
+  while IFS= read -r rel; do
+    mkdir -p "$shadow/$(dirname "$rel")"
+    cp "$work/stand-in" "$shadow/$rel"
+  done < "$tree_files"
+  : > "$work/failed"
+  for part in all machine-verify $audit_shards; do
+    part_args=()
+    [ "$part" = all ] || part_args=(--part "$part")
+    : > "$work/rec/$part"
+    PATH="$tlc_env_tmp:$PATH" \
+      TEST_SRCDIR="$work/src" TEST_WORKSPACE=tree \
+      LANE_CENSUS_ROOT="$shadow" LANE_CENSUS_RECORD="$work/rec/$part" \
+      bash "$lane" "$true_bin" ${part_args[@]+"${part_args[@]}"} > "$work/out/$part" 2>&1 \
+      || echo "$part" >> "$work/failed"
+  done
+  # A name of a shard's form that audit_shards lacks: the lane must refuse
+  # it as an unknown part (exit 2, in its own words). A name it runs to
+  # its end (exit 0 and its closing line) is a part the lane has. Anything
+  # else says nothing about the name (a lane that fails first would fail
+  # so for every name): the probe stops there and says how it ended.
+  : > "$work/unlisted-parts"
+  : > "$work/probe-stopped"
+  for letter in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
+    for part in "audits-$letter" "audits-a$letter"; do
+      case " $audit_shards " in *" $part "*) continue ;; esac
+      [ ! -s "$work/probe-stopped" ] || continue
+      rc=0
+      PATH="$tlc_env_tmp:$PATH" \
+        TEST_SRCDIR="$work/src" TEST_WORKSPACE=tree \
+        LANE_CENSUS_ROOT="$shadow" LANE_CENSUS_RECORD="$work/rec-unlisted" \
+        bash "$lane" "$true_bin" --part "$part" > "$work/out-unlisted" 2>&1 || rc=$?
+      if [ "$rc" = 2 ] && grep -Fq "unknown lane part '$part'" "$work/out-unlisted"; then
+        continue
+      elif [ "$rc" = 0 ] && grep -Fxq "machine-verify lane part $part passed" "$work/out-unlisted"; then
+        echo "$part" >> "$work/unlisted-parts"
+      else
+        echo "$part (rc $rc: $(tail -n 1 "$work/out-unlisted"))" > "$work/probe-stopped"
+      fi
+    done
+  done
+}
+# lane_census_findings <work dir>: judge the records of lane_census_run.
+# One line per finding in <work dir>/findings (empty when the census
+# holds); the counts in <work dir>/counts.
+lane_census_findings() {
+  local work="$1"
+  local part shard run runs stopped pairing unannounced unfollowed allowed
+  local -a shards
+  # shellcheck disable=SC2206
+  shards=($audit_shards)
+  for shard in $audit_shards; do
+    sed "s|^|$shard |" "$work/rec/$shard"
+  done > "$work/by-shard"
+  cut -d' ' -f2- "$work/by-shard" | LC_ALL=C sort > "$work/shard-runs"
+  LC_ALL=C uniq -d "$work/shard-runs" > "$work/repeated"
+  LC_ALL=C sort -u "$work/shard-runs" > "$work/shard-set"
+  LC_ALL=C sort -u "$work/rec/all" > "$work/all-set"
+  LC_ALL=C comm -13 "$work/shard-set" "$work/all-set" > "$work/only-all"
+  LC_ALL=C comm -23 "$work/shard-set" "$work/all-set" > "$work/only-shards"
+  cut -d' ' -f1 "$work/shard-runs" | LC_ALL=C sort -u > "$work/run-files"
+  {
+    while IFS= read -r part; do
+      echo "part $part failed: $(tail -n 1 "$work/out/$part")"
+    done < "$work/failed"
+    while IFS= read -r part; do
+      echo "the lane accepts part $part, which this script's list of shards lacks"
+    done < "$work/unlisted-parts"
+    while IFS= read -r stopped; do
+      echo "the lane neither refuses as unknown nor completes part $stopped; the names after it were not probed"
+    done < "$work/probe-stopped"
+    while IFS= read -r run; do
+      echo "the machine-verify part runs $run"
+    done < "$work/rec/machine-verify"
+    for shard in $audit_shards; do
+      [ -s "$work/rec/$shard" ] || echo "shard $shard runs no hand audit"
+    done
+    while IFS= read -r run; do
+      runs="$(grep -cFx "$run" "$work/shard-runs" || true)"
+      echo "$run runs $runs times (in$(awk -v run="$run" '{ shard = $1; sub(/^[^ ]+ /, ""); if ($0 == run) printf " %s", shard }' "$work/by-shard"))"
+    done < "$work/repeated"
+    while IFS= read -r run; do
+      echo "$run is run by the whole lane and by no shard"
+    done < "$work/only-all"
+    while IFS= read -r run; do
+      echo "$run is run by a shard and not by the whole lane"
+    done < "$work/only-shards"
+    # Each run stands directly after a "running " line of its own: a run
+    # with no such line since the run before it is unannounced, a line
+    # with no run before the next line (or the end) is unfollowed.
+    for part in all machine-verify $audit_shards; do
+      pairing="$(awk '
+        /^running / { if (pending) unfollowed++; pending = 1; next }
+        /^census-ran: / { if (pending) pending = 0; else unannounced++; next }
+        END { if (pending) unfollowed++; print unannounced + 0, unfollowed + 0 }
+      ' "$work/out/$part")"
+      unannounced="${pairing% *}"
+      unfollowed="${pairing#* }"
+      allowed=0
+      case "$part" in all | machine-verify) allowed=1 ;; esac
+      if [ "$unannounced" != 0 ]; then
+        echo "part $part: hand audits run without a \"running \" line of their own before them: $unannounced"
+      fi
+      if [ "$unfollowed" != "$allowed" ]; then
+        echo "part $part: \"running \" lines that no hand audit follows: $unfollowed (expected $allowed)"
+      fi
+    done
+  } > "$work/findings"
+  echo "$(grep -c . "$work/shard-runs" || true) hand audits of $(grep -c . "$work/run-files" || true) files over ${#shards[@]} shards" > "$work/counts"
+}
+lane_script=crates/xtask/tests/machine_verify_all_tlc_test.sh
+census_tmp="$(mktemp -d)"
+find specs -type f -name '*.sh' | LC_ALL=C sort > "$census_tmp/tree-files"
+lane_census_run "$census_tmp/main" "$lane_script" "$census_tmp/tree-files"
+lane_census_findings "$census_tmp/main"
+# The shard runs of the lane itself, kept for the cases below (they judge
+# other records).
+cp "$census_tmp/main/shard-runs" "$census_tmp/lane-shard-runs"
+if [ -z "$failed_parts" ] && [ ! -s "$census_tmp/main/findings" ] \
   && printf '%s\n' "$mv_out" | grep -Fq 'running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness' \
-  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | grep -Fq 'running bounded adaptive_mob_bundle' \
-  && [ -z "$(printf '%s\n' "$shard_audits" | uniq -d)" ] \
-  && [ "$shard_audits" = "$(printf '%s\n' "$all_out" | audit_lines)" ]; then
-  ok "TLC lane parts: each hand audit runs in exactly one shard, every shard runs one, machine-verify runs none, and the shards cover the whole lane"
+  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | grep -Fq 'running bounded adaptive_mob_bundle'; then
+  ok "TLC lane parts: each hand audit runs in exactly one shard, every shard runs one, machine-verify runs none, and the shards cover the whole lane ($(cat "$census_tmp/main/counts"))"
 else
-  bad "TLC lane parts drop, duplicate, or misplace a hand audit, leave a shard without one, or the machine-verify part runs one${failed_parts:+ (failed parts:${failed_parts})}${idle_shards:+ (shards without an audit:${idle_shards})}"
+  bad "TLC lane parts drop, duplicate, or misplace a hand audit, leave a shard without one, or the machine-verify part runs one${failed_parts:+ (failed parts over the stand-in tlc:${failed_parts})}"
+  sed 's/^/    census| /' "$census_tmp/main/findings"
   for part in $failed_parts; do
     case "$part" in
       all) show_tail all "$all_out" ;;
@@ -1495,7 +1665,113 @@ else
       *) show_tail "$part" "$(cat "$shard_outputs/$part")" ;;
     esac
   done
+  while IFS= read -r part; do
+    show_tail "census-$part" "$(cat "$census_tmp/main/out/$part")"
+  done < "$census_tmp/main/failed"
 fi
+
+# The census refuses each case it exists for, by its own finding. A lane
+# case runs a copy of the lane with one gate changed (the superseded-ack
+# retention audit's, unless the case says otherwise); the tree case runs
+# the lane against a stand-in workspace with one file fewer.
+# census_case <name> <expected findings> <work dir>: the records in
+# <work dir>, judged, must hold every line of <expected findings> (one
+# finding per line). A case whose lane copy has two edits expects one
+# finding that only each of them can cause. A case whose own change
+# changed nothing (its copy is the lane, its tree is the tree) is not set
+# up: it would judge the lane's own state, and is listed apart.
+census_case_failures=""
+census_cases_not_set_up=""
+census_case() {
+  local name="$1" expected="$2" work="$3"
+  local finding missing=""
+  lane_census_findings "$work"
+  while IFS= read -r finding; do
+    grep -qFx "$finding" "$work/findings" || missing=yes
+  done <<< "$expected"
+  if [ -n "$missing" ]; then
+    census_case_failures+=" $name"
+    sed "s/^/    census-case-$name| /" "$work/findings"
+  fi
+}
+# census_lane_case <name> <expected finding> <sed script>: the census of a
+# copy of the lane under <sed script>, which must change the lane.
+census_lane_case() {
+  local name="$1" expected="$2" script="$3"
+  mkdir -p "$census_tmp/lanes"
+  sed -e "$script" "$lane_script" > "$census_tmp/lanes/$name.sh"
+  if cmp -s "$census_tmp/lanes/$name.sh" "$lane_script"; then
+    census_cases_not_set_up+=" $name"
+    return 0
+  fi
+  lane_census_run "$census_tmp/$name" "$census_tmp/lanes/$name.sh" "$census_tmp/tree-files"
+  census_case "$name" "$expected" "$census_tmp/$name"
+}
+# ack_gate <gate line>: the sed script that replaces the gate of the
+# superseded-ack retention audit's block.
+ack_gate() {
+  printf '%s' "/^superseded_ack_retention_audit=/,/^if run_part audits-h; then\$/ s/^if run_part audits-h; then\$/$1/"
+}
+ack_runner=specs/machines/schedule_lifecycle/superseded_ack_retention_audit.sh
+# Its run as the lane records it (the lane reads its step bound from the
+# environment, so the bound is not written here).
+ack_run="$(grep -F -- "$ack_runner " "$census_tmp/lane-shard-runs" || true)"
+census_lane_case run-in-two-shards \
+  "$ack_run runs 2 times (in audits-h audits-q)" \
+  "$(ack_gate 'if run_part audits-h || run_part audits-q; then')"
+census_lane_case run-by-machine-verify \
+  "the machine-verify part runs $ack_run" \
+  "$(ack_gate 'if run_part audits-h || run_part machine-verify; then')"
+census_lane_case run-by-the-whole-lane-only \
+  "$ack_run is run by the whole lane and by no shard" \
+  "$(ack_gate 'if [[ "${lane_part}" == "all" ]]; then')"
+# audits-g's one audit runs in audits-i instead.
+census_lane_case shard-without-an-audit \
+  "shard audits-g runs no hand audit" \
+  's/^if run_part audits-g; then$/if run_part audits-i; then/'
+# The lane accepts a shard this script's list lacks (audits-p, a name main's
+# lane skips) and runs the audit there: the first finding is the accepted
+# name's, which only the edit of the lane's own list of shards can cause;
+# the second is the audit's, which only the gate's edit can cause.
+census_lane_case shard-missing-from-the-list \
+  "the lane accepts part audits-p, which this script's list of shards lacks
+$ack_run is run by the whole lane and by no shard" \
+  "s/audits-aa|audits-ab) return 0 ;;/audits-aa|audits-ab|audits-p) return 0 ;;/;$(ack_gate 'if run_part audits-p; then')"
+# The audit runs under no "running " line.
+census_lane_case run-without-its-line \
+  'part audits-h: hand audits run without a "running " line of their own before them: 1' \
+  '/^  echo "running bounded superseded-ack retention TLC audit"$/d'
+# The audit runs under no "running " line and another audit of the same
+# shard prints its line twice: the shard's lines and runs are equal in
+# number. The first finding is the deleted line's, the second the
+# repeated line's.
+census_lane_case lines-and-runs-equal-in-number-only \
+  'part audits-h: hand audits run without a "running " line of their own before them: 1
+part audits-h: "running " lines that no hand audit follows: 1 (expected 0)' \
+  '/^  echo "running bounded superseded-ack retention TLC audit"$/d;/^  echo "running bounded instruction boundary TLC audit"$/p'
+# The lane fails before it reads its part: no name is refused as unknown
+# and none completes. The probe must say so of the first name and stop,
+# not report every name as a part the lane accepts.
+census_lane_case lane-fails-before-its-part \
+  'the lane neither refuses as unknown nor completes part audits-ac (rc 1: error: this copy of the lane fails first); the names after it were not probed' \
+  '2s/^set -euo pipefail$/set -euo pipefail; echo "error: this copy of the lane fails first" >\&2; exit 1/'
+# A runner the lane names is gone from the tree: every part fails, and the
+# finding carries the lane's own last line, which names the missing runner.
+grep -vFx "$ack_runner" "$census_tmp/tree-files" > "$census_tmp/tree-files-gone"
+if cmp -s "$census_tmp/tree-files-gone" "$census_tmp/tree-files"; then
+  census_cases_not_set_up+=" runner-gone-from-the-tree"
+else
+  lane_census_run "$census_tmp/runner-gone-from-the-tree" "$lane_script" "$census_tmp/tree-files-gone"
+  census_case runner-gone-from-the-tree \
+    "part audits-a failed: error: superseded-ack retention audit runner is missing from workspace runfiles: $census_tmp/runner-gone-from-the-tree/src/tree/$ack_runner" \
+    "$census_tmp/runner-gone-from-the-tree"
+fi
+if [ -z "$census_case_failures" ] && [ -z "$census_cases_not_set_up" ]; then
+  ok "TLC lane census refuses, each by its own finding: an audit run in two shards, by the machine-verify part or by the whole lane only, a shard without an audit, a shard missing from this script's list, an audit run without its line, lines and runs equal in number only, a lane that fails before its part and a runner gone from the tree"
+else
+  bad "TLC lane census: a refusal case did not get its own finding${census_case_failures:+ (not refused, or refused by another finding:${census_case_failures})}${census_cases_not_set_up:+ (not set up, its own change changed nothing on this lane:${census_cases_not_set_up})}"
+fi
+rm -rf "$census_tmp"
 
 # The created identity runner's runs reach the shards by the --part lists
 # the lane names, under one "running bounded" line per shard, so a run
@@ -1751,7 +2027,8 @@ if noxtask_a="$(PATH="$tlc_env_tmp:$PATH" \
       TLC_JAVA_OPTIONS_CAPTURE="$capture" \
       TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
       bash crates/xtask/tests/machine_verify_all_tlc_test.sh --part audits-a 2>&1)" \
-  && [ "$(printf '%s\n' "$noxtask_a" | audit_lines)" = "$(audit_lines < "$shard_outputs/audits-a")" ] \
+  && [ -n "$(printf '%s\n' "$noxtask_a" | grep '^running ')" ] \
+  && [ "$(printf '%s\n' "$noxtask_a" | grep '^running ')" = "$(grep '^running ' "$shard_outputs/audits-a")" ] \
   && ! PATH="$tlc_env_tmp:$PATH" bash crates/xtask/tests/machine_verify_all_tlc_test.sh --part machine-verify >/dev/null 2>&1; then
   ok "TLC lane: audit shards run without an xtask argument; machine-verify still requires one"
 else

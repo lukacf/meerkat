@@ -27,9 +27,8 @@
 //!   [`an_interrupted_input_is_answered_once_when_its_registration_is_unregistered`].
 //!
 //! A mob reaches a member's session through these places. Its retirement of
-//! a member, and the retirement a respawn starts, are named in the mob
-//! crate's rows (`runtime::tests::peer_input_ended_unrun` and its `respawn`
-//! module).
+//! a member is named in the mob crate's rows
+//! (`runtime::tests::peer_input_ended_unrun`).
 //!
 //! Not ends (the session lives on, the record and its mark stand, nothing is
 //! owed and nothing is sent):

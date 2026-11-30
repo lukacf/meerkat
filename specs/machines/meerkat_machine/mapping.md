@@ -9724,9 +9724,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `PeerResponseAddresseeResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `InboundPeerIdClaimResolved`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
 - `PeerResponseSenderResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -9887,6 +9884,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `QueuedInputAbandonResolved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `InboundPeerIdClaimResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

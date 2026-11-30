@@ -21171,17 +21171,17 @@ pub mod signals {
         pub responder: PeerId,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct ResolveInboundPeerIdClaim {
-        pub corr_id: PeerCorrelationId,
-        pub sender: Option<PeerId>,
-        pub is_message: bool,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyPlainEvent {
         pub source_name: String,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct EnsureDrainRunning {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveInboundPeerIdClaim {
+        pub corr_id: PeerCorrelationId,
+        pub sender: Option<PeerId>,
+        pub is_message: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -21193,9 +21193,9 @@ pub enum Signal {
     ClassifyPeerResponseReply(signals::ClassifyPeerResponseReply),
     ResolvePeerResponseAddressee(signals::ResolvePeerResponseAddressee),
     ResolvePeerResponseSender(signals::ResolvePeerResponseSender),
-    ResolveInboundPeerIdClaim(signals::ResolveInboundPeerIdClaim),
     ClassifyPlainEvent(signals::ClassifyPlainEvent),
     EnsureDrainRunning(signals::EnsureDrainRunning),
+    ResolveInboundPeerIdClaim(signals::ResolveInboundPeerIdClaim),
 }
 impl Signal {
     pub fn kind(&self) -> SignalKind {
@@ -21207,9 +21207,9 @@ impl Signal {
             Self::ClassifyPeerResponseReply(_) => SignalKind::ClassifyPeerResponseReply,
             Self::ResolvePeerResponseAddressee(_) => SignalKind::ResolvePeerResponseAddressee,
             Self::ResolvePeerResponseSender(_) => SignalKind::ResolvePeerResponseSender,
-            Self::ResolveInboundPeerIdClaim(_) => SignalKind::ResolveInboundPeerIdClaim,
             Self::ClassifyPlainEvent(_) => SignalKind::ClassifyPlainEvent,
             Self::EnsureDrainRunning(_) => SignalKind::EnsureDrainRunning,
+            Self::ResolveInboundPeerIdClaim(_) => SignalKind::ResolveInboundPeerIdClaim,
         }
     }
 }
@@ -21222,9 +21222,9 @@ pub enum SignalKind {
     ClassifyPeerResponseReply,
     ResolvePeerResponseAddressee,
     ResolvePeerResponseSender,
-    ResolveInboundPeerIdClaim,
     ClassifyPlainEvent,
     EnsureDrainRunning,
+    ResolveInboundPeerIdClaim,
 }
 
 pub mod effects {
@@ -22624,10 +22624,6 @@ pub mod effects {
         pub verdict: PeerResponseAddresseeVerdict,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct InboundPeerIdClaimResolved {
-        pub verdict: InboundPeerIdClaimVerdict,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct PeerResponseSenderResolved {
         pub verdict: PeerResponseSenderVerdict,
     }
@@ -22946,6 +22942,10 @@ pub mod effects {
         pub disposition: QueuedInputAbandonDisposition,
         pub phase: Option<InputPhase>,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct InboundPeerIdClaimResolved {
+        pub verdict: InboundPeerIdClaimVerdict,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23169,7 +23169,6 @@ pub enum Effect {
     PeerIngressClassified(effects::PeerIngressClassified),
     PeerResponseReplyClassified(effects::PeerResponseReplyClassified),
     PeerResponseAddresseeResolved(effects::PeerResponseAddresseeResolved),
-    InboundPeerIdClaimResolved(effects::InboundPeerIdClaimResolved),
     PeerResponseSenderResolved(effects::PeerResponseSenderResolved),
     PeerIngressReceiveResolved(effects::PeerIngressReceiveResolved),
     PeerIngressDequeueResolved(effects::PeerIngressDequeueResolved),
@@ -23230,6 +23229,7 @@ pub enum Effect {
     CompactionRequestResolved(effects::CompactionRequestResolved),
     CompactionRequestConsumed(effects::CompactionRequestConsumed),
     QueuedInputAbandonResolved(effects::QueuedInputAbandonResolved),
+    InboundPeerIdClaimResolved(effects::InboundPeerIdClaimResolved),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -23446,7 +23446,6 @@ pub enum EffectKind {
     PeerIngressClassified,
     PeerResponseReplyClassified,
     PeerResponseAddresseeResolved,
-    InboundPeerIdClaimResolved,
     PeerResponseSenderResolved,
     PeerIngressReceiveResolved,
     PeerIngressDequeueResolved,
@@ -23501,6 +23500,7 @@ pub enum EffectKind {
     CompactionRequestResolved,
     CompactionRequestConsumed,
     QueuedInputAbandonResolved,
+    InboundPeerIdClaimResolved,
 }
 
 pub mod command_capabilities {

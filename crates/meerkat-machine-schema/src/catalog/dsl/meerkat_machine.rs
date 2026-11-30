@@ -7785,6 +7785,10 @@ macro_rules! meerkat_catalog_machine_dsl {
             // verified signer against the addressee recorded for the outbound
             // request it answers. The shell asks before the frame is queued.
             ResolvePeerResponseSender { corr_id: PeerCorrelationId, responder: PeerId },
+            ClassifyPlainEvent { source_name: String },
+            EnsureDrainRunning,
+            // Appended last: every signal before it keeps its place.
+            //
             // Read-only classification, before admission, of who holds
             // the interaction id a peer candidate arrives under: an
             // inbound request, a queued plain message's sender record
@@ -7797,8 +7801,6 @@ macro_rules! meerkat_catalog_machine_dsl {
                 sender: Option<PeerId>,
                 is_message: bool,
             },
-            ClassifyPlainEvent { source_name: String },
-            EnsureDrainRunning,
         }
 
         effect MeerkatMachineEffect {
@@ -8892,9 +8894,6 @@ macro_rules! meerkat_catalog_machine_dsl {
             PeerResponseAddresseeResolved {
                 verdict: Enum<PeerResponseAddresseeVerdict>,
             },
-            InboundPeerIdClaimResolved {
-                verdict: Enum<InboundPeerIdClaimVerdict>,
-            },
             PeerResponseSenderResolved {
                 verdict: Enum<PeerResponseSenderVerdict>,
             },
@@ -9158,6 +9157,13 @@ macro_rules! meerkat_catalog_machine_dsl {
                 input_id: String,
                 disposition: Enum<QueuedInputAbandonDisposition>,
                 phase: Option<Enum<InputPhase>>,
+            },
+            // Appended last: every effect before it keeps its place.
+            //
+            // The answer to `ResolveInboundPeerIdClaim`: who holds the
+            // interaction id the candidate arrived under.
+            InboundPeerIdClaimResolved {
+                verdict: Enum<InboundPeerIdClaimVerdict>,
             },
         }
 

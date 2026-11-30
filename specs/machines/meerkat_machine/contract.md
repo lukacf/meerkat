@@ -960,9 +960,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyPeerResponseReply`(status: PeerIngressResponseStatus)
 - `ResolvePeerResponseAddressee`(corr_id: PeerCorrelationId, addressee: PeerId)
 - `ResolvePeerResponseSender`(corr_id: PeerCorrelationId, responder: PeerId)
-- `ResolveInboundPeerIdClaim`(corr_id: PeerCorrelationId, sender: Option<PeerId>, is_message: Bool)
 - `ClassifyPlainEvent`(source_name: String)
 - `EnsureDrainRunning`
+- `ResolveInboundPeerIdClaim`(corr_id: PeerCorrelationId, sender: Option<PeerId>, is_message: Bool)
 
 ## Effects
 - `RuntimeBound`(agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, runtime_epoch_id: Option<RuntimeEpochId>)
@@ -1178,7 +1178,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `PeerIngressClassified`(class: PeerIngressInputClass, actionable: Bool, kind: PeerIngressAdmittedKind, auth: PeerIngressAuthClass, from_peer_id: Option<PeerId>, lifecycle_kind: Option<PeerIngressLifecycleClass>, lifecycle_peer: Option<String>, request_id: Option<String>, response_terminality: Option<PeerIngressResponseTerminality>)
 - `PeerResponseReplyClassified`(response_terminality: PeerIngressResponseTerminality)
 - `PeerResponseAddresseeResolved`(verdict: PeerResponseAddresseeVerdict)
-- `InboundPeerIdClaimResolved`(verdict: InboundPeerIdClaimVerdict)
 - `PeerResponseSenderResolved`(verdict: PeerResponseSenderVerdict)
 - `PeerIngressReceiveResolved`(outcome: PeerIngressReceiveOutcomeClass, admission_diagnostic: Option<PeerIngressAdmissionDiagnosticClass>, phase: PeerIngressAuthorityPhaseClass)
 - `PeerIngressDequeueResolved`(phase: PeerIngressAuthorityPhaseClass)
@@ -1233,6 +1232,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CompactionRequestResolved`(verdict: CompactionRequestVerdict)
 - `CompactionRequestConsumed`(run_id: RunId)
 - `QueuedInputAbandonResolved`(input_id: String, disposition: QueuedInputAbandonDisposition, phase: Option<InputPhase>)
+- `InboundPeerIdClaimResolved`(verdict: InboundPeerIdClaimVerdict)
 
 ## Helpers
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`

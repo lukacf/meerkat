@@ -69,7 +69,7 @@ pub(super) struct ScriptedModel {
     pub(super) release: Semaphore,
     /// When armed, the next `probe` call holds until the test releases it.
     tool_gate_armed: std::sync::atomic::AtomicBool,
-    tool_entered: Semaphore,
+    pub(super) tool_entered: Semaphore,
     tool_release: Semaphore,
     /// Builds the builder refuses, from the next one on: a session whose
     /// agent build fails is refused by its materialization.
@@ -99,7 +99,7 @@ impl ScriptedModel {
     }
 
     /// Hold the next `probe` call until the test releases it.
-    fn hold_next_tool_call(&self) {
+    pub(super) fn hold_next_tool_call(&self) {
         self.tool_gate_armed.store(true, Ordering::SeqCst);
     }
 

@@ -1,0 +1,441 @@
+//! An agent that was woken and rightly does nothing ends its turn with a
+//! typed no-action terminal.
+//!
+//! The session is runtime-backed and built by the real factory with the
+//! builtin tools on and no test dispatcher, so the tool the scripted model
+//! calls is the one the product composes. Everything is read through
+//! serialized public forms: the completion's run result, the run's terminal
+//! event on the session's stream, the input's public status and the
+//! transcript.
+
+#![cfg(all(feature = "anthropic", not(target_arch = "wasm32")))]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use meerkat::{AgentFactory, FactoryAgentBuilder};
+use meerkat_core::connection::AuthCredentialIdentity;
+use meerkat_core::service::{
+    CreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy, SessionHistoryQuery,
+    SessionServiceHistoryExt,
+};
+use meerkat_core::{
+    Config, ControllerModelSelection, Message, Provider, SessionId, SessionLlmIdentity, StopReason,
+};
+use meerkat_llm_core::{
+    LlmClient, LlmDoneOutcome, LlmError, LlmEvent, LlmRequest, LlmStream, PreparedLlmRequest,
+};
+use meerkat_runtime::SessionServiceRuntimeExt;
+use meerkat_runtime::completion::CompletionOutcome;
+use meerkat_runtime::input::{Input, PromptInput};
+use meerkat_runtime::meerkat_machine::MeerkatMachine;
+use meerkat_session::EphemeralSessionService;
+use serde_json::{Value, json};
+
+const MODEL: &str = "claude-sonnet-4-5";
+const ENDPOINT: &str = "https://no-action-terminal.invalid/messages";
+/// The builtin an agent calls to end its turn without acting.
+const NO_ACTION_TOOL: &str = "no_action";
+const WAKE: &str = "A nightly check woke you. Nothing has changed since the last one.";
+const FALLBACK: &str = "fallback";
+const PROSE: &str = "Nothing has changed, so there is nothing for me to do.";
+const CREDENTIAL_PUBLICATION_WAIT: Duration = Duration::from_secs(30);
+const TURN_DEADLINE: Duration = Duration::from_secs(60);
+
+fn identity() -> SessionLlmIdentity {
+    SessionLlmIdentity {
+        model: MODEL.into(),
+        provider: Provider::Anthropic,
+        self_hosted_server_id: None,
+        provider_params: None,
+        auth_binding: None,
+    }
+}
+
+fn credential() -> AuthCredentialIdentity {
+    serde_json::from_value(json!({"realm":"no-action-terminal", "account":"scripted-controller"}))
+        .expect("nonsecret identity of the scripted transport")
+}
+
+fn selection() -> ControllerModelSelection {
+    ControllerModelSelection::new(
+        identity(),
+        credential(),
+        "scripted-profile".into(),
+        "scripted-transport".into(),
+    )
+}
+
+fn done(reason: StopReason) -> Result<LlmEvent, LlmError> {
+    Ok(LlmEvent::Done {
+        outcome: LlmDoneOutcome::success(reason),
+    })
+}
+
+/// One scripted answer of the model.
+#[derive(Clone)]
+enum Answer {
+    /// One tool call and nothing else.
+    Tool { name: &'static str, args: Value },
+    /// Prose and nothing else.
+    Text(&'static str),
+}
+
+/// Answers in order; past the end it repeats the last answer. Counts the
+/// requests it was asked.
+struct ScriptedModel {
+    answers: Vec<Answer>,
+    requests: AtomicUsize,
+}
+
+impl ScriptedModel {
+    fn new(answers: Vec<Answer>) -> Arc<Self> {
+        Arc::new(Self {
+            answers,
+            requests: AtomicUsize::new(0),
+        })
+    }
+
+    fn asked(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    fn script(&self) -> LlmStream<'_> {
+        let index = self.requests.fetch_add(1, Ordering::Relaxed);
+        let answer = self
+            .answers
+            .get(index)
+            .or_else(|| self.answers.last())
+            .expect("the script holds an answer")
+            .clone();
+        match answer {
+            Answer::Tool { name, args } => Box::pin(futures::stream::iter([
+                Ok(LlmEvent::ToolCallComplete {
+                    id: format!("call-{index}"),
+                    name: name.into(),
+                    args,
+                    meta: None,
+                }),
+                done(StopReason::ToolUse),
+            ])),
+            Answer::Text(text) => Box::pin(futures::stream::iter([
+                Ok(LlmEvent::TextDelta {
+                    delta: text.into(),
+                    meta: None,
+                }),
+                done(StopReason::EndTurn),
+            ])),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmClient for ScriptedModel {
+    fn plain_model_route(
+        &self,
+        logical_model: &str,
+    ) -> Result<meerkat_llm_core::PlainModelRoute, meerkat_core::ControllerFactsUnavailable> {
+        if logical_model != MODEL {
+            return Err(meerkat_core::ControllerFactsUnavailable);
+        }
+        meerkat_llm_core::PlainModelRoute::new(ENDPOINT, MODEL)
+    }
+
+    fn controller_model_selection(&self) -> Option<ControllerModelSelection> {
+        Some(selection())
+    }
+
+    fn project_replay_messages(&self, messages: &[Message]) -> Result<Vec<Message>, LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(&'a self, _: &'a LlmRequest) -> LlmStream<'a> {
+        self.script()
+    }
+
+    fn stream_prepared<'a>(&'a self, _: &'a PreparedLlmRequest) -> LlmStream<'a> {
+        self.script()
+    }
+
+    fn provider(&self) -> Provider {
+        Provider::Anthropic
+    }
+
+    async fn health_check(&self) -> Result<(), LlmError> {
+        Ok(())
+    }
+}
+
+/// The factory a host uses for an agent with the builtin tools and no shell.
+fn factory(root: &Path) -> AgentFactory {
+    AgentFactory::new(root.join("sessions"))
+        .session_store(Arc::new(meerkat_store::MemoryStore::new()))
+        .runtime_root(root.join("runtime"))
+        .project_root(root)
+        .builtins(true)
+        .shell(false)
+}
+
+struct Fixture {
+    machine: Arc<MeerkatMachine>,
+    service: Arc<EphemeralSessionService<FactoryAgentBuilder>>,
+    session: SessionId,
+    model: Arc<ScriptedModel>,
+    _root: tempfile::TempDir,
+}
+
+/// What one woken turn left behind, as a caller reads it.
+struct Reading {
+    /// The completion as its serialized public form.
+    completion: Value,
+    /// The run's terminal event on the session's stream, serialized.
+    run_completed_event: Option<Value>,
+    /// The input's public status, serialized.
+    input_status: Value,
+    /// The transcript rows of the session by kind, in order.
+    transcript: Vec<&'static str>,
+    /// How many requests the model was asked.
+    model_requests: usize,
+}
+
+impl Fixture {
+    async fn new(answers: Vec<Answer>) -> Self {
+        let root = tempfile::tempdir().expect("a directory for the session");
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let model = ScriptedModel::new(answers);
+        let mut config = Config::default();
+        config.agent.max_turns = Some(4);
+        let mut builder = FactoryAgentBuilder::new(factory(root.path()), config);
+        builder.default_llm_client = Some(model.clone());
+        let service = Arc::new(EphemeralSessionService::new(builder, 2));
+        let created = meerkat::surface::materialize_ephemeral_runtime_session(
+            &service,
+            &machine,
+            CreateSessionRequest {
+                model: MODEL.into(),
+                prompt: "".into(),
+                injected_context: Vec::new(),
+                system_prompt: meerkat_core::config::SystemPromptOverride::Inherit,
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: None,
+                labels: None,
+            },
+            false,
+        )
+        .await
+        .expect("the session is created");
+        let session = created.session_id;
+        let actor = service
+            .live_session_actor_witness(&session)
+            .await
+            .expect("the session's actor");
+        let pin = service
+            .pin_controller_client_for_actor(&actor)
+            .await
+            .expect("the controller's client");
+        let owner = machine.generated_auth_lease_handle();
+        meerkat_core::publish_token_lifecycle_acquired_for_identity_within(
+            &owner,
+            pin.selection().credential(),
+            &meerkat_core::auth::PersistedTokens::api_key("synthetic-no-action-credential"),
+            tokio::time::Instant::now() + CREDENTIAL_PUBLICATION_WAIT,
+        )
+        .await
+        .expect("the scripted transport's credential is published");
+        Self {
+            machine,
+            service,
+            session,
+            model,
+            _root: root,
+        }
+    }
+
+    /// Admit one wake as a prompt, wait for its turn to end and read what it
+    /// left.
+    async fn woken_turn(&self) -> Reading {
+        let mut events = self
+            .service
+            .subscribe_session_events(&self.session)
+            .await
+            .expect("the session's event stream");
+        let input = Input::Prompt(PromptInput::new(WAKE, None));
+        let input_id = input.id().clone();
+        let (accepted, completion) = self
+            .machine
+            .accept_input_with_completion(&self.session, input)
+            .await
+            .expect("the wake is admitted");
+        assert!(accepted.is_accepted(), "the wake is accepted");
+        let outcome: CompletionOutcome = completion
+            .expect("a completion handle")
+            .wait()
+            .await
+            .expect("the turn ends");
+        let completion = serde_json::to_value(&outcome).expect("the completion serializes");
+
+        let mut run_completed_event = None;
+        while let Ok(Some(envelope)) =
+            tokio::time::timeout(Duration::from_secs(2), events.next()).await
+        {
+            let event = serde_json::to_value(&envelope.payload).expect("the event serializes");
+            if event["type"] == "run_completed" {
+                run_completed_event = Some(event);
+                break;
+            }
+            if event["type"] == "run_failed" {
+                break;
+            }
+        }
+
+        let stored = self
+            .machine
+            .input_state(&self.session, &input_id)
+            .await
+            .expect("the runtime reads the input's state")
+            .expect("the session holds the input");
+        let input_status = serde_json::to_value(
+            meerkat::surface::wire_input_state(stored).expect("the public form of the state"),
+        )
+        .expect("the status serializes");
+
+        let history = self
+            .service
+            .read_history(
+                &self.session,
+                SessionHistoryQuery {
+                    offset: 0,
+                    limit: None,
+                },
+            )
+            .await
+            .expect("the transcript is read");
+        let transcript = history
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User(_) => Some("user"),
+                Message::BlockAssistant(_) => Some("assistant"),
+                Message::ToolResults { .. } => Some("tool_results"),
+                Message::System(_) | Message::SystemNotice(_) => None,
+            })
+            .collect();
+
+        Reading {
+            completion,
+            run_completed_event,
+            input_status,
+            transcript,
+            model_requests: self.model.asked(),
+        }
+    }
+
+    async fn close(self) {
+        self.machine
+            .retire_runtime(&self.session)
+            .await
+            .expect("the runtime retires");
+        self.service
+            .try_shutdown()
+            .await
+            .expect("the service shuts down");
+    }
+}
+
+fn declares(reason: &'static str) -> Answer {
+    Answer::Tool {
+        name: NO_ACTION_TOOL,
+        args: json!({ "reason": reason }),
+    }
+}
+
+/// The agent's only answer is the declaration. The turn ends there: the
+/// model is not asked again, the run completes, and the run result and the
+/// run's terminal event carry the declared reason as typed data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_no_action_ends_the_turn_with_its_typed_reason() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        let fixture = Fixture::new(vec![declares("nothing_to_do"), Answer::Text(FALLBACK)]).await;
+        let reading = fixture.woken_turn().await;
+
+        assert_eq!(
+            (
+                reading.completion["no_action"]["reason"].clone(),
+                reading.model_requests
+            ),
+            (json!("nothing_to_do"), 1),
+            "the run result carries no no-action declaration: {}; the model was asked {} time(s); \
+             the completion reads {}",
+            reading.completion["no_action"],
+            reading.model_requests,
+            reading.completion["completion_type"],
+        );
+        assert_eq!(
+            reading.completion["completion_type"],
+            json!("completed"),
+            "a declared no-action is a completion, not a failure"
+        );
+        let event = reading
+            .run_completed_event
+            .expect("the session's stream holds the run's terminal event");
+        assert_eq!(
+            event["no_action"]["reason"],
+            json!("nothing_to_do"),
+            "the run's terminal event carries the declared reason: {event}"
+        );
+        assert_eq!(
+            (
+                reading.input_status["current_state"].clone(),
+                reading.input_status["terminal_outcome"].clone()
+            ),
+            (json!("consumed"), json!("completed")),
+            "the wake was consumed by a completed run"
+        );
+        assert_eq!(
+            reading.transcript,
+            ["user", "assistant", "tool_results"],
+            "the transcript ends with the declaration and its result"
+        );
+        fixture.close().await;
+    })
+    .await
+    .expect("the turn ends in time");
+}
+
+/// Control: an agent that answers in prose completes as before, and neither
+/// its run result nor its terminal event says it declared anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_that_answers_in_prose_declares_nothing() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        let fixture = Fixture::new(vec![Answer::Text(PROSE)]).await;
+        let reading = fixture.woken_turn().await;
+
+        assert_eq!(reading.completion["completion_type"], json!("completed"));
+        assert_eq!(reading.completion["text"], json!(PROSE));
+        assert!(
+            reading.completion.get("no_action").is_none(),
+            "a prose answer declares nothing: {}",
+            reading.completion
+        );
+        let event = reading
+            .run_completed_event
+            .expect("the session's stream holds the run's terminal event");
+        assert!(
+            event.get("no_action").is_none(),
+            "the terminal event of a prose answer declares nothing: {event}"
+        );
+        assert_eq!(reading.model_requests, 1);
+        assert_eq!(reading.transcript, ["user", "assistant"]);
+        fixture.close().await;
+    })
+    .await
+    .expect("the turn ends in time");
+}

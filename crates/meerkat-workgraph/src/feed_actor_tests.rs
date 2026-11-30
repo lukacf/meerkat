@@ -797,8 +797,9 @@ async fn an_event_the_store_builds_names_the_bound_caller() {
 }
 
 /// A store as an implementer outside this crate wrote it against the last
-/// release: it overrides the three transitions a store builds events for,
-/// with the signatures that release has, and nothing newer. It keeps its
+/// release: it overrides the three transitions a store builds events for
+/// and the public event read, with the signatures and the filter members
+/// that release has, and nothing newer. It keeps its
 /// items in a bundled memory store and counts the calls of its overrides.
 struct ReleasedStyleStore {
     inner: MemoryWorkGraphStore,
@@ -1022,6 +1023,114 @@ impl WorkGraphStore for ReleasedStyleStore {
     ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
         self.inner.list_events(filter).await
     }
+
+    /// The public event read as a paging store of the last release wrote
+    /// it: it reads the filter members that release had (the scope, the
+    /// sequence to continue after, the limit) and knows no other.
+    async fn list_public_events(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+        self.inner
+            .list_public_events(WorkGraphEventFilter {
+                realm_id: filter.realm_id,
+                namespace: filter.namespace,
+                all_namespaces: filter.all_namespaces,
+                after_seq: filter.after_seq,
+                limit: filter.limit,
+                ..Default::default()
+            })
+            .await
+    }
+}
+
+/// A label read is never answered with an event outside the label, also on
+/// a store whose own event read was written before the label filter existed
+/// and so applies none: the service keeps the rule on what the store
+/// returns. There a page can hold fewer events than its limit, and
+/// `truncated` and `next_after_seq` still walk the whole feed.
+#[tokio::test]
+async fn a_label_read_holds_no_event_outside_the_label_on_a_store_that_applies_no_filter() {
+    let store = Arc::new(ReleasedStyleStore::new());
+    let service = WorkGraphService::new(store.clone());
+    let surface = WorkGraphToolSurface::new(service.clone());
+    let mut labelled = Vec::new();
+    for index in 0..6 {
+        let labels = if index % 3 == 0 {
+            json!(["x"])
+        } else {
+            json!(["y"])
+        };
+        let created = call(
+            &surface,
+            Some(SESSION_A),
+            "workgraph_create",
+            json!({ "title": format!("item {index}"), "labels": labels }),
+        )
+        .await;
+        if index % 3 == 0 {
+            labelled.push(item_id(&created));
+        }
+    }
+
+    let whole = events_of(
+        &call(
+            &surface,
+            Some(SESSION_B),
+            "workgraph_events",
+            json!({ "labels": ["x"] }),
+        )
+        .await,
+    );
+    assert_eq!(
+        whole.iter().map(|event| told(event).0).collect::<Vec<_>>(),
+        labelled,
+        "the x feed holds the events of the items under x and no other: {:?}",
+        whole.iter().map(told).collect::<Vec<_>>()
+    );
+
+    // The same feed, one event a page: a page whose one event is outside
+    // the label comes back empty, says that more follow and continues.
+    let mut paged = Vec::new();
+    let mut after_seq: Option<i64> = None;
+    let mut pages = 0;
+    loop {
+        let mut args = json!({ "labels": ["x"], "limit": 1 });
+        if let Some(after_seq) = after_seq {
+            args["after_seq"] = json!(after_seq);
+        }
+        let page = call(&surface, Some(SESSION_B), "workgraph_events", args).await;
+        pages += 1;
+        assert!(pages <= 12, "the walk ends: {page}");
+        let events = events_of(&page);
+        assert!(
+            events.iter().all(|event| labelled.contains(&told(event).0)),
+            "no page holds an event outside the label: {page}"
+        );
+        paged.extend(events);
+        if page["truncated"] != json!(true) {
+            break;
+        }
+        let next = page["next_after_seq"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("a page that says more follow continues: {page}"));
+        assert!(
+            after_seq.is_none_or(|seen| next > seen),
+            "the continuation advances: {page}"
+        );
+        after_seq = Some(next);
+    }
+    assert_eq!(
+        paged
+            .iter()
+            .map(|event| event["seq"].clone())
+            .collect::<Vec<_>>(),
+        whole
+            .iter()
+            .map(|event| event["seq"].clone())
+            .collect::<Vec<_>>(),
+        "the paged walk reads the same events as the whole read"
+    );
 }
 
 /// A store written against the released methods compiles as it stands and
@@ -1224,6 +1333,19 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
     assert!(
         refusal.contains("does not support this operation"),
         "the refusal is the store's typed one: {refusal}"
+    );
+    let typed = service
+        .for_caller(member("a"))
+        .await
+        .expect("a service value bound to a")
+        .events_page(WorkGraphEventFilter {
+            exclude_own: true,
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(typed, Err(WorkGraphError::UnsupportedBackend(_))),
+        "the service's refusal is the unsupported-operation error: {typed:?}"
     );
     let plain = try_call(&surface, Some(SESSION_A), "workgraph_events", json!({})).await;
     assert!(

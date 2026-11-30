@@ -4817,6 +4817,56 @@ memory = false
         Ok(())
     }
 
+    /// The tags a writer names are limited as released, and the tags that say
+    /// how a fact was learned (`epistemic:`), which an edit keeps beside the
+    /// named ones, are counted apart and bounded at twice that limit: a
+    /// record a released build wrote holds at most the limit of them and a
+    /// released request names at most the limit, so the two together are
+    /// always taken, and no request can grow them without a bound.
+    #[test]
+    fn the_tags_that_say_how_a_fact_was_learned_are_bounded_at_twice_the_limit() {
+        fn named(count: usize) -> impl Iterator<Item = String> {
+            (1..=count).map(|n| format!("tag-{n:02}"))
+        }
+        fn learned(count: usize) -> impl Iterator<Item = String> {
+            (1..=count).map(|n| format!("epistemic:source-{n:02}"))
+        }
+        let limit = MAX_MEMORY_TAGS;
+        let mut unmet = Vec::new();
+
+        // At both bounds a record is taken, with every tag kept.
+        match normalize_tags(named(limit).chain(learned(2 * limit)).collect()) {
+            Ok(tags) if tags.len() == 3 * limit => {}
+            other => unmet.push(format!(
+                "{limit} named tags beside {} `epistemic:` tags: {other:?}",
+                2 * limit
+            )),
+        }
+        // What a released request sends for a record a released build wrote:
+        // the limit of `epistemic:` tags named, the limit of them kept.
+        if let Err(error) = normalize_tags(learned(2 * limit).collect()) {
+            unmet.push(format!(
+                "{} `epistemic:` tags and no other are refused: {error}",
+                2 * limit
+            ));
+        }
+        // One named tag past the released limit is refused as released.
+        match normalize_tags(named(limit + 1).collect()) {
+            Err(AgentMemoryError::InvalidRecord(message))
+                if message == format!("tags must contain at most {limit} entries") => {}
+            other => unmet.push(format!("{} named tags: {other:?}", limit + 1)),
+        }
+        // One `epistemic:` tag past twice the limit is refused, and the
+        // refusal names that kind and its bound.
+        match normalize_tags(learned(2 * limit + 1).collect()) {
+            Err(AgentMemoryError::InvalidRecord(message))
+                if message.contains("epistemic:")
+                    && message.contains(&format!("at most {}", 2 * limit)) => {}
+            other => unmet.push(format!("{} `epistemic:` tags: {other:?}", 2 * limit + 1)),
+        }
+        assert!(unmet.is_empty(), "{unmet:#?}");
+    }
+
     /// The text a build is given, with its memory index.
     async fn build_text_with_the_index(
         provider: &Arc<dyn AgentMemoryProvider>,

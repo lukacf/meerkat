@@ -6,14 +6,22 @@
 //! id, title, status, owner, due time, evidence count and readiness. A
 //! parent's children are its incoming `parent` links, so the same read
 //! answers a checklist. No domain request or stored object gains the option.
+//!
+//! The read asks the store for the item's edges by its id and for the
+//! linked items by theirs. It reads no list of a namespace's items and no
+//! history, so its cost follows the links and not the namespace.
+//!
+//! A caller confined to one item ([`LinkScope::Named`]) is answered nothing
+//! of another item: only the links to the items it was named, each as its
+//! kind, its direction and that id.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::types::{WorkEdgeKind, WorkGraphSnapshotFilter, WorkStatus};
+use crate::types::{WorkEdge, WorkEdgeKind, WorkStatus};
 use crate::{WorkGraphService, WorkItemId, WorkNamespace};
 
 use super::receipt::{OwnerHead, head};
@@ -21,6 +29,21 @@ use super::{WorkGraphToolError, WorkGraphToolErrorCode, map_error};
 
 /// The most links one read answers. `links_total` counts them all.
 pub(super) const MAX_LINKS: usize = 100;
+
+/// What a surface lets a read answer of an item's links. The surface hands
+/// it in; nothing a call names changes it.
+pub(crate) enum LinkScope {
+    /// Every link, with the item at its other end in short. The caller may
+    /// read the items of the namespace.
+    Whole,
+    /// The caller may read one item only. Of its links, only those to
+    /// these items are answered (the items its own projection names), each
+    /// as the link's kind, its direction and the id: nothing of the item
+    /// at the other end is read or answered. A link to any other item is
+    /// not answered and not counted, so the answer does not tell whether
+    /// such an item exists or what state it is in.
+    Named(BTreeSet<WorkItemId>),
+}
 
 /// Where the read's item stands on an edge.
 #[derive(Serialize)]
@@ -50,8 +73,24 @@ struct Link<'a> {
     ready: bool,
 }
 
+/// One edge of the read's item to an item the caller was named: the link
+/// and the id, and nothing of the item.
+#[derive(Serialize)]
+struct NamedLink<'a> {
+    kind: WorkEdgeKind,
+    direction: LinkDirection,
+    id: &'a WorkItemId,
+}
+
 fn invalid(message: &str) -> WorkGraphToolError {
     WorkGraphToolError::new(WorkGraphToolErrorCode::InvalidArguments, message)
+}
+
+fn not_encodable(error: serde_json::Error) -> WorkGraphToolError {
+    WorkGraphToolError::new(
+        WorkGraphToolErrorCode::InternalError,
+        format!("WorkGraph links are not encodable: {error}"),
+    )
 }
 
 /// Whether the call asks for the item's links: its `include_links` argument.
@@ -63,78 +102,88 @@ pub(super) fn asked(arguments: &Value) -> Result<bool, WorkGraphToolError> {
     }
 }
 
+/// The direction of `edge` as seen from `item_id`, and the id at its other
+/// end.
+fn seen_from<'a>(edge: &'a WorkEdge, item_id: &WorkItemId) -> (LinkDirection, &'a WorkItemId) {
+    if edge.from_id == *item_id {
+        (LinkDirection::Outgoing, &edge.to_id)
+    } else {
+        (LinkDirection::Incoming, &edge.from_id)
+    }
+}
+
 /// Add the links of the item `item_id` to `answer`, the read's answer of
 /// that item.
 ///
 /// Called only after the existing get has checked scope and read the item.
-/// The links come from one observation of the item's namespace through the
-/// service's own snapshot read, so a reader sees of a linked item what that
-/// read gives it: an edge whose other item the read does not answer is left
-/// out whole, and is not counted.
+/// The item's edges are read by its id. Under [`LinkScope::Whole`] the item
+/// at each edge's other end is read by its id through the service's own
+/// get, so a reader sees of a linked item what that read gives it: an edge
+/// whose other item the read does not answer is left out. `links_total`
+/// counts the item's edges. Under [`LinkScope::Named`] no other item is
+/// read at all.
 pub(super) async fn add_to(
     service: &WorkGraphService,
     realm_id: &str,
     namespace: &WorkNamespace,
     item_id: &WorkItemId,
+    scope: &LinkScope,
     answer: &mut Value,
 ) -> Result<(), WorkGraphToolError> {
-    let snapshot = service
-        .snapshot_uncut(WorkGraphSnapshotFilter {
-            realm_id: Some(realm_id.to_string()),
-            namespace: Some(namespace.clone()),
-            all_namespaces: false,
-            statuses: Vec::new(),
-            labels: Vec::new(),
-            include_terminal: true,
-            limit: None,
-            cursor: None,
-        })
+    let mut edges = service
+        .item_edges(realm_id, namespace, item_id)
         .await
         .map_err(map_error)?;
-    let ready = snapshot.ready_item_ids.iter().collect::<BTreeSet<_>>();
-    let items = snapshot
-        .items
-        .iter()
-        .map(|other| (&other.id, other))
-        .collect::<BTreeMap<_, _>>();
-    let mut links = Vec::new();
-    for edge in &snapshot.edges {
-        let (direction, other_id) = if edge.from_id == *item_id {
-            (LinkDirection::Outgoing, &edge.to_id)
-        } else if edge.to_id == *item_id {
-            (LinkDirection::Incoming, &edge.from_id)
-        } else {
-            continue;
-        };
-        let Some(other) = items.get(other_id) else {
-            continue;
-        };
-        links.push(Link {
-            kind: edge.kind,
-            direction,
-            id: &other.id,
-            title: head(&other.title),
-            status: other.status,
-            owner: other.owner.as_ref().map(OwnerHead::of),
-            due_at: other.due_at,
-            evidence_count: other.evidence_refs.len(),
-            ready: ready.contains(&other.id),
-        });
-    }
-    let total = links.len();
-    links.truncate(MAX_LINKS);
+    let (total, encoded) = match scope {
+        LinkScope::Whole => {
+            let total = edges.len();
+            edges.truncate(MAX_LINKS);
+            let linked = service
+                .linked_items(realm_id, namespace, item_id, edges)
+                .await
+                .map_err(map_error)?;
+            let links = linked
+                .iter()
+                .map(|link| {
+                    let (direction, _) = seen_from(&link.edge, item_id);
+                    Link {
+                        kind: link.edge.kind,
+                        direction,
+                        id: &link.other.id,
+                        title: head(&link.other.title),
+                        status: link.other.status,
+                        owner: link.other.owner.as_ref().map(OwnerHead::of),
+                        due_at: link.other.due_at,
+                        evidence_count: link.other.evidence_refs.len(),
+                        ready: link.ready,
+                    }
+                })
+                .collect::<Vec<_>>();
+            (total, serde_json::to_value(&links).map_err(not_encodable)?)
+        }
+        LinkScope::Named(named) => {
+            let mut links = edges
+                .iter()
+                .filter_map(|edge| {
+                    let (direction, id) = seen_from(edge, item_id);
+                    named.contains(id).then_some(NamedLink {
+                        kind: edge.kind,
+                        direction,
+                        id,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let total = links.len();
+            links.truncate(MAX_LINKS);
+            (total, serde_json::to_value(&links).map_err(not_encodable)?)
+        }
+    };
     let Value::Object(fields) = answer else {
         return Err(WorkGraphToolError::new(
             WorkGraphToolErrorCode::InternalError,
             "WorkGraph item answer did not encode as an object",
         ));
     };
-    let encoded = serde_json::to_value(&links).map_err(|error| {
-        WorkGraphToolError::new(
-            WorkGraphToolErrorCode::InternalError,
-            format!("WorkGraph links are not encodable: {error}"),
-        )
-    })?;
     fields.insert("links".to_string(), encoded);
     fields.insert("links_total".to_string(), Value::from(total));
     if total > MAX_LINKS {

@@ -1379,6 +1379,17 @@ impl WorkGraphService {
     }
 
     pub async fn claim(&self, request: ClaimWorkItemRequest) -> Result<WorkItem, WorkGraphError> {
+        self.claim_write(request).await.map(|(item, _)| item)
+    }
+
+    /// [`Self::claim`] with what the call did to the item it answers. A
+    /// claim of a parent whose failed or cancelled child its policy
+    /// propagates claims nothing: the parent is closed by that child, and
+    /// the closed item is the call's answer.
+    pub(crate) async fn claim_write(
+        &self,
+        request: ClaimWorkItemRequest,
+    ) -> Result<(WorkItem, ClaimWrite), WorkGraphError> {
         let now = self.store.get_store_time_utc().await?;
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
@@ -1389,7 +1400,7 @@ impl WorkGraphService {
             .claim_item_atomically(&realm_id, &namespace, request, now)
             .await?
         {
-            return Ok(claimed);
+            return Ok((claimed, ClaimWrite::Claimed));
         }
         let terminal = self
             .propagate_parent_join(&realm_id, &namespace, &item_id, expected_revision, now)
@@ -1399,7 +1410,120 @@ impl WorkGraphService {
                     "work item {item_id} child-join propagation was no longer applicable"
                 ))
             })?;
-        Ok(terminal)
+        Ok((terminal, ClaimWrite::ClosedByChildJoin))
+    }
+
+    /// The edges that start or end at `item_id`, in the store's order. One
+    /// read of the store's edges by the item's id: no item is read.
+    pub(crate) async fn item_edges(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+    ) -> Result<Vec<WorkEdge>, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(Some(realm_id.to_string()), Some(namespace.clone()))?;
+        self.store
+            .list_edges_touching(&realm_id, &namespace, std::slice::from_ref(item_id))
+            .await
+    }
+
+    /// The item at the other end of each of `edges`, which are edges of
+    /// `item_id`, with whether that item is ready now as [`Self::ready`]
+    /// judges it.
+    ///
+    /// Every item is read by its id, through [`Self::get`]; an edge whose
+    /// other item that read does not answer is left out. Readiness needs,
+    /// of each linked item, its own children and blockers: their edges are
+    /// one more read of the store's edges by the linked ids, and those
+    /// items are read by id too. Nothing here reads a namespace's items or
+    /// its history, so the cost follows the links asked for.
+    pub(crate) async fn linked_items(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        edges: Vec<WorkEdge>,
+    ) -> Result<Vec<ItemLink>, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(Some(realm_id.to_string()), Some(namespace.clone()))?;
+        let other_end = |edge: &WorkEdge| {
+            if edge.from_id == *item_id {
+                edge.to_id.clone()
+            } else {
+                edge.from_id.clone()
+            }
+        };
+        let mut linked = BTreeMap::<WorkItemId, WorkItem>::new();
+        for edge in &edges {
+            let other_id = other_end(edge);
+            if linked.contains_key(&other_id) {
+                continue;
+            }
+            match self
+                .get(
+                    Some(realm_id.clone()),
+                    Some(namespace.clone()),
+                    other_id.clone(),
+                )
+                .await
+            {
+                Ok(other) => {
+                    linked.insert(other_id, other);
+                }
+                Err(WorkGraphError::NotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if linked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let observed_at = self.store.get_store_time_utc().await?;
+        let linked_ids = linked.keys().cloned().collect::<Vec<_>>();
+        // The edges that decide a linked item's readiness: its children's
+        // parent edges and its blockers' blocks edges, both ending at it.
+        let deciding = self
+            .store
+            .list_edges_touching(&realm_id, &namespace, &linked_ids)
+            .await?
+            .into_iter()
+            .filter(|edge| {
+                matches!(edge.kind, WorkEdgeKind::Parent | WorkEdgeKind::Blocks)
+                    && linked.contains_key(&edge.to_id)
+            })
+            .collect::<Vec<_>>();
+        let mut near = BTreeMap::<WorkItemId, WorkItem>::new();
+        for edge in &deciding {
+            if linked.contains_key(&edge.from_id) || near.contains_key(&edge.from_id) {
+                continue;
+            }
+            if let Some(item) = self
+                .store
+                .get_item(&realm_id, &namespace, &edge.from_id)
+                .await?
+            {
+                near.insert(edge.from_id.clone(), item);
+            }
+        }
+        let observed = linked
+            .values()
+            .chain(near.values())
+            .cloned()
+            .collect::<Vec<_>>();
+        let graph = NamespaceGraphIndex::new(&observed, &deciding);
+        let mut links = Vec::with_capacity(edges.len());
+        for edge in edges {
+            let Some(other) = linked.get(&other_end(&edge)) else {
+                continue;
+            };
+            let ready = graph.is_ready(other, observed_at)?;
+            links.push(ItemLink {
+                edge,
+                other: other.clone(),
+                ready,
+            });
+        }
+        Ok(links)
     }
 
     pub async fn release(
@@ -2125,7 +2249,7 @@ impl WorkGraphService {
     /// store read by key that passes no judgment of what the caller may
     /// read: handed an id and a revision a caller named, it would answer
     /// for an item that caller is not given.
-    pub async fn item_write_event_seq(
+    pub(crate) async fn item_write_event_seq(
         &self,
         item: &WorkItem,
     ) -> Result<Option<i64>, WorkGraphError> {
@@ -2229,13 +2353,31 @@ impl WorkGraphService {
     }
 }
 
-/// Per-call indexes over one namespace observation, built once by `ready` and
-/// `snapshot`: items by id, the children of each parent (`parent` edges point
-/// from the child to the parent) and the blockers of each blocked item
-/// (`blocks` edges), both in edge order. The readiness inputs are counted
-/// from them instead of scanning every item or edge for each item, so a read
-/// costs about the items plus the edges it observes. The counts the machine
-/// receives do not change.
+/// What [`WorkGraphService::claim_write`] did with the item it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimWrite {
+    /// The item was claimed.
+    Claimed,
+    /// Nothing was claimed: a failed or cancelled child closed the item
+    /// under its child join policy.
+    ClosedByChildJoin,
+}
+
+/// One link of an item: the edge, the item at its other end, and whether
+/// that item is ready now.
+pub(crate) struct ItemLink {
+    pub(crate) edge: WorkEdge,
+    pub(crate) other: WorkItem,
+    pub(crate) ready: bool,
+}
+
+/// Per-call indexes over one observation, built once by `ready`, `snapshot`
+/// and the read of an item's links: items by id, the children of each parent
+/// (`parent` edges point from the child to the parent) and the blockers of
+/// each blocked item (`blocks` edges), both in edge order. The readiness
+/// inputs are counted from them instead of scanning every item or edge for
+/// each item, so a read costs about the items plus the edges it observes.
+/// The counts the machine receives do not change.
 struct NamespaceGraphIndex<'a> {
     items_by_id: BTreeMap<&'a WorkItemId, &'a WorkItem>,
     children_by_parent: BTreeMap<&'a WorkItemId, Vec<&'a WorkItemId>>,

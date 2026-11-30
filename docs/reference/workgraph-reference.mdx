@@ -346,7 +346,15 @@ display name, absent when nobody holds it), `due_at` when set,
 `workgraph_ready` would list that item now. `links_total` counts the item's
 links; at most 100 are answered, and `links_truncated: true` says more exist.
 A closed item answers its links the same way, and the option combines with
-the evidence options.
+the evidence options. The read asks the store for the item's edges and reads
+the linked items by their ids, so its cost follows the links and not the
+size of the namespace.
+
+A session confined to one work item (an attention-scoped session) may read no
+other item, and `include_links` answers it nothing of one. Of the item's
+links it is answered only those to the items its attention context names
+(its parents), each as `kind`, `direction` and `id`; a link to any other item
+is neither answered nor counted in `links_total`.
 
 A checklist is a parent item with one child item for each entry: a `parent`
 edge runs from the child to the parent, so the parent's children are its
@@ -407,7 +415,7 @@ refused and nothing is written. The receipt:
 | `owner` | Who holds the item after the write, by key (`kind`, `id`) and `display_name`. Absent when nobody holds it: a release, a block and a close leave the item without an owner |
 | `updated_at` | When the write happened. For a create it is the item's `created_at` |
 | `changed` | What the write changed, tagged by `kind` (below) |
-| `seq` | The sequence of the event the write appended. `workgraph_events` with `after_seq` set to it reads what happened since. Absent when the store could not be asked which event the committed write appended |
+| `seq` | The sequence of the event the write appended. `workgraph_events` with `after_seq` set to it reads what happened since. Absent when the store could not say which event the committed write appended (it looks only among the newest events) |
 
 | `changed.kind` | Written by | Also carries |
 |----------------|------------|--------------|
@@ -417,7 +425,7 @@ refused and nothing is written. The receipt:
 | `updated` | `workgraph_update` | `fields`, the names of the arguments the update set, and `title`, `priority` and `due_at` when the update set them |
 | `policy_escalated` | `workgraph_policy_escalate` | |
 | `blocked` | `workgraph_block` | |
-| `closed` | `workgraph_close` | |
+| `closed` | `workgraph_close`, and a `workgraph_claim` of a parent that its failed or cancelled child closes under the parent's child join policy (nothing is claimed) | |
 | `evidence_added` | `workgraph_add_evidence` | `evidence_id`, `evidence_kind`, and `evidence_count`, the item's references after the write, withdrawn ones included |
 
 A receipt never carries the description, the labels or the reference list.

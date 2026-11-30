@@ -40,9 +40,10 @@ scratch space and not semantic memory.
   or `workgraph_snapshot`, reconsider the current state, then retry only if the
   work still makes sense.
 - Every successful mutation advances the item revision. A write (create,
-  claim, release, update, block, close, add evidence) answers a short receipt,
-  not the item: the item's `id`, its `revision`, `status` and `owner` after the
-  write, what `changed`, and `seq`, the write's place in the event history.
+  claim, release, update, policy escalate, block, close, add evidence) answers
+  a short receipt, not the item: the item's `id`, its `revision`, `status` and
+  `owner` after the write, what `changed`, and `seq`, the write's place in the
+  event history.
   Use the receipt's `revision`, not an older cached one, as the next write's
   `expected_revision`. Read the item with `workgraph_get` when you need its
   description, labels or evidence; pass `answer: "full"` on a write only when

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strum::IntoEnumIterator;
 
+use crate::service::ClaimWrite;
 use crate::store::WorkGraphEventFilter;
 use crate::types::{
     AddEvidenceRequest, AttentionReassignRequest, ClaimWorkItemRequest, CloseWorkItemRequest,
@@ -16,6 +17,7 @@ mod links;
 mod receipt;
 mod summary;
 
+pub(crate) use links::LinkScope;
 pub(crate) use receipt::{Change, MutationAnswer, mutation_answer};
 
 /// Typed tool-facing error class for WorkGraph operations.
@@ -323,18 +325,27 @@ pub(crate) async fn handle_workgraph_tools_call(
     name: &str,
     arguments: &Value,
 ) -> Result<Value, WorkGraphToolError> {
-    run_workgraph_tools_call(service, name, arguments, MutationAnswer::Full).await
+    run_workgraph_tools_call(
+        service,
+        name,
+        arguments,
+        MutationAnswer::Full,
+        &LinkScope::Whole,
+    )
+    .await
 }
 
 /// Run one WorkGraph tool. `unnamed` is the answer a write gives a call
 /// that names none: the surface's own, a receipt on an agent's tool
 /// dispatch and the whole item on a host's direct call. A call's `answer`
-/// argument names the other.
+/// argument names the other. `links` is what the surface lets a read
+/// answer of an item's links; no argument of the call changes it.
 pub(crate) async fn run_workgraph_tools_call(
     service: &WorkGraphService,
     name: &str,
     arguments: &Value,
     unnamed: MutationAnswer,
+    links: &LinkScope,
 ) -> Result<Value, WorkGraphToolError> {
     match WorkGraphToolContract::parse(name)? {
         WorkGraphToolContract::Create => {
@@ -363,7 +374,7 @@ pub(crate) async fn run_workgraph_tools_call(
             });
             let mut answer = evidence_page::project(item, arguments)?;
             if let Some((realm_id, namespace, id)) = linked {
-                links::add_to(service, &realm_id, &namespace, &id, &mut answer).await?;
+                links::add_to(service, &realm_id, &namespace, &id, links, &mut answer).await?;
             }
             Ok(answer)
         }
@@ -390,8 +401,14 @@ pub(crate) async fn run_workgraph_tools_call(
         WorkGraphToolContract::Claim => {
             let answer = MutationAnswer::of(arguments, unnamed)?;
             let request: ClaimWorkItemRequest = parse(arguments)?;
-            let item = service.claim(request).await.map_err(map_error)?;
-            let changed = Change::claimed(&item);
+            // The receipt says what the service did with the item: a claim
+            // of a parent that its failed or cancelled child closes claims
+            // nothing and answers the closed parent.
+            let (item, write) = service.claim_write(request).await.map_err(map_error)?;
+            let changed = match write {
+                ClaimWrite::Claimed => Change::claimed(&item),
+                ClaimWrite::ClosedByChildJoin => Change::Closed,
+            };
             mutation_answer(service, answer, item, changed).await
         }
         WorkGraphToolContract::Release => {
@@ -726,7 +743,7 @@ fn get_schema() -> Value {
             "include_links".to_string(),
             json!({
                 "type": "boolean",
-                "description": "Also answer the item's links: every edge that starts or ends at this item, as `links`, each with its kind, its direction from this item (`outgoing` when the item is the edge's from_id, `incoming` when it is its to_id) and the item at the other end in short: id, title, status, owner, due_at, evidence_count and ready (whether workgraph_ready would list it now). A parent's children are its `parent` links with direction `incoming`, so one read of a parent answers its checklist. At most 100 links are answered; links_total counts them all."
+                "description": "Also answer the item's links: every edge that starts or ends at this item, as `links`, each with its kind, its direction from this item (`outgoing` when the item is the edge's from_id, `incoming` when it is its to_id) and the item at the other end in short: id, title, status, owner, due_at, evidence_count and ready (whether workgraph_ready would list it now). A parent's children are its `parent` links with direction `incoming`, so one read of a parent answers its checklist. At most 100 links are answered; links_total counts them all. A session confined to one work item is answered only the links to the items its attention context names (its parents), each as kind, direction and id, and nothing of any other item."
             }),
         ),
         (

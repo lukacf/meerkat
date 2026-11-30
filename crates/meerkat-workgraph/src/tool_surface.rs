@@ -19,7 +19,7 @@ use meerkat_core::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::tools::{MutationAnswer, run_workgraph_tools_call};
+use crate::tools::{LinkScope, MutationAnswer, run_workgraph_tools_call};
 use crate::{
     AttentionContextProjection, AttentionProjectionRequest, CloseWorkItemRequest,
     GoalRequestCloseRequest, ProjectedAttentionAuthority, WorkEdgeKind, WorkGraphService,
@@ -389,13 +389,34 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
         // An agent's tool dispatch: a write that names no answer answers its
-        // receipt.
-        let result =
-            run_workgraph_tools_call(&self.service, call.name, &args, MutationAnswer::Receipt)
-                .await
-                .map_err(|error| ToolError::ExecutionFailed {
-                    message: format!("{} (code {})", error.message, error.code),
-                })?;
+        // receipt. A session under an attention projection may read its own
+        // item only, so of that item's links it is answered only those to
+        // the items the projection names, and nothing of those items.
+        let links = match projection {
+            Some(projection) => LinkScope::Named(
+                projection
+                    .parent_refs
+                    .iter()
+                    .filter(|parent| {
+                        parent.realm_id == projection.work_ref.realm_id
+                            && parent.namespace == projection.work_ref.namespace
+                    })
+                    .map(|parent| parent.item_id.clone())
+                    .collect(),
+            ),
+            None => LinkScope::Whole,
+        };
+        let result = run_workgraph_tools_call(
+            &self.service,
+            call.name,
+            &args,
+            MutationAnswer::Receipt,
+            &links,
+        )
+        .await
+        .map_err(|error| ToolError::ExecutionFailed {
+            message: format!("{} (code {})", error.message, error.code),
+        })?;
         Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into())
     }
 }
@@ -2160,6 +2181,754 @@ mod tests {
                 "{name}: {rows}"
             );
             assert_eq!(rows["total_items"], plain["total_items"], "{name}");
+        }
+    }
+
+    /// A store that holds what the memory store holds and counts the reads
+    /// whose cost grows with a namespace: the reads of every item, of every
+    /// edge, of the whole graph and of the whole snapshot, and the events it
+    /// hands out.
+    /// It answers which event a write appended by the trait's own provided
+    /// method, so that method's reads are counted too.
+    #[derive(Default)]
+    struct CountingStore {
+        inner: MemoryWorkGraphStore,
+        namespace_reads: std::sync::atomic::AtomicUsize,
+        events_handed_out: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn namespace_reads(&self) -> usize {
+            self.namespace_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn events_handed_out(&self) -> usize {
+            self.events_handed_out
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn count_namespace_read(&self) {
+            self.namespace_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl crate::WorkGraphStore for CountingStore {
+        fn kind(&self) -> crate::WorkGraphStoreKind {
+            crate::WorkGraphStoreKind::Custom
+        }
+
+        async fn get_store_time_utc(
+            &self,
+        ) -> Result<chrono::DateTime<chrono::Utc>, crate::WorkGraphError> {
+            self.inner.get_store_time_utc().await
+        }
+
+        async fn insert_item(
+            &self,
+            item: crate::WorkItem,
+            event: crate::WorkGraphEvent,
+        ) -> Result<crate::WorkItem, crate::WorkGraphError> {
+            self.inner.insert_item(item, event).await
+        }
+
+        async fn update_item_cas(
+            &self,
+            item: crate::WorkItem,
+            expected_previous_revision: u64,
+            event: crate::WorkGraphEvent,
+        ) -> Result<crate::WorkItem, crate::WorkGraphError> {
+            self.inner
+                .update_item_cas(item, expected_previous_revision, event)
+                .await
+        }
+
+        async fn claim_item_atomically(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            request: crate::ClaimWorkItemRequest,
+            observed_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<crate::WorkItem>, crate::WorkGraphError> {
+            self.inner
+                .claim_item_atomically(realm_id, namespace, request, observed_at)
+                .await
+        }
+
+        async fn update_item_and_attention_cas(
+            &self,
+            item: crate::WorkItem,
+            expected_previous_revision: u64,
+            item_event: crate::WorkGraphEvent,
+            attention_updates: Vec<(crate::WorkAttentionBinding, u64, crate::WorkGraphEvent)>,
+        ) -> Result<crate::WorkItem, crate::WorkGraphError> {
+            self.inner
+                .update_item_and_attention_cas(
+                    item,
+                    expected_previous_revision,
+                    item_event,
+                    attention_updates,
+                )
+                .await
+        }
+
+        async fn get_item(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            id: &crate::WorkItemId,
+        ) -> Result<Option<crate::WorkItem>, crate::WorkGraphError> {
+            self.inner.get_item(realm_id, namespace, id).await
+        }
+
+        async fn list_items(
+            &self,
+            filter: crate::WorkItemFilter,
+        ) -> Result<Vec<crate::WorkItem>, crate::WorkGraphError> {
+            self.count_namespace_read();
+            self.inner.list_items(filter).await
+        }
+
+        async fn read_namespace_graph(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<
+            (
+                chrono::DateTime<chrono::Utc>,
+                Vec<crate::WorkItem>,
+                Vec<crate::types::WorkEdge>,
+            ),
+            crate::WorkGraphError,
+        > {
+            self.count_namespace_read();
+            self.inner.read_namespace_graph(realm_id, namespace).await
+        }
+
+        async fn read_namespace_snapshot(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<crate::WorkGraphNamespaceRead, crate::WorkGraphError> {
+            self.count_namespace_read();
+            self.inner
+                .read_namespace_snapshot(realm_id, namespace)
+                .await
+        }
+
+        async fn list_attention_matching_bounded(
+            &self,
+            filter: crate::AttentionListRequest,
+            observed_at: chrono::DateTime<chrono::Utc>,
+            limit: usize,
+        ) -> Result<Vec<crate::WorkAttentionBinding>, crate::WorkGraphError> {
+            self.inner
+                .list_attention_matching_bounded(filter, observed_at, limit)
+                .await
+        }
+
+        async fn insert_edge(
+            &self,
+            edge: crate::types::WorkEdge,
+            event: crate::WorkGraphEvent,
+        ) -> Result<crate::types::WorkEdge, crate::WorkGraphError> {
+            self.inner.insert_edge(edge, event).await
+        }
+
+        async fn insert_edge_validated(
+            &self,
+            edge: crate::types::WorkEdge,
+            event: crate::WorkGraphEvent,
+        ) -> Result<crate::types::WorkEdge, crate::WorkGraphError> {
+            self.inner.insert_edge_validated(edge, event).await
+        }
+
+        async fn list_edges(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<Vec<crate::types::WorkEdge>, crate::WorkGraphError> {
+            self.count_namespace_read();
+            self.inner.list_edges(realm_id, namespace).await
+        }
+
+        async fn list_edges_touching(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            item_ids: &[crate::WorkItemId],
+        ) -> Result<Vec<crate::types::WorkEdge>, crate::WorkGraphError> {
+            self.inner
+                .list_edges_touching(realm_id, namespace, item_ids)
+                .await
+        }
+
+        async fn list_events(
+            &self,
+            filter: crate::WorkGraphEventFilter,
+        ) -> Result<Vec<crate::WorkGraphEvent>, crate::WorkGraphError> {
+            let events = self.inner.list_events(filter).await?;
+            self.events_handed_out
+                .fetch_add(events.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(events)
+        }
+
+        async fn latest_event_seq(
+            &self,
+            filter: crate::WorkGraphEventFilter,
+        ) -> Result<Option<i64>, crate::WorkGraphError> {
+            self.inner.latest_event_seq(filter).await
+        }
+    }
+
+    /// A RECEIPT SAYS WHAT THE SERVICE DID, NOT WHICH TOOL WAS CALLED. A
+    /// claim of a parent whose failed child its policy propagates does not
+    /// claim it: the service closes the parent as failed and answers that
+    /// item. The receipt's `changed` is then `closed`, with the terminal
+    /// status and no owner, and never `claimed`. A claim that claims still
+    /// answers `claimed` with its owner.
+    #[tokio::test]
+    async fn a_claim_that_closes_a_parent_by_its_child_policy_answers_closed() {
+        let surface =
+            WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
+        let owner = json!({ "key": { "kind": "agent", "id": "review-worker" } });
+        let (parent, _) = surface_call(
+            &surface,
+            "workgraph_create",
+            json!({
+                "title": "a parent that fails with a failed child",
+                "failed_child_join_policy": "propagate",
+            }),
+        )
+        .await;
+        let (parent_id, _) = written(&parent);
+        let (child, _) = surface_call(
+            &surface,
+            "workgraph_create",
+            json!({ "title": "the child that fails" }),
+        )
+        .await;
+        let (child_id, child_revision) = written(&child);
+        linked(&surface, "parent", &child_id, &parent_id).await;
+        let (failed, _) = surface_call(
+            &surface,
+            "workgraph_close",
+            json!({ "id": child_id, "expected_revision": child_revision, "status": "failed" }),
+        )
+        .await;
+        assert_eq!(failed["receipt"]["changed"]["kind"], "closed", "{failed}");
+
+        let parent_revision = revision_of(&surface, &parent_id).await;
+        let (answer, _) = surface_call(
+            &surface,
+            "workgraph_claim",
+            json!({ "id": parent_id, "expected_revision": parent_revision, "owner": owner }),
+        )
+        .await;
+        let receipt = &answer["receipt"];
+        assert_eq!(receipt["status"], "failed", "{answer}");
+        assert!(receipt.get("owner").is_none(), "{answer}");
+        assert_eq!(
+            receipt["changed"],
+            json!({ "kind": "closed" }),
+            "the service closed the parent and claimed nothing: {answer}"
+        );
+        let (read, _) = surface_call(&surface, "workgraph_get", json!({ "id": parent_id })).await;
+        assert_eq!(read["item"]["status"], "failed");
+        assert_eq!(read["item"]["revision"], receipt["revision"]);
+
+        // The claim that claims.
+        let (free, _) = surface_call(
+            &surface,
+            "workgraph_create",
+            json!({ "title": "an item with no children" }),
+        )
+        .await;
+        let (free_id, free_revision) = written(&free);
+        let (claimed, _) = surface_call(
+            &surface,
+            "workgraph_claim",
+            json!({ "id": free_id, "expected_revision": free_revision, "owner": owner }),
+        )
+        .await;
+        assert_eq!(
+            claimed["receipt"]["changed"]["kind"], "claimed",
+            "{claimed}"
+        );
+        assert_eq!(claimed["receipt"]["owner"]["id"], "review-worker");
+    }
+
+    /// A RECEIPT'S SEQUENCE NEVER COSTS A READ OF THE NAMESPACE'S HISTORY.
+    /// The store here answers which event a write appended by the trait's
+    /// provided method and counts the events it hands out. After a thousand
+    /// writes in the namespace, a create's receipt and an update's receipt
+    /// each still carry the sequence of their own event, and neither read
+    /// was handed more than the few hundred newest events, however long the
+    /// history is. (A create has no earlier revision to end the read at.)
+    #[tokio::test]
+    async fn a_receipts_sequence_reads_no_more_than_the_newest_events() {
+        let store = Arc::new(CountingStore::default());
+        let surface = WorkGraphToolSurface::new(WorkGraphService::new(store.clone()));
+        let (first, _) = surface_call(
+            &surface,
+            "workgraph_create",
+            json!({ "title": "the item the history is made on" }),
+        )
+        .await;
+        let (busy, mut revision) = written(&first);
+        for n in 0..1000 {
+            let (answer, _) = surface_call(
+                &surface,
+                "workgraph_update",
+                json!({ "id": busy, "expected_revision": revision, "title": format!("title {n}") }),
+            )
+            .await;
+            revision = written(&answer).1;
+        }
+
+        let before = store.events_handed_out();
+        let (created, _) = surface_call(
+            &surface,
+            "workgraph_create",
+            json!({ "title": "created after a long history" }),
+        )
+        .await;
+        let handed_for_the_create = store.events_handed_out() - before;
+        let seq = created["receipt"]["seq"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("the create's receipt carries its event: {created}"));
+        assert!(
+            handed_for_the_create <= 300,
+            "a create's receipt read {handed_for_the_create} events of a history of over a thousand"
+        );
+
+        let (created_id, created_revision) = written(&created);
+        let before = store.events_handed_out();
+        let (updated, _) = surface_call(
+            &surface,
+            "workgraph_update",
+            json!({ "id": created_id, "expected_revision": created_revision, "priority": "high" }),
+        )
+        .await;
+        let handed_for_the_update = store.events_handed_out() - before;
+        assert!(
+            updated["receipt"]["seq"]
+                .as_i64()
+                .is_some_and(|next| next > seq),
+            "the update's event is after the create's: {updated}"
+        );
+        assert!(
+            handed_for_the_update <= 300,
+            "an update's receipt read {handed_for_the_update} events of a history of over a thousand"
+        );
+    }
+
+    /// A READ OF AN ITEM WITH ITS LINKS READS THE LINKED ITEMS, NOT THE
+    /// NAMESPACE. In a namespace of several hundred items, one read of a
+    /// parent with `include_links` answers its children with their owner,
+    /// evidence count and readiness (one child is blocked by an item the
+    /// parent is not linked to, and is not ready), and the store was asked
+    /// for no list of the namespace's items, no graph and no snapshot.
+    #[tokio::test]
+    async fn workgraph_get_with_links_reads_no_whole_namespace() {
+        let store = Arc::new(CountingStore::default());
+        let surface = WorkGraphToolSurface::new(WorkGraphService::new(store.clone()));
+        for n in 0..300 {
+            surface_call(
+                &surface,
+                "workgraph_create",
+                json!({ "title": format!("an item elsewhere in the namespace {n}") }),
+            )
+            .await;
+        }
+        let create = |title: &'static str| {
+            let surface = &surface;
+            async move {
+                let (answer, _) =
+                    surface_call(surface, "workgraph_create", json!({ "title": title })).await;
+                written(&answer).0
+            }
+        };
+        let parent = create("the checklist").await;
+        let free = create("an entry that can be taken").await;
+        let waiting = create("an entry that waits for a blocker").await;
+        let blocker = create("the blocker, linked to the entry only").await;
+        linked(&surface, "parent", &free, &parent).await;
+        linked(&surface, "parent", &waiting, &parent).await;
+        linked(&surface, "blocks", &blocker, &waiting).await;
+
+        let before = store.namespace_reads();
+        let (read, _) = surface_call(
+            &surface,
+            "workgraph_get",
+            json!({ "id": parent, "include_links": true }),
+        )
+        .await;
+        assert_eq!(
+            store.namespace_reads(),
+            before,
+            "the read of an item with its links asked the store for a whole namespace"
+        );
+        assert_eq!(read["links_total"], 2, "{read}");
+        let ready_of = |id: &str| {
+            read["links"]
+                .as_array()
+                .expect("links")
+                .iter()
+                .find(|link| link["id"] == id)
+                .unwrap_or_else(|| panic!("the link to {id}: {read}"))["ready"]
+                .clone()
+        };
+        assert_eq!(ready_of(&free), json!(true), "{read}");
+        assert_eq!(
+            ready_of(&waiting),
+            json!(false),
+            "an entry whose blocker is open is not ready: {read}"
+        );
+        // The blocker is no link of the parent's, and is not answered.
+        assert!(
+            !read.to_string().contains(blocker.as_str()),
+            "the read answers an item that is not linked to the parent: {read}"
+        );
+    }
+
+    /// One goal bound to a session, and the session's surface for it.
+    async fn scoped_goal(
+        service: &WorkGraphService,
+        title: &str,
+        session: &str,
+        mode: WorkAttentionMode,
+        completion_policy: WorkCompletionPolicy,
+        delegated_authority: AttentionDelegatedAuthority,
+    ) -> crate::GoalCreateResult {
+        service
+            .create_goal(GoalCreateRequest {
+                failed_child_join_policy: Default::default(),
+                cancelled_child_join_policy: Default::default(),
+                priority: Default::default(),
+                labels: Default::default(),
+                due_at: None,
+                not_before: None,
+                snoozed_until: None,
+                external_refs: Vec::new(),
+                evidence_refs: Vec::new(),
+                status: None,
+                realm_id: None,
+                namespace: None,
+                title: title.to_string(),
+                description: None,
+                target: GoalAttentionTarget::Session {
+                    session_id: meerkat_core::SessionId::parse(session).expect("valid session id"),
+                },
+                mode,
+                completion_policy,
+                delegated_authority,
+                projection_policy: AttentionProjectionPolicy::default(),
+            })
+            .await
+            .expect("create goal")
+    }
+
+    /// The surface of the session a goal is bound to, as the goal stands now.
+    async fn scoped_surface(
+        service: &WorkGraphService,
+        binding_id: &crate::WorkAttentionBindingId,
+    ) -> WorkGraphToolSurface {
+        let projection = service
+            .attention_projection(crate::AttentionProjectionRequest {
+                binding_id: binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .expect("projection")
+            .projection;
+        WorkGraphToolSurface::with_attention_projection(service.clone(), projection)
+    }
+
+    /// A SESSION CONFINED TO ONE ITEM READS NOTHING OF ANOTHER ITEM THROUGH
+    /// THE LINKS. An attention-scoped session may read its own item and no
+    /// other. Asked for the item's links, its read answers of a link to an
+    /// item its projection names (a parent) the link's kind, direction and
+    /// that id, and nothing of the item itself: no title, status, owner,
+    /// due time, evidence count or readiness. A link to any other item is
+    /// not answered and not counted. So the answer is the same, byte for
+    /// byte, whether such an item is not linked at all, is linked and open,
+    /// or is linked and closed.
+    #[tokio::test]
+    async fn a_confined_session_reads_nothing_of_a_linked_item_outside_its_confinement() {
+        let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+        let host = WorkGraphToolSurface::new(service.clone());
+        let goal = scoped_goal(
+            &service,
+            "The item the session is bound to",
+            "019e63c2-0000-7000-8000-000000000041",
+            WorkAttentionMode::Review,
+            WorkCompletionPolicy::SelfAttest,
+            AttentionDelegatedAuthority::AddEvidence,
+        )
+        .await;
+        let goal_id = goal.item.id.as_str().to_string();
+        let (parent, _) = surface_call(
+            &host,
+            "workgraph_create",
+            json!({ "title": "A PARENT TITLE the session is not given" }),
+        )
+        .await;
+        let (parent_id, _) = written(&parent);
+        linked(&host, "parent", &goal_id, &parent_id).await;
+        let (outside, _) = surface_call(
+            &host,
+            "workgraph_create",
+            json!({ "title": "AN OUTSIDE TITLE the session is not given" }),
+        )
+        .await;
+        let (outside_id, outside_revision) = written(&outside);
+
+        let read = |world: &'static str| {
+            let service = &service;
+            let binding_id = &goal.attention.binding_id;
+            let goal_id = goal_id.clone();
+            async move {
+                let surface = scoped_surface(service, binding_id).await;
+                let text = surface_text(
+                    &surface,
+                    "workgraph_get",
+                    json!({ "id": goal_id, "include_links": true }),
+                )
+                .await;
+                assert!(
+                    !text.contains("TITLE"),
+                    "{world}: the confined read answers another item's title: {text}"
+                );
+                text
+            }
+        };
+
+        let not_linked = read("the outside item is not linked").await;
+        let answer: Value = serde_json::from_str(&not_linked).expect("json");
+        assert_eq!(
+            answer["links"],
+            json!([{ "kind": "parent", "direction": "outgoing", "id": parent_id }]),
+            "of the parent its projection names, the link and the id only: {answer}"
+        );
+        assert_eq!(answer["links_total"], 1, "{answer}");
+
+        linked(&host, "related", &goal_id, &outside_id).await;
+        let linked_and_open = read("the outside item is linked and open").await;
+        assert_eq!(
+            linked_and_open, not_linked,
+            "a link to an item outside the confinement shows in the confined read"
+        );
+        assert!(!linked_and_open.contains(outside_id.as_str()));
+
+        surface_call(
+            &host,
+            "workgraph_close",
+            json!({ "id": outside_id, "expected_revision": outside_revision, "status": "completed" }),
+        )
+        .await;
+        let linked_and_closed = read("the outside item is linked and closed").await;
+        assert_eq!(
+            linked_and_closed, not_linked,
+            "the state of an item outside the confinement shows in the confined read"
+        );
+
+        // The host's own read of the same item answers both links in full.
+        let (whole, _) = surface_call(
+            &host,
+            "workgraph_get",
+            json!({ "id": goal_id, "include_links": true }),
+        )
+        .await;
+        assert_eq!(whole["links_total"], 2, "{whole}");
+        assert!(whole.to_string().contains("AN OUTSIDE TITLE"));
+    }
+
+    /// THE SCOPED CLOSE ANSWERS WHAT EVERY CLOSE ANSWERS. A session that may
+    /// close its goal closes it through the goal's own entry. The call
+    /// answers the close's receipt; with `answer: "full"` the whole closed
+    /// item; and a call that names another answer is refused before
+    /// anything is written.
+    #[tokio::test]
+    async fn the_scoped_close_answers_its_receipt_or_the_whole_item() {
+        let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+        let close = |answer: Option<&'static str>, session: &'static str| {
+            let service = &service;
+            async move {
+                let goal = scoped_goal(
+                    service,
+                    "A goal its session may close",
+                    session,
+                    WorkAttentionMode::Pursue,
+                    WorkCompletionPolicy::SelfAttest,
+                    AttentionDelegatedAuthority::CloseIfPolicyAllows,
+                )
+                .await;
+                let surface = scoped_surface(service, &goal.attention.binding_id).await;
+                let mut args = json!({
+                    "id": goal.item.id,
+                    "expected_revision": goal.item.revision,
+                    "status": "completed",
+                });
+                if let Some(answer) = answer {
+                    args["answer"] = json!(answer);
+                }
+                let raw = serde_json::value::RawValue::from_string(args.to_string()).unwrap();
+                let outcome = surface
+                    .dispatch(ToolCallView {
+                        id: "call-scoped-close",
+                        name: "workgraph_close",
+                        args: &raw,
+                    })
+                    .await;
+                (goal, outcome)
+            }
+        };
+
+        let (goal, outcome) = close(None, "019e63c2-0000-7000-8000-000000000051").await;
+        let answer: Value =
+            serde_json::from_str(&outcome.expect("the scoped close").result.text_content())
+                .expect("json");
+        let receipt = &answer["receipt"];
+        assert!(answer.get("item").is_none(), "{answer}");
+        assert_eq!(receipt["id"], json!(goal.item.id), "{answer}");
+        assert_eq!(receipt["status"], "completed", "{answer}");
+        assert_eq!(receipt["changed"], json!({ "kind": "closed" }), "{answer}");
+        assert!(
+            receipt["revision"]
+                .as_u64()
+                .is_some_and(|revision| revision > goal.item.revision),
+            "{answer}"
+        );
+
+        let (goal, outcome) = close(Some("full"), "019e63c2-0000-7000-8000-000000000052").await;
+        let answer: Value =
+            serde_json::from_str(&outcome.expect("the scoped close").result.text_content())
+                .expect("json");
+        assert!(answer.get("receipt").is_none(), "{answer}");
+        assert_eq!(answer["item"]["id"], json!(goal.item.id), "{answer}");
+        assert_eq!(answer["item"]["status"], "completed", "{answer}");
+        assert_eq!(answer["item"]["title"], "A goal its session may close");
+
+        let (goal, outcome) =
+            close(Some("everything"), "019e63c2-0000-7000-8000-000000000053").await;
+        let refusal = outcome.expect_err("an answer that is neither word is refused");
+        assert!(
+            matches!(refusal, ToolError::InvalidArguments { .. }),
+            "{refusal:?}"
+        );
+        let stored = service
+            .get(None, None, goal.item.id.clone())
+            .await
+            .expect("the goal");
+        assert_eq!(
+            stored.revision, goal.item.revision,
+            "the refused call wrote"
+        );
+        assert_eq!(stored.status, crate::WorkStatus::Open);
+    }
+
+    /// A MEASUREMENT, not a row: what a create's receipt and a read of an
+    /// item with its links cost on the SQLite store at two sizes of the
+    /// namespace. Run by name with the ignored tests and the output shown;
+    /// it prints one line for each size.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    #[ignore = "a measurement: prints the cost of a create's receipt and of a read with links at two namespace sizes"]
+    async fn measure_a_create_receipt_and_a_read_with_links_at_two_namespace_sizes() {
+        for events in [10_usize, 10_000] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = crate::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+                .expect("open the store");
+            let surface = WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(store)));
+            let create = |title: String| {
+                let surface = &surface;
+                async move {
+                    let (answer, _) =
+                        surface_call(surface, "workgraph_create", json!({ "title": title })).await;
+                    written(&answer)
+                }
+            };
+            let (parent, _) = create("the checklist".to_string()).await;
+            for n in 0..3 {
+                let (entry, _) = create(format!("entry {n}")).await;
+                linked(&surface, "parent", &entry, &parent).await;
+            }
+            // The rest of the namespace: a tenth of the events are items
+            // with an edge each, the others are writes of one item.
+            let (busy, mut revision) = create("the item most writes are made on".to_string()).await;
+            let mut made = 9_usize;
+            let mut previous: Option<String> = None;
+            while made < events {
+                if made.is_multiple_of(10) {
+                    let (other, _) = create(format!("an item elsewhere {made}")).await;
+                    if let Some(previous) = previous.replace(other.clone()) {
+                        linked(&surface, "related", &previous, &other).await;
+                        made += 1;
+                    }
+                } else {
+                    let (answer, _) = surface_call(
+                        &surface,
+                        "workgraph_update",
+                        json!({ "id": busy, "expected_revision": revision, "title": format!("title {made}") }),
+                    )
+                    .await;
+                    revision = written(&answer).1;
+                }
+                made += 1;
+            }
+
+            let rounds = 50_u32;
+            let started = std::time::Instant::now();
+            for n in 0..rounds {
+                let (answer, _) = surface_call(
+                    &surface,
+                    "workgraph_create",
+                    json!({ "title": format!("measured create {n}") }),
+                )
+                .await;
+                assert!(answer["receipt"]["seq"].is_i64(), "{answer}");
+            }
+            let create_micros = started.elapsed().as_micros() / u128::from(rounds);
+            // The same write asked for the whole item: no receipt is made,
+            // so the difference is what the receipt costs.
+            let started = std::time::Instant::now();
+            for n in 0..rounds {
+                let (answer, _) = surface_call(
+                    &surface,
+                    "workgraph_create",
+                    json!({ "title": format!("measured whole create {n}"), "answer": "full" }),
+                )
+                .await;
+                assert!(answer["item"]["id"].is_string(), "{answer}");
+            }
+            let whole_micros = started.elapsed().as_micros() / u128::from(rounds);
+            // The plain read of the same item: what one read of the store
+            // costs at this size, before any link is asked for.
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                let (read, _) =
+                    surface_call(&surface, "workgraph_get", json!({ "id": parent })).await;
+                assert!(read.get("links").is_none(), "{read}");
+            }
+            let get_micros = started.elapsed().as_micros() / u128::from(rounds);
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                let (read, _) = surface_call(
+                    &surface,
+                    "workgraph_get",
+                    json!({ "id": parent, "include_links": true }),
+                )
+                .await;
+                assert_eq!(read["links_total"], 3, "{read}");
+            }
+            let links_micros = started.elapsed().as_micros() / u128::from(rounds);
+            eprintln!(
+                "MEASURED sqlite namespace of about {events} events: a create with its receipt {create_micros} microseconds, the same create answered whole {whole_micros} microseconds, a plain read of an item {get_micros} microseconds, a read of an item with its three links {links_micros} microseconds (mean of {rounds})"
+            );
         }
     }
 

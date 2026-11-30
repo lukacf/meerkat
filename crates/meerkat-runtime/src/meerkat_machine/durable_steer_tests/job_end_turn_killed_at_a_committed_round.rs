@@ -16,9 +16,10 @@
 //! rows kept, and the queued prompt dequeued and run as a turn of its own.
 //!
 //! The tail and the applied row are stood by the rig, as in the neighbouring
-//! restart rows: the scripted runner commits no session document. The first
-//! dispatch, the registration, the recovery and the loop are the runtime's
-//! own.
+//! restart rows: the scripted runner commits no session document, and it has
+//! no session service, so the row calls the session's tail recovery itself
+//! where a start calls it. The first dispatch, the registration, both
+//! recoveries and the loop are the runtime's own.
 
 use super::*;
 
@@ -110,6 +111,9 @@ struct AfterTheRestart {
     job_end_in_the_driver: bool,
     /// Whether the store still holds the job-end continuation's row.
     job_end_row_in_the_store: bool,
+    /// Whether the start's tail recovery closed the run's tail as an
+    /// interrupted run's.
+    closed_as_interrupted: bool,
     /// The run whose provisional tail still stands, if any.
     standing_tail: Option<RunId>,
     /// What the executor was asked to run.
@@ -195,15 +199,31 @@ async fn a_job_end_turn_killed_at_a_committed_round_is_closed_and_the_queued_pro
     // the run open.
     std::mem::forget(crashed);
 
-    // A new process: registration and recovery, then the loop.
-    let rig = DurableSteerRig::with_adapter_for_session(
-        Arc::new(
-            MeerkatMachine::persistent_without_blobs(Arc::clone(&store))
-                .expect("persistent machine"),
-        ),
-        session_id.clone(),
-    )
-    .await;
+    // A new process. Its registration recovers the session's inputs; the
+    // session's own tail recovery then runs, called here as the session
+    // service calls it at a start (the scripted runner has no session
+    // service); then the loop.
+    let next = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let _bindings = next
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    let resumable_run = next.resumable_run_id(&session_id).await;
+    let tail_recovery = crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
+        .await
+        .expect("the start's tail recovery answers");
+    let closed_as_interrupted = matches!(
+        tail_recovery,
+        crate::recovery::DurableTailRecoveryOutcome::Committed {
+            disposition:
+                crate::meerkat_machine::dsl::DurableTailRecoveryDisposition::RepairAndCommitInterrupted,
+            ..
+        }
+    );
+    let rig =
+        DurableSteerRig::with_adapter_for_session(Arc::clone(&next), session_id.clone()).await;
     // The loop has a bound to start the queued prompt's turn. What it holds
     // then is read whether or not the turn started.
     let mut observable = rig.script.applies_observable.subscribe();
@@ -213,13 +233,14 @@ async fn a_job_end_turn_killed_at_a_committed_round_is_closed_and_the_queued_pro
     )
     .await;
     let after = AfterTheRestart {
-        resumable_run: rig.adapter.resumable_run_id(&rig.session_id).await,
+        resumable_run,
         job_end_in_the_driver: rig.stored(&job_end_id).await.is_some(),
         job_end_row_in_the_store: store
             .load_input_state(&runtime_id, &job_end_id)
             .await
             .expect("read the job-end turn's row")
             .is_some(),
+        closed_as_interrupted,
         standing_tail: standing_tail_run(&store, &session_id).await,
         dispatched: dispatches(&rig),
     };
@@ -229,6 +250,7 @@ async fn a_job_end_turn_killed_at_a_committed_round_is_closed_and_the_queued_pro
             resumable_run: None,
             job_end_in_the_driver: false,
             job_end_row_in_the_store: false,
+            closed_as_interrupted: true,
             standing_tail: None,
             dispatched: vec![(
                 Some(RuntimeExecutionKind::ContentTurn),
@@ -236,8 +258,9 @@ async fn a_job_end_turn_killed_at_a_committed_round_is_closed_and_the_queued_pro
             )],
         },
         "recovery discards the job-end continuation, the killed run's only input, so the run is \
-         settled: it is not marked resumable, its tail is closed, and the prompt queued behind \
-         it is dequeued and runs as a turn of its own"
+         settled: it is not marked resumable, the start's tail recovery closes its tail as an \
+         interrupted run's, and the prompt queued behind it is dequeued and runs as a turn of \
+         its own (the tail recovery answered {tail_recovery:?})"
     );
 
     // The tail is closed as an interrupted run's: every row the run

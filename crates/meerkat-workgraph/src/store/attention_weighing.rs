@@ -287,6 +287,13 @@ pub(crate) enum AttentionLedgerNotEnrolled {
     /// The file's ledger is of a version this binary does not know. This
     /// binary neither reads nor writes it, and nothing was written.
     UnknownVersion { version: i64 },
+    /// The commit call of the creation failed. Whether the ledger was
+    /// created is NOT known: the call can fail after the head became
+    /// durable as well as before. It is never the store failure below, which
+    /// wrote nothing. The host reads the head again before anything else;
+    /// its next start does: it finds the ledger, enrolled or closed, or
+    /// creates it. `detail` is the storage engine's text, for a log.
+    CommitNotKnown { detail: String },
     /// The store failed.
     Store(Box<WorkGraphError>),
 }
@@ -310,6 +317,10 @@ impl std::fmt::Display for AttentionLedgerNotEnrolled {
             Self::UnknownVersion { version } => write!(
                 f,
                 "the attention weighing ledger is of version {version}, which this binary does not know; it was neither read nor written. Start the release that wrote it, or a later one"
+            ),
+            Self::CommitNotKnown { detail } => write!(
+                f,
+                "the commit call of the attention weighing ledger's creation failed and whether the ledger was created is not known; read its head again: {detail}"
             ),
             Self::Store(error) => {
                 write!(f, "the store of the attention weighing ledger failed: {error}")
@@ -4316,24 +4327,28 @@ pub(crate) fn forced_ledger_commit_failure_is_spent() -> bool {
 /// and never the store failure every other storage error maps to.
 #[cfg(not(target_arch = "wasm32"))]
 fn commit_ledger(tx: Transaction<'_>) -> Result<(), AttentionLedgerError> {
-    let not_known = |detail: String| AttentionLedgerError::CommitNotKnown { detail };
+    commit_ledger_call(tx).map_err(|detail| AttentionLedgerError::CommitNotKnown { detail })
+}
+
+/// The commit call itself, for every transaction of the ledger: `Err` holds
+/// the storage engine's text of a call that failed, after which whether the
+/// transaction committed is not known. Each caller gives it the typed
+/// answer of its own error type; none maps it to a store failure.
+#[cfg(not(target_arch = "wasm32"))]
+fn commit_ledger_call(tx: Transaction<'_>) -> Result<(), String> {
     #[cfg(test)]
     match FORCED_COMMIT_FAILURE.with(std::cell::Cell::take) {
         Some(ForcedCommitFailure::BeforeItCommits) => {
             drop(tx);
-            return Err(not_known(
-                "a row failed the commit call before it committed".to_string(),
-            ));
+            return Err("a row failed the commit call before it committed".to_string());
         }
         Some(ForcedCommitFailure::AfterItCommitted) => {
-            tx.commit().map_err(|error| not_known(error.to_string()))?;
-            return Err(not_known(
-                "a row failed the commit call after it committed".to_string(),
-            ));
+            tx.commit().map_err(|error| error.to_string())?;
+            return Err("a row failed the commit call after it committed".to_string());
         }
         None => {}
     }
-    tx.commit().map_err(|error| not_known(error.to_string()))
+    tx.commit().map_err(|error| error.to_string())
 }
 
 /// End a weighing call's transaction. An answer that is an error commits
@@ -4583,10 +4598,12 @@ impl SqliteWorkGraphStore {
     /// for that identity and commits the head with that fact. A store that
     /// holds no witness, or whose witness refuses, gets its ledger closed:
     /// it starts nothing until a declared restore. An existing ledger is
-    /// left as it is and is enrolled by a declared restore only.
+    /// left as it is and is enrolled by a declared restore only. A failed
+    /// commit call answers `AttentionLedgerError::CommitNotKnown`: whether
+    /// the ledger was created is then not known, and the head is read again.
     pub(crate) fn ensure_attention_weighing_ledger(
         &self,
-    ) -> Result<AttentionLedgerCreation, WorkGraphError> {
+    ) -> Result<AttentionLedgerCreation, AttentionLedgerError> {
         let witness = self.attention_continuity_witness();
         self.with_connection(|conn| {
             meerkat_sqlite::apply_domain_migrations(conn, &ATTENTION_WEIGHING_DOMAIN)
@@ -4595,9 +4612,10 @@ impl SqliteWorkGraphStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(ledger_store_error)?;
             let creation = create_ledger_in_transaction(&tx, witness)?;
-            tx.commit().map_err(ledger_store_error)?;
-            Ok(creation)
-        })
+            // A failed commit call: whether the ledger was created is not
+            // known, and that is the answer, never a store failure.
+            Ok(commit_ledger(tx).map(|()| creation))
+        })?
     }
 
     /// The creation for a host that opted in to starting attention turns.
@@ -4683,13 +4701,17 @@ impl SqliteWorkGraphStore {
                 AttentionLedgerCreation::Existed => {
                     return existing_ledger_for_an_opted_in_host(ledger_head_facts(&tx));
                 }
-                AttentionLedgerCreation::CreatedEnrolled => {
-                    tx.commit().map_err(ledger_store_error)?;
-                    Ok(AttentionEnrolledLedger::Created)
-                }
+                // A failed commit call, here and below: whether the head
+                // was created is not known, and that is the answer.
+                AttentionLedgerCreation::CreatedEnrolled => match commit_ledger_call(tx) {
+                    Ok(()) => Ok(AttentionEnrolledLedger::Created),
+                    Err(detail) => Err(AttentionLedgerNotEnrolled::CommitNotKnown { detail }),
+                },
                 AttentionLedgerCreation::CreatedClosed { .. } if holds_earlier_rows => {
-                    tx.commit().map_err(ledger_store_error)?;
-                    Err(AttentionLedgerNotEnrolled::CreatedClosedOverEarlierRows)
+                    match commit_ledger_call(tx) {
+                        Ok(()) => Err(AttentionLedgerNotEnrolled::CreatedClosedOverEarlierRows),
+                        Err(detail) => Err(AttentionLedgerNotEnrolled::CommitNotKnown { detail }),
+                    }
                 }
                 // A first creation the witness refused: the transaction is
                 // let go and no ledger is created.
@@ -4748,6 +4770,10 @@ impl SqliteWorkGraphStore {
             }
             Err(AttentionLedgerError::Store(error)) => {
                 Err(AttentionLedgerNotEnrolled::Store(error))
+            }
+            // Never folded into the store failure below.
+            Err(AttentionLedgerError::CommitNotKnown { detail }) => {
+                Err(AttentionLedgerNotEnrolled::CommitNotKnown { detail })
             }
             Err(other) => Err(AttentionLedgerNotEnrolled::Store(Box::new(
                 WorkGraphError::Store(format!(
@@ -10165,6 +10191,142 @@ pub(super) mod tests {
             scene.store.attention_ledger_head().expect("the head").epoch,
             head.epoch,
             "read again: no epoch was raised"
+        );
+    }
+
+    /// THE CREATING ENTRIES ANSWER IT TOO. A commit call whose result is not
+    /// known is a typed fact at every commit call of the ledger, not at the
+    /// weighing acts alone. The creation, the creation for a host that
+    /// opted in (its enrolled head and its closed head over earlier rows)
+    /// and a host's start each answer their own typed "not known" for a
+    /// failed commit call, never a store failure; the head read again tells
+    /// which it was; and the next call finds what the failed one left, or
+    /// makes it. The commit call is failed through the ledger's own seam.
+    #[tokio::test]
+    async fn attention_ledger_creation_answers_a_failed_commit_call_as_not_known() {
+        use super::super::AttentionLedgerHostStartOutcome as Outcome;
+        use super::{
+            ForcedCommitFailure, fail_the_next_ledger_commit_call as fail_the_next_commit_call,
+            forced_ledger_commit_failure_is_spent as seam_is_spent,
+        };
+
+        // The creation: not committed, then made by the next call.
+        let scene = Durable::new(false);
+        fail_the_next_commit_call(ForcedCommitFailure::BeforeItCommits);
+        let failed = scene.store.ensure_attention_weighing_ledger();
+        assert!(
+            matches!(failed, Err(AttentionLedgerError::CommitNotKnown { .. })),
+            "{failed:?}"
+        );
+        assert!(
+            seam_is_spent(),
+            "the creation's own commit call was the one failed"
+        );
+        let head = scene.store.attention_ledger_head();
+        assert!(
+            matches!(head, Err(AttentionLedgerError::NoLedger)),
+            "read again: no ledger was created, got {head:?}"
+        );
+        let created = scene.store.ensure_attention_weighing_ledger();
+        assert!(
+            matches!(created, Ok(AttentionLedgerCreation::CreatedEnrolled)),
+            "{created:?}"
+        );
+
+        // The creation: committed, and the call still fails.
+        let scene = Durable::new(false);
+        fail_the_next_commit_call(ForcedCommitFailure::AfterItCommitted);
+        let failed = scene.store.ensure_attention_weighing_ledger();
+        assert!(
+            matches!(failed, Err(AttentionLedgerError::CommitNotKnown { .. })),
+            "{failed:?}"
+        );
+        assert!(seam_is_spent());
+        let head = scene
+            .store
+            .attention_ledger_head()
+            .expect("read again: the head");
+        assert_eq!((head.epoch, head.enrolled), (1, true));
+        let again = scene.store.ensure_attention_weighing_ledger();
+        assert!(
+            matches!(again, Ok(AttentionLedgerCreation::Existed)),
+            "{again:?}"
+        );
+
+        // The creation for a host that opted in, its enrolled head.
+        let scene = Durable::new(false);
+        fail_the_next_commit_call(ForcedCommitFailure::AfterItCommitted);
+        let failed = scene.store.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(
+                failed,
+                Err(AttentionLedgerNotEnrolled::CommitNotKnown { .. })
+            ),
+            "{failed:?}"
+        );
+        assert!(seam_is_spent());
+        let head = scene
+            .store
+            .attention_ledger_head()
+            .expect("read again: the head");
+        assert_eq!((head.epoch, head.enrolled), (1, true));
+        let again = scene.store.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(again, Ok(AttentionEnrolledLedger::Existed)),
+            "{again:?}"
+        );
+
+        // A host's start over a file with no ledger: the same typed answer,
+        // and the next start is taken.
+        let scene = Durable::new(false);
+        fail_the_next_commit_call(ForcedCommitFailure::BeforeItCommits);
+        let failed = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(
+            matches!(
+                failed,
+                Err(AttentionLedgerNotEnrolled::CommitNotKnown { .. })
+            ),
+            "{failed:?}"
+        );
+        assert!(seam_is_spent());
+        assert!(matches!(
+            scene.store.attention_ledger_head(),
+            Err(AttentionLedgerError::NoLedger)
+        ));
+        let next = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(matches!(next, Ok(Outcome::Taken)), "{next:?}");
+
+        // The closed head over the rows of an earlier ledger whose head was
+        // lost: not committed, then created closed by the next call.
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("its head lost, the commit call failed").await;
+        scene.start_a_turn(&binding, &item).await;
+        scene
+            .raw()
+            .execute("DELETE FROM workgraph_attention_weighing_head", [])
+            .expect("the head removed");
+        let scene = scene.reopen();
+        fail_the_next_commit_call(ForcedCommitFailure::BeforeItCommits);
+        let failed = scene.store.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(
+                failed,
+                Err(AttentionLedgerNotEnrolled::CommitNotKnown { .. })
+            ),
+            "{failed:?}"
+        );
+        assert!(seam_is_spent());
+        assert!(matches!(
+            scene.store.attention_ledger_head(),
+            Err(AttentionLedgerError::NoLedger)
+        ));
+        let closed = scene.store.ensure_attention_weighing_ledger_enrolled();
+        assert!(
+            matches!(
+                closed,
+                Err(AttentionLedgerNotEnrolled::CreatedClosedOverEarlierRows)
+            ),
+            "{closed:?}"
         );
     }
 

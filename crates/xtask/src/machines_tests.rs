@@ -203,6 +203,82 @@ fn an_owner_test_that_fails_fails_the_step_as_a_failure() {
     );
 }
 
+/// A test binary that colours its result line, as the test harness does
+/// under `--color always`, unless its own arguments ask for `--color never`.
+/// The coloured line is the harness's own: `ok` between escape codes.
+#[cfg(all(unix, feature = "machine-authority"))]
+const STAND_IN_CARGO_COLOURS_UNLESS_ASKED_FOR_PLAIN: &str = r#"#!/bin/sh
+plain=no
+previous=
+for argument in "$@"; do
+  if [ "$previous" = "--color" ] && [ "$argument" = "never" ]; then plain=yes; fi
+  previous=$argument
+done
+echo
+echo "running 1 test"
+if [ "$plain" = "yes" ]; then
+  echo "test the_owner_test ... ok"
+  echo
+  echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s"
+else
+  printf 'test the_owner_test ... \033[32mok\033[m\017\n\n'
+  printf 'test result: \033[32mok\033[m\017. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s\n'
+fi
+"#;
+
+/// The step counts the harness's plain result line, so it asks the harness
+/// for plain output itself and does not rely on what its pipe makes the
+/// harness choose.
+#[cfg(all(unix, feature = "machine-authority"))]
+#[test]
+fn the_owner_test_step_asks_the_test_harness_for_plain_output() {
+    let root = root_with_stand_in_cargo(STAND_IN_CARGO_COLOURS_UNLESS_ASKED_FOR_PLAIN);
+    for slug in ["meerkat_machine", "mob_machine"] {
+        let machine = canonical_machine_entry(slug);
+        run_machine_owner_tests(root.path(), &machine).unwrap_or_else(|error| {
+            panic!(
+                "the step must ask for `--color never`, or a coloured result line reads as no \
+                 passed test for {slug}: {error:#}"
+            )
+        });
+    }
+}
+
+/// A read error ends the relay: the whole lines read before it are kept, and
+/// the error is returned, for the step to report once it has waited for the
+/// child.
+#[cfg(feature = "machine-authority")]
+#[test]
+fn owner_test_output_relay_keeps_what_was_read_and_returns_the_read_error() {
+    use std::io::Read as _;
+
+    struct BrokenPipe;
+    impl std::io::Read for BrokenPipe {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the pipe broke",
+            ))
+        }
+    }
+
+    let lines = "running 1 test\ntest result: ok. 1 passed; 0 failed\n";
+
+    let mut kept = String::new();
+    let error = relay_owner_test_output(
+        std::io::BufReader::new(std::io::Cursor::new(lines).chain(BrokenPipe)),
+        &mut kept,
+    )
+    .expect_err("the read error must be returned");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(kept, lines);
+
+    let mut kept = String::new();
+    relay_owner_test_output(std::io::Cursor::new(lines), &mut kept)
+        .expect("a reader that ends is no error");
+    assert_eq!(kept, lines);
+}
+
 /// The decision itself, on the lines a test binary prints: a succeeded
 /// process counts as a pass only when the binary reports a passed test.
 #[cfg(feature = "machine-authority")]
@@ -234,6 +310,10 @@ fn owner_test_outcome_needs_a_passed_test_under_a_succeeded_process() {
         "test result: ok. some passed; 0 failed\n",
         "  test result: ok. 1 passed; 0 failed\n",
         "test result: FAILED. 1 passed; 1 failed\n",
+        // The harness's result line under `--color always`, as it printed
+        // it: the codes sit inside the words the step reads. Not counted;
+        // the step asks for plain output so that this line never comes.
+        "test result: \u{1b}[32mok\u{1b}[m\u{f}. 1 passed; 0 failed; 0 ignored; 0 measured; 127 filtered out\n",
     ] {
         assert_eq!(
             owner_test_outcome(true, silent),

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::{BufRead as _, BufReader, Write as _},
+    io::{BufRead, BufReader, Write as _},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -4974,6 +4974,22 @@ fn owner_test_outcome(process_succeeded: bool, stdout: &str) -> OwnerTestOutcome
     }
 }
 
+/// Shows a test binary's lines as they come and keeps them in `kept`. A read
+/// error ends the relay with the whole lines read before it shown and kept;
+/// the reader is dropped on return, which closes the pipe it read.
+fn relay_owner_test_output(mut reader: impl BufRead, kept: &mut String) -> std::io::Result<()> {
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw)? == 0 {
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(&raw);
+        print!("{line}");
+        kept.push_str(&line);
+    }
+}
+
 fn run_machine_owner_tests(root: &Path, machine: &MachineEntry) -> Result<()> {
     for spec in owner_test_specs_for_machine(&machine.slug) {
         println!(
@@ -4991,9 +5007,15 @@ fn run_machine_owner_tests(root: &Path, machine: &MachineEntry) -> Result<()> {
         } else {
             cmd.arg("--test").arg(spec.target);
         }
+        // `--color never`: the step counts the harness's plain result line
+        // (owner_test_outcome). The harness colours only a terminal by
+        // default and CARGO_TERM_COLOR does not reach it, but the step says
+        // what it reads instead of relying on that.
         cmd.arg("--")
             .arg("--exact")
             .arg("--test-threads=1")
+            .arg("--color")
+            .arg("never")
             .current_dir(root)
             .stdout(Stdio::piped());
 
@@ -5007,23 +5029,21 @@ fn run_machine_owner_tests(root: &Path, machine: &MachineEntry) -> Result<()> {
         // The test binary's lines are shown as they come and kept, so the
         // step can see whether a test passed.
         let mut stdout = String::new();
-        if let Some(pipe) = child.stdout.take() {
-            let mut reader = BufReader::new(pipe);
-            let mut raw = Vec::new();
-            loop {
-                raw.clear();
-                let read = reader
-                    .read_until(b'\n', &mut raw)
-                    .with_context(run_context)?;
-                if read == 0 {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&raw);
-                print!("{line}");
-                stdout.push_str(&line);
-            }
-        }
-        let status = child.wait().with_context(run_context)?;
+        let relayed = match child.stdout.take() {
+            Some(pipe) => relay_owner_test_output(BufReader::new(pipe), &mut stdout),
+            None => Ok(()),
+        };
+        // The child is waited for whatever the read said, so none is left
+        // behind: after a read error the pipe is closed (the reader is gone),
+        // and the child ends on its next write to it or on its own.
+        let status = child.wait();
+        relayed.with_context(|| {
+            format!(
+                "read the output of owner test {}::{}/{} for {}",
+                spec.package, spec.target, spec.filter, machine.schema.machine
+            )
+        })?;
+        let status = status.with_context(run_context)?;
         match owner_test_outcome(status.success(), &stdout) {
             OwnerTestOutcome::Passed => {}
             OwnerTestOutcome::Failed => bail!(

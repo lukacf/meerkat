@@ -1239,6 +1239,16 @@ It commits and returns a stable job ID and enables durable status/list/cancel
 operations. This does not claim that the subprocess survives a host restart:
 the durable record survives and reports the non-resumable worker loss.
 
+A background job and a monitor end with the session that started them. When
+that session is archived (an archive a caller asks for, a mob member's
+retirement, or the old session of a member that is respawned or reset onto a
+fresh one), each of its shell jobs and monitors that has not ended is asked to
+end, as `shell_job_cancel` asks. A job no worker runs is cancelled at once; a
+running job's worker ends its process group at its next lease heartbeat, ten
+seconds apart, and the job ends as `cancelled`. The archive does not wait for
+that. A session that is kept keeps its jobs. A command that has to outlive the
+session that starts it does not belong in a background job of that session.
+
 ### Timeout hierarchy
 
 Tool execution has layered deadlines; the narrowest applicable layer wins.

@@ -170,6 +170,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+- Identity calls (`meta/identity/*`, and an agent's identity tools) no
+  longer treat the members of a mob the host loaded a moment ago as private
+  to a person until the host has read who they are private to. The host
+  reads that just after it loads the mob, and a call that arrived before
+  the read finished took every member this process had not built itself
+  for one private to a person. By the source, and not run on the release
+  without the fix: a peer named in a create or an update was then answered
+  as a name no agent holds (`peer_unknown`), and an agent's list, get or
+  directory did not show it the agents of a mob not yet read. An agent's
+  identity call, and anyone's change or plan that names peers, now waits
+  for the read, at most 2 seconds, as a control request for the mob already
+  does, and is answered from what the read found. A read that has not
+  finished by then is answered as before. The wait is the control request's
+  own, so it also lasts while the host's first reading of any of its mobs
+  (at its start, or of another mob it has just loaded) is on its first
+  attempt: such a call for another mob can wait for that too, within the
+  same 2 seconds. While a mob's read keeps failing, each such call waits
+  its own 2 seconds and is then answered as before, as each control request
+  does. Calls that do not depend on who is private (a host's or a
+  person's reads, and their changes that name no peer) do not wait.
 
 - Console: a key typed into the composer while a reply streams no longer
   reads the document's selection, in a browser that announces a text

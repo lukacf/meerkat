@@ -800,15 +800,15 @@ function turnShownInView(page, index) {
 }
 
 /// What a reading of turnShownInView that did not hold says. Each sentence is
-/// about the LAST reading (the trail tells what came before it), except
-/// "never mounted", which is said only when no frame read the turn unparked.
+/// about the LAST reading (the trail tells what came before it); a parked
+/// last reading also says whether any frame before it read the turn unparked.
 function notShownInView(reading) {
   const last = reading.state === "unread" ? "no reading was made"
     : reading.state === "gone" ? "at the last reading the turn is gone from the transcript"
       : reading.state === "hidden" ? `at the last reading the turn is hidden again (hidden="${reading.hidden}")`
         : reading.state === "parked" ? (reading.everUnparked
           ? `at the last reading the turn is parked again (parked size ${reading.parkedSize}); only this check's own removal of the attribute shows it`
-          : `the window never mounted the turn: every frame read it parked (parked size ${reading.parkedSize}); only this check's own removal of the attribute shows it`)
+          : `at the last reading the turn is parked and no frame read it unparked (parked size ${reading.parkedSize}); only this check's own removal of the attribute shows it`)
           : reading.state === "out of view" ? `at the last reading the turn is out of view (its box runs from ${reading.top} to ${reading.bottom} px, measured down from the transcript's top edge; the transcript is ${reading.viewHeight} px high)`
             : `at the last reading the turn is shown in view, but it was not on every frame of a quiet window (${FACT_QUIET_FRAMES} frames in a row over at least ${FACT_QUIET_MS} ms, the transcript at rest) before the wait ended`;
   const what = reading.error ? `reading the page failed (${reading.error}); ${last}` : last;

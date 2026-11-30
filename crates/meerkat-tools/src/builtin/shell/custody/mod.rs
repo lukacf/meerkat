@@ -1254,14 +1254,6 @@ pub struct PreparedCustodySpawn {
 }
 
 impl PreparedCustodySpawn {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(in crate::builtin::shell) fn spawn_confined(
-        &self,
-        prepared: meerkat_sandbox::PreparedConfinement,
-    ) -> std::io::Result<meerkat_sandbox::ProcessChild> {
-        self.spawn_confined_with_io(prepared, meerkat_sandbox::SpawnIo::default())
-    }
-
     /// Spawn the exact prepared launch behind this custody gate. Stream
     /// selection cannot retarget the bound program, argv, cwd or environment.
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -4525,7 +4525,6 @@ mod tests {
             usage: meerkat_core::types::Usage::default().into(),
             terminal_cause_kind: None,
             assistant_message_id: None,
-            no_action: None,
         }
     }
 
@@ -4534,7 +4533,6 @@ mod tests {
             interaction_id,
             result: output.to_string(),
             structured_output: None,
-            no_action: None,
         }
     }
 
@@ -4792,7 +4790,6 @@ mod tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
-                no_action: None,
             }),
         }
     }
@@ -5854,7 +5851,6 @@ mod tests {
                     skill_diagnostics: None,
                     run_usage: None,
                     request_usage: Vec::new(),
-                    no_action: None,
                 },
             )),
         );

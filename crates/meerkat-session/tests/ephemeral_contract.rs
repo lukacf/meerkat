@@ -118,7 +118,6 @@ impl SessionAgent for MockAgent {
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
-            no_action: None,
         })
     }
 
@@ -408,7 +407,6 @@ fn successful_run_result(session: &Session, text: impl Into<String>) -> RunResul
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
-        no_action: None,
     }
 }
 

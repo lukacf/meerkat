@@ -11614,7 +11614,6 @@ mod tests {
                 interaction_id,
                 result: "done".to_string(),
                 structured_output: None,
-                no_action: None,
             })
             .await
             .unwrap();

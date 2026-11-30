@@ -415,7 +415,6 @@ async fn checkpoint_apply_with_run_result_uses_run_authority_live_and_after_rest
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
-            no_action: None,
         }));
         fixture
             .checkpoint_batch_with_terminal(std::slice::from_ref(&input_id), Some(&terminal))
@@ -507,7 +506,6 @@ async fn earlier_release_pending_run_result_finalizes_after_cold_restart() {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
-        no_action: None,
     }));
     fixture
         .checkpoint_batch_with_terminal(std::slice::from_ref(&input_id), Some(&terminal))
@@ -630,7 +628,6 @@ fn budget_run_result(session_id: &SessionId) -> meerkat_core::types::RunResult {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
-        no_action: None,
     }
 }
 
@@ -1498,7 +1495,6 @@ fn carrier_run_result(session_id: &SessionId, text: &str) -> meerkat_core::types
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
-        no_action: None,
     }
 }
 

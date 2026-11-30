@@ -5454,7 +5454,6 @@ capabilities = [{capability_values}]
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
-            no_action: None,
         };
         let wire: meerkat_contracts::WireRunResult = run.into();
         let json = serde_json::to_value(&wire).expect("wire result should serialize");

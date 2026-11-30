@@ -7674,7 +7674,6 @@ mod tests {
                         interaction_id: interaction_id_for_task,
                         result: "ok".to_string(),
                         structured_output: None,
-                        no_action: None,
                     })
                     .await;
             });
@@ -8143,7 +8142,6 @@ mod tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
-                no_action: None,
             })
         }
     }
@@ -8181,7 +8179,6 @@ mod tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
-                no_action: None,
             })
         }
 

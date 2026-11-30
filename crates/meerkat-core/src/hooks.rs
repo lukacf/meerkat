@@ -323,9 +323,6 @@ impl HookObservation {
                 interaction_id,
                 result,
                 structured_output,
-                // The hook payload carries the interaction's result, not what
-                // the agent declared about it.
-                no_action: _,
             } => Some(Self::InteractionCompleted(HookInteractionCompleted {
                 interaction_id: *interaction_id,
                 result: result.clone(),
@@ -2690,7 +2687,6 @@ mod tests {
             interaction_id,
             result: "done".to_string(),
             structured_output: Some(serde_json::json!({"ok": true})),
-            no_action: None,
         };
         assert!(matches!(
             HookObservation::from_committed_agent_event(&completion),

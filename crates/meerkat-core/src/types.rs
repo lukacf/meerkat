@@ -5273,17 +5273,6 @@ pub struct RunResult {
     /// previous release's shape decodes it, still verifies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<crate::ReasoningEffortReport>,
-    /// The agent's declaration that it takes no action, when it ended the
-    /// turn through the `no_action` tool; absent otherwise. It stands beside
-    /// a completion and never replaces it: the run completed, and this says
-    /// what the agent concluded. It is what the agent declared, not a finding
-    /// that nothing happened: `tool_calls` counts what else the run did.
-    ///
-    /// Stored form, by the rule above: left out of the digests, which do not
-    /// bind it, so a stored row that a release without this member decodes
-    /// (dropping it) still verifies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_action: Option<crate::no_action::NoActionDeclaration>,
 }
 
 /// Reference to an artifact stored externally

@@ -14200,7 +14200,6 @@ mod recovery_tests {
                     interaction_id: *interaction_id,
                     result: String::new(),
                     structured_output: None,
-                    no_action: None,
                 },
             )
             .collect()

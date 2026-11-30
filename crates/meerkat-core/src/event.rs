@@ -2595,11 +2595,6 @@ pub enum AgentEvent {
         /// latest one). Absent when no such message carries an id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assistant_message_id: Option<crate::types::AssistantMessageId>,
-        /// The agent's declaration that it takes no action, when it ended
-        /// the turn through the `no_action` tool; absent otherwise. The run
-        /// completed either way.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        no_action: Option<crate::no_action::NoActionDeclaration>,
     },
 
     /// Structured-output extraction succeeded after a completed main run.
@@ -2967,11 +2962,6 @@ pub enum AgentEvent {
             deserialize_with = "crate::types::deserialize_present_json_value"
         )]
         structured_output: Option<Value>,
-        /// The agent's declaration that it takes no action, when the
-        /// interaction's turn ended through the `no_action` tool; absent
-        /// otherwise. The interaction completed either way.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        no_action: Option<crate::no_action::NoActionDeclaration>,
     },
 
     /// An interaction reached an external callback boundary and is waiting for
@@ -3450,36 +3440,6 @@ pub struct BoundaryAppendsDiscarded {
 }
 
 impl AgentEvent {
-    /// The bytes the payload digest of an interaction terminal is computed
-    /// over: the encoded event, without the no-action declaration of an
-    /// [`AgentEvent::InteractionComplete`].
-    ///
-    /// The declaration is kept in the stored and published event and is not
-    /// part of its identity: a release whose event has no member for it
-    /// drops it when it decodes the event and digests what it decoded, and
-    /// must arrive at the same digest. Every digest of an interaction
-    /// terminal (the publication receipt of the session's event journal, the
-    /// runtime's stored outbox rows) is computed over these bytes, so the
-    /// owners of those digests cannot disagree about a declared terminal.
-    /// For every other event, and for a completion that declared nothing,
-    /// these are the bytes of the event as encoded.
-    pub fn interaction_terminal_digest_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
-        match self {
-            Self::InteractionComplete {
-                interaction_id,
-                result,
-                structured_output,
-                no_action: Some(_),
-            } => serde_json::to_vec(&Self::InteractionComplete {
-                interaction_id: *interaction_id,
-                result: result.clone(),
-                structured_output: structured_output.clone(),
-                no_action: None,
-            }),
-            event => serde_json::to_vec(event),
-        }
-    }
-
     /// The observation of an applied operator-instruction entry
     /// ([`AgentEvent::OperatorInstructionsApplied`]), projected from the
     /// entry row's typed identity.
@@ -5306,7 +5266,6 @@ mod tests {
                 .into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
-                no_action: None,
             },
             AgentEvent::RunFailed {
                 identity: Default::default(),
@@ -5347,7 +5306,6 @@ mod tests {
                 interaction_id: crate::interaction::InteractionId(uuid::Uuid::new_v4()),
                 result: "agent response".to_string(),
                 structured_output: None,
-                no_action: None,
             },
             AgentEvent::InteractionCallbackPending {
                 interaction_id: crate::interaction::InteractionId(uuid::Uuid::new_v4()),
@@ -6358,7 +6316,6 @@ mod tests {
                 usage: Usage::default().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
-                no_action: None,
             },
             AgentEvent::RunFailed {
                 identity: Default::default(),
@@ -6531,7 +6488,6 @@ mod tests {
                 interaction_id: crate::interaction::InteractionId(uuid::Uuid::new_v4()),
                 result: "ok".to_string(),
                 structured_output: None,
-                no_action: None,
             },
             AgentEvent::InteractionCallbackPending {
                 interaction_id: crate::interaction::InteractionId(uuid::Uuid::new_v4()),
@@ -7041,13 +6997,11 @@ mod tests {
                 usage: Usage::default().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
-                no_action: None,
             },
             AgentEvent::InteractionComplete {
                 interaction_id: crate::interaction::InteractionId(uuid::Uuid::new_v4()),
                 result: "null".to_string(),
                 structured_output: Some(Value::Null),
-                no_action: None,
             },
         ];
         for event in events {
@@ -7075,7 +7029,6 @@ mod tests {
             interaction_id: crate::interaction::InteractionId(uuid::Uuid::new_v4()),
             result: "done".to_string(),
             structured_output: None,
-            no_action: None,
         };
         let written = serde_json::to_vec(&absent).unwrap();
         assert!(

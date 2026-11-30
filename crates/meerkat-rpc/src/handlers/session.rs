@@ -1000,7 +1000,6 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
-            no_action: None,
         }
     } else {
         match runtime
@@ -1311,7 +1310,6 @@ mod tests {
             }),
             run_usage: None,
             request_usage: Vec::new(),
-            no_action: None,
         };
         let wire: CreateSessionResult = run.into();
         assert!(wire.skill_diagnostics.is_some());

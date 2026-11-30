@@ -872,21 +872,15 @@ pub(crate) fn interaction_terminal_events_semantically_equal(
 ) -> bool {
     match (existing, incoming) {
         (
-            // The no-action declaration is not part of a terminal's identity,
-            // as it is not part of its digests: a release without the member
-            // republishes what it decoded, without it, and that publication
-            // must replay the stored terminal, never conflict with it.
             AgentEvent::InteractionComplete {
                 interaction_id: left_id,
                 result: left_result,
                 structured_output: left_structured,
-                no_action: _,
             },
             AgentEvent::InteractionComplete {
                 interaction_id: right_id,
                 result: right_result,
                 structured_output: right_structured,
-                no_action: _,
             },
         ) => {
             left_id == right_id
@@ -4965,111 +4959,8 @@ mod tests {
                 interaction_id,
                 result: result.to_string(),
                 structured_output: None,
-                no_action: None,
             },
         )
-    }
-
-    /// [`completed_interaction_envelope`] of a turn that ended by declaring
-    /// no action.
-    fn declared_interaction_envelope(
-        interaction_id: InteractionId,
-        stream_seq: u64,
-        mob_id: Option<&str>,
-        result: &str,
-        reason: meerkat_core::NoActionReason,
-    ) -> EventEnvelope<AgentEvent> {
-        EventEnvelope::new_with_source(
-            EventSourceIdentity::interaction(interaction_id),
-            stream_seq,
-            mob_id.map(ToOwned::to_owned),
-            AgentEvent::InteractionComplete {
-                interaction_id,
-                result: result.to_string(),
-                structured_output: None,
-                no_action: Some(meerkat_core::NoActionDeclaration::new(reason)),
-            },
-        )
-    }
-
-    /// The terminal of an interaction whose turn declared no action is
-    /// published once like any other: its first append is stored with the
-    /// declaration, the same publication again is a replay, and so is the
-    /// publication of a release without the member, which republishes what it
-    /// decoded, without the declaration. The declaration is not part of the
-    /// terminal's identity, as it is not part of its digests; the result
-    /// still is.
-    #[tokio::test]
-    async fn a_declared_interaction_terminal_is_published_once_and_replays()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use meerkat_core::NoActionReason;
-        let temp = tempfile::tempdir()?;
-        let store = FileEventStore::new(temp.path().join("events"));
-        let session_id = SessionId::new();
-        let id = new_interaction_id();
-
-        let declared = declared_interaction_envelope(
-            id,
-            1,
-            Some("mob-a"),
-            "done",
-            NoActionReason::AlreadyDone,
-        );
-        let first = store
-            .append_interaction_terminal_exact(&session_id, id, &declared)
-            .await?;
-        let ExactInteractionAppend::Inserted(stored) = first else {
-            panic!("the first publication of a declared terminal is stored: {first:?}");
-        };
-        assert_eq!(
-            serde_json::to_value(&stored.event)?["no_action"],
-            serde_json::json!({"reason": "already_done"}),
-            "the stored terminal keeps the declaration"
-        );
-
-        let again = declared_interaction_envelope(
-            id,
-            2,
-            Some("mob-a"),
-            "done",
-            NoActionReason::AlreadyDone,
-        );
-        let replayed = store
-            .append_interaction_terminal_exact(&session_id, id, &again)
-            .await;
-        assert!(
-            matches!(replayed, Ok(ExactInteractionAppend::Replayed(_))),
-            "the same declared terminal published again is a replay: {replayed:?}"
-        );
-
-        let without_the_member = completed_interaction_envelope(id, 3, Some("mob-a"), "done");
-        let replayed = store
-            .append_interaction_terminal_exact(&session_id, id, &without_the_member)
-            .await;
-        assert!(
-            matches!(replayed, Ok(ExactInteractionAppend::Replayed(_))),
-            "a publication without the member replays the stored declared terminal: {replayed:?}"
-        );
-
-        let other_result = declared_interaction_envelope(
-            id,
-            4,
-            Some("mob-a"),
-            "other",
-            NoActionReason::AlreadyDone,
-        );
-        let conflict = store
-            .append_interaction_terminal_exact(&session_id, id, &other_result)
-            .await;
-        assert!(
-            matches!(
-                conflict,
-                Err(EventStoreError::ExactInteractionTerminalConflict { .. })
-            ),
-            "another result under the same interaction still conflicts: {conflict:?}"
-        );
-        assert_eq!(store.last_seq(&session_id).await?, 1, "one stored terminal");
-        Ok(())
     }
 
     fn completed_interaction_batch(
@@ -6606,7 +6497,6 @@ mod tests {
                 interaction_id,
                 result: "done".to_string(),
                 structured_output: None,
-                no_action: None,
             },
         );
 
@@ -6635,7 +6525,6 @@ mod tests {
                 interaction_id: other_id,
                 result: "wrong identity".to_string(),
                 structured_output: None,
-                no_action: None,
             },
         );
 
@@ -6850,7 +6739,6 @@ mod tests {
                         interaction_id: duplicate_id,
                         result: "same".to_string(),
                         structured_output: None,
-                        no_action: None,
                     },
                 },
                 StoredEvent {
@@ -6864,7 +6752,6 @@ mod tests {
                         interaction_id: duplicate_id,
                         result: "same".to_string(),
                         structured_output: None,
-                        no_action: None,
                     },
                 },
             ],

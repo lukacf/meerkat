@@ -2108,7 +2108,6 @@ where
                 // Tracked by the loop, not read back from `result.text`, so a
                 // RunCompleted hook that rewrites the text cannot re-point it.
                 assistant_message_id: self.run_result_assistant_message,
-                no_action: result.no_action.clone(),
             },
         )
         .await;

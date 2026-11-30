@@ -16646,7 +16646,6 @@ mod tests {
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
-            no_action: None,
         };
         let terminal = Some(CoreApplyTerminal::RunResult(Box::new(run_result)));
 

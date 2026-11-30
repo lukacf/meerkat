@@ -3,8 +3,10 @@
 //! A woken agent that looked at what woke it and rightly did nothing ends its
 //! turn by declaring so, with a reason. The declaration is typed data from
 //! end to end: the agent gives it as the arguments of the `no_action` tool,
-//! the turn's owning machine records it on the open turn, and the run's
-//! result and terminal events carry it beside an ordinary completion.
+//! the turn's owning machine records it on the open turn, and the session
+//! keeps one record of it with the run's end ([`NoActionRecord`]). The run
+//! itself completes like any other: its result and its terminal events are
+//! unchanged and carry nothing of the declaration.
 //! Nothing here is read from the model's prose.
 //!
 //! Two types name a reason, on purpose:
@@ -12,10 +14,10 @@
 //! - [`KnownNoActionReason`] is the closed set this build's agent can declare
 //!   and its turn machine records. It is plumbing between the tool, the loop
 //!   and the machine, and is never stored and never sent.
-//! - [`NoActionReason`] is what a run result and a terminal event carry. It
-//!   is a vocabulary that may grow: a word this build does not know, written
-//!   by another build, is kept as it was written and written back the same,
-//!   never refused. A reader that ignores the member reads a completion.
+//! - [`NoActionReason`] is what the session's record and the run cursor
+//!   carry. It is a vocabulary that may grow: a word this build does not
+//!   know, written by another build, is kept as it was written and written
+//!   back the same, never refused.
 
 use serde::{Deserialize, Serialize};
 
@@ -81,14 +83,14 @@ impl std::fmt::Display for KnownNoActionReason {
     }
 }
 
-/// The reason a completed run carries for its agent's declaration: the words
-/// this build knows, and a carrier for any other word.
+/// The reason a session records for its agent's declaration: the words this
+/// build knows, and a carrier for any other word.
 ///
 /// The vocabulary may grow. A word this build does not know decodes as
 /// [`NoActionReason::Unrecognized`] with the word as it was written and is
-/// written back the same, so a build that reads a result or an event another
-/// build wrote keeps the answer instead of failing it. Whatever the word, the
-/// run completed.
+/// written back the same, so a build that reads a record or a run cursor
+/// another build wrote keeps the answer instead of failing it. Whatever the
+/// word, the run completed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 #[non_exhaustive]
@@ -200,11 +202,10 @@ impl schemars::JsonSchema for NoActionReason {
     }
 }
 
-/// The declaration a completed run carries when its agent ended the turn by
-/// declaring no action.
+/// What an agent declared when it ended its turn by declaring no action.
 ///
-/// It sits beside a completed terminal and never replaces it: a reader that
-/// does not know the member still reads a completion.
+/// It stands beside a completed run and never replaces its terminal: the
+/// run completed, and this says what the agent concluded.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -219,6 +220,33 @@ impl NoActionDeclaration {
     pub fn new(reason: impl Into<NoActionReason>) -> Self {
         Self {
             reason: reason.into(),
+        }
+    }
+}
+
+/// The record a session keeps of its last run when that run ended by
+/// declaring no action: which run, and what its agent declared.
+///
+/// It is the one place the declaration is kept once the run is over. The
+/// run's result and its terminal events are those of any completed run and
+/// carry nothing of it; a caller that wants to know asks the session
+/// ([`crate::Session::no_action_record`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NoActionRecord {
+    /// The run that ended by declaring.
+    pub run_id: crate::lifecycle::RunId,
+    /// What its agent declared.
+    pub declaration: NoActionDeclaration,
+}
+
+impl NoActionRecord {
+    /// The record of `run_id` ending with `declaration`.
+    #[must_use]
+    pub fn new(run_id: crate::lifecycle::RunId, declaration: NoActionDeclaration) -> Self {
+        Self {
+            run_id,
+            declaration,
         }
     }
 }

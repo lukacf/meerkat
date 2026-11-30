@@ -68,14 +68,18 @@ fn assert_refused(result: &ToolResult, refusal: &str) {
     );
 }
 
-fn run_completed_declarations(events: &[AgentEvent]) -> Vec<Option<NoActionDeclaration>> {
+/// How many completions of a run `events` hold.
+fn run_completed_count(events: &[AgentEvent]) -> usize {
     events
         .iter()
-        .filter_map(|event| match event {
-            AgentEvent::RunCompleted { no_action, .. } => Some(no_action.clone()),
-            _ => None,
-        })
-        .collect()
+        .filter(|event| matches!(event, AgentEvent::RunCompleted { .. }))
+        .count()
+}
+
+/// What the session has on record for its last run: the declaration, if
+/// that run ended by declaring.
+fn recorded(session: &Session) -> Option<NoActionDeclaration> {
+    session.no_action_record().map(|record| record.declaration)
 }
 
 /// A run whose one round declares `reason`, driven to its end, and every
@@ -87,6 +91,8 @@ struct DeclaredRun {
     after_tools: (Session, RunCheckpointReceipt),
     /// The round's first commit, before its tools.
     before_tools: (Session, RunCheckpointReceipt),
+    /// The session as the run's end left it.
+    session: Session,
 }
 
 async fn declared_run(calls: Vec<(&'static str, &'static str, &'static str)>) -> DeclaredRun {
@@ -123,6 +129,7 @@ async fn declared_run(calls: Vec<(&'static str, &'static str, &'static str)>) ->
         result,
         after_tools: commit_at(true),
         before_tools: commit_at(false),
+        session: agent.session().clone(),
     }
 }
 
@@ -140,7 +147,7 @@ async fn a_run_resumed_after_a_declaring_rounds_commit_ends_as_declared_without_
     )])
     .await;
     assert_eq!(
-        live.result.no_action,
+        recorded(&live.session),
         declared(KnownNoActionReason::AlreadyDone)
     );
     assert_eq!(
@@ -183,7 +190,7 @@ async fn a_run_resumed_after_a_declaring_rounds_commit_ends_as_declared_without_
     );
     assert!(tools.dispatched().is_empty(), "no tool runs again");
     assert_eq!(
-        resumed.no_action,
+        recorded(agent.session()),
         declared(KnownNoActionReason::AlreadyDone)
     );
     assert_eq!(resumed.text, live.result.text);
@@ -204,9 +211,9 @@ async fn a_run_resumed_after_a_declaring_rounds_commit_ends_as_declared_without_
         "the resumed run opens with RunResumed: {events:?}"
     );
     assert_eq!(
-        run_completed_declarations(&events),
-        vec![declared(KnownNoActionReason::AlreadyDone)],
-        "one completion, carrying the declaration: {events:?}"
+        run_completed_count(&events),
+        1,
+        "one completion: {events:?}"
     );
     assert!(
         !events.iter().any(|event| matches!(
@@ -293,16 +300,15 @@ async fn a_run_resumed_inside_a_declaring_round_declares_again_once_and_ends() {
         ["call-1", "call-na"],
         "each staged call is dispatched again, once"
     );
-    assert_eq!(resumed.no_action, declared(KnownNoActionReason::Superseded));
+    assert_eq!(
+        recorded(agent.session()),
+        declared(KnownNoActionReason::Superseded)
+    );
     assert_eq!(resumed.turns, 1);
     assert_eq!(resumed.tool_calls, 2);
 
     let events = drain(&mut rx);
-    assert_eq!(
-        run_completed_declarations(&events),
-        vec![declared(KnownNoActionReason::Superseded)],
-        "{events:?}"
-    );
+    assert_eq!(run_completed_count(&events), 1, "{events:?}");
     let session = agent.session();
     let results = tool_results(session);
     assert_eq!(results.len(), 2, "the round's results, once: {results:?}");
@@ -370,7 +376,7 @@ async fn a_resumed_run_that_does_not_know_the_carried_word_asks_the_model() {
         .expect("the resumed run completes");
     assert_eq!(client.calls(), 1, "the run makes its next model request");
     assert_eq!(resumed.text, "done");
-    assert_eq!(resumed.no_action, None);
+    assert_eq!(recorded(agent.session()), None);
 }
 
 /// A copy of `RunLoopCarryOver` as released in v0.9.19
@@ -460,7 +466,7 @@ async fn a_declared_turn_reports_its_own_message_not_one_a_sibling_tool_appended
     ])
     .await;
     assert_eq!(
-        live.result.no_action,
+        recorded(&live.session),
         declared(KnownNoActionReason::NothingToDo)
     );
     assert_eq!(
@@ -602,7 +608,11 @@ async fn a_run_that_owes_a_structured_answer_refuses_the_declaration_and_goes_on
         3,
         "the declaring turn, the turn after the refusal, and the extraction"
     );
-    assert_eq!(result.no_action, None, "the run did not end as declared");
+    assert_eq!(
+        recorded(agent.session()),
+        None,
+        "the run did not end as declared"
+    );
     assert_eq!(
         result
             .structured_output
@@ -702,7 +712,11 @@ async fn an_authority_that_records_no_declaration_refuses_it_and_the_turn_goes_o
         2,
         "the declaring turn and the turn after the refusal"
     );
-    assert_eq!(result.no_action, None, "the run did not end as declared");
+    assert_eq!(
+        recorded(agent.session()),
+        None,
+        "the run did not end as declared"
+    );
     assert_eq!(result.text, "nothing here needs me");
     let results = tool_results(agent.session());
     assert_refused(result_of(&results, "call-na"), "not_supported");
@@ -743,6 +757,200 @@ async fn a_resumed_run_on_an_authority_that_records_no_declaration_asks_the_mode
 
     assert_eq!(client.calls(), 1, "the model is asked");
     assert!(tools.dispatched().is_empty(), "no tool runs again");
-    assert_eq!(resumed.no_action, None);
+    assert_eq!(recorded(agent.session()), None);
     assert_eq!(resumed.text, "it is done already");
+}
+
+/// The run id a declared run's commit after its tools names.
+fn run_of(live: &DeclaredRun) -> meerkat_core::lifecycle::RunId {
+    cursor_of(&live.after_tools.0)
+        .expect("the commit after the tools")
+        .run_id
+}
+
+/// A declared run leaves ONE record of its end, on its session: the run and
+/// the reason. Its result is the result of any completed run and holds no
+/// member for the declaration, and the session's final save carries the
+/// record without a run cursor. A run that answers in prose leaves nothing
+/// on record, and the next run on the session removes an earlier record
+/// when it starts.
+#[tokio::test]
+async fn a_declared_run_leaves_one_record_on_its_session_and_none_on_its_result() {
+    let live = declared_run(vec![(
+        "call-na",
+        NO_ACTION_TOOL_NAME,
+        r#"{"reason":"waiting_on_another"}"#,
+    )])
+    .await;
+    let record = live
+        .session
+        .no_action_record()
+        .expect("the declared run is on record");
+    assert_eq!(record.run_id, run_of(&live));
+    assert_eq!(
+        Some(record.declaration),
+        declared(KnownNoActionReason::WaitingOnAnother)
+    );
+    assert!(
+        cursor_of(&live.session).is_none(),
+        "the record is written with the save that removes the cursor"
+    );
+    let result = serde_json::to_value(&live.result).expect("the result encodes");
+    assert!(
+        result.get("no_action").is_none(),
+        "the run's result is the result of any completed run: {result}"
+    );
+
+    // The next run on the session answers in prose: nothing stays on record.
+    let client = ScriptedClient::new(vec![Step::Answer("an ordinary answer")]);
+    let tools = RecordingTools::new(declaring_tools(), None);
+    let mut agent = build_agent(live.session.clone(), &client, &tools, None, true, None).await;
+    let answered = agent
+        .run("and now?".into())
+        .await
+        .expect("the next run completes");
+    assert_eq!(answered.text, "an ordinary answer");
+    assert_eq!(
+        agent.session().no_action_record(),
+        None,
+        "the record speaks of the last run only"
+    );
+}
+
+/// A later run by a build that does not know the record does not remove it:
+/// such a build keeps the member as it is and appends its own run's
+/// messages. The read then answers that nothing is on record, never the
+/// earlier run's reason.
+#[tokio::test]
+async fn a_later_run_by_a_build_without_the_record_is_never_answered_with_the_old_reason() {
+    let live = declared_run(vec![(
+        "call-na",
+        NO_ACTION_TOOL_NAME,
+        r#"{"reason":"already_done"}"#,
+    )])
+    .await;
+    assert!(live.session.no_action_record().is_some());
+
+    // What a build without the record does on its next run: the member
+    // stays, and the run's own messages follow, stamped with its run id.
+    let mut session = live.session.clone();
+    session.push(Message::User(meerkat_core::types::UserMessage::text(
+        "a later prompt".to_string(),
+    )));
+    let mut answer = BlockAssistantMessage::new(
+        vec![AssistantBlock::Text {
+            text: "a later answer".to_string(),
+            meta: None,
+        }],
+        StopReason::EndTurn,
+    );
+    answer.identity = meerkat_core::types::TranscriptMessageIdentity::default()
+        .with_run_id(meerkat_core::lifecycle::RunId::new());
+    session.push(Message::BlockAssistant(answer));
+    assert!(
+        session
+            .metadata()
+            .contains_key(crate::session::SESSION_NO_ACTION_RECORD_KEY),
+        "the member is still in the document"
+    );
+    assert_eq!(
+        session.no_action_record(),
+        None,
+        "the last run is another run: nothing is on record for it"
+    );
+}
+
+/// The record is bound to its run and its session. A copy of it in another
+/// session is not answered, a fork does not carry it, and a record whose
+/// reason or run was edited is not answered: each reads as nothing on
+/// record, never as a reason the session's last run did not declare.
+#[tokio::test]
+async fn a_copied_or_edited_record_is_not_answered() {
+    let live = declared_run(vec![(
+        "call-na",
+        NO_ACTION_TOOL_NAME,
+        r#"{"reason":"not_addressed_to_me"}"#,
+    )])
+    .await;
+    let key = crate::session::SESSION_NO_ACTION_RECORD_KEY;
+    let stored = live
+        .session
+        .metadata()
+        .get(key)
+        .cloned()
+        .expect("the record is stored");
+
+    // The same transcript and the same member, in another session.
+    let mut copy = fresh_session();
+    for message in live.session.messages() {
+        copy.push(message.clone());
+    }
+    copy.set_metadata_unchecked_for_test(key, stored.clone());
+    assert_ne!(copy.id(), live.session.id());
+    assert_eq!(
+        copy.no_action_record(),
+        None,
+        "a record copied into another session is not answered"
+    );
+
+    // A fork is another session.
+    let fork = live.session.fork();
+    assert_eq!(
+        fork.no_action_record(),
+        None,
+        "a fork has no run of its own on record"
+    );
+
+    // Another reason under the same binding.
+    let mut edited = live.session.clone();
+    let mut value = stored.clone();
+    value["reason"] = serde_json::json!("superseded");
+    edited.set_metadata_unchecked_for_test(key, value);
+    assert_eq!(
+        edited.no_action_record(),
+        None,
+        "an edited reason is not answered"
+    );
+
+    // Another run under the same binding.
+    let mut moved = live.session.clone();
+    let mut value = stored.clone();
+    value["run_id"] =
+        serde_json::to_value(meerkat_core::lifecycle::RunId::new()).expect("a run id");
+    moved.set_metadata_unchecked_for_test(key, value);
+    assert_eq!(
+        moved.no_action_record(),
+        None,
+        "a record moved to another run is not answered"
+    );
+
+    // A member that does not decode.
+    let mut broken = live.session.clone();
+    broken.set_metadata_unchecked_for_test(key, serde_json::json!("nothing_to_do"));
+    assert_eq!(broken.no_action_record(), None);
+
+    // Control: the untouched record is answered.
+    assert_eq!(
+        live.session
+            .no_action_record()
+            .map(|record| record.declaration),
+        declared(KnownNoActionReason::NotAddressedToMe)
+    );
+}
+
+/// A host cannot write the record through the session's raw metadata: the
+/// key is the session's own.
+#[test]
+fn the_record_key_is_refused_to_raw_metadata_writes() {
+    let mut session = fresh_session();
+    session.set_metadata(
+        crate::session::SESSION_NO_ACTION_RECORD_KEY,
+        serde_json::json!({"run_id": "x", "reason": "nothing_to_do", "binding": "y"}),
+    );
+    assert!(
+        !session
+            .metadata()
+            .contains_key(crate::session::SESSION_NO_ACTION_RECORD_KEY),
+        "a raw write of the record's key is refused"
+    );
 }

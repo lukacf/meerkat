@@ -4820,7 +4820,6 @@ async fn dedup_terminal_input_returns_none_handle() {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
-                no_action: None,
             };
             Ok(CoreApplyOutput::with_run_result(
                 RunBoundaryReceiptDraft {
@@ -4937,7 +4936,6 @@ async fn dedup_inflight_input_returns_handle_that_resolves() {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
-                no_action: None,
             };
             Ok(CoreApplyOutput::with_run_result(
                 RunBoundaryReceiptDraft {

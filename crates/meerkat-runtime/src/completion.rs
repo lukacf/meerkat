@@ -363,9 +363,6 @@ pub fn interaction_terminal_event(
             } else {
                 AgentEvent::InteractionComplete {
                     interaction_id,
-                    // What the agent declared stands beside the completion,
-                    // typed, for the party that sent the interaction.
-                    no_action: result.no_action,
                     result: result.text,
                     structured_output: result.structured_output,
                 }
@@ -375,7 +372,6 @@ pub fn interaction_terminal_event(
             interaction_id,
             result: String::new(),
             structured_output: None,
-            no_action: None,
         },
         CompletionOutcome::CallbackPending {
             tool_use_id,
@@ -2338,7 +2334,6 @@ mod tests {
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
-            no_action: None,
         }
     }
 
@@ -2350,67 +2345,6 @@ mod tests {
             result_class,
             cleanup_observation,
         )
-    }
-
-    /// The party that sent an interaction reads what the agent declared: the
-    /// interaction's terminal event of a completed run carries the run's
-    /// no-action declaration, typed, and still is a completion. A run that
-    /// declared nothing gives an event without the member.
-    #[test]
-    fn the_interaction_terminal_of_a_declared_turn_carries_the_reason() {
-        let interaction_id = meerkat_core::interaction::InteractionId(uuid::Uuid::new_v4());
-        for reason in meerkat_core::KnownNoActionReason::ALL {
-            let mut result = make_run_result();
-            result.no_action = Some(meerkat_core::NoActionDeclaration::new(reason));
-            let event = interaction_terminal_event(
-                interaction_id,
-                CompletionOutcome::Completed(Box::new(result)),
-            );
-            let meerkat_core::event::AgentEvent::InteractionComplete {
-                interaction_id: actual_id,
-                result,
-                structured_output,
-                no_action,
-            } = &event
-            else {
-                panic!("a declared turn's interaction terminal is a completion: {event:?}");
-            };
-            assert_eq!(*actual_id, interaction_id);
-            assert_eq!(result, "hello");
-            assert!(structured_output.is_none());
-            assert_eq!(
-                *no_action,
-                Some(meerkat_core::NoActionDeclaration::new(reason))
-            );
-            let wire = serde_json::to_value(&event).unwrap();
-            assert_eq!(wire["type"], "interaction_complete");
-            assert_eq!(wire["no_action"]["reason"], reason.as_str());
-        }
-
-        // A word this build does not know, in a result another build wrote,
-        // is carried to the sender as it was written.
-        let mut foreign = make_run_result();
-        foreign.no_action = Some(
-            serde_json::from_value(serde_json::json!({"reason": "deferred_to_owner"})).unwrap(),
-        );
-        let event = interaction_terminal_event(
-            interaction_id,
-            CompletionOutcome::Completed(Box::new(foreign)),
-        );
-        let wire = serde_json::to_value(&event).unwrap();
-        assert_eq!(wire["type"], "interaction_complete");
-        assert_eq!(wire["no_action"]["reason"], "deferred_to_owner");
-
-        let undeclared = interaction_terminal_event(
-            interaction_id,
-            CompletionOutcome::Completed(Box::new(make_run_result())),
-        );
-        let wire = serde_json::to_value(&undeclared).unwrap();
-        assert_eq!(wire["type"], "interaction_complete");
-        assert!(
-            wire.get("no_action").is_none(),
-            "a turn that declared nothing has no member: {wire}"
-        );
     }
 
     #[test]

@@ -29145,7 +29145,6 @@ mod tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
-                no_action: None,
             })
         }
 
@@ -29215,7 +29214,6 @@ mod tests {
                     skill_diagnostics: None,
                     run_usage: None,
                     request_usage: Vec::new(),
-                    no_action: None,
                 }
             };
             if self.callback_pending_after_run {
@@ -29775,7 +29773,6 @@ mod tests {
                     usage: result.usage.clone().into(),
                     terminal_cause_kind: result.terminal_cause_kind,
                     assistant_message_id: None,
-                    no_action: None,
                 })
                 .await;
             Ok(result)
@@ -31234,7 +31231,6 @@ mod tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
-                no_action: None,
             })
         }
 
@@ -31453,7 +31449,6 @@ mod tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
-                no_action: None,
             })
         }
 
@@ -55775,7 +55770,6 @@ mod tests {
                 interaction_id: ids[0],
                 result: "done".to_string(),
                 structured_output: None,
-                no_action: None,
             },
             AgentEvent::InteractionCallbackPending {
                 interaction_id: ids[1],
@@ -55842,7 +55836,6 @@ mod tests {
             interaction_id: next_id,
             result: "next".to_string(),
             structured_output: None,
-            no_action: None,
         }];
         service
             .publish_interaction_terminals_exact_batch_for_actor(&actor_witness, &next_terminal)
@@ -55919,7 +55912,6 @@ mod tests {
             interaction_id,
             result: "must not cross into the successor actor".to_string(),
             structured_output: None,
-            no_action: None,
         };
 
         let error = publisher
@@ -55992,7 +55984,6 @@ mod tests {
             ),
             result: "published by the earlier actor".to_string(),
             structured_output: None,
-            no_action: None,
         }];
         service
             .publish_interaction_terminals_exact_batch_for_actor(&actor_witness, &live_terminal)
@@ -56140,7 +56131,6 @@ mod tests {
                 ),
                 result: String::new(),
                 structured_output: None,
-                no_action: None,
             },
             AgentEvent::InteractionFailed {
                 interaction_id: meerkat_core::interaction::InteractionId(
@@ -56780,7 +56770,6 @@ mod tests {
             ),
             result: "must stay fenced to actor A".to_string(),
             structured_output: None,
-            no_action: None,
         };
         let predecessor_error = service
             .publish_interaction_terminals_exact_batch_for_actor(
@@ -56806,7 +56795,6 @@ mod tests {
             interaction_id: successor_interaction_id,
             result: "published by actor B".to_string(),
             structured_output: None,
-            no_action: None,
         };
         let receipts = service
             .publish_interaction_terminals_exact_batch_for_actor(
@@ -56823,7 +56811,7 @@ mod tests {
                 .expect("actor B stream closed");
         assert!(matches!(
             published.payload,
-            AgentEvent::InteractionComplete { interaction_id, ref result, structured_output: None, no_action: None }
+            AgentEvent::InteractionComplete { interaction_id, ref result, structured_output: None }
                 if interaction_id == successor_interaction_id && result == "published by actor B"
         ));
     }

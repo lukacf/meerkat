@@ -4059,7 +4059,6 @@ mod tests {
             extraction_required: false,
             usage: Default::default(),
             terminal_cause_kind: None,
-            no_action: None,
         };
         store
             .project_unified_event(&project_typed("owner-completed", &terminal))
@@ -4995,7 +4994,6 @@ mod tests {
             extraction_required: false,
             usage: Default::default(),
             terminal_cause_kind: None,
-            no_action: None,
         };
         let project_typed = |id: &str, event: &AgentEvent| {
             agent_event_with_payload(

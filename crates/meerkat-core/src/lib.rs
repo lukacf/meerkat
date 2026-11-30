@@ -484,7 +484,8 @@ pub use model_registry::{
     UnsupportedModelCapabilityEvidence, UnsupportedModelCapabilityReason,
 };
 pub use no_action::{
-    KnownNoActionReason, NO_ACTION_TOOL_NAME, NoActionDeclaration, NoActionReason, NoActionRefusal,
+    KnownNoActionReason, NO_ACTION_TOOL_NAME, NoActionDeclaration, NoActionReason, NoActionRecord,
+    NoActionRefusal,
 };
 pub use oauth_identity::OAuthProviderIdentity;
 pub use operation_account::{

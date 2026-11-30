@@ -16202,7 +16202,6 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
             }),
             run_usage: None,
             request_usage: Vec::new(),
-            no_action: None,
         };
 
         let payload = format_agent_result(Ok(result), &session_id).expect("formatted payload");

@@ -224,7 +224,6 @@ mod tests {
             usage: crate::Usage::default().into(),
             terminal_cause_kind: None,
             assistant_message_id: None,
-            no_action: None,
         }
     }
 
@@ -353,7 +352,6 @@ mod tests {
                 interaction_id: InteractionId(uuid::Uuid::new_v4()),
                 result: "{\"answer\":42}".to_string(),
                 structured_output: Some(serde_json::json!({"answer": 42})),
-                no_action: None,
             })
             .expect("terminal");
         assert_eq!(terminal.kind, TurnTerminalKind::InteractionComplete);
@@ -447,53 +445,6 @@ mod tests {
                     assistant_message_id: None
                 })
                 .is_none()
-        );
-    }
-
-    /// A turn that ended by declaring no action completed: its terminal
-    /// classifies as the same completion, with the same payload, as the
-    /// terminal of a turn that declared nothing. Every reader of the shared
-    /// classifier (a flow step, a watcher's wire outcome, a journal row)
-    /// therefore reads `Completed`; the declaration is a member of the
-    /// event beside it, for the readers that read it.
-    #[test]
-    fn a_declared_turns_terminal_classifies_as_the_same_completion() {
-        let declaration = || {
-            Some(crate::NoActionDeclaration::new(
-                crate::KnownNoActionReason::AlreadyDone,
-            ))
-        };
-
-        let mut declared_run = run_completed("", None, false);
-        let AgentEvent::RunCompleted { no_action, .. } = &mut declared_run else {
-            unreachable!("run_completed builds a RunCompleted");
-        };
-        *no_action = declaration();
-        assert_eq!(
-            TurnTerminalClassifier::new().observe(&declared_run),
-            TurnTerminalClassifier::new().observe(&run_completed("", None, false)),
-        );
-        assert_eq!(
-            TurnTerminalClassifier::new()
-                .observe(&declared_run)
-                .expect("terminal")
-                .kind,
-            TurnTerminalKind::RunCompleted
-        );
-
-        let interaction = |no_action| AgentEvent::InteractionComplete {
-            interaction_id: InteractionId(uuid::Uuid::from_u128(1)),
-            result: String::new(),
-            structured_output: None,
-            no_action,
-        };
-        let declared = TurnTerminalClassifier::new()
-            .observe(&interaction(declaration()))
-            .expect("terminal");
-        assert_eq!(declared.kind, TurnTerminalKind::InteractionComplete);
-        assert_eq!(
-            Some(declared),
-            TurnTerminalClassifier::new().observe(&interaction(None)),
         );
     }
 }

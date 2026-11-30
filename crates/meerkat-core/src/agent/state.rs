@@ -7034,7 +7034,6 @@ where
             extraction_error: Some(extraction_error.clone()),
             schema_warnings: self.extraction_state.take_schema_warnings(),
             skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
-            no_action: None,
         };
         self.save_session_best_effort(run_id).await?;
         self.emit_extraction_failed_event(&extraction_error, event_tx.as_ref())
@@ -7072,7 +7071,8 @@ where
     /// The caller has resolved the batch and drained the boundary, and the
     /// turn's machine holds `declaration`: it refuses `BoundaryContinue` from
     /// here, so the only way forward is the completed boundary. The run ends
-    /// as an ordinary completion whose result carries the declaration; its
+    /// as an ordinary completion; the session keeps the declaration's one
+    /// record; the result's
     /// text is what the declaring assistant message said, empty when it said
     /// nothing. `turns` counts the declaring model turn.
     async fn complete_declared_no_action(
@@ -7113,7 +7113,6 @@ where
             extraction_error: None,
             schema_warnings: None,
             skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
-            no_action: Some(declaration),
         };
         self.run_completed_hooks_before_terminal(&mut result, run_id, turn_count, event_tx)
             .await?;
@@ -7123,6 +7122,17 @@ where
         })?;
         self.execute_turn_effects(&t, turn_count, event_tx).await?;
 
+        // The one record of this run's declared end, from the machine's
+        // fact, written in the save that removes the run cursor: it becomes
+        // durable with the run's terminal. The result and the terminal
+        // events are those of any completed run.
+        self.session
+            .record_declared_no_action(run_id, &declaration)
+            .map_err(|error| {
+                AgentError::InternalError(format!(
+                    "failed to record the run's declaration of no action: {error}"
+                ))
+            })?;
         self.commit_model_routing_handoff_and_save_session(run_id)
             .await?;
         Ok(result)
@@ -7136,7 +7146,7 @@ where
     /// machine records the reason again and moves from the model boundary a
     /// resumed run starts at to the turn's boundary; the run then ends
     /// exactly as the interrupted one would have: the boundary's hooks run,
-    /// a cancel observed there wins, and the result carries the declaration.
+    /// a cancel observed there wins, and the session records the declaration.
     /// Nothing is read from the transcript to decide this and the model is
     /// not asked again.
     ///
@@ -11803,7 +11813,6 @@ where
                     extraction_error: Some(extraction_error.clone()),
                     schema_warnings: self.extraction_state.take_schema_warnings(),
                     skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
-                    no_action: None,
                 };
                 self.save_session_best_effort(ctx.run_id).await?;
                 self.emit_extraction_failed_event(&extraction_error, ctx.event_tx.as_ref())
@@ -11858,7 +11867,6 @@ where
             extraction_error: None,
             schema_warnings,
             skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
-            no_action: None,
         };
         // Validation passed - complete via authority
         let t = self.apply_turn_input(TurnExecutionInput::ExtractionValidationPassed {
@@ -11979,7 +11987,6 @@ where
                 extraction_error: None,
                 schema_warnings: None,
                 skill_diagnostics: None,
-                no_action: None,
             };
             self.run_completed_hooks_before_terminal(
                 &mut result,
@@ -12082,7 +12089,6 @@ where
             extraction_error: None,
             schema_warnings: None,
             skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
-            no_action: None,
         };
         self.run_completed_hooks_before_terminal(
             &mut result,
@@ -12154,7 +12160,6 @@ where
                 skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
                 // The machine keeps a declared reason only beside a
                 // completed terminal; every other success here reads none.
-                no_action: self.turn_no_action_declaration()?,
             }),
             SurfaceResultClass::HardFailure => {
                 let cause_kind = match self.require_machine_terminal_failure_cause_kind(format!(
@@ -45946,7 +45951,11 @@ mod tests {
                 "the consented body ran, once"
             );
             assert_eq!(result.turns, 2, "the run went on to its next model request");
-            assert_eq!(result.no_action, None, "the run did not end as declared");
+            assert_eq!(
+                agent.session().no_action_record(),
+                None,
+                "the run did not end as declared"
+            );
             let transcript = serde_json::to_string(agent.session.messages())
                 .unwrap()
                 .replace('\\', "");

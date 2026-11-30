@@ -1938,7 +1938,6 @@ class HelpResponse:
     turns: int
     usage: WireUsage
     extraction_error: Optional[dict[str, Any]] = None
-    no_action: Optional[dict[str, Any]] = None
     reasoning_effort: Optional[dict[str, Any]] = None
     request_usage: Optional[list[dict[str, Any]]] = None
     run_usage: Optional[WireUsage] = None

@@ -7184,7 +7184,6 @@ pub fn spawn_scripted_member_turn_responder(
                                                     ),
                                                 result: "scripted-complete".to_string(),
                                                 structured_output: None,
-                                                no_action: None,
                                             },
                                         ),
                                     },

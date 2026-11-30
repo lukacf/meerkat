@@ -1156,22 +1156,6 @@ export type ModelFallbackSkippedTarget = {
 };
 
 /**
- * Why the agent declared that it takes no action. The vocabulary may grow: a reader keeps a word it does not know.
- */
-export type NoActionReason = "nothing_to_do" | "already_done" | "not_addressed_to_me" | "waiting_on_another" | "superseded" | string;
-
-/**
- * The declaration a completed run carries when its agent ended the turn by
- * declaring no action.
- *
- * It sits beside a completed terminal and never replaces it: a reader that
- * does not know the member still reads a completion.
- */
-export interface NoActionDeclaration {
-  reason: NoActionReason;
-}
-
-/**
  * Stage whose observation could not be retained after the real operation.
  * A diagnostic never changes the operation's returned result or permits retry.
  */
@@ -1657,7 +1641,6 @@ export type AgentEvent = {
   assistant_message_id?: AssistantMessageId | null;
   extraction_required?: boolean;
   identity?: TranscriptMessageIdentity;
-  no_action?: NoActionDeclaration | null;
   result: string;
   session_id: SessionId;
   structured_output?: unknown;
@@ -1801,7 +1784,6 @@ export type AgentEvent = {
   type: "skill_resolution_failed";
 } | {
   interaction_id: InteractionId;
-  no_action?: NoActionDeclaration | null;
   result: string;
   structured_output?: unknown;
   type: "interaction_complete";

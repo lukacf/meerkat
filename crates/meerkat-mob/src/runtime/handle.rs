@@ -25340,7 +25340,6 @@ mod tests {
             skill_diagnostics: None,
             request_usage: Vec::new(),
             run_usage: None,
-            no_action: None,
         }
     }
 

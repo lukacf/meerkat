@@ -36529,7 +36529,6 @@ mod tests {
             ),
             result: "exact actor B publication".to_string(),
             structured_output: None,
-            no_action: None,
         };
         actor_a_publication
             .publish_interaction_terminals(std::slice::from_ref(&terminal))
@@ -36704,7 +36703,6 @@ mod tests {
             ),
             result: "exact Mob RPC actor B publication".to_string(),
             structured_output: None,
-            no_action: None,
         };
         issued_actor_a
             .publish_interaction_terminals(std::slice::from_ref(&terminal))
@@ -37020,7 +37018,6 @@ mod tests {
             ),
             result: "same-ID persistent actor B publication".to_string(),
             structured_output: None,
-            no_action: None,
         };
         persistent_b_handle
             .publish_interaction_terminals(std::slice::from_ref(&terminal))

@@ -58,7 +58,6 @@ impl MockSessionAgent {
             skill_diagnostics: None,
             request_usage: Vec::new(),
             run_usage: None,
-            no_action: None,
         })
     }
 }
@@ -280,7 +279,6 @@ impl SubscribableInjector for MockInjector {
                     interaction_id: interaction_id_for_task,
                     result: "ok".to_string(),
                     structured_output: None,
-                    no_action: None,
                 })
                 .await;
         });

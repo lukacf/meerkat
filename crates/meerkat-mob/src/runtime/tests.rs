@@ -1699,7 +1699,6 @@ fn mock_run_result(session_id: SessionId, text: String) -> RunResult {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
-        no_action: None,
     }
 }
 
@@ -5325,7 +5324,6 @@ impl SessionService for MockSessionService {
                                 usage: Usage::default().into(),
                                 terminal_cause_kind: None,
                                 assistant_message_id: None,
-                                no_action: None,
                             },
                         ))
                         .await;
@@ -5685,7 +5683,6 @@ impl SubscribableInjector for CountingInjector {
                     interaction_id: interaction_id_for_task,
                     result: completed_result,
                     structured_output: None,
-                    no_action: None,
                 }
             };
             let _ = tx.send(event).await;
@@ -17285,7 +17282,6 @@ impl SessionAgent for OverlayProbeSessionAgent {
                 usage: result.usage.clone().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
-                no_action: None,
             })
             .await;
         Ok(result)
@@ -76706,7 +76702,6 @@ impl MobSessionService for RuntimeBackedRealCommsSessionService {
                     usage: Usage::default().into(),
                     terminal_cause_kind: None,
                     assistant_message_id: None,
-                    no_action: None,
                 }
             };
             let _ = event_tx
@@ -76728,7 +76723,6 @@ impl MobSessionService for RuntimeBackedRealCommsSessionService {
                         ),
                         result: "runtime interaction terminal before commit".to_string(),
                         structured_output: None,
-                        no_action: None,
                     },
                 ))
                 .await;

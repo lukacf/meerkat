@@ -572,12 +572,6 @@ export type ModelFallbackSkippedTarget = {
   reason: ModelFallbackSkipReason;
 };
 
-export interface NoActionDeclaration {
-  reason: NoActionReason;
-}
-
-export type NoActionReason = "nothing_to_do" | "already_done" | "not_addressed_to_me" | "waiting_on_another" | "superseded" | string;
-
 export type ObjectiveId = string;
 
 export type OpaqueProviderBody = string;
@@ -1320,7 +1314,6 @@ export interface RunCompletedEvent {
   assistant_message_id?: AssistantMessageId | null;
   extraction_required?: boolean;
   identity?: TranscriptMessageIdentity;
-  no_action?: NoActionDeclaration | null;
   result: string;
   session_id: SessionId;
   structured_output?: unknown;
@@ -1520,7 +1513,6 @@ export interface SkillResolutionFailedEvent {
 
 export interface InteractionCompleteEvent {
   interaction_id: InteractionId;
-  no_action?: NoActionDeclaration | null;
   result: string;
   structured_output?: unknown;
   type: "interaction_complete";

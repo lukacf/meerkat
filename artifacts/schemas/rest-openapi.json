@@ -562,17 +562,6 @@
                 "$ref": "#/components/schemas/TranscriptMessageIdentity",
                 "description": "Runtime-owned transcript lineage. Older events may omit it; an\nabsent run id never authorizes association with the current run."
               },
-              "no_action": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/NoActionDeclaration"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The agent's declaration that it takes no action, when it ended\nthe turn through the `no_action` tool; absent otherwise. The run\ncompleted either way."
-              },
               "result": {
                 "type": "string"
               },
@@ -1425,17 +1414,6 @@
             "properties": {
               "interaction_id": {
                 "$ref": "#/components/schemas/InteractionId"
-              },
-              "no_action": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/NoActionDeclaration"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The agent's declaration that it takes no action, when the\ninteraction's turn ended through the `no_action` tool; absent\notherwise. The interaction completed either way."
               },
               "result": {
                 "type": "string"
@@ -11474,17 +11452,6 @@
               }
             ]
           },
-          "no_action": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/NoActionDeclaration"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The agent's declaration that it takes no action, when it ended the\nturn through the `no_action` tool; absent otherwise. The run\ncompleted either way; see `RunResult::no_action`."
-          },
           "reasoning_effort": {
             "anyOf": [
               {
@@ -15076,38 +15043,6 @@
         ],
         "title": "ModelsCatalogResponse",
         "type": "object"
-      },
-      "NoActionDeclaration": {
-        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
-        "properties": {
-          "reason": {
-            "$ref": "#/components/schemas/NoActionReason",
-            "description": "The reason the agent declared."
-          }
-        },
-        "required": [
-          "reason"
-        ],
-        "type": "object"
-      },
-      "NoActionReason": {
-        "anyOf": [
-          {
-            "enum": [
-              "nothing_to_do",
-              "already_done",
-              "not_addressed_to_me",
-              "waiting_on_another",
-              "superseded"
-            ],
-            "type": "string"
-          },
-          {
-            "description": "A word this version does not know, as it was written.",
-            "type": "string"
-          }
-        ],
-        "description": "Why the agent declared that it takes no action. The vocabulary may grow: a reader keeps a word it does not know."
       },
       "ObjectiveId": {
         "description": "Durable correlation identity for one delegated objective.",
@@ -27945,17 +27880,6 @@
                 "type": "null"
               }
             ]
-          },
-          "no_action": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/NoActionDeclaration"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The agent's declaration that it takes no action, when it ended the\nturn through the `no_action` tool; absent otherwise. The run\ncompleted either way; see `RunResult::no_action`."
           },
           "reasoning_effort": {
             "anyOf": [

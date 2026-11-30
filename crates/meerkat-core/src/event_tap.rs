@@ -235,7 +235,6 @@ mod tests {
                 usage: crate::types::Usage::default().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
-                no_action: None,
             },
         )
         .await;
@@ -259,7 +258,6 @@ mod tests {
                 usage: crate::types::Usage::default().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
-                no_action: None,
             },
         )
         .await;

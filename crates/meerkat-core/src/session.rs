@@ -2206,6 +2206,46 @@ pub const SESSION_RUN_CURSOR_KEY: &str = "session_run_cursor_v1";
 /// complete the provider-adjacent `ToolResults` set.
 pub(crate) const SESSION_PENDING_CALLBACK_BATCH_KEY: &str = "session_pending_callback_batch_v1";
 
+/// Metadata key holding the record of the session's last run when that run
+/// ended by declaring no action. Written with the run's final save, read
+/// through [`Session::no_action_record`].
+pub(crate) const SESSION_NO_ACTION_RECORD_KEY: &str = "session_no_action_record_v1";
+
+/// The stored form of [`crate::no_action::NoActionRecord`]. A member another
+/// build adds is ignored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredNoActionRecord {
+    /// The run that ended by declaring.
+    run_id: crate::lifecycle::RunId,
+    /// The reason word, as declared.
+    reason: crate::no_action::NoActionReason,
+    /// What binds the reason to its run and its session
+    /// ([`no_action_record_binding`]).
+    binding: String,
+}
+
+/// The binding of a no-action record: a SHA-256 over the session, the run
+/// and the reason word. It ties the reason to the one run of the one session
+/// it was declared in; it is unkeyed, like the stored digests it stands
+/// beside, and does not stop a writer of the store.
+fn no_action_record_binding(
+    session_id: &SessionId,
+    run_id: &crate::lifecycle::RunId,
+    reason: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        "meerkat.no_action_record.v1",
+        session_id.to_string().as_str(),
+        run_id.to_string().as_str(),
+        reason,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update([0_u8]);
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
+
 /// Metadata key used to store recoverable build-only session state.
 pub const SESSION_BUILD_STATE_KEY: &str = "session_build_state";
 
@@ -8343,6 +8383,41 @@ impl Session {
     /// Remove the run cursor once the run's final boundary is saved.
     pub fn clear_run_cursor(&mut self) {
         self.remove_metadata_unchecked(SESSION_RUN_CURSOR_KEY);
+    }
+
+    /// Record that run `run_id` ended by declaring no action.
+    ///
+    /// This is the one persisted record of a declared run's end. The loop
+    /// writes it from the turn machine's fact at the completed terminal, in
+    /// the save that removes the run cursor, so it becomes durable with the
+    /// run's terminal and never beside it.
+    pub(crate) fn record_declared_no_action(
+        &mut self,
+        run_id: &crate::lifecycle::RunId,
+        declaration: &crate::no_action::NoActionDeclaration,
+    ) -> Result<(), serde_json::Error> {
+        let stored = StoredNoActionRecord {
+            run_id: run_id.clone(),
+            reason: declaration.reason.clone(),
+            binding: no_action_record_binding(&self.id, run_id, declaration.reason.as_str()),
+        };
+        let value = serde_json::to_value(stored)?;
+        self.set_metadata_unchecked(SESSION_NO_ACTION_RECORD_KEY, value);
+        Ok(())
+    }
+
+    /// The record of this session's last run, when that run ended by
+    /// declaring no action ([`crate::no_action::NoActionRecord`]).
+    ///
+    /// `None` when nothing is on record: the last run did not declare.
+    pub fn no_action_record(&self) -> Option<crate::no_action::NoActionRecord> {
+        let stored: StoredNoActionRecord =
+            serde_json::from_value(self.metadata.get(SESSION_NO_ACTION_RECORD_KEY)?.clone())
+                .ok()?;
+        Some(crate::no_action::NoActionRecord::new(
+            stored.run_id,
+            crate::no_action::NoActionDeclaration::new(stored.reason),
+        ))
     }
 
     /// Whether this session is a deferred template: it carries no messages

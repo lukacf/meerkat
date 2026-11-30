@@ -83,11 +83,6 @@ pub struct WireRunResult {
     /// named and what the run sent; see `RunResult::reasoning_effort`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<meerkat_core::ReasoningEffortReport>,
-    /// The agent's declaration that it takes no action, when it ended the
-    /// turn through the `no_action` tool; absent otherwise. The run
-    /// completed either way; see `RunResult::no_action`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_action: Option<meerkat_core::NoActionDeclaration>,
 }
 
 impl From<RunResult> for WireRunResult {
@@ -107,7 +102,6 @@ impl From<RunResult> for WireRunResult {
             schema_warnings: r.schema_warnings,
             skill_diagnostics: r.skill_diagnostics,
             reasoning_effort: r.reasoning_effort,
-            no_action: r.no_action,
         }
     }
 }
@@ -253,7 +247,6 @@ mod tests {
             }),
             run_usage: None,
             request_usage: Vec::new(),
-            no_action: None,
         };
 
         let wire: WireRunResult = run.into();

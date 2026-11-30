@@ -1759,6 +1759,77 @@ else
 fi
 rm -rf "$shard_outputs"
 
+# Three places list the audit shards in prose: the Makefile's comment at the
+# machine-verify target, the tlc-audits row of docs/reference/build-and-ci.mdx
+# and the tlc-audits entry of CLAUDE.md. Each names the lane's own list
+# (audit_shard() in machine_verify_all_tlc_test.sh) by the two ends of every
+# run of consecutive shard names, and the last two also give the number of
+# shards in words. A shard added to the lane or taken from it fails this
+# check until all three say so.
+lane_shards="$(sed -nE 's/^    ((audits-[a-z]+\|)*audits-[a-z]+)\) return 0 ;;$/\1/p' crates/xtask/tests/machine_verify_all_tlc_test.sh | tr '|' '\n')"
+lane_shard_count="$(printf '%s\n' "$lane_shards" | grep -c 'audits-' || true)"
+# A shard name follows another when the two differ only in the last letter,
+# by one step (audits-o, then audits-q, starts a new run).
+lane_shard_range_ends="$(printf '%s\n' "$lane_shards" | awk '
+  function follows(before, name) {
+    return length(before) == length(name) && substr(before, 1, length(before) - 1) == substr(name, 1, length(name) - 1) && index(letters, substr(name, length(name))) == index(letters, substr(before, length(before))) + 1
+  }
+  BEGIN { letters = "abcdefghijklmnopqrstuvwxyz" }
+  NR == 1 { first = $0 }
+  NR > 1 && !follows(before, $0) { print first; if (before != first) print before; first = $0 }
+  { before = $0 }
+  END { if (NR > 0) { print first; if (before != first) print before } }')"
+count_in_words() {
+  local tens ones
+  case "$1" in
+    2[0-9]) tens=twenty ;;
+    3[0-9]) tens=thirty ;;
+    4[0-9]) tens=forty ;;
+    *) echo none; return ;;
+  esac
+  case "${1#?}" in
+    0) ones="" ;;
+    1) ones=-one ;;
+    2) ones=-two ;;
+    3) ones=-three ;;
+    4) ones=-four ;;
+    5) ones=-five ;;
+    6) ones=-six ;;
+    7) ones=-seven ;;
+    8) ones=-eight ;;
+    9) ones=-nine ;;
+  esac
+  echo "${tens}${ones}"
+}
+lane_shard_word="$(count_in_words "$lane_shard_count")"
+# shard_list_disagreement <place> <its text> <counted: yes|no>: what the
+# place says that the lane's list does not; nothing when they agree.
+shard_list_disagreement() {
+  local place="$1" text="$2" counted="$3" named
+  named="$(printf '%s\n' "$text" | grep -oE 'audits-[a-z]+' | sort -u || true)"
+  if [ "$named" != "$(printf '%s\n' "$lane_shard_range_ends" | sort -u)" ]; then
+    echo " ${place} names the shards$(printf ' %s' ${named:-none}), the lane's runs end at$(printf ' %s' $lane_shard_range_ends);"
+  fi
+  if [ "$counted" = yes ] && ! printf '%s\n' "$text" | grep -Fq "the ${lane_shard_word} hand-written TLC"; then
+    echo " ${place} does not say \"the ${lane_shard_word} hand-written TLC\" audit shards, the lane has ${lane_shard_count};"
+  fi
+}
+shard_list_disagreements="$(
+  shard_list_disagreement "the Makefile comment at machine-verify" \
+    "$(awk '/MACHINE_VERIFY_PART runs one part of/ { on = 1 } /^machine-verify:/ { on = 0 } on' Makefile)" no
+  shard_list_disagreement "the tlc-audits row of docs/reference/build-and-ci.mdx" \
+    "$(grep -E '^\| `tlc-audits`:' docs/reference/build-and-ci.mdx || true)" yes
+  shard_list_disagreement "the tlc-audits entry of CLAUDE.md" \
+    "$(awk '/^- `tlc-audits`:/ { on = 1; print; next } on && /^- `/ { on = 0 } on' CLAUDE.md)" yes
+)"
+if [ "$lane_shard_count" -gt 0 ] && [ "$lane_shard_word" != none ] && [ -z "$shard_list_disagreements" ]; then
+  ok "TLC lane shard lists: the Makefile comment, the build-and-ci table row and CLAUDE.md name the lane's ${lane_shard_count} audit shards (in words ${lane_shard_word}; runs end at$(printf ' %s' $lane_shard_range_ends))"
+elif [ "$lane_shard_count" -eq 0 ] || [ "$lane_shard_word" = none ]; then
+  bad "TLC lane shard lists: the lane's audit_shard() list was not read, or has a number of shards this check has no word for (${lane_shard_count}; it knows twenty to forty-nine)"
+else
+  bad "TLC lane shard lists:$(printf '%s' "$shard_list_disagreements" | tr '\n' ' ')"
+fi
+
 # setup-tlc-ci is the one TLC install: the repository's immutable mirror of
 # the tlaplus v1.8.0 build (tlaplus rebuilds that pre-release in place),
 # pinned by sha256, with no fallback. Every workflow and action installs TLC

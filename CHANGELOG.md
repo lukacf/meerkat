@@ -179,10 +179,13 @@ them.
   caller neither reports the write as not made nor makes it again. While
   the ledger's head does not read, every write that carries a mark through
   a handle that holds a witness answers `MarkNotMade`; the methods without
-  the suffix still write. A mark the
-  ledger's rules leave on purpose is no error: the write is made. A write
-  whose named writer itself pursues the item, as the target of a binding
-  of it that is active or paused, marks no record of the item. Each
+  the suffix still write. A stored binding that is not known to be the
+  item's never fails the write: one of another item is not read, and one
+  with no weighing record whose item cannot be told is passed over. A mark
+  the ledger's rules leave on purpose is no error: the write is made. A
+  write whose named writer itself pursues the item, a member or the host's
+  operator that is the target of a binding of it that is active or paused,
+  marks no record of the item. Each
   method has a default that drops the mark and calls the method it is named
   after, so an existing implementation compiles unchanged; a store that
   wraps a store with a ledger forwards them. `AttentionItemWriteMark` has

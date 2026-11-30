@@ -157,6 +157,57 @@ fn probe_port() -> u16 {
         .port()
 }
 
+/// How many times a row is run before a taken control port is its failure.
+const PORT_ATTEMPTS: usize = 3;
+
+/// What `meta/init` answers when another socket holds the address of the
+/// gateway's control listener.
+fn control_port_taken(control_listen: &str) -> String {
+    format!(
+        "--control-listen {control_listen}: cross-mob control listener error: \
+         bind {control_listen}: Address already in use"
+    )
+}
+
+/// Gateway B found its control port taken: the init answer that says so. It
+/// is the one outcome of a row that says nothing about the gateways.
+#[derive(Debug)]
+struct PortTaken(String);
+
+/// Runs `row` on a free loopback port for gateway B's control listener.
+///
+/// The port is probed and released, because A's contact directory and the
+/// proxy must name it before B boots, and B binds it in every `meta/init`:
+/// at its first boot and again after each of its crashes. Any process of
+/// the host can take the port while B does not hold it; B then refuses its
+/// init with [`control_port_taken`]. A row that returns [`PortTaken`] is
+/// run again from the start, on another port (and, in the row, on a new
+/// model, proxy, state directories and keys), at most [`PORT_ATTEMPTS`]
+/// times; nothing else is tried again. Each attempt that found the port
+/// taken prints one line, so a row that passed after one leaves a trace.
+/// Returns the init answers of those attempts.
+fn on_a_control_port(row: impl Fn(u16) -> Result<(), PortTaken>) -> Vec<String> {
+    let mut taken = Vec::new();
+    while taken.len() < PORT_ATTEMPTS {
+        let port_b = probe_port();
+        match row(port_b) {
+            Ok(()) => return taken,
+            Err(PortTaken(answer)) => {
+                eprintln!(
+                    "[{}] attempt {} of {PORT_ATTEMPTS} on port {port_b}: B found its control \
+                     port in use, the row is run again: {answer}",
+                    thread::current()
+                        .name()
+                        .unwrap_or("remote announcements row"),
+                    taken.len() + 1
+                );
+                taken.push(answer);
+            }
+        }
+    }
+    panic!("B found its control port in use on each of {PORT_ATTEMPTS} attempts: {taken:#?}");
+}
+
 fn wait_until(what: &str, deadline: Duration, mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
     while !condition() {
@@ -519,6 +570,8 @@ struct Gateway {
     stderr: Arc<Mutex<Vec<String>>>,
     next_id: u64,
     roster: Vec<Value>,
+    /// The responses read while no request was waiting for one.
+    unawaited: Vec<Value>,
 }
 
 impl Gateway {
@@ -580,6 +633,7 @@ impl Gateway {
             stderr,
             next_id: 0,
             roster: Vec::new(),
+            unawaited: Vec::new(),
         }
     }
 
@@ -669,13 +723,54 @@ impl Gateway {
         }
     }
 
-    /// Drain stdout without blocking, answering callbacks.
+    /// Drain stdout without blocking, answering callbacks and keeping the
+    /// responses no request is waiting for.
     fn pump(&mut self) {
         while let Ok(line) = self.lines.try_recv() {
-            if let Ok(message) = serde_json::from_str::<Value>(line.trim()) {
-                self.answer_callback(&message);
-            }
+            self.unawaited_line(&line);
         }
+    }
+
+    fn unawaited_line(&mut self, line: &str) {
+        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            return;
+        };
+        if message.get("method").is_some() {
+            self.answer_callback(&message);
+        } else {
+            self.unawaited.push(message);
+        }
+    }
+
+    /// For a gateway that has exited: [`PortTaken`] when it answered the
+    /// `meta/init` nobody waited for, request `id`, with the refusal of its
+    /// taken control port. The rest of its stdout is read first; the reader
+    /// ends with the pipe.
+    ///
+    /// This read depends on the gateway answering a failed init as an error
+    /// answer under the init's own request id. If the gateway ever reports
+    /// that failure as a notification, the read does not fire and the row
+    /// fails on a taken port ("B died somewhere else"), as it did before
+    /// the row was run again on one. No committed row holds the port at the
+    /// fault restart: the read was shown once by an uncommitted variant of
+    /// this file that held B's port there on the first attempt.
+    fn exited_on_a_taken_control_port(
+        &mut self,
+        id: &str,
+        control_listen: &str,
+    ) -> Option<PortTaken> {
+        // The loop ends when B's stdout closes with B. The wait for each
+        // further line is EXIT_TIMEOUT only because no process in these
+        // rows outlives B with that pipe open.
+        while let Ok(line) = self.lines.recv_timeout(EXIT_TIMEOUT) {
+            self.unawaited_line(&line);
+        }
+        self.unawaited
+            .iter()
+            .filter(|message| message["id"] == id)
+            .filter_map(|message| message["error"]["message"].as_str())
+            .find(|answer| answer.contains(&control_port_taken(control_listen)))
+            .map(|answer| PortTaken(answer.to_string()))
     }
 
     fn wait_for_exit(&mut self, deadline: Duration) -> ExitStatus {
@@ -787,10 +882,18 @@ fn b_init(setup: &Setup) -> Value {
     })
 }
 
-fn boot_b(setup: &Setup) -> Gateway {
+/// Boots B on its control port. B binds the port in `meta/init`: an init
+/// refused because another socket holds it is [`PortTaken`]; every other
+/// init error fails the row.
+fn boot_b(setup: &Setup) -> Result<Gateway, PortTaken> {
     let mut gateway = Gateway::start("B", Some(&setup.control_b), None);
     gateway.roster = vec![roster_spec()];
     let response = gateway.request("meta/init", b_init(setup), INIT_TIMEOUT);
+    if let Some(answer) = response["error"]["message"].as_str()
+        && answer.contains(&control_port_taken(&setup.control_b))
+    {
+        return Err(PortTaken(answer.to_string()));
+    }
     assert!(
         response.get("error").is_none(),
         "[B] init failed: {response}\n{}",
@@ -801,7 +904,7 @@ fn boot_b(setup: &Setup) -> Gateway {
         json!(setup.control_b),
         "[B] init must report the bound control listener: {response}"
     );
-    gateway
+    Ok(gateway)
 }
 
 /// The specialist as A names it: a member of the mob A's contact directory
@@ -860,6 +963,12 @@ fn receipt_of(answer: &Value) -> Value {
 
 #[test]
 fn a_remote_specialist_gets_each_batch_once_through_lost_answers_and_crashes() {
+    on_a_control_port(each_batch_once_through_lost_answers_and_crashes);
+}
+
+/// The story on `port_b`, B's control port: every assertion of the row, on
+/// a new model, proxy, state directories and keys.
+fn each_batch_once_through_lost_answers_and_crashes(port_b: u16) -> Result<(), PortTaken> {
     let log = Arc::new(Mutex::new(ModelLog::default()));
     let base_url = start_model(Arc::clone(&log));
     let config_dir = tempfile::tempdir().expect("config dir");
@@ -871,7 +980,6 @@ fn a_remote_specialist_gets_each_batch_once_through_lost_answers_and_crashes() {
     let state_b = tempfile::tempdir().expect("state dir b");
     let keys_a = GatewayPeerKeys::load_or_create(state_a.path()).expect("gateway A keys");
     let keys_b = GatewayPeerKeys::load_or_create(state_b.path()).expect("gateway B keys");
-    let port_b = probe_port();
     let control_b = format!("tcp://127.0.0.1:{port_b}");
     let (proxy, proxy_address) = start_proxy(format!("127.0.0.1:{port_b}"));
     let setup = Setup {
@@ -893,7 +1001,7 @@ fn a_remote_specialist_gets_each_batch_once_through_lost_answers_and_crashes() {
 
     // B hosts the specialist, which starts its original work; the model
     // holds that first attempt open.
-    let mut b = boot_b(&setup);
+    let mut b = boot_b(&setup)?;
     b.call(
         "meta/send",
         json!({ "identity": IDENTITY, "content": format!("{HOLD_MARKER}: investigate the checkout regression") }),
@@ -988,6 +1096,9 @@ fn a_remote_specialist_gets_each_batch_once_through_lost_answers_and_crashes() {
         "params": b_init(&setup)
     }));
     let status = b.wait_for_exit(SETTLE_TIMEOUT);
+    if let Some(taken) = b.exited_on_a_taken_control_port("init-fault", &setup.control_b) {
+        return Err(taken);
+    }
     assert!(!status.success(), "B must die at the fault point: {status}");
     let b_tail = b.stderr_tail();
     assert!(
@@ -1005,7 +1116,7 @@ fn a_remote_specialist_gets_each_batch_once_through_lost_answers_and_crashes() {
     a.kill();
     drop(a);
 
-    let mut b = boot_b(&setup);
+    let mut b = boot_b(&setup)?;
     let mut a = boot_a(&setup);
     let first = wait_for_batch(&mut a, 0, "delivered");
     let statuses = proxy.records("inject_status", &first_id);
@@ -1146,6 +1257,7 @@ fn a_remote_specialist_gets_each_batch_once_through_lost_answers_and_crashes() {
     drop(log);
     a.shutdown_and_reap();
     b.shutdown_and_reap();
+    Ok(())
 }
 
 /// A second gateway granted on the same member cannot take over another
@@ -1160,6 +1272,44 @@ fn a_remote_specialist_gets_each_batch_once_through_lost_answers_and_crashes() {
 /// body exactly once.
 #[test]
 fn a_second_granted_caller_cannot_settle_another_callers_batch() {
+    on_a_control_port(a_second_caller_cannot_settle_another_callers_batch);
+}
+
+/// The fixture's own answer to a taken port, on the real gateways: B's
+/// control port of the first attempt is held here before B binds it, as
+/// another process of the host can hold it. B's init must give the answer
+/// [`control_port_taken`] pins, and the whole row must then pass on another
+/// port.
+#[test]
+fn a_control_port_taken_before_b_binds_it_is_tried_again_on_another_port() {
+    let held: Mutex<Vec<(u16, Option<std::net::TcpListener>)>> = Mutex::new(Vec::new());
+    let taken = on_a_control_port(|port_b| {
+        {
+            let mut held = held.lock().expect("held ports");
+            if held.is_empty() {
+                // A bind refused here means another process already took
+                // the port, which holds it just as well.
+                let holder = std::net::TcpListener::bind(("127.0.0.1", port_b)).ok();
+                held.push((port_b, holder));
+            }
+        }
+        a_second_caller_cannot_settle_another_callers_batch(port_b)
+    });
+    let held = held.into_inner().expect("held ports");
+    let (held_port, _holder) = held.first().expect("the first attempt's port was held");
+    let first = taken
+        .first()
+        .expect("the attempt whose port was held must report its port taken");
+    let held_address = format!("tcp://127.0.0.1:{held_port}");
+    assert!(
+        first.contains(&control_port_taken(&held_address)),
+        "the first attempt's answer names the held address {held_address}: {first}"
+    );
+}
+
+/// The row on `port_b`, B's control port: every assertion of it, on a new
+/// model, proxy, state directories and keys.
+fn a_second_caller_cannot_settle_another_callers_batch(port_b: u16) -> Result<(), PortTaken> {
     const COORDINATOR_TEXT: &str = "COORDINATOR-ANNOUNCEMENT card declined on the new checkout";
     const INTRUDER_TEXT: &str = "INTRUDER-BODY unrelated content under a borrowed batch id";
     let log = Arc::new(Mutex::new(ModelLog::default()));
@@ -1175,7 +1325,6 @@ fn a_second_granted_caller_cannot_settle_another_callers_batch() {
     let keys_a = GatewayPeerKeys::load_or_create(state_a.path()).expect("gateway A keys");
     let keys_b = GatewayPeerKeys::load_or_create(state_b.path()).expect("gateway B keys");
     let keys_c = GatewayPeerKeys::load_or_create(intruder_dir.path()).expect("second caller keys");
-    let port_b = probe_port();
     let control_b = format!("tcp://127.0.0.1:{port_b}");
     let (proxy, proxy_address) = start_proxy(format!("127.0.0.1:{port_b}"));
     let keyed_inject_grant = |label: &str, keys: &GatewayPeerKeys| {
@@ -1202,7 +1351,7 @@ fn a_second_granted_caller_cannot_settle_another_callers_batch() {
         control_b,
     };
 
-    let mut b = boot_b(&setup);
+    let mut b = boot_b(&setup)?;
     let mut a = boot_a(&setup);
     a.call(
         "meta/mob_announcements/subscriptions/put",
@@ -1341,4 +1490,5 @@ fn a_second_granted_caller_cannot_settle_another_callers_batch() {
     );
     a.shutdown_and_reap();
     b.shutdown_and_reap();
+    Ok(())
 }

@@ -2160,11 +2160,13 @@ jobs:
       # The runner's size and 12 GiB of swap for a row whose packages name
       # meerkat-meta (see main-unit, whose steps the unit job and this job
       # copy; the copies keep that job's words, so a reader row's warnings
-      # speak of a unit row). A reader row can build Meta's whole library
-      # test: a push that changes only a file Meta's library tests read plans
-      # no main-unit row for it, and this job's "reader meta:lib" row then
-      # compiles that binary for the tests that read the file. Main push
-      # 46356936382 lost that row's runner 82 minutes into the test step,
+      # speak of a unit row). A push that changes only a file Meta's library
+      # tests read plans no main-unit row for it, and this job's reader rows
+      # of that library then build it ("reader meta:lib part 1 of 3": the
+      # planner gives such a row the part of the library test binary that
+      # holds its tests, and names a row that keeps the whole binary in
+      # reader_whole_library). Main push 46356936382, whose row built the
+      # whole binary, lost its runner 82 minutes into the test step,
       # without a log. Not selected: a row that builds Meta's library only as
       # a dependency of another package. Not carried: the unit jobs' choice
       # of a runner for such a row (MEERKAT_CI_META_UNIT_RUNNER); this job

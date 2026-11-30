@@ -7,7 +7,10 @@
 # RED:   an inventory with one reader row deleted fails, naming the reader's
 #        file and line, also for an in-crate doc the crate compiles in; an
 #        inventory with an invented row fails as stale; a row whose named
-#        test its features compile out fails, naming the cfg gate. In
+#        test its features compile out fails, naming the cfg gate; a library
+#        row of a package whose library test binary compiles in parts fails
+#        when it names a test of another part than its sources', naming the
+#        part row that would select no test. In
 #        a scratch copy of the checkout, each from the clean tree: a new,
 #        unlisted reader target fails, naming its file and line; so does a
 #        reader in a support file a test target reaches only through
@@ -113,13 +116,41 @@ expect_red "named test compiled out by the row's features" "${TEST_ROOT}/compile
   'names test exact_released_0810_corpus_imports_and_fully_loads_current_session, which its build (default features) compiles out: cfg(all(feature = "sqlite"' \
   node "$GUARD" --inventory "${TEST_ROOT}/compiled-out.json"
 
+# RED: a library row of a package whose library test binary compiles in parts
+# (the planner's UNIT_SPLIT_PACKAGES) naming a test of another part. The
+# planner gives such a row the part that holds its sources' modules:
+# meerkat-meta's memory/distiller.rs holds a test module of part 2, and the
+# named test is defined in a module of part 1, so the part 2 row would select
+# no test. Without parts the row would pass: the library defines the test and
+# its default features compile it.
+node - "$INVENTORY" "${TEST_ROOT}/other-part.json" <<'NODE'
+const fs = require("node:fs");
+const [from, to] = process.argv.slice(2);
+const doc = JSON.parse(fs.readFileSync(from, "utf8"));
+const rows = doc.paths["meta/tests/memory-evals/profiles/distiller-v0.toml"] ?? [];
+const row = rows.find((candidate) => candidate.package === "meerkat-meta" && candidate.target === "lib");
+if (!row) throw new Error("fixture: no meerkat-meta lib row for the distiller profile");
+if (row.sources.join() !== "meta/crates/meerkat-meta/src/memory/distiller.rs") throw new Error("fixture: the distiller profile row has other sources");
+row.tests = ["writes_the_console_sandbox_sources_over_stale_copies"];
+fs.writeFileSync(to, JSON.stringify(doc, null, 2));
+NODE
+expect_red "named test of another part of a split library" "${TEST_ROOT}/other-part.log" \
+  'names test writes_the_console_sandbox_sources_over_stale_copies, which none of its part rows compiles (part 2: --features unit-split,unit-part-2): cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))' \
+  node "$GUARD" --inventory "${TEST_ROOT}/other-part.json"
+grep -qF 'gets a row of part 2 (--features unit-split,unit-part-2)' "${TEST_ROOT}/other-part.log" \
+  || { cat "${TEST_ROOT}/other-part.log" >&2; fail "named test of another part: the guard does not say that the part 2 row would select no test"; }
+printf 'RED   a part row that would select no test: %s\n' "$(grep -F 'gets a row of part 2' "${TEST_ROOT}/other-part.log" | head -1)"
+
 # RED: a new reader in a scratch copy. Clone the committed tree, overlay this
 # checkout's guard files (so an uncommitted guard is what runs), and add a
 # test target that reads docs/docs.json from outside its crate.
 SCRATCH="${TEST_ROOT}/scratch"
 git clone --quiet --shared --no-checkout "$REPO_ROOT" "$SCRATCH"
 git -C "$SCRATCH" checkout --quiet --detach "$(git -C "$REPO_ROOT" rev-parse HEAD)"
-for file in scripts/ci-non-rust-readers.json scripts/ci-non-rust-readers.mjs scripts/ci-non-rust-readers-guard.mjs scripts/rust-test-selector.mjs scripts/ci-products.mjs ci/products.json; do
+# The guard reads the planner's split of a library test binary into parts, so
+# the planner, the modules it loads and the part list are guard files too.
+for file in scripts/ci-non-rust-readers.json scripts/ci-non-rust-readers.mjs scripts/ci-non-rust-readers-guard.mjs scripts/rust-test-selector.mjs scripts/ci-products.mjs ci/products.json \
+  scripts/ci-cargo-lanes.mjs scripts/ci-hook-coverage.mjs scripts/ci-release-evidence.mjs scripts/release-projection-only.mjs scripts/release-version-pins.mjs ci/meerkat-meta-unit-parts.json; do
   mkdir -p "$(dirname "${SCRATCH}/${file}")"
   cp "${REPO_ROOT}/${file}" "${SCRATCH}/${file}"
 done

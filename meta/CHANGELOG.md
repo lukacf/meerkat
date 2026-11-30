@@ -41,49 +41,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   On the stdio gateway the host reads Meerkat's verdict. On the Console the
   method needs no grant, unlike the other six of the family
   (`runtime.admin`): a caller reads it for a mob the caller may address, and
-  what the caller reads follows the members the Console shows that caller,
-  judged as `meta/list_members` judges them (`agent.view`, and the rule that
-  keeps an agent private to another person). A roster entry that list shows
-  to nobody (one under a generated runtime id that is not its agent's
-  registered one, or whose agent's registered id cannot be read) counts as not
-  shown, and a failed read of the registered id is answered so and not as
-  the read's error: while the roster of a loaded mob that has a member list
-  on the Console holds one, every caller of the Console reads the
-  `members_not_visible` answer for that mob, an administrator too (a mob
-  one of the host's agents created has no member list there: see the limits
-  below). A caller who is shown
-  every member reads the mob's own verdict. A caller who is not
-  reads `unknown` with the one cause `members_not_visible`, no reason and no
-  counts: the mob is not asked, the answer is the same whatever the members
-  the caller is not shown are doing, and it names none of them.
-  Holding `runtime.admin` does not change what a caller reads of a loaded
-  mob. `meta/capabilities` lists the method and `mob_standing` to a Console
-  caller without `runtime.admin`, who is listed no other method of the
-  family and not `hosted_mobs`.
+  what the caller reads follows what the caller is entitled to and nothing
+  the mob holds. An administrator of the access configuration reads what
+  the host reads, the composed answer included. Every other caller reads,
+  for a loaded mob, `unknown` with the one cause `members_not_visible`, no
+  reason and no counts: no mob is asked, and the answer is the same whether
+  the mob has a member, whether the Console shows the caller each of its
+  members, whatever its members are doing and whether one of them owns a
+  mob. Holding `runtime.admin` does not change what a caller reads of a
+  loaded mob. An administrator is a signed-in person the access
+  configuration lists under `admins`, whether its rules are enforced or
+  not: a Console without a sign-in, and a Console whose configuration names
+  no administrator, have no caller who reads a
+  loaded mob's verdict. `meta/capabilities` lists the method and
+  `mob_standing` to a Console caller without `runtime.admin`, who is listed
+  no other method of the family and not `hosted_mobs`.
 
-  Limits on the Console. What the host reads of the mobs a mob's members
-  own (the composed answer, and the mob's own `unknown` that names
-  `owned_mob_members_unread`) and the verdict of a loaded mob one of the
-  host's agents created are handed on to an administrator of the access
-  configuration only: the Console does not judge the members of such a mob
-  for a caller. For every other caller the Console reads the asked mob's
-  own answer and asks no mob below it, and where that answer names
-  `owned_mob_members_unread` the caller reads the `members_not_visible`
-  answer, the same whether the mobs below are quiet, busy, stopped or late
-  to answer. A Console whose configuration names no administrator, and a
-  Console that does not enforce access rules, hand the composed answer on
-  to nobody. For a mob that is not
-  loaded, a mob an agent created too, the word of the host's records
-  (`dormant`, `stopped` and the others) goes to a caller whose
-  `meta/mobs/get` of the mob the Console's access check lets through
-  (`runtime.admin` where access is enforced, every caller where it is not),
-  and every other caller reads the `members_not_visible` answer.
+  For a mob that is not loaded, a mob an agent created too, the word of the
+  host's records (`dormant`, `stopped` and the others) goes to a caller
+  whose `meta/mobs/get` of the mob the Console's access check lets through
+  (an administrator, `runtime.admin` where access is enforced, every caller
+  where it is not), and every other caller reads the `members_not_visible`
+  answer. Only a word of the records is handed on so: an answer the mob's
+  actor gave goes to an administrator alone.
 
-  Not shown by a test: a roster entry the member list leaves out is tested
-  for a member seated through the mob's own handle under a generated id,
-  not for a member an earlier release seated. The
-  decisions for a mob an agent created are tested with the Console's
-  answers set by the test, and on a Console with a sign-in for an
+  Not shown by a test: the
+  decisions for a mob an agent created are tested with the caller's two
+  facts set by the test, and on a Console with a sign-in for an
   administrator and for one caller who is none. Python:
   `runtime.mobs.standing(mob_id)` returns `MobStanding`
   (`supports_mob_standing`, `MOB_STANDINGS`, `MOB_STANDING_REASONS`,

@@ -1122,12 +1122,11 @@ standing, and it never reads as idle. The call asks a loaded mob's actor
 once (a mob whose members own mobs is read together with the loaded mobs
 they own, each asked once or twice), and the gateway bounds the wait for one
 answer at five seconds. The stdio gateway
-answers its host Meerkat's verdict; a Console answers a caller it does not
-show every member of the mob `unknown` with the one cause
-`members_not_visible` and no counts, whatever those members are doing, and
-hands a composed answer on to an administrator of the access configuration
-only: every other caller reads the `members_not_visible` answer in its
-place. The
+answers its host Meerkat's verdict. A Console answers that verdict to an
+administrator of the access configuration; every other caller reads, for a
+loaded mob, `unknown` with the one cause `members_not_visible` and no
+counts, whatever the mob holds and whatever its members are doing or own.
+The
 call needs the gateway's
 `mob_standing` feature capability (`supportsMobStanding`) beside
 `hosted_mobs`; an earlier gateway has neither the capability nor the

@@ -773,8 +773,8 @@ each. Three on a gateway:
   is a mob of the host and has a standing of its own here.
 - `observation_timed_out`: the mob's actor did not answer within five
   seconds.
-- `members_not_visible`: the Console's answer to a caller it does not show
-  every member the standing would be read from, as the one cause and
+- `members_not_visible`: the Console's answer for a loaded mob to a caller
+  who is no administrator of the access configuration, as the one cause and
   without counts (see
   [A mob's standing on the Console](#a-mobs-standing-on-the-console)). The
   stdio gateway never answers it.
@@ -1013,59 +1013,14 @@ mob the caller may address: the launch mob, and a mob beside it as described
 above. A mob the caller may not address is answered the `foreign_mob_target`
 refusal, as for an id no mob has.
 
-What the caller reads follows the members the Console shows that caller. The
-Console judges them as `meta/list_members` does for the same caller and the
-same mob: the view of agents (`agent.view`) with the caller's rules, and the
-rule that keeps an agent private to another person from the caller, whether
-access rules are enforced or not.
+What the caller reads follows what the caller is entitled to, and nothing
+the mob holds:
 
-The members counted are the rows `meta/list_members` answers for the mob
-before the caller's view is applied: every member of the roster, the retiring
-ones too. A roster entry that list shows to nobody counts as not shown,
-whoever asks: an entry under a generated runtime id
-(`rt:<agent>:<generation>`) that is not its agent's registered one, or whose
-agent's registered id cannot be read. A failed read of the registered id
-is answered so too: the caller reads the `members_not_visible` answer, not
-the read's error.
-
-This count is made for a loaded mob that has a member list on the Console.
-While the roster of such a mob holds an entry that list shows to nobody,
-every caller of the Console reads the `members_not_visible` answer for that
-mob, an administrator of the access configuration too; the host on the stdio
-gateway reads Meerkat's verdict as before. A mob one of the host's agents
-created has no member list on the Console: nothing is counted for it, and
-the second limit below holds whatever its roster holds.
-
-The list leaves an entry out so only on a gateway that has an identity
-runtime for the mob; without one every roster entry is listed under its id.
-An entry that list shows to nobody is of one of three kinds:
-
-- Its agent's registered id is another one, or its agent has none.
-- The gateway's identity runtime does not know its agent.
-- The read of its agent's registered id fails.
-
-An entry of any kind is listed again only when its agent's registered id is
-read and is the entry's own id. An agent the identity runtime comes to know,
-and a read that succeeds again, leave the entry of the first kind unless the
-id then read is the entry's own. Otherwise the entry counts until it leaves
-the roster.
-
-Nothing in the member list or in the read of the registered id bounds how
-long such an entry stands, and so how long no caller of the Console reads
-that mob's verdict. `meta/list_members`
-does not list the entry, and a member method called with its id is refused:
-with `stale_identity_runtime_binding` for the first two kinds, with the
-read's own error for the third. The gateway's own surfaces seat no such
-entry: its creation of a member and an agent's own mob tools refuse a
-member id of these shapes. A host that seats one through the mob's own
-handle ends it through that handle, and the Console answers `unknown` with
-`members_not_visible` for that mob until then.
-
-- A caller who is shown every member of the mob reads the mob's own
-  verdict, with its `reason`, `causes` and `counts`. A mob with no member is
-  such a mob. Who reads the verdict the host composes over the mobs the
-  mob's members own is said under Limits.
-- A caller who is not shown every member reads `unknown` with the one cause
+- An administrator of the access configuration reads what the host reads:
+  Meerkat's verdict with its `reason`, `causes` and `counts`, composed over
+  the mobs the mob's members own where the host composes one (`composed`).
+  No member of any mob is kept from an administrator.
+- Every other caller reads, for a loaded mob, `unknown` with the one cause
   `members_not_visible`, no `reason` and no `counts`:
 
   ```json
@@ -1076,55 +1031,54 @@ handle ends it through that handle, and the Console answers `unknown` with
   }
   ```
 
-  The mob is not asked for this answer. It is the same answer, byte for
-  byte, whatever the members the caller is not shown are doing, and it names
-  none of them. A caller who holds no view of any member of a mob that has
-  members reads it.
+  Neither the mob nor a mob below it is asked for this answer. It is the
+  same answer, byte for byte, whatever the mob holds: whether it has a
+  member, whether the Console shows the caller each of its members, what
+  its members are doing, and whether one of them owns a mob. Such a caller
+  may be kept from a member of the mob (by a rule, or because the member is
+  private to another person) or of a mob below it, and an answer given only
+  where no member is kept would say that one exists. So this caller does
+  not learn from `meta/mobs/standing` whether a loaded mob is idle.
 
-Holding `runtime.admin` changes none of this for a loaded mob. A caller with
+Holding `runtime.admin` changes none of this for a loaded mob: a caller with
 the grant who is no administrator of the access configuration reads the
-`members_not_visible` answer when the Console does not show that caller
-every member, and in the first two cases under Limits.
+`members_not_visible` answer.
+
+An administrator is a signed-in person the access configuration lists under
+`admins`, whether its rules are enforced or not. A Console without a
+sign-in, and a Console whose access configuration names no administrator,
+have no caller who reads a loaded mob's verdict. An operator who wants that
+verdict, composed where the host composes one, lists the operators under
+`admins` and signs them in on the Console, or reads it on the stdio gateway
+as its host.
 
 Limits:
 
-- The mobs a member of this mob created or owns. The Console does not judge
-  their members for the caller. So only an administrator of the access
-  configuration reads what the host reads of them: the composed answer
-  (`idle` or `busy` with `composed`), and the mob's own `unknown` that
-  names `owned_mob_members_unread`. For any other caller, also one who is
-  shown every member of both mobs, the Console reads the asked mob's own
-  answer and asks no mob below it; where that answer names
-  `owned_mob_members_unread`, the caller reads the `members_not_visible`
-  answer in its place. That caller's answer is the same, byte for byte,
-  whether the mobs below are quiet, busy, stopped or late to answer. A
-  Console whose access configuration names no administrator, and a Console
-  that does not enforce access rules, hand the composed answer on to
-  nobody: the host on the stdio gateway reads it.
-- A mob one of the host's agents created has no member list on the Console.
-  While it is loaded, an administrator reads its verdict and any other
-  caller who may address it reads the `members_not_visible` answer.
-- A mob that is not loaded has no roster to judge and no actor to ask: the
-  host reads a word of its records (`dormant`, `stopped`, `loading`,
-  `unloading`, `held`, `quarantined`, `changed`, `set_incomplete`). This
-  holds for every mob of the host that is not loaded, a mob one of its
-  agents created too. The word goes to a caller whose `meta/mobs/get` of the
-  same mob the Console's access check lets through: a caller who holds
+- A mob that is not loaded has no roster and no actor to ask: the host reads
+  a word of its records (`dormant`, `stopped`, `loading`, `unloading`,
+  `held`, `quarantined`, `changed`, `set_incomplete`). This holds for every
+  mob of the host that is not loaded, a mob one of its agents created too.
+  The word goes to a caller whose `meta/mobs/get` of the same mob the
+  Console's access check lets through: an administrator, a caller who holds
   `runtime.admin` where access is enforced, every caller where it is not.
   `meta/mobs/list` shows such a caller the mob's `state` from the same
-  records. Every other caller reads the `members_not_visible` answer.
+  records. Every other caller reads the `members_not_visible` answer. Only
+  a word of the records is handed on in this way: an answer the mob's actor
+  gave goes to an administrator, and every other caller reads the
+  `members_not_visible` answer in its place.
+- A mob one of the host's agents created is answered like every other mob:
+  while it is loaded, an administrator reads its verdict and any other
+  caller who may address it reads the `members_not_visible` answer.
 
 What the tests of this release do not show:
 
 - The decisions for a mob one of the host's agents created are tested with
-  the Console's answers set by the test, and on a Console with a sign-in
-  for an administrator and for one caller who is none.
-- A roster entry the member list leaves out is tested for a member seated
-  through the mob's own handle under a generated id, not for a member an
-  earlier release seated.
+  the caller's two facts (administrator or not, told the mob's state or
+  not) set by the test, and on a Console with a sign-in for an
+  administrator and for one caller who is none.
 
-The stdio gateway answers its host, which is shown every member: the host
-reads Meerkat's verdict always and never `members_not_visible`.
+The stdio gateway answers its host: the host reads Meerkat's verdict always
+and never `members_not_visible`.
 
 ---
 

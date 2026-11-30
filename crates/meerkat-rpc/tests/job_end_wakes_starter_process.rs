@@ -27,6 +27,15 @@
 //! end starts exactly one run with its record. The twin's printed server
 //! log is where a registration the server took down would show.
 //!
+//! The kill rows: the server is killed with SIGKILL while the job-end turn
+//! is in flight (one row before the turn committed anything, one after a
+//! committed tool round), started again on the same directories, and must
+//! serve the session's next turn with no run starting by itself. The
+//! stand-in leaves the turn's last model request unanswered so that the
+//! turn is in flight at the kill. With `RKAT_TEST_KEEP_KILLED_STATE_DIR`
+//! set, each kill row also leaves a copy of the killed server's
+//! directories there, for another build of the server to be run on it.
+//!
 //! The binary is the one `RKAT_TEST_BIN_RKAT_RPC` names (the e2e-system lane
 //! stages a plain `cargo build -p meerkat-rpc --bin rkat-rpc` there), else
 //! the one Cargo built beside this test.
@@ -83,6 +92,13 @@ const CHAT_PATH: &str = "/v1/chat/completions";
 /// The search path the server process is given: the shell tool resolves
 /// `sh` on it, and the job's `sleep` and `printf` are found on it.
 const SERVER_PATH: &str = "/usr/bin:/bin";
+/// The prompt of the client's turn after a killed server was started again.
+const AFTER_KILL_PROMPT: &str = "say ok after the restart";
+/// When this variable names a directory, a kill row leaves there a copy of
+/// its directories as the killed server left them (one directory per
+/// scene, with a `FACTS.json` beside the copy), for a run of another
+/// build of the server on the same state. Unset, nothing is kept.
+const KEEP_KILLED_STATE_ENV: &str = "RKAT_TEST_KEEP_KILLED_STATE_DIR";
 
 fn clip(text: &str) -> String {
     let mut clipped: String = text.chars().take(PRINTED_CHARS).collect();
@@ -183,6 +199,9 @@ struct Script {
     /// Every other request the listener was sent, by request line.
     other: Vec<String>,
     acted: Vec<Acted>,
+    /// From this model request on (by index), a request is kept and left
+    /// unanswered: its turn stays in flight until the server is killed.
+    hold_from: Option<usize>,
 }
 
 /// The stand-in model: an OpenAI-compatible chat-completions server on
@@ -206,10 +225,15 @@ fn sse(value: &Value) -> String {
 /// Keeps `body` and answers it: a queued call, else a `shell_job_status`
 /// call for a job a user-role message of the new part names and the
 /// stand-in has not acted on (one call per such job: the first now, the
-/// others queued for the requests that follow), else plain text.
-fn chat_reply(script: &Mutex<Script>, body: Value, at_ms: u128) -> String {
+/// others queued for the requests that follow), else plain text. A request
+/// the row holds (see [`StandIn::hold_from`]) is kept and gets no answer.
+fn chat_reply(script: &Mutex<Script>, body: Value, at_ms: u128) -> Option<String> {
     let mut script = script.lock().expect("script");
     let index = script.requests.len();
+    if script.hold_from.is_some_and(|from| index >= from) {
+        script.requests.push((at_ms, body));
+        return None;
+    }
     let mut next = script.queue.pop_front();
     if next.is_none() {
         let mut named: Vec<String> = Vec::new();
@@ -267,7 +291,7 @@ fn chat_reply(script: &Mutex<Script>, body: Value, at_ms: u128) -> String {
         "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
     })));
     reply.push_str("data: [DONE]\n\n");
-    reply
+    Some(reply)
 }
 
 async fn serve(mut socket: tokio::net::TcpStream, script: Arc<Mutex<Script>>, started: Instant) {
@@ -308,7 +332,13 @@ async fn serve(mut socket: tokio::net::TcpStream, script: Arc<Mutex<Script>>, st
     let response = if is_chat {
         let body: Value = serde_json::from_slice(&buffer[header_end..header_end + content_length])
             .unwrap_or_default();
-        let reply = chat_reply(&script, body, started.elapsed().as_millis());
+        let Some(reply) = chat_reply(&script, body, started.elapsed().as_millis()) else {
+            // A held request: the connection stays open and unanswered
+            // until the server that made it is gone.
+            let mut rest = [0u8; 64];
+            while matches!(socket.read(&mut rest).await, Ok(read) if read > 0) {}
+            return;
+        };
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
             reply.len()
@@ -349,6 +379,17 @@ impl StandIn {
     fn requests(&self) -> usize {
         let script = self.script.lock().expect("script");
         script.requests.len() + script.other.len()
+    }
+
+    /// From model request `index` on, a request is kept and left
+    /// unanswered.
+    fn hold_from(&self, index: usize) {
+        self.script.lock().expect("script").hold_from = Some(index);
+    }
+
+    /// Every model request from now on is answered again.
+    fn answer_again(&self) {
+        self.script.lock().expect("script").hold_from = None;
     }
 
     /// How many model requests were made so far.
@@ -631,6 +672,36 @@ impl RpcHost {
     async fn shutdown(mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
+    }
+
+    /// Kills the server with SIGKILL, as a host that loses power: nothing
+    /// of the process runs again. Returns once the process is reaped.
+    async fn kill(&mut self) {
+        self.child.start_kill().expect("SIGKILL the server");
+        let status = self.child.wait().await.expect("reap the killed server");
+        println!(
+            "OBS {} the server was killed with SIGKILL and reaped: {status}",
+            self.row
+        );
+    }
+}
+
+/// Copies the directory `from` and everything under it to `to`: regular
+/// files and directories, and symbolic links as links.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create the copy's directory");
+    for entry in std::fs::read_dir(from).expect("read a directory to copy") {
+        let entry = entry.expect("a directory entry");
+        let kind = entry.file_type().expect("the entry's kind");
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if kind.is_symlink() {
+            let link = std::fs::read_link(entry.path()).expect("read a link to copy");
+            std::os::unix::fs::symlink(link, &target).expect("copy a link");
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target).expect("copy a file");
+        }
     }
 }
 
@@ -983,6 +1054,167 @@ impl Row {
             "the committed record does not carry the job's result"
         );
         history
+    }
+
+    /// The agent's own job ends while the agent is idle, its job-end turn
+    /// starts, and the server is killed with SIGKILL while that turn is in
+    /// flight, after `rounds` of its tool rounds were committed: the
+    /// stand-in answers that many of the turn's model requests (each with
+    /// the call it builds from the job's record) and leaves the next one
+    /// unanswered. The server is then started again on the same
+    /// directories. The session and the job.
+    async fn kill_in_the_job_end_turn(&mut self, scene: &str, rounds: usize) -> (String, String) {
+        let name = self.row;
+        let release = self.roots.temp.path().join("RELEASE");
+        let (session, job_id) = self.start_own_held_job("own_start", &release).await;
+        let active_before = self.host.is_active(&session).await;
+        assert_eq!(active_before, Some(false), "the agent was not idle");
+
+        let first_request = self.stand_in.chat_requests();
+        let held_request = first_request + rounds;
+        self.stand_in.hold_from(held_request);
+        std::fs::write(&release, b"go").expect("release the job");
+        let reached = self.model_request_after(held_request, JOB_END_BOUND).await;
+        assert!(
+            reached,
+            "the job-end turn did not reach its model request {} within {JOB_END_BOUND:?}",
+            rounds + 1
+        );
+        let acted = self.stand_in.acted();
+        println!(
+            "OBS {name} the job-end turn is in flight at +{} ms: model requests since the release {}, the last one unanswered; the stand-in's acts: {acted:?}",
+            self.now(),
+            self.stand_in.chat_requests() - first_request
+        );
+        let held_messages = self
+            .stand_in
+            .request(held_request)
+            .map(|(_, body)| messages_of(&body).to_vec())
+            .unwrap_or_default();
+        if rounds == 0 {
+            assert!(
+                acted.is_empty(),
+                "the stand-in answered a request of the job-end turn"
+            );
+            assert!(
+                user_role_texts(new_part(&held_messages))
+                    .iter()
+                    .any(|text| job_id_in(text).as_deref() == Some(job_id.as_str())),
+                "the unanswered request is not the job-end turn's first: its new part does not name the job"
+            );
+        } else {
+            // A tool round of the turn ran: the unanswered request carries
+            // the answer to the call the stand-in built from the job's
+            // record. The round is committed before the next model request.
+            assert_eq!(acted.len(), rounds, "one act per committed round");
+            assert_eq!(acted[0].job_id, job_id);
+            assert!(
+                held_messages.iter().any(|message| {
+                    message["role"] == "tool" && message["tool_call_id"] == acted[0].call_id
+                }),
+                "the unanswered request does not carry the committed round's tool answer"
+            );
+        }
+
+        self.host.kill().await;
+        self.print_stderr_tail();
+        if let Some(keep) = std::env::var_os(KEEP_KILLED_STATE_ENV) {
+            let kept = PathBuf::from(keep).join(scene);
+            copy_tree(self.roots.temp.path(), &kept.join("directories"));
+            let facts = json!({
+                "scene": scene,
+                "realm": REALM,
+                "session_id": session,
+                "job_id": job_id,
+                "model": MODEL,
+                "model_server": format!("http://127.0.0.1:{}/v1", self.stand_in.port),
+                "state_root": "directories/realms",
+                "context_root": "directories/project",
+                "user_config_root": "directories/home",
+                "committed_rounds_of_the_job_end_turn": rounds,
+            });
+            std::fs::write(kept.join("FACTS.json"), format!("{facts:#}\n"))
+                .expect("write the kept state's facts");
+            println!(
+                "OBS {name} the killed server's directories are kept at {}",
+                kept.display()
+            );
+        }
+
+        let _ = std::fs::rename(
+            self.roots.stderr_path(),
+            self.roots.temp.path().join("rkat-rpc.killed.stderr"),
+        );
+        self.stand_in.answer_again();
+        self.host = RpcHost::spawn(name, self.started, &rkat_rpc_binary(), &self.roots);
+        (session, job_id)
+    }
+
+    /// The server that was started again serves the session: a client's
+    /// turn on it completes, its first model request carries the client's
+    /// prompt, and nothing runs after it. Before the turn the row sends the
+    /// new server nothing, so a run that started by itself would show as a
+    /// model request the client's prompt is not in.
+    async fn expect_the_session_serves_after_the_kill(&mut self, session: &str, job_id: &str) {
+        let name = self.row;
+        let requests_before = self.stand_in.chat_requests();
+        let turn = self
+            .host
+            .ok(
+                "turn/start",
+                json!({ "session_id": session, "prompt": AFTER_KILL_PROMPT }),
+            )
+            .await;
+        let requests_at_return = self.stand_in.chat_requests();
+        println!(
+            "OBS {name} the client's turn after the restart returned at +{} ms: text {:?}; model requests of the new server {}",
+            self.now(),
+            turn["text"],
+            requests_at_return - requests_before
+        );
+        assert_eq!(
+            turn["text"], "ok",
+            "the client's turn after the restart did not complete"
+        );
+        let first_messages = self
+            .stand_in
+            .request(requests_before)
+            .map(|(_, body)| messages_of(&body).to_vec())
+            .unwrap_or_default();
+        println!(
+            "OBS {name} the new part of the new server's first model request: {}",
+            clip(&Value::Array(new_part(&first_messages).to_vec()).to_string())
+        );
+        assert!(
+            user_role_texts(new_part(&first_messages))
+                .iter()
+                .any(|text| text.contains(AFTER_KILL_PROMPT)),
+            "the new server's first model request is not the client's turn: a run started by itself after the restart"
+        );
+
+        sleep(QUIET_WINDOW).await;
+        self.host.drain();
+        self.host.print_events(session, 0);
+        self.print_stderr_tail();
+        assert_eq!(
+            self.stand_in.chat_requests(),
+            requests_at_return,
+            "a model request followed the client's turn: something ran after it"
+        );
+        let active_after = self.host.is_active(session).await;
+        let history = self.host.history(session).await;
+        println!(
+            "OBS {name} after the client's turn: is_active={active_after:?}; session/history holds {} messages; job blocks naming {job_id}: {}; user messages: {:?}",
+            history.len(),
+            clip(&Value::Array(job_record_blocks(&history, job_id)).to_string()),
+            history_user_texts(&history)
+        );
+        assert_eq!(active_after, Some(false), "the session is not idle again");
+        assert_eq!(
+            history_user_texts(&history),
+            [START_PROMPT, AFTER_KILL_PROMPT],
+            "the committed history holds a user message other than the two prompts"
+        );
     }
 
     /// The end of what the server wrote to its standard error.
@@ -1484,5 +1716,42 @@ async fn integration_real_rpc_a_client_turn_leaves_the_agents_own_job_end_its_tu
         "the committed history holds a user message other than the two prompts"
     );
 
+    row.host.shutdown().await;
+}
+
+/// The server is killed while the job-end turn is in flight and has
+/// committed nothing: its first model request is unanswered. Started again
+/// on the same directories, the server serves the session: the client's
+/// next turn completes and no run starts by itself. That one wake is lost
+/// with the kill.
+#[tokio::test]
+#[ignore = "lane:e2e-system"]
+async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_before_a_committed_round_serves_the_session_again()
+ {
+    let mut row = Row::open("K1").await;
+    let (session, job_id) = row
+        .kill_in_the_job_end_turn("killed-before-a-committed-round", 0)
+        .await;
+    row.expect_the_session_serves_after_the_kill(&session, &job_id)
+        .await;
+    row.host.shutdown().await;
+}
+
+/// The server is killed while the job-end turn is in flight after one
+/// committed tool round: the store then holds the run's tail, whose cursor
+/// names the turn's input, an input recovery does not keep. Started again
+/// on the same directories, the server serves the session: the turn is not
+/// continued, the client's next turn completes and no run starts by
+/// itself.
+#[tokio::test]
+#[ignore = "lane:e2e-system"]
+async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_after_a_committed_round_serves_the_session_again()
+ {
+    let mut row = Row::open("K2").await;
+    let (session, job_id) = row
+        .kill_in_the_job_end_turn("killed-after-a-committed-round", 1)
+        .await;
+    row.expect_the_session_serves_after_the_kill(&session, &job_id)
+        .await;
     row.host.shutdown().await;
 }

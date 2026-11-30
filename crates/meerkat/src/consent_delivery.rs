@@ -673,26 +673,35 @@ mod tests {
 
     use super::ends_notice_input;
 
-    /// Every abandonment, a supersession and a coalescing end a parked
-    /// consent's notice input; a consumption does not.
+    /// Every abandonment but one, a supersession and a coalescing end a
+    /// parked consent's notice input; a consumption does not. The one
+    /// abandonment that concludes nothing is the end of an input with a
+    /// failed resumed run: that run's committed rounds may have taken the
+    /// input, so it is read as a consumed input is, and the consent is
+    /// neither withdrawn nor granted because of it.
     #[test]
     fn only_an_input_no_run_can_take_ends_its_parked_consent() {
-        for reason in [
-            InputAbandonReason::Retired,
-            InputAbandonReason::Reset,
-            InputAbandonReason::Stopped,
-            InputAbandonReason::Destroyed,
-            InputAbandonReason::Cancelled,
-            InputAbandonReason::MaxAttemptsExhausted { attempts: 3 },
-            InputAbandonReason::NeverExecuted,
-            InputAbandonReason::ToolProcessInterrupted,
-            InputAbandonReason::RequeueExpired,
-            InputAbandonReason::ResumeRefused,
+        for (reason, ends) in [
+            (InputAbandonReason::Retired, true),
+            (InputAbandonReason::Reset, true),
+            (InputAbandonReason::Stopped, true),
+            (InputAbandonReason::Destroyed, true),
+            (InputAbandonReason::Cancelled, true),
+            (
+                InputAbandonReason::MaxAttemptsExhausted { attempts: 3 },
+                true,
+            ),
+            (InputAbandonReason::NeverExecuted, true),
+            (InputAbandonReason::ToolProcessInterrupted, true),
+            (InputAbandonReason::RequeueExpired, true),
+            (InputAbandonReason::ResumeRefused, true),
+            (InputAbandonReason::ResumedRunFailed, false),
         ] {
-            assert!(
+            assert_eq!(
                 ends_notice_input(&InputTerminalOutcome::Abandoned {
                     reason: reason.clone()
                 }),
+                ends,
                 "{reason:?}"
             );
         }

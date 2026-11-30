@@ -15638,6 +15638,9 @@ mod completion_cleanup_rule_tests;
 #[cfg(test)]
 mod queued_work_at_a_retirement_tests;
 
+#[cfg(test)]
+mod peer_input_ended_unrun_tests;
+
 #[cfg(all(test, feature = "live"))]
 mod live_custody_read_tests;
 

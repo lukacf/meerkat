@@ -1572,6 +1572,19 @@ meerkat_machine_runtime_internal_inputs!(
     InputQueueLifecycle => [
         AbandonQueuedInput,
     ],
+    // The outcome of an accepted peer input that ended unfinished: the
+    // session's peer interaction handle applies the sender's and the
+    // receiver's records, the claim and the settlement; the session's
+    // driver reports the end where it abandons the input.
+    PeerRequestLifecycle => [
+        PeerMessageSent,
+        PeerMessageEndAnswerArrived,
+        PeerMessageReceived,
+        PeerInputEnded,
+        PeerEndAnswerClaimed,
+        PeerMessageInputSettled,
+        PeerMarkedInputSessionEnded,
+    ],
     // The starter fact of a background operation and its classifier, applied
     // by the operations registry on its own instance: declared for the
     // agent's own fresh start, settled before every end (the machine keeps

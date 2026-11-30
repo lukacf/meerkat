@@ -845,8 +845,12 @@ class MobsHandle:
         the host's records (``dormant``, ``stopped``, ``quarantined``,
         ``held``) without counts, and nothing is loaded for the call.
 
-        A loaded mob's actor is asked once per call and the gateway bounds
-        the wait: the call costs that mob one command. The call speaks to
+        A loaded mob's actor is asked on its own loop, and the gateway
+        bounds the wait for the answer. A mob whose members own no mob with
+        members is asked once: the call costs that mob one command. A mob
+        whose members do is read together with the loaded mobs they own,
+        each asked once or twice, under the same bound, and the answer may
+        then carry ``composed``. The call speaks to
         the stdio gateway as its host, which reads Meerkat's verdict. A
         Console answers a caller it does not show every member of the mob
         ``members_not_visible`` without asking the mob.

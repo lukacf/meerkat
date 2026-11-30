@@ -582,6 +582,7 @@ export type {
   MobRedefineResult,
   MobDestroyResult,
   MobStanding,
+  MobStandingComposed,
   MobStandingCounts,
   MobStandingWord,
   MobStandingReason,

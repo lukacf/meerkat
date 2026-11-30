@@ -2221,6 +2221,7 @@ describe("where a mob of the host stands", () => {
       reason: null,
       causes: [],
       counts: { rosterTransitions: 0, runs: 0, parkedAdmission: 0, foregroundOwners: 0 },
+      composed: null,
     });
   });
 
@@ -2266,8 +2267,48 @@ describe("where a mob of the host stands", () => {
       reason: null,
       causes: ["members_not_visible"],
       counts: null,
+      composed: null,
     });
     assert.equal(sdk.MOB_UNKNOWN_CAUSES.has("members_not_visible"), true);
+
+    // An answer the host composed over the mobs the mob's members own: the
+    // word, no causes, the mob's own counts, and the mark with what the mob
+    // said by itself. The mark's causes are not causes of the answer.
+    const mark = { own_standing: "unknown", own_causes: ["owned_mob_members_unread"] };
+    const composed = read({
+      mob_id: "mob-b",
+      standing: "idle",
+      counts: ZERO_COUNTS,
+      composed: mark,
+    });
+    assert.deepEqual([composed.isIdle, composed.causes], [true, []]);
+    assert.deepEqual(composed.composed, {
+      ownStanding: "unknown",
+      ownCauses: ["owned_mob_members_unread"],
+    });
+    const working = read({
+      mob_id: "mob-b",
+      standing: "busy",
+      counts: ZERO_COUNTS,
+      composed: mark,
+    });
+    assert.deepEqual([working.isIdle, working.causes], [false, []]);
+    assert.deepEqual(working.composed, composed.composed);
+    // An answer that is the mob's own carries no mark.
+    assert.deepEqual([busy.composed, unknown.composed, dormant.composed], [null, null, null]);
+    // A word newer than this SDK is never idle beside the mark either, and
+    // the mark keeps words this SDK does not list.
+    const newer = read({
+      mob_id: "mob-b",
+      standing: "resting",
+      composed: { own_standing: "dozing", own_causes: ["a_later_cause"] },
+    });
+    assert.deepEqual([newer.isIdle, newer.knownStanding], [false, false]);
+    assert.deepEqual(newer.composed, { ownStanding: "dozing", ownCauses: ["a_later_cause"] });
+    assert.deepEqual(
+      read({ mob_id: "mob-b", standing: "idle", composed: { own_standing: "unknown" } }).composed,
+      { ownStanding: "unknown", ownCauses: [] },
+    );
 
     // A word newer than this SDK is kept as its text and is never idle.
     const later = read({ mob_id: "mob-b", standing: "resting", counts: ZERO_COUNTS, later: 1 });
@@ -2339,6 +2380,28 @@ describe("where a mob of the host stands", () => {
     [
       "a count that is no whole number",
       { mob_id: "mob-b", standing: "idle", counts: { ...ZERO_COUNTS, runs: 0.5 } },
+    ],
+    ["a mark that is no object", { mob_id: "mob-b", standing: "idle", composed: "unknown" }],
+    ["a mark without its word", { mob_id: "mob-b", standing: "idle", composed: {} }],
+    [
+      "a mark whose word is no text",
+      { mob_id: "mob-b", standing: "idle", composed: { own_standing: 7 } },
+    ],
+    [
+      "a mark whose causes are no list",
+      {
+        mob_id: "mob-b",
+        standing: "idle",
+        composed: { own_standing: "unknown", own_causes: "unstable" },
+      },
+    ],
+    [
+      "a mark with a cause that is no text",
+      {
+        mob_id: "mob-b",
+        standing: "idle",
+        composed: { own_standing: "unknown", own_causes: ["unstable", 7] },
+      },
     ],
   ] as const) {
     it(`a standing the SDK cannot read is not the caller's mistake: ${title}`, async () => {

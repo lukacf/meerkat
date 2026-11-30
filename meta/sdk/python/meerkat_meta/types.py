@@ -4478,6 +4478,39 @@ class MobStandingCounts:
 
 
 @dataclass(frozen=True)
+class MobStandingComposed:
+    """The mark of a standing the host composed over the mobs the mob's
+    members own, with what the mob said by itself: ``own_standing`` and
+    ``own_causes``. It stands beside a composed ``idle`` or ``busy`` and
+    beside no other answer. ``own_causes`` are the causes of the mob's own
+    answer, not of the answer that carries the mark: a composed answer has
+    no causes. Both keep a word this SDK does not know as its text."""
+
+    own_standing: str
+    own_causes: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobStandingComposed:
+        mark = _hosting_answer(data, "MobStandingComposed")
+        own_standing = mark.get("own_standing")
+        if not isinstance(own_standing, str):
+            raise ContractMismatchError(
+                "MobStandingComposed.own_standing must be a string, got "
+                f"{type(own_standing).__name__}: {own_standing!r}"
+            )
+        own_causes = mark.get("own_causes")
+        if own_causes is None:
+            own_causes = []
+        if not isinstance(own_causes, list) or not all(
+            isinstance(cause, str) for cause in own_causes
+        ):
+            raise ContractMismatchError(
+                f"MobStandingComposed.own_causes must be a list of strings, got {own_causes!r}"
+            )
+        return cls(own_standing=own_standing, own_causes=tuple(own_causes))
+
+
+@dataclass(frozen=True)
 class MobStanding:
     """Where one mob of a host stands, as ``meta/mobs/standing`` answers it:
     Meerkat's own answer for the mob, handed on by the gateway unchanged to a
@@ -4497,12 +4530,22 @@ class MobStanding:
     not have (:data:`MOB_UNKNOWN_CAUSES`). ``counts`` is present when the
     mob's actor answered, and ``None`` for a mob that has none to ask.
 
-    ``idle`` covers the mob's own admission and nothing outside it: a
-    schedule that is due, a delivery another owner holds for a member and
-    the mobs its members created are not part of the answer. A mob whose
-    member owns a mob with members reads ``unknown`` with
-    ``owned_mob_members_unread``: the read of a mob does not read the
-    members of a mob its members own.
+    ``idle`` covers the mob's own admission and the mobs its members own,
+    and nothing outside them: a schedule that is due and a delivery another
+    owner holds for a member are not part of the answer. A mob whose member
+    owns a mob with members says ``unknown`` with
+    ``owned_mob_members_unread`` by itself: its own read does not read the
+    members of a mob its members own. The host serves those mobs too and
+    reads them together: when it could read them all it answers ``idle``
+    when all are quiet, or ``busy`` when one of them is working, and the
+    answer then carries :attr:`composed`, with what the mob said by itself.
+    ``counts`` stay the asked mob's own, also in a composed answer. When
+    the host could not read them all, the answer stays the mob's own
+    ``unknown``, without :attr:`composed`. Read the causes of an answer
+    from :attr:`causes` alone: ``composed.own_causes`` are not causes of
+    the answer. On a Console a composed answer goes to an administrator of
+    the access configuration only; every other caller reads the
+    ``members_not_visible`` answer in its place.
 
     It is what the gateway said when it was asked: the mob may be busy
     again at the next call.
@@ -4513,6 +4556,7 @@ class MobStanding:
     reason: str | None = None
     causes: tuple[str, ...] = ()
     counts: MobStandingCounts | None = None
+    composed: MobStandingComposed | None = None
 
     @property
     def is_idle(self) -> bool:
@@ -4551,12 +4595,14 @@ class MobStanding:
                 f"MobStanding.causes must be a list of strings, got {causes!r}"
             )
         counts = answer.get("counts")
+        composed = answer.get("composed")
         return cls(
             mob_id=mob_id,
             standing=standing,
             reason=reason,
             causes=tuple(causes),
             counts=None if counts is None else MobStandingCounts.from_dict(counts),
+            composed=None if composed is None else MobStandingComposed.from_dict(composed),
         )
 
 

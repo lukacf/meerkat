@@ -2225,6 +2225,34 @@ def test_a_standing_reads_idle_for_the_word_idle_and_no_other() -> None:
     assert (withheld.causes, withheld.reason, withheld.counts) == (("members_not_visible",), None, None)
     assert "members_not_visible" in meerkat_meta.MOB_UNKNOWN_CAUSES
 
+    # An answer the host composed over the mobs the mob's members own: the
+    # word, no causes, the mob's own counts, and the mark with what the mob
+    # said by itself. The mark's causes are not causes of the answer.
+    mark = {"own_standing": "unknown", "own_causes": ["owned_mob_members_unread"]}
+    composed = read({"mob_id": "mob-b", "standing": "idle", "counts": ZERO_COUNTS, "composed": mark})
+    assert (composed.is_idle, composed.causes) == (True, ())
+    assert type(composed.composed) is meerkat_meta.MobStandingComposed
+    assert composed.composed.own_standing == "unknown"
+    assert composed.composed.own_causes == ("owned_mob_members_unread",)
+    working = read({"mob_id": "mob-b", "standing": "busy", "counts": ZERO_COUNTS, "composed": mark})
+    assert (working.is_idle, working.causes, working.composed) == (False, (), composed.composed)
+    # An answer that is the mob's own carries no mark.
+    assert busy.composed is None and unknown.composed is None and withheld.composed is None
+    # A word newer than this SDK is never idle beside the mark either, and
+    # the mark keeps words this SDK does not list.
+    newer = read(
+        {
+            "mob_id": "mob-b",
+            "standing": "resting",
+            "composed": {"own_standing": "dozing", "own_causes": ["a_later_cause"]},
+        }
+    )
+    assert (newer.is_idle, newer.known_standing) == (False, False)
+    assert newer.composed == meerkat_meta.MobStandingComposed("dozing", ("a_later_cause",))
+    assert read({"mob_id": "mob-b", "standing": "idle", "composed": {"own_standing": "unknown"}}).composed == (
+        meerkat_meta.MobStandingComposed("unknown", ())
+    )
+
     # A word newer than this SDK is kept as its text and is never idle.
     later = read({"mob_id": "mob-b", "standing": "resting", "counts": ZERO_COUNTS, "later": 1})
     assert (later.standing, later.known_standing, later.is_idle) == ("resting", False, False)
@@ -2290,6 +2318,19 @@ async def test_without_its_capability_the_standing_call_refuses_locally(
         {"mob_id": "mob-b", "standing": "idle", "counts": {**ZERO_COUNTS, "runs": "0"}},
         {"mob_id": "mob-b", "standing": "idle", "counts": {**ZERO_COUNTS, "runs": True}},
         {"mob_id": "mob-b", "standing": "idle", "counts": {**ZERO_COUNTS, "runs": -1}},
+        {"mob_id": "mob-b", "standing": "idle", "composed": "unknown"},
+        {"mob_id": "mob-b", "standing": "idle", "composed": {}},
+        {"mob_id": "mob-b", "standing": "idle", "composed": {"own_standing": 7}},
+        {
+            "mob_id": "mob-b",
+            "standing": "idle",
+            "composed": {"own_standing": "unknown", "own_causes": "unstable"},
+        },
+        {
+            "mob_id": "mob-b",
+            "standing": "idle",
+            "composed": {"own_standing": "unknown", "own_causes": ["unstable", 7]},
+        },
     ],
 )
 async def test_a_standing_the_sdk_cannot_read_is_not_the_callers_mistake(

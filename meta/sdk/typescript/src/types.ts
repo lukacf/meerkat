@@ -6597,6 +6597,19 @@ export interface MobStandingCounts {
 }
 
 /**
+ * The mark of a standing the host composed over the mobs the mob's members
+ * own, with what the mob said by itself: `ownStanding` and `ownCauses`. It
+ * stands beside a composed `idle` or `busy` and beside no other answer.
+ * `ownCauses` are the causes of the mob's own answer, not of the answer that
+ * carries the mark: a composed answer has no causes. Both keep a word this
+ * SDK does not know as its text.
+ */
+export interface MobStandingComposed {
+  readonly ownStanding: MobStandingWord | (string & {});
+  readonly ownCauses: readonly (MobUnknownCause | (string & {}))[];
+}
+
+/**
  * Where one mob of a host stands, as `meta/mobs/standing` answers it:
  * Meerkat's own answer for the mob, handed on by the gateway unchanged to a
  * caller it shows every member the answer was read from. The stdio gateway
@@ -6615,11 +6628,21 @@ export interface MobStandingCounts {
  * ({@link MOB_UNKNOWN_CAUSES}). `counts` is present when the mob's actor
  * answered, and `null` for a mob that has none to ask.
  *
- * `idle` covers the mob's own admission and nothing outside it: a schedule
- * that is due, a delivery another owner holds for a member and the mobs its
- * members created are not part of the answer. A mob whose member owns a mob
- * with members reads `unknown` with `owned_mob_members_unread`: the read of
- * a mob does not read the members of a mob its members own.
+ * `idle` covers the mob's own admission and the mobs its members own, and
+ * nothing outside them: a schedule that is due and a delivery another owner
+ * holds for a member are not part of the answer. A mob whose member owns a
+ * mob with members says `unknown` with `owned_mob_members_unread` by itself:
+ * its own read does not read the members of a mob its members own. The host
+ * serves those mobs too and reads them together: when it could read them all
+ * it answers `idle` when all are quiet, or `busy` when one of them is
+ * working, and the answer then carries `composed`, with what the mob said by
+ * itself. `counts` stay the asked mob's own, also in a composed answer. When
+ * the host could not read them all, the answer stays the mob's own
+ * `unknown`, and `composed` is `null`. Read the causes of an answer from
+ * `causes` alone: `composed.ownCauses` are not causes of the answer. On a
+ * Console a composed answer goes to an administrator of the access
+ * configuration only; every other caller reads the `members_not_visible`
+ * answer in its place.
  *
  * It is what the gateway said when it was asked: the mob may be busy again
  * at the next call.
@@ -6634,6 +6657,8 @@ export interface MobStanding {
   readonly reason: MobStandingReason | (string & {}) | null;
   readonly causes: readonly (MobUnknownCause | (string & {}))[];
   readonly counts: MobStandingCounts | null;
+  /** The mark of an answer the host composed; `null` for the mob's own. */
+  readonly composed: MobStandingComposed | null;
 }
 
 function standingCount(counts: Record<string, unknown>, name: string): number {
@@ -6675,6 +6700,18 @@ export function parseMobStanding(raw: unknown): MobStanding {
       foregroundOwners: standingCount(read, "foreground_owners"),
     };
   }
+  let composed: MobStandingComposed | null = null;
+  if (answer.composed !== undefined && answer.composed !== null) {
+    const mark = hostingAnswer(answer.composed, "MobStandingComposed");
+    if (typeof mark.own_standing !== "string") {
+      throw new ContractMismatchError("MobStandingComposed.own_standing must be a string");
+    }
+    const ownCauses = mark.own_causes ?? [];
+    if (!Array.isArray(ownCauses) || !ownCauses.every((cause) => typeof cause === "string")) {
+      throw new ContractMismatchError("MobStandingComposed.own_causes must be a list of strings");
+    }
+    composed = { ownStanding: mark.own_standing, ownCauses: [...(ownCauses as string[])] };
+  }
   return {
     mobId: answer.mob_id,
     standing: answer.standing,
@@ -6683,6 +6720,7 @@ export function parseMobStanding(raw: unknown): MobStanding {
     reason,
     causes: [...(causes as string[])],
     counts,
+    composed,
   };
 }
 

@@ -8,14 +8,18 @@ All notable changes to the Python SDK are documented here.
 
 - `runtime.mobs.standing(mob_id)` (`meta/mobs/standing`): whether a mob of
   the host is idle, busy, or not known to be either, as a `MobStanding`
-  (`mob_id`, `standing`, `reason`, `causes`, `counts`, and the properties
-  `is_idle` and `known_standing`). `is_idle` is true for the word `idle`
-  and for no other; an `unknown` names its `causes`. A standing word or a
-  cause this SDK does not list is kept as it was sent and is never idle.
+  (`mob_id`, `standing`, `reason`, `causes`, `counts`, `composed`, and the
+  properties `is_idle` and `known_standing`). `is_idle` is true for the word
+  `idle` and for no other; an `unknown` names its `causes`. A standing word
+  or a cause this SDK does not list is kept as it was sent and is never
+  idle. `composed` (`MobStandingComposed`: `own_standing`, `own_causes`) is
+  present when the host composed the answer over the mobs the mob's members
+  own, and holds what the mob said by itself; its causes are not causes of
+  the answer.
   `MOB_UNKNOWN_CAUSES` lists `members_not_visible`: the one cause of the
   answer a Console gives a caller it does not show every member the
   standing would be read from (`unknown`, no counts). New names:
-  `MobStanding`, `MobStandingCounts`, `MOB_STANDINGS`,
+  `MobStanding`, `MobStandingCounts`, `MobStandingComposed`, `MOB_STANDINGS`,
   `MOB_STANDING_REASONS`, `MOB_UNKNOWN_CAUSES`, `MOB_STANDING` and
   `supports_mob_standing`. The call needs a gateway that lists the feature
   capabilities `hosted_mobs` and `mob_standing` (0.9.20 and later), as the

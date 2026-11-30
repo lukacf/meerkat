@@ -6320,7 +6320,7 @@ mod tests {
         assert!(bounded_result.is_none());
     }
 
-    /// The reason of the 0.9.20 settlement of a failed resumed run. RED before
+    /// The reason of the settlement of a failed resumed run. RED before
     /// the recovery path read a receipt of an input that was not consumed.
     #[test]
     fn a_recovered_input_that_ended_with_a_failed_resumed_run_reports_the_failure_of_its_receipt() {

@@ -27,7 +27,7 @@ use meerkat_core::lifecycle::RuntimeExecutionKind;
 
 /// The continuation a job's end gives its starting agent, as its producer
 /// builds it.
-fn job_end_turn() -> Input {
+pub(super) fn job_end_turn() -> Input {
     Input::Continuation(crate::input::ContinuationInput::starter_job_ended(
         meerkat_core::types::SystemNoticeMessage::persisted_background_job(
             "shell",
@@ -44,7 +44,7 @@ fn job_end_turn() -> Input {
 type Dispatch = (Option<RuntimeExecutionKind>, Vec<InputId>);
 
 /// The dispatches the scripted runner was asked to apply.
-fn dispatches(rig: &DurableSteerRig) -> Vec<Dispatch> {
+pub(super) fn dispatches(rig: &DurableSteerRig) -> Vec<Dispatch> {
     rig.script
         .primitive_metadata()
         .into_iter()
@@ -58,7 +58,7 @@ fn dispatches(rig: &DurableSteerRig) -> Vec<Dispatch> {
 }
 
 /// The run whose provisional tail the store holds for the session.
-async fn standing_tail_run(
+pub(super) async fn standing_tail_run(
     store: &Arc<dyn crate::store::RuntimeStore>,
     session_id: &SessionId,
 ) -> Option<RunId> {

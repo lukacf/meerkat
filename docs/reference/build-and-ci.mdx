@@ -518,9 +518,12 @@ it enforces two limits:
   it). Each lane is timed from the
   start of the run attempt it ran in: a re-run lane gets a fresh clock, and a
   carried-over lane keeps its attempt's clock. The wait before the attempt's
-  first job was created is left out too: an attempt's clock starts when the
-  run is requested, and until the Actions service creates its first job
-  nothing of it runs or waits for a runner. Past the ceiling a run's jobs
+  first job was created is left out too, when it is 30 s or more: an
+  attempt's clock starts when the run is requested, and until the Actions
+  service creates its first job nothing of it runs or waits for a runner. An
+  ordinary run's first job is created a second or two after the attempt
+  starts; under 30 s the wait is not read and the run is measured as before.
+  Past the ceiling a run's jobs
   are stuck. Waiting for runners, or for the run to be let in, never fails it.
 
 Both limits hold every lane a pull request plans for ordinary reasons. An
@@ -540,8 +543,8 @@ path (`CI_QUEUE_WARN_SECONDS`) the gate emits a `CI runner queue wait`
 warning. The account runs at most 40 hosted jobs at once, shared by every
 pull request, `main` push and nightly, and a busy hour fills that cap. The
 wait before an attempt's first job is reported with it (a `CI run held before
-its first job` warning at the same threshold, and a line under the lane
-table). The
+its first job` warning at the same threshold, a line under the lane table,
+and the `held_seconds` output). The
 gate writes a typed verdict (`within_budget`, `queue_delayed`,
 `exec_over_budget`, `runaway`) with the execution path, terminal and queue
 seconds to its step outputs and summary, and prints the lane table on every

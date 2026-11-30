@@ -2906,6 +2906,13 @@ jobs:
 
           API_RETRY_DELAYS = [int(delay) for delay in os.environ.get("API_RETRY_DELAYS", "").split()]
           SERVER_ERROR = re.compile(r"HTTP 5\d\d")
+          # An attempt whose first job was created less than this many seconds
+          # after the attempt started reads as not held. The Actions service
+          # creates an ordinary run's first job a second or two after the attempt
+          # starts (0 to 2 s on the pull request runs of 2026-11-29 and 30), and
+          # such a run prints and decides exactly as it did before the wait was
+          # read: those seconds stay in the ceiling's figure.
+          HELD_FLOOR_SECONDS = 30
 
 
           def api(path):
@@ -3060,9 +3067,14 @@ jobs:
               # all, verdict runaway at 1235 s). Those seconds are the attempt's
               # held time. They are read from the attempt's own job listing, over
               # the jobs that started in that attempt (a listing gives a job it
-              # carried over the re-run's creation time). A listing that names
-              # one of them as created after it started does not hold that
-              # attempt's creation times, and the attempt then reads as not held.
+              # carried over the re-run's creation time): the earliest creation
+              # time among them. That is the attempt's first job as long as the
+              # jobs that wait for no other job are created together when the
+              # run is let in and one of them starts, which is how the service
+              # creates jobs and is not judged here. A listing that names a job
+              # of the attempt as created after it started does not hold that
+              # attempt's creation times, and the attempt then reads as not held;
+              # so does one whose first job came within HELD_FLOOR_SECONDS.
               clocks = dict(attempt_starts)
               held = {}
               for lane in lanes:
@@ -3075,7 +3087,9 @@ jobs:
                       ]
                       held[ran] = 0
                       if own and all(created <= started for created, started in own):
-                          held[ran] = max(0, int((min(created for created, _ in own) - clocks[ran]).total_seconds()))
+                          wait = int((min(created for created, _ in own) - clocks[ran]).total_seconds())
+                          if wait >= HELD_FLOOR_SECONDS:
+                              held[ran] = wait
                   lane["held"] = held[ran]
               return lanes
 
@@ -3208,7 +3222,7 @@ jobs:
               verdict_type = "runaway"
           elif exec_path > max_exec:
               verdict_type = "exec_over_budget"
-          elif queued + held >= queue_warn:
+          elif queued >= queue_warn or held >= queue_warn:
               verdict_type = "queue_delayed"
           else:
               verdict_type = "within_budget"
@@ -3234,15 +3248,15 @@ jobs:
           # What a held attempt's lines add; an attempt that was not held
           # prints what it always printed.
           def before_first(lane):
-              return f" and {lane['held']} s before the attempt's first job existed" if lane["held"] else ""
+              return f" and {lane['held']} s before the attempt's first job was created" if lane["held"] else ""
 
           left_out = "runner queue" + (
               " and the wait for the attempt's first job" if runaway_critical["held"] else ""
           )
           held_notes = [
-              f"Attempt {ran}: its first job was created {seconds} s after the attempt started. No job of the "
-              f"attempt existed in that time, so the ceiling and the table's last time column leave those "
-              f"seconds out, as they leave out runner queue."
+              f"Attempt {ran}: of its jobs that started, the first was created {seconds} s after the attempt "
+              f"started. The ceiling and the table's last time column leave those seconds out, as they leave "
+              f"out runner queue."
               for ran, seconds in sorted({lane["attempt"]: lane["held"] for lane in lanes}.items())
               if seconds
           ]
@@ -3279,6 +3293,7 @@ jobs:
                       f"terminal_seconds={terminal}\n"
                       f"terminal_excluding_queue_seconds={exec_terminal}\n"
                       f"queue_seconds={queued}\n"
+                      f"held_seconds={held}\n"
                       f"budget_verdict={verdict_type}\n"
                       "guard_lanes_outside_budget="
                       + json.dumps(
@@ -3304,9 +3319,9 @@ jobs:
               )
           if held >= queue_warn:
               print(
-                  f"::warning title=CI run held before its first job::attempt {critical['attempt']} had no "
-                  f"job for {held} s after it started ({critical['name']} is on the critical path); the "
-                  f"wait is reported, not budgeted."
+                  f"::warning title=CI run held before its first job::attempt {critical['attempt']}'s first "
+                  f"job was created {held} s after the attempt started ({critical['name']} is on the critical "
+                  f"path); the wait is reported, not budgeted."
               )
           failed = False
           if enforce and exec_path > max_exec:

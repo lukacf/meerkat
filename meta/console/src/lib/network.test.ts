@@ -19,10 +19,11 @@ import { accessSaveFailure, accessSaveNotice, type AccessSaveEdit } from "./erro
 
 // The bound of a wait in this file. Nothing here needs more than one jittered
 // 200-300 ms reconnect backoff, so the bound judges nothing about speed: it
-// only ends a wait whose fact never comes. It is far above the stalls a
-// loaded runner adds (the process of this file was seen to stand still for
-// 4.9 s at the start of a reconnect test, which a 5 s bound counted against a
-// reconnect that was 200 ms away).
+// only ends a wait whose fact never comes. It is far above the one standstill
+// seen so far: in a hosted run the process of this file made no turn of its
+// event loop for about 4.9 s at the start of a reconnect test (the cause is
+// not known), and a 5 s bound counted that against a reconnect that was
+// 200 ms away.
 const HANG_BOUND_MS = 30_000;
 
 // Wait until `condition` holds: the fact a test waits for, read from what the
@@ -55,7 +56,8 @@ async function until(
 
 // What a subscription test had observed when it is asked: the frames
 // delivered, the stream requests with their Last-Event-ID, and the transport
-// states the subscription reported, each with its time since the test began.
+// states the subscription reported, each with its time since the witness was
+// made (just before the test subscribes).
 function subscriptionWitness(seen: readonly string[], lastEventIds: ReadonlyArray<string | undefined>) {
   const started = performance.now();
   const states: string[] = [];

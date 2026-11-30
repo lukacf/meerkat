@@ -276,32 +276,51 @@ without the mark it owes.
 
 A second one comes from a damaged row. A stored binding with no weighing
 record whose stored body does not decode, and does not say which item it
-belongs to, is told by the two columns its row is written with. If its
-status column says it ended, or its target key column names a target
-other than the write's writer, it is none of the write's and refuses
-nothing. If its target key column names the writer, or does not read
-either, whether that writer pursues the item through the row is not
-known, and nothing is guessed: the write is refused as a mark that could
-not be made, naming the binding. No mark is made for another pursuer on a
-guess, and none that is owed is dropped.
+belongs to, is told by the two columns its row is written with, its
+status and its target key. The body is the authority of a binding and the
+columns are written from it in the same statement; a column that reads is
+trusted to leave a row out without decoding it, and a column that does
+not read leaves nothing out. A row whose status column says it ended is
+left out for every write. For any other such row the target key column
+decides, three ways:
 
-- What is refused: every write that carries that one writer, on any item
-  of the row's realm and namespace (the row does not say its item),
-  through a store that holds a witness, each time it is asked and for as
-  long as the row stands so. A writer already found to pursue the written
-  item through a binding that has a record is not asked about the row.
-  When the row's target key column does not read either, every such write
-  that carries any writer is refused.
-- What is not: a write that carries no writer, a write of another writer,
-  of another realm or namespace, or of another store. The methods that
-  carry no writer are no way around the refusal.
-- What ends it: the row reading again. No act on the binding reaches a
-  row that does not read: pausing, resuming and reassigning read the
-  binding first, and the prune of ended bindings does not take it. The
-  SQLite store's `rebuild_projection_from_events` writes the items, edges
-  and bindings again from the store's event log; after it the row reads,
-  and the write is made by the ordinary rule. Only a damaged stored row
-  reads so: a store takes no such row as input.
+- It reads and names the write's writer. Whether that writer pursues the
+  item through the row is not known, and nothing is guessed: the write is
+  refused as a mark that could not be made, naming the binding. No mark
+  is made for another pursuer on a guess, and none that is owed is
+  dropped. Refused are the writes that carry that one writer, on every
+  item of the row's realm and namespace (the row does not say its item),
+  except an item that writer is found to pursue through a binding that
+  has a record. Other writers are not refused by the row.
+- It reads and names another than the write's writer. The row cannot
+  make that writer a pursuer: its write is not refused by the row, and
+  nothing is derived from the row.
+- It does not read. No writer is then shown to be another than the row's
+  target: every write that carries any writer, the host's operator
+  included, is refused in that realm and namespace, with the same
+  exception for each writer.
+
+Where a write is refused, it is refused each time it is asked, through
+every store that holds a witness, for as long as the row stands so. A
+write that carries no writer, a write of another realm or namespace, and
+a write through another store are never refused by such a row. The
+methods that carry no writer are no way around the refusal.
+
+Two limits come with it. No supported operation repairs such a row:
+pausing, resuming and reassigning read the binding first, and the prune
+of ended bindings does not take it, so the writes named above stay
+refused until the file is repaired by other means. (The SQLite store's
+`rebuild_projection_from_events` is a library call with no operator
+surface and no authorization of its own, which writes every item, edge
+and binding of the file again from the event log; a test shows the
+refusal gone after it.) And one situation is not closed: a row damaged in
+its body and also in its target key column, so that the column still
+reads as a well-formed target that is another's, is left out as the
+second way says. If it was the writer's own Pursue binding of the item,
+the write is marked for the item's other pursuers, and one of them may
+start a turn that was not owed. It takes those two cells damaged in that
+way. Only a damaged stored row reads as any of this: a store takes no
+such row as input.
 
 One limit follows from how the first two cases are told apart: the ledger
 reads the count of stage attempts and nothing else. A turn the runtime

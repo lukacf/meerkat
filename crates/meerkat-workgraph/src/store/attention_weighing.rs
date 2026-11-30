@@ -4136,7 +4136,14 @@ pub(super) fn initialize_in_creating_transaction(
 /// A stored binding that is shown to be none of this write's never fails
 /// it: one of another item, one the store calls terminal, and one with no
 /// record whose item cannot be told while its target key column names
-/// another than the writer.
+/// another than the writer. One with no record whose item cannot be told
+/// refuses by its target key column: the one writer the column names, or,
+/// when the column does not read, every named writer, on every item of
+/// the realm and namespace while the row stands so. No supported
+/// operation repairs such a row, and a row damaged in its body and in
+/// that column alike is not told apart from one that names another: the
+/// scope, the rule the columns are trusted by and both limits are stated
+/// at `bindings_of_item_without_a_record`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn mark_in_item_write_transaction(
     conn: &Connection,
@@ -4359,13 +4366,36 @@ fn stored_binding_of_record(
 ///   that cannot be made, naming the binding. No mark is made for another
 ///   pursuer on a guess, and none that is owed is dropped.
 ///
-/// The third answer refuses every marked write that names that writer on
-/// any item of the realm and namespace, since the row does not say its
-/// item, for as long as the row stands so; when its target key column
-/// does not read either, every marked write that names any writer there.
-/// It is not asked at all for a writer already found to pursue the item
-/// through a binding that has a record, for a write that names nobody, or
-/// through a handle that holds no witness.
+/// The scope of the third answer, by what the target key column says.
+/// When it reads and names the writer, every marked write that names that
+/// one writer is refused, on every item of the realm and namespace (the
+/// row does not say its item) except an item the writer is found to
+/// pursue through a binding that has a record; no other writer is refused
+/// by the row. When it does not read, no writer is shown to be another
+/// than the row's target, and every marked write that names any writer,
+/// the host's operator included, is refused there, with the same
+/// exception for each writer. Either way the refusal stands for as long
+/// as the row stands so. It is never asked for a write that names nobody
+/// or through a handle that holds no witness.
+///
+/// What the columns are trusted for. The body is the typed authority of a
+/// binding, and the status and target key columns are written from it in
+/// the same statement by every write of the row. As elsewhere in the
+/// store, a column that reads is trusted to leave a row out without
+/// decoding it, and a column that does not read leaves nothing out; here
+/// the body cannot judge what is left in, so that is refused. No read
+/// checks that a column agrees with its body.
+///
+/// Two limits. No supported operation repairs such a row (pausing,
+/// resuming and reassigning read the binding first, and the prune of
+/// ended bindings does not take it), so the refused writes stay refused
+/// until the file is repaired by other means. And one case is not closed:
+/// a row damaged in its body and also in its target key column, so that
+/// the column still reads as a well-formed target that is another's, is
+/// passed over by the second answer; if it was the writer's own Pursue
+/// binding of the item, the write is marked for the other pursuers and
+/// one of them may start a turn that was not owed. It takes those two
+/// cells damaged in that way.
 #[cfg(not(target_arch = "wasm32"))]
 fn bindings_of_item_without_a_record(
     conn: &Connection,

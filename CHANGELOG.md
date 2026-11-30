@@ -181,22 +181,37 @@ them.
   a handle that holds a witness answers `MarkNotMade`: the caller refuses
   its operation and may ask again later; the methods without the suffix are
   no way around it, since they commit the write without the mark it owes.
-  A stored binding that is shown to be none of the write's never fails it:
-  one of another item, one the store calls ended, and one with no weighing
-  record whose item cannot be told while the row's target key column names
-  a target other than the writer. One with no weighing record whose item
-  cannot be told and whose target key column names the writer, or does not
-  read either, answers `MarkNotMade` naming it: whether the writer pursues
-  the item through that row is not known and nothing is guessed. That
-  refuses every write carrying a mark that names that writer on any item of
-  the row's realm and namespace (any writer, when the column does not
-  read), each time, while the row stands so; a writer already found to
-  pursue the written item through a binding with a record is not asked.
-  Writes with no mark or no named writer, other writers, other namespaces
-  and other stores are not refused. No act on the binding reaches a row
-  that does not read; the SQLite store's `rebuild_projection_from_events`
-  writes the bindings again from the event log, after which the write is
-  made. Only a damaged stored row reads so. A mark
+  A stored binding of another item never fails the write. A stored binding
+  with no weighing record whose body does not decode, and
+  does not say its item, is told by the status and target key columns its
+  row is written with: the body is the authority and the columns are
+  written from it in the same statement; a column that reads is trusted to
+  leave a row out, and one that does not read leaves nothing out. A row
+  whose status column says it ended is left out. Otherwise, by the target
+  key column: (a) it reads and names the write's named writer: the write
+  answers `MarkNotMade` naming the binding, since whether that writer
+  pursues the item through the row is not known and nothing is guessed;
+  refused are the writes carrying a mark that names that one writer, on
+  every item of the row's realm and namespace except an item the writer is
+  found to pursue through a binding with a record; other writers are not
+  refused by the row. (b) It reads and names another: that writer's write
+  is not refused by the row and nothing is derived from it. (c) It does not
+  read: every write carrying a mark that names any writer, the host's
+  operator included, is refused in that realm and namespace, with the same
+  exception for each writer. A refusal is made each time, while the row
+  stands so; writes with no mark or no named writer, other realms and
+  namespaces, and other stores are never refused by such a row. Two
+  limits: no supported operation repairs such a row (pausing, resuming and
+  reassigning read the binding first; the prune does not take it), so
+  those writes stay refused until the file is repaired by other means (the
+  SQLite store's `rebuild_projection_from_events` is a library call with
+  no operator surface and no authorization of its own, which writes every
+  item, edge and binding of the file again from the event log; a test
+  shows the refusal gone after it); and a row damaged in its body and also
+  in its target key column, so that the column still reads as a well-formed
+  target that is another's, is left out as in (b): if it was the writer's
+  own Pursue binding, another pursuer may start one turn that was not
+  owed. Only a damaged stored row reads as any of this. A mark
   the ledger's rules leave on purpose is no error: the write is made. A
   write whose named writer itself pursues the item marks no record of the
   item. It pursues when it holds a Pursue binding of the item that is

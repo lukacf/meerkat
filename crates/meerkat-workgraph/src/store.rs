@@ -358,34 +358,55 @@ pub trait WorkGraphStore: Send + Sync {
     /// One refusal reaches further than the item it is asked for. A stored
     /// attention binding with no weighing record whose stored body does
     /// not decode, and does not say which item it belongs to, is told by
-    /// the two columns its row is written with. If its status column says
-    /// it ended, or its target key column names a target other than the
-    /// write's named writer, it is none of the write's and refuses
-    /// nothing. If its target key column names the writer, or does not
-    /// read either, whether the writer pursues the item through that row
-    /// is not known, and the write answers `MarkNotMade` naming that
-    /// binding: nothing is guessed, no mark is made for another pursuer on
-    /// a guess, and none that is owed is dropped.
+    /// the two columns its row is written with, its status and its target
+    /// key. The body is the typed authority of a binding and the columns
+    /// are written from it in the same statement; a column that reads is
+    /// trusted to leave a row out without decoding it, and a column that
+    /// does not read leaves nothing out. A row whose status column says it
+    /// ended is left out for every write. For any other such row the
+    /// answer follows its target key column, in three cases:
     ///
-    /// What that refuses: every write that carries a mark naming that one
-    /// writer, on any item of the row's realm and namespace (the row does
-    /// not say its item), through a handle that holds a witness, each
-    /// time it is asked, for as long as the row stands so. Narrower by one
-    /// case: a writer already found to pursue the written item through a
-    /// binding that has a record is not asked about the row. Wider by
-    /// one: when the row's target key column does not read either, every
-    /// such write that names any writer. Not refused: a write that carries
-    /// no mark or names nobody, a write of another writer, of another
-    /// realm or namespace, of another store. The method without the suffix
-    /// is no way around it, as for every `MarkNotMade`.
+    /// - The column reads and names the write's named writer. Whether
+    ///   that writer pursues the item through the row is not known, and
+    ///   nothing is guessed: the write answers `MarkNotMade` naming that
+    ///   binding. No mark is made for another pursuer on a guess, and none
+    ///   that is owed is dropped. Refused are the writes that carry a mark
+    ///   naming that one writer, on every item of the row's realm and
+    ///   namespace (the row does not say its item), except an item the
+    ///   writer is found to pursue through a binding that has a record.
+    ///   Other writers are not refused by the row.
+    /// - The column reads and names another than the write's named
+    ///   writer. The row cannot make that writer a pursuer: its write is
+    ///   not refused by the row, and nothing is derived from the row.
+    /// - The column does not read. No writer is then shown to be another
+    ///   than the row's target: every write that carries a mark naming any
+    ///   writer, the host's operator included, is refused in that realm
+    ///   and namespace, with the same exception for each writer.
     ///
-    /// What ends it: the row reading again. No act on the binding reaches
-    /// a row that does not read (pausing, resuming and reassigning read
-    /// the binding first, and the prune of ended bindings does not take
-    /// it). The SQLite store's `rebuild_projection_from_events` writes the
-    /// items, edges and bindings again from the store's event log; after
-    /// it the row reads, and the write is made by the ordinary rule. Only
-    /// a damaged stored row reads so; a store takes no such row as input.
+    /// In the first and the third case the write is refused each time it
+    /// is asked, through every handle that holds a witness, for as long as
+    /// the row stands so. In none of the three is a write refused that
+    /// carries no mark or names nobody, that is of another realm or
+    /// namespace, or that goes through another store. The method without
+    /// the suffix is no way around the refusal, as for every
+    /// `MarkNotMade`.
+    ///
+    /// Two limits, stated as they are. First, no supported operation
+    /// repairs such a row: pausing, resuming and reassigning read the
+    /// binding first, and the prune of ended bindings does not take it, so
+    /// the writes named above stay refused until the file is repaired by
+    /// other means. (The SQLite store's `rebuild_projection_from_events`
+    /// is a library call with no operator surface and no authorization of
+    /// its own, which writes every item, edge and binding of the file
+    /// again from the event log; a test shows the refusal gone after it.)
+    /// Second, one case is not closed: a row damaged in its body and also
+    /// in its target key column, so that the column still reads as a
+    /// well-formed target that is another's, is left out as the second
+    /// case says. If it was the writer's own Pursue binding of the item,
+    /// the write is marked for the item's other pursuers, and one of them
+    /// may start a turn that was not owed. It takes those two cells
+    /// damaged in that way. Only a damaged stored row reads as any of
+    /// this; a store takes no such row as input.
     ///
     /// The remaining item-moving method, `reconcile_child_join_atomically`,
     /// has no such sibling: its transaction stops every attention binding

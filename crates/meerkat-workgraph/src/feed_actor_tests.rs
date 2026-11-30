@@ -1437,6 +1437,66 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
     );
 }
 
+/// Who a service value writes for is one fact, its bound caller. The store a
+/// service hands out is the store it was built on, also from a copy bound
+/// to a caller: a service built on it is bound to nobody and writes for
+/// nobody, while the bound copy itself goes on writing for its caller.
+#[tokio::test]
+async fn a_bound_copy_hands_out_the_store_it_was_built_on() {
+    for sqlite in [false, true] {
+        let scene = scene(sqlite).await;
+        let bound = scene
+            .service
+            .for_caller(member("a"))
+            .await
+            .expect("a service value bound to a");
+        let rebuilt = WorkGraphService::new(bound.store().clone());
+        assert!(rebuilt.caller().is_none(), "sqlite={sqlite}");
+        let by_nobody = rebuilt
+            .create(CreateWorkItemRequest {
+                title: "written through the handed-out store".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("a create through the rebuilt service");
+        let by_a = bound
+            .create(CreateWorkItemRequest {
+                title: "written by the bound copy".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("a create through the bound copy");
+
+        let records = scene
+            .service
+            .events_page_in_feed(
+                WorkGraphEventFilter::default(),
+                &WorkGraphFeedFilter::default(),
+            )
+            .await
+            .expect("the feed page")
+            .events;
+        let writer_of = |id: &WorkItemId| {
+            records
+                .iter()
+                .find(|record| record.event.item_id.as_ref() == Some(id))
+                .unwrap_or_else(|| panic!("sqlite={sqlite}: an event of {id:?}"))
+                .actor
+                .clone()
+        };
+        assert_eq!(
+            writer_of(&by_nobody.id),
+            None,
+            "sqlite={sqlite}: the service built on the handed-out store writes for nobody"
+        );
+        assert_eq!(
+            writer_of(&by_a.id),
+            Some(member("a")),
+            "sqlite={sqlite}: the bound copy writes for its caller"
+        );
+    }
+}
+
 /// What a store records beside an event does not change the event: on both
 /// bundled stores the released event read serves exactly the events the
 /// feed's records hold, and the JSON of a recorded event reads as the event

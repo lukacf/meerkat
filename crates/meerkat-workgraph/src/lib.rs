@@ -45,6 +45,8 @@ pub use machine::{
 };
 #[cfg(test)]
 mod admission_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod feed_actor_tests;
 
 pub use rest_contract::{
     WORKGRAPH_REST_PATHS, WorkGraphRestOperationDescriptor, WorkGraphRestPathDescriptor,

@@ -65,8 +65,19 @@ use super::*;
 /// stop, retirement or abandonment and puts a cold registration in its
 /// place. Nothing is owed and nothing is sent at the discard. The successor
 /// holds no record of the peers the two inputs came from, so when it ends
-/// what it recovered of them, nothing is owed either: their senders read
-/// nothing.
+/// what it recovered of them (a reset abandons both), nothing is owed
+/// either, and the pass of the destroy that follows sends nothing: their
+/// senders read nothing.
+///
+/// What each reading of "sent" shows. The runtime installed before the
+/// reload stays with the discarded registration: the successor's drain
+/// serves no runtime after the discard. Its reading shows that the
+/// discarded registration handed nothing off, at the discard or after it.
+/// It cannot show a send of the successor, so it says nothing of what the
+/// successor owed. The successor's sends are read from a recording runtime
+/// of its own, installed as the runtime its drain serves: the pass of its
+/// destroy sends through that one everything the successor owes, so that
+/// reading would hold an answer if the successor owed one.
 #[tokio::test]
 async fn a_degraded_registration_is_discarded_and_its_senders_read_nothing() {
     let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
@@ -148,6 +159,21 @@ async fn a_degraded_registration_is_discarded_and_its_senders_read_nothing() {
         "the successor: (the request on record, the message's sender on record, owed for \
          the request, owed for the message)"
     );
+    let successor_serves_a_runtime = machine
+        .sessions
+        .read()
+        .await
+        .get(&session_id)
+        .and_then(|entry| entry.drain_slot.task_runtime())
+        .is_some();
+    assert!(
+        !successor_serves_a_runtime,
+        "the successor's drain serves no runtime: the runtime installed before the reload \
+         stayed with the discarded registration"
+    );
+    // The successor's own sender: what the successor owed would be sent
+    // through this runtime, at the pass of its destroy below.
+    let successor_runtime = RecordingAnswers::installed(&machine, &session_id, &successor).await;
     // What the successor holds of the two inputs: it recovered both from the
     // store, queued and never taken by a run.
     let recovered = (
@@ -185,13 +211,35 @@ async fn a_degraded_registration_is_discarded_and_its_senders_read_nothing() {
     );
     assert_eq!(
         (
-            runtime.sent(),
             successor.end_answer_owed(request),
             successor.end_answer_owed(message),
         ),
-        (Vec::new(), None, None),
-        "after the successor ended what it recovered: (answers sent, owed for the request, \
-         owed for the message)"
+        (None, None),
+        "after the successor ended what it recovered: (owed for the request, owed for the \
+         message)"
+    );
+    // The destroy is an end of the successor's session: its pass sends,
+    // through the successor's own runtime, everything the successor owes.
+    let destroyed = crate::traits::RuntimeControlPlane::destroy(machine.as_ref(), &runtime_id)
+        .await
+        .map(|report| format!("destroyed, {} abandoned", report.inputs_abandoned))
+        .unwrap_or_else(|error| format!("destroy failed: {error}"));
+    assert_eq!(
+        (
+            destroyed,
+            successor_runtime.sent(),
+            successor.end_answer_owed(request),
+            successor.end_answer_owed(message),
+        ),
+        ("destroyed, 0 abandoned".to_string(), Vec::new(), None, None),
+        "at the successor's destroy: (the destroy's answer, answers its pass sent through \
+         the successor's own runtime, owed for the request, owed for the message)"
+    );
+    assert_eq!(
+        runtime.sent(),
+        Vec::new(),
+        "the discarded registration's runtime handed nothing off, at the discard or after \
+         it; this reading cannot show a send of the successor"
     );
 }
 

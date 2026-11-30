@@ -307,7 +307,10 @@ pub trait WorkGraphStore: Send + Sync {
     /// default is a store with no ledger, for which the mark decides
     /// nothing: it drops it. A store that wraps a store with a ledger
     /// must forward this method and its three siblings below, or no write
-    /// through it is marked. `update_item_cas` itself is this act with no
+    /// through it is marked. That holds for a test double as well: one
+    /// that wraps the durable store and forwards only the plain methods
+    /// drops every mark, and its rows then pin nothing about marks.
+    /// `update_item_cas` itself is this act with no
     /// mark: nothing is marked for it, and no ledger ever fails it.
     ///
     /// The answer keeps three things apart. `Ok` is the write, made: every

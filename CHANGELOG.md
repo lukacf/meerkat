@@ -173,7 +173,9 @@ them.
   answers it, and `MarkNotMade { binding_id, detail }`, a valid write that
   was not committed because its mark could not be made (a weighing record
   of the item, its binding or the ledger's head does not read). A mark the
-  ledger's rules leave on purpose is no error: the write is made. Each
+  ledger's rules leave on purpose is no error: the write is made. A write
+  whose named writer itself pursues the item, as the target of a binding
+  of it that is active or paused, marks no record of the item. Each
   method has a default that drops the mark and calls the method it is named
   after, so an existing implementation compiles unchanged; a store that
   wraps a store with a ledger forwards them. `AttentionItemWriteMark` has

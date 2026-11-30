@@ -1761,6 +1761,128 @@ async fn a_session_with_a_seated_member_reads_quiet_and_names_the_member() {
     assert_eq!(retired.generation, retiring.generation + 2);
 }
 
+/// A MEMBER BEING SEATED OR RETIRED IS COUNTED APART. Among a session's open
+/// operations, the ones of kind `MobMemberChild` in `Provisioning` or
+/// `Retiring` are also counted by themselves, so that a reader of the
+/// session's OWN work can leave every member seated under it out, in each
+/// phase: `is_quiet_but_for_members_in_transit` reads quiet through a
+/// member's spawn and through its retirement, and reads an open operation
+/// of any other kind as `is_quiet` does. `is_quiet` itself is unchanged.
+#[tokio::test]
+async fn a_member_being_seated_or_retired_is_counted_apart_from_the_sessions_own_operations() {
+    use meerkat_core::ops_lifecycle::OperationSource;
+
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, comms) = registered_with_drain(&machine).await;
+    let parts = entry_parts(&machine, &session_id).await;
+    let read = || registered(machine.session_quiescence(&session_id, &comms));
+    let before = read();
+    assert_eq!(before.member_operations_in_transit, 0, "{before:#?}");
+    assert!(before.is_quiet() && before.is_quiet_but_for_members_in_transit());
+
+    let child_session_id = SessionId::new();
+    let spec = OperationSpec {
+        id: OperationId::new(),
+        kind: OperationKind::MobMemberChild,
+        owner_session_id: session_id.clone(),
+        display_name: "a member being seated".into(),
+        source_label: "test".into(),
+        operation_source: Some(OperationSource::session_child(child_session_id.clone())),
+        child_session_id: Some(child_session_id),
+        expect_peer_channel: true,
+    };
+    let member = spec.id.clone();
+    parts
+        .ops
+        .register_operation(spec)
+        .expect("register the member's operation");
+    let spawning = read();
+    println!(
+        "ROW a spawn in flight: open {} of which members in transit {}",
+        spawning.operations_open, spawning.member_operations_in_transit
+    );
+    assert_eq!(spawning.operations_open, 1, "{spawning:#?}");
+    assert_eq!(spawning.member_operations_in_transit, 1, "{spawning:#?}");
+    assert!(!spawning.is_quiet(), "a spawn in flight is open as before");
+    assert!(
+        spawning.is_quiet_but_for_members_in_transit(),
+        "the session's own work is quiet through the spawn: {spawning:#?}"
+    );
+
+    parts
+        .ops
+        .provisioning_succeeded(&member)
+        .expect("the member is seated");
+    let standing = read();
+    assert_eq!(standing.member_operations_in_transit, 0, "{standing:#?}");
+    assert!(standing.is_quiet() && standing.is_quiet_but_for_members_in_transit());
+
+    // An operation of another kind is the session's own work, in both
+    // reads, also beside a member in transit.
+    let background = OperationSpec {
+        id: OperationId::new(),
+        kind: OperationKind::BackgroundToolOp,
+        owner_session_id: session_id.clone(),
+        display_name: "the session's own operation".into(),
+        source_label: "test".into(),
+        operation_source: None,
+        child_session_id: None,
+        expect_peer_channel: false,
+    };
+    let background_id = background.id.clone();
+    parts
+        .ops
+        .register_operation(background)
+        .expect("register the background operation");
+    let own = read();
+    assert_eq!(own.operations_open, 1, "{own:#?}");
+    assert_eq!(own.member_operations_in_transit, 0, "{own:#?}");
+    assert!(!own.is_quiet() && !own.is_quiet_but_for_members_in_transit());
+
+    parts
+        .ops
+        .request_retire(&member)
+        .expect("the member's retirement starts");
+    let both = read();
+    println!(
+        "ROW a retirement in flight beside an operation of another kind: open {} of which \
+         members in transit {}",
+        both.operations_open, both.member_operations_in_transit
+    );
+    assert_eq!(both.operations_open, 2, "{both:#?}");
+    assert_eq!(both.member_operations_in_transit, 1, "{both:#?}");
+    assert!(!both.is_quiet() && !both.is_quiet_but_for_members_in_transit());
+
+    parts
+        .ops
+        .provisioning_succeeded(&background_id)
+        .expect("the background operation runs");
+    parts
+        .ops
+        .fail_operation(&background_id, "the row ends it".to_string())
+        .expect("the background operation ends");
+    let retiring = read();
+    assert_eq!(retiring.operations_open, 1, "{retiring:#?}");
+    assert_eq!(retiring.member_operations_in_transit, 1, "{retiring:#?}");
+    assert!(
+        !retiring.is_quiet(),
+        "a retirement in flight is open as before"
+    );
+    assert!(
+        retiring.is_quiet_but_for_members_in_transit(),
+        "the session's own work is quiet through the retirement: {retiring:#?}"
+    );
+
+    parts
+        .ops
+        .mark_retired(&member)
+        .expect("the member's retirement ends");
+    let retired = read();
+    assert_eq!(retired.operations_open, 0, "{retired:#?}");
+    assert_eq!(retired.member_operations_in_transit, 0, "{retired:#?}");
+    assert!(retired.is_quiet() && retired.is_quiet_but_for_members_in_transit());
+}
+
 // ---------------------------------------------------------------------------
 // The replay a live channel's close detaches
 // ---------------------------------------------------------------------------

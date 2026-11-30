@@ -2363,6 +2363,11 @@ impl RuntimeOpsLifecycleRegistry {
     ///
     /// OPEN: every operation whose status is `Provisioning`, `Running` or
     /// `Retiring`, except an operation of kind `MobMemberChild` in `Running`.
+    /// IN TRANSIT, counted among the open ones: every operation of kind
+    /// `MobMemberChild` in `Provisioning` or `Retiring`, a member being
+    /// seated or retired under this registry's session. An operation in
+    /// one of those two statuses whose kind the authority does not hold is
+    /// open and not in transit.
     /// STANDING: every operation of kind `MobMemberChild` in `Running`, a
     /// member seated under this registry's session, by its id and its
     /// source, in operation id order.
@@ -2382,11 +2387,18 @@ impl RuntimeOpsLifecycleRegistry {
         };
         let machine = state.dsl.0.state();
         let mut open = 0;
+        let mut members_in_transit = 0;
         let mut standing_members = Vec::new();
         for (key, status) in &machine.op_statuses {
             match status {
                 mm_dsl::OperationStatus::Provisioning | mm_dsl::OperationStatus::Retiring => {
                     open += 1;
+                    if matches!(
+                        machine.op_kinds.get(key),
+                        Some(mm_dsl::OperationKind::MobMemberChild)
+                    ) {
+                        members_in_transit += 1;
+                    }
                 }
                 mm_dsl::OperationStatus::Running => {
                     let seated_member = matches!(
@@ -2418,6 +2430,7 @@ impl RuntimeOpsLifecycleRegistry {
         standing_members.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
         Some(OpenAndStandingMemberOperations {
             open,
+            members_in_transit,
             standing_members,
         })
     }
@@ -3893,6 +3906,10 @@ pub(crate) struct OpenAndStandingMemberOperations {
     /// Operations in `Provisioning`, `Running` or `Retiring`, except a
     /// `MobMemberChild` in `Running`.
     pub(crate) open: usize,
+    /// Of `open`: the operations of kind `MobMemberChild` in `Provisioning`
+    /// or `Retiring`, a member being seated or retired under this
+    /// registry's session.
+    pub(crate) members_in_transit: usize,
     /// Every `MobMemberChild` in `Running`, in operation id order.
     pub(crate) standing_members: Vec<crate::session_quiescence::StandingMemberOperation>,
 }

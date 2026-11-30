@@ -25,6 +25,7 @@ mod identity_entry_doors_tests;
 pub mod lineage;
 #[cfg(all(feature = "openai-live", not(target_arch = "wasm32")))]
 pub mod live_delegation;
+mod members_standing;
 mod public_definition;
 mod public_mcp;
 pub mod run_accounting;
@@ -46,6 +47,7 @@ pub use detached_delivery::{
     DetachedCompletionDelivered, DetachedCompletionError, DetachedDeliveryUnavailable,
     DetachedOwnerError, DetachedOwnerHost, detached_completion_notice,
 };
+pub use members_standing::MembersStandingView;
 pub use public_definition::{decode_public_mob_definition, decode_public_profile};
 pub use public_mcp::{
     handle_public_tools_call, public_tool_names, public_tools_list,
@@ -14069,6 +14071,39 @@ impl MobMcpState {
         Ok(self.mob_idle_observation_served(mob_id).await?.0)
     }
 
+    /// What the set's records say of the mob `mob_id` without an actor's
+    /// answer. `None` for a mob that is served: its actor is asked. Besides
+    /// the set the id is in, two things a record already holds are read: a
+    /// record's stop for a mob that is not loaded, and the kept record of a
+    /// destroy this state ran, when no live record names the id
+    /// ([`MobMcpState::mob_destroyed_here`]'s read). Nothing is opened or
+    /// loaded for either, and both are read only by a caller that passed
+    /// the owner check.
+    fn unserved_mob_idle(
+        hosted: &hosted_set::HostedStores,
+        mob_id: &MobId,
+        complete: bool,
+    ) -> Option<HostedMobIdle> {
+        match hosted.hosted(mob_id) {
+            hosted_set::Hosted::Managed(_) => None,
+            hosted_set::Hosted::Unloading => Some(HostedMobIdle::Unloading),
+            hosted_set::Hosted::Held(_) => Some(HostedMobIdle::Held),
+            hosted_set::Hosted::Quarantined(_) => Some(HostedMobIdle::Quarantined),
+            hosted_set::Hosted::Dormant if hosted.stopped_unloaded(mob_id) => {
+                Some(HostedMobIdle::DormantStopped)
+            }
+            hosted_set::Hosted::Dormant => Some(HostedMobIdle::Dormant),
+            hosted_set::Hosted::Loading => Some(HostedMobIdle::Loading),
+            hosted_set::Hosted::Absent if !complete => Some(HostedMobIdle::SetIncomplete),
+            hosted_set::Hosted::Absent
+                if hosted.destroyed_here(mob_id) && !hosted.knows(mob_id) =>
+            {
+                Some(HostedMobIdle::Destroyed)
+            }
+            hosted_set::Hosted::Absent => Some(HostedMobIdle::Absent),
+        }
+    }
+
     /// [`Self::mob_idle_observation_asked`], with a watch of the actor that
     /// answered when the answer is that actor's observation
     /// ([`HostedMobIdle::Observed`]), and `None` beside every other answer.
@@ -14079,38 +14114,7 @@ impl MobMcpState {
         &self,
         mob_id: &MobId,
     ) -> Result<(HostedMobIdleAsked, Option<meerkat_mob::MobActorTaskWatch>), MobError> {
-        // What the set's records say without an actor's answer. `None` for
-        // a mob that is served: its actor is asked. Besides the set the id
-        // is in, two things a record already holds are read: a record's
-        // stop for a mob that is not loaded, and the kept record of a
-        // destroy this state ran, when no live record names the id
-        // ([`MobMcpState::mob_destroyed_here`]'s read). Nothing is opened
-        // or loaded for either, and both are read only by a caller that
-        // passed the owner check below.
-        fn of_the_record(
-            hosted: &hosted_set::HostedStores,
-            mob_id: &MobId,
-            complete: bool,
-        ) -> Option<HostedMobIdle> {
-            match hosted.hosted(mob_id) {
-                hosted_set::Hosted::Managed(_) => None,
-                hosted_set::Hosted::Unloading => Some(HostedMobIdle::Unloading),
-                hosted_set::Hosted::Held(_) => Some(HostedMobIdle::Held),
-                hosted_set::Hosted::Quarantined(_) => Some(HostedMobIdle::Quarantined),
-                hosted_set::Hosted::Dormant if hosted.stopped_unloaded(mob_id) => {
-                    Some(HostedMobIdle::DormantStopped)
-                }
-                hosted_set::Hosted::Dormant => Some(HostedMobIdle::Dormant),
-                hosted_set::Hosted::Loading => Some(HostedMobIdle::Loading),
-                hosted_set::Hosted::Absent if !complete => Some(HostedMobIdle::SetIncomplete),
-                hosted_set::Hosted::Absent
-                    if hosted.destroyed_here(mob_id) && !hosted.knows(mob_id) =>
-                {
-                    Some(HostedMobIdle::Destroyed)
-                }
-                hosted_set::Hosted::Absent => Some(HostedMobIdle::Absent),
-            }
-        }
+        let of_the_record = Self::unserved_mob_idle;
         self.require_console_owner(ControlScope::List)?;
         let _admission = self.admit("mob idle observation")?;
         // One read of the set. Nothing is applied to a record, and the

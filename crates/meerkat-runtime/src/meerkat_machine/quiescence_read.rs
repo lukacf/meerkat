@@ -249,6 +249,7 @@ impl MeerkatMachine {
             live_opens_admitted: sampled.authority.live_opens_admitted,
             live_close_replay: sampled.authority.live_close_replay,
             operations_open: sampled.operations.open,
+            member_operations_in_transit: sampled.operations.members_in_transit,
             standing_member_operations: sampled.operations.standing_members,
             drain_item_in_hand: sampled.drain_item_in_hand,
             degraded: sampled.degraded,

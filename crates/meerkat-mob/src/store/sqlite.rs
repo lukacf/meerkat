@@ -16482,6 +16482,34 @@ mod tests {
         ticks
     }
 
+    /// Open the store at `path` with a watch that nothing of the open wakes:
+    /// the store's files exist before its observer starts, and the open
+    /// commits and checkpoints nothing while that observer watches.
+    ///
+    /// A plain first open is not quiet. `SqliteMobStores::open` starts the
+    /// watch while its own connection is still open; when that connection is
+    /// the last to close, its close checkpoints the WAL into the database
+    /// file, and a checkpoint is a change the watch reports. That tick can
+    /// be pending or in flight when a row arms its count.
+    fn open_quiet_store(path: &Path) -> SqliteMobStores {
+        // A store that exists before its observer below starts.
+        drop(SqliteMobStores::open(path).unwrap());
+        let _drained = SqliteMobStores::drain_observers(path).expect("no owner remains");
+        // Held across the reopen: the reopen is neither the first nor the
+        // last connection, so it creates and removes nothing.
+        let held = open_existing_read_connection(path).unwrap();
+        let stores = SqliteMobStores::open(path).unwrap();
+        wait_for_watch_registrations(path);
+        let wal = path.with_file_name("mob.db-wal");
+        assert_eq!(
+            std::fs::metadata(&wal).map(|wal| wal.len()).unwrap_or(0),
+            0,
+            "the reopen committed nothing"
+        );
+        drop(held);
+        stores
+    }
+
     /// A quiet observer's own catch-up wakes nothing. A catch-up opens the
     /// database read-only; as its first connection it creates the WAL and
     /// the WAL index and writes the index, and none of that is a change, so
@@ -16491,21 +16519,7 @@ mod tests {
     #[test]
     fn a_quiet_observers_own_catch_up_wakes_nothing() {
         let (_dir, path) = temp_db_path();
-        // A store that exists before its observer below starts.
-        drop(SqliteMobStores::open(&path).unwrap());
-        let _drained = SqliteMobStores::drain_observers(&path).expect("no owner remains");
-        // Held across the reopen: the reopen is neither the first nor the
-        // last connection, so it creates and removes nothing.
-        let held = open_existing_read_connection(&path).unwrap();
-        let stores = SqliteMobStores::open(&path).unwrap();
-        wait_for_watch_registrations(&path);
-        let wal = path.with_file_name("mob.db-wal");
-        assert_eq!(
-            std::fs::metadata(&wal).map(|wal| wal.len()).unwrap_or(0),
-            0,
-            "the reopen committed nothing"
-        );
-        drop(held);
+        let stores = open_quiet_store(&path);
         let catch_up = Arc::clone(&stores.event_bus.catch_up);
         let ticks = count_watch_ticks(&catch_up);
 
@@ -16527,18 +16541,7 @@ mod tests {
     #[test]
     fn a_safety_sweep_on_a_quiet_store_is_not_a_wake() {
         let (_dir, path) = temp_db_path();
-        drop(SqliteMobStores::open(&path).unwrap());
-        let _drained = SqliteMobStores::drain_observers(&path).expect("no owner remains");
-        let held = open_existing_read_connection(&path).unwrap();
-        let stores = SqliteMobStores::open(&path).unwrap();
-        wait_for_watch_registrations(&path);
-        let wal = path.with_file_name("mob.db-wal");
-        assert_eq!(
-            std::fs::metadata(&wal).map(|wal| wal.len()).unwrap_or(0),
-            0,
-            "the reopen committed nothing"
-        );
-        drop(held);
+        let stores = open_quiet_store(&path);
         let catch_up = Arc::clone(&stores.event_bus.catch_up);
         // With a subscriber the sweep reads the store instead of returning
         // at once, so its catch-up tells that the sweep ran.
@@ -16570,17 +16573,24 @@ mod tests {
         drop(stores);
     }
 
-    /// The positive control of the two quiet rows above: a commit by
-    /// another writer is a tick a change woke, and it reaches the
-    /// subscriber. Without it those rows could pass blind: with a hook that
-    /// names every tick a sweep, or with a watch whose notifications never
-    /// registered (the commit would then arrive with the next sweep, and no
-    /// change tick would be counted).
+    /// The positive control of the two quiet rows above, on their own quiet
+    /// store: a commit by another writer reaches the subscriber, and it wakes
+    /// a tick counted as woken by a change. Without it those rows could pass
+    /// blind: with a hook that names every tick a sweep, or with a watch
+    /// whose notifications never registered (the commit would then arrive
+    /// with the next sweep, and no change tick would be counted).
+    ///
+    /// The two facts are waited for separately. The catch-up that delivers
+    /// the commit need not belong to the tick the commit woke: a tick already
+    /// in flight (a safety sweep, on this quiet store) reads the commit too,
+    /// and then the delivery precedes the count of the commit's own tick.
     #[test]
     fn a_commit_by_another_writer_is_a_counted_tick() {
         let (_dir, path) = temp_db_path();
-        let stores = SqliteMobStores::open(&path).unwrap();
-        wait_for_watch_registrations(&path);
+        // Quiet, so no tick the store's own open woke is pending or in
+        // flight when the count is armed, and none is counted in the commit's
+        // place.
+        let stores = open_quiet_store(&path);
         let catch_up = Arc::clone(&stores.event_bus.catch_up);
         let mut rx = stores.event_store().subscribe().unwrap();
         let ticks = count_watch_ticks(&catch_up);
@@ -16602,10 +16612,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(observed.cursor, 1);
-        assert!(
-            ticks.changed.load(Ordering::SeqCst) >= 1,
-            "the other writer's commit reached the subscriber, but no tick was counted as woken by a change"
-        );
+        // A notification that arrives while a tick runs stays queued for the
+        // next one, so the commit's own tick starts, and is counted, within
+        // the hang guard.
+        let deadline = std::time::Instant::now() + OBSERVER_HANG_GUARD;
+        while ticks.changed.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the other writer's commit reached the subscriber, but no tick was counted as woken by a change"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         drop(stores);
     }
 

@@ -5483,6 +5483,10 @@ async fn close_failed_resumed_run_tail(
     authority_binding: &RuntimeLoopAuthorityBinding,
     run_id: &RunId,
 ) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    authority_binding
+        .run_before_failed_resumed_run_tail_close_test_hook()
+        .await;
     let left = {
         let mut driver = driver.lock().await;
         if driver
@@ -5857,6 +5861,15 @@ impl RuntimeLoopAuthorityBinding {
         if let Some(machine) = self.machine.upgrade() {
             machine
                 .run_runtime_loop_before_terminal_commit_test_hook(&self.session_id)
+                .await;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn run_before_failed_resumed_run_tail_close_test_hook(&self) {
+        if let Some(machine) = self.machine.upgrade() {
+            machine
+                .run_runtime_loop_before_failed_resumed_run_tail_close_test_hook(&self.session_id)
                 .await;
         }
     }

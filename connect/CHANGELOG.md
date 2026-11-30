@@ -43,18 +43,21 @@ guides give the conditional wording for Connect 0.9.14.
   does not hold `cookie`. A build that unifies features across the
   workspace does: a whole-workspace Cargo build and the Bazel graph build
   one `reqwest` with the `cookies` feature, so `cookie` is linked wherever
-  `reqwest` is, as before this change and also without the `private`
-  feature. The advisory is about private cookies:
-  `PrivateJar::add` and `PrivateJar::add_original` took the nonce from a
-  generator whose state a process copies when it forks, so two processes
-  forked from one thread and using the same key could encrypt with the
-  same nonce. 0.18.3 takes the nonce from the operating system. Connect
-  does not use private cookies: no Connect crate names `PrivateJar`, and
-  the `private` feature of `cookie`, which holds that code, is off in
-  every Connect build, so the affected code was not compiled into Connect.
-  That code is also the only source difference between the two versions:
-  the parsing, building and attribute functions Connect calls are
-  unchanged.
+  `reqwest` is, as before this change and with the same features of
+  `cookie`. By RUSTSEC-2026-0594, private (encrypted) cookies were sealed
+  with a nonce drawn from `rand`'s thread-local generator, which continues
+  from the same buffered bytes on both sides of a `fork()`, so private
+  cookies sealed after a fork in two such processes under one key can
+  share a nonce; 0.18.3 obtains nonces directly from the operating system.
+  Connect does not use private cookies: no Connect crate names
+  `PrivateJar`, `cookie` is resolved with the features `percent-encode` and
+  `percent-encoding` alone
+  (`cargo tree --workspace --all-features -i cookie`), and its entry in
+  `Cargo.lock` depends on `percent-encoding`, `time` and `version_check`
+  only, with no AES-GCM or `rand` crate. What Connect calls is
+  `Cookie::parse`, `Cookie::build` and the `SameSite` and expiry
+  attributes (`src/forge.rs`, `src/paired_host.rs`,
+  `src/paired_host_device.rs`).
 
 ## [0.9.17] - 2026-11-18
 

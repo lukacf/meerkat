@@ -2642,9 +2642,12 @@ fn schedules_shown_to(requester: &Requester, followed: SchedulesFollowed) -> Sch
     }
 }
 
-/// The mobs an agent's session owns, read where their owners are recorded:
-/// the owner record of each mob the launch's agent mob tools host, and the
-/// owner of each mob they hold before activation. Nothing is kept here.
+/// The mobs an agent's session owns, read where their owners are recorded,
+/// for every mob the launch's agent mob tools know, loaded or not: the
+/// owner record of each mob whose actor runs, the owner of each mob held
+/// before activation, and the owner record in the store of each mob that
+/// is not loaded. No mob is loaded for the question, and nothing is kept
+/// here.
 struct HostedOwnedMobs(Arc<meerkat_mob_mcp::MobMcpState>);
 
 #[async_trait]
@@ -2653,42 +2656,58 @@ impl OwnedMobs for HostedOwnedMobs {
         &self,
         session: &meerkat_core::SessionId,
     ) -> Result<Vec<meerkat_mob::MobId>, MobError> {
-        // The held mobs first: this read fails, and never answers an empty
-        // list, when the restore of the persisted mobs failed. A mob held
-        // before activation ends with its owner's archive as a hosted one
-        // does.
-        let mut owned: Vec<meerkat_mob::MobId> = self
-            .0
-            .held_child_mobs()
-            .await?
+        let read = self.read_ending_with_archive_of(session).await?;
+        // A mob whose owner could not be read may be the session's: this
+        // method has no answer that says so, and never answers a list that
+        // leaves such a mob out.
+        if !read.not_known.is_empty() {
+            return Err(MobError::Internal(format!(
+                "the owner of {} mob(s) the launch knows could not be read",
+                read.not_known.len()
+            )));
+        }
+        Ok(read.ending_with_archive)
+    }
+
+    async fn read_ending_with_archive_of(
+        &self,
+        session: &meerkat_core::SessionId,
+    ) -> Result<super::executor::OwnedMobsRead, MobError> {
+        // One read of every mob the mob tools know. It fails, and never
+        // answers an empty list, when the restore of the persisted mobs
+        // failed. A mob that is not loaded is read from its store and stays
+        // not loaded; a mob held before activation ends with its owner's
+        // archive as a hosted one does.
+        let read = self.0.mobs_owned_by_bridge_session(session).await?;
+        // The mob's own record says whether it ends with its owner's
+        // archive, and whether it is the mob the owner's delegated helpers
+        // run in, which the owner cannot destroy.
+        let ending_with_archive = read
+            .owned
             .into_iter()
-            .filter(|(_, owner)| owner == session)
+            .filter(|(_, owner)| owner.destroy_on_owner_archive && !owner.implicit_delegation_mob)
             .map(|(mob_id, _)| mob_id)
             .collect();
-        for mob_id in self
-            .0
-            .find_mobs_for_bridge_session(&session.to_string())
-            .await
-        {
-            // A mob destroyed since it was listed is the session's no more.
-            let Ok(handle) = self.0.handle_for(&mob_id).await else {
-                continue;
-            };
-            // The mob's own record says whose it is, whether it ends with
-            // its owner's archive, and whether it is the mob the owner's
-            // delegated helpers run in, which the owner cannot destroy.
-            let ends_with_archive = handle
-                .owner_bridge_session_lifecycle_authority()
-                .is_some_and(|owner| {
-                    owner.bridge_session_id == *session
-                        && owner.destroy_on_owner_archive
-                        && !owner.implicit_delegation_mob
-                });
-            if ends_with_archive {
-                owned.push(mob_id);
-            }
-        }
-        Ok(owned)
+        let not_known = read
+            .not_known
+            .into_iter()
+            .map(|unread| {
+                use super::executor::{OwnedMobNotKnown, OwnedMobNotKnownCause};
+                use meerkat_mob_mcp::OwnerNotKnownCause;
+                let cause = match unread.cause {
+                    OwnerNotKnownCause::Quarantined { class } => {
+                        OwnedMobNotKnownCause::Quarantined { class }
+                    }
+                    OwnerNotKnownCause::ForeignSchema => OwnedMobNotKnownCause::ForeignSchema,
+                    _ => OwnedMobNotKnownCause::ReadFailed,
+                };
+                OwnedMobNotKnown::new(unread.mob_id, cause)
+            })
+            .collect();
+        Ok(super::executor::OwnedMobsRead::new(
+            ending_with_archive,
+            not_known,
+        ))
     }
 }
 

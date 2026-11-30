@@ -516,6 +516,63 @@ pub struct UnloadedMobMember {
     pub history: Option<meerkat_mob::MemberBindingHistory>,
 }
 
+/// What [`MobMcpState::mobs_owned_by_bridge_session`] read of the mobs a
+/// bridge session owns, among every mob the state knows, loaded or not.
+///
+/// The two lists together are the whole answer. A caller that must know
+/// that a session owns no mob (before it archives the session, for one)
+/// has that answer only when `owned` is empty and `not_known` is empty too:
+/// a mob in `not_known` may be the session's.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct BridgeSessionOwnedMobs {
+    /// The mobs whose owner record names the session, each with that
+    /// record: the owner session, whether the mob is destroyed when the
+    /// session is archived, and whether it is the session's implicit
+    /// delegation mob. In mob id order.
+    pub owned: Vec<(
+        MobId,
+        meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority,
+    )>,
+    /// The mobs the state knows whose owner record could not be read, each
+    /// with the cause. In mob id order.
+    pub not_known: Vec<OwnerNotKnown>,
+}
+
+/// One mob whose owner record [`MobMcpState::mobs_owned_by_bridge_session`]
+/// could not read: whose it is is not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OwnerNotKnown {
+    /// The mob, under the id the state knows it by.
+    pub mob_id: MobId,
+    /// Why its owner record could not be read.
+    pub cause: OwnerNotKnownCause,
+}
+
+/// Why the owner record of a mob that is not loaded could not be read from
+/// its store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OwnerNotKnownCause {
+    /// The mob's store is quarantined, and its owner record could not be
+    /// read from it either. `class` is the quarantine's
+    /// ([`QuarantinedMob::class`]). It stays so until the quarantine is
+    /// resolved.
+    Quarantined {
+        class: meerkat_mob::MobQuarantineClass,
+    },
+    /// The mob's store file is not a mob store this build reads: it carries
+    /// no mob schema, a schema from a newer build, or a schema this build
+    /// does not recognize. It stays so until the file is replaced or this
+    /// build is.
+    ForeignSchema,
+    /// The mob's store could not be read now, a row of its journal could
+    /// not be decoded, or its history is one a resume refuses. A read that
+    /// met a load or a destroy in flight passes when it is asked again.
+    ReadFailed,
+}
+
 /// One quarantined persisted mob, as [`MobMcpState::mob_inventory`] reports
 /// it.
 #[derive(Debug, Clone)]
@@ -14935,8 +14992,13 @@ impl MobMcpState {
             .is_some_and(|authority| authority.implicit_delegation_mob)
     }
 
-    /// Find all mobs indexed to the given owner bridge session
-    /// (both implicit and explicit).
+    /// Find the loaded mobs indexed to the given owner bridge session (both
+    /// implicit and explicit): the mobs whose actors this state runs. A mob
+    /// the session owns that is not loaded (the state keeps it as its store
+    /// only, under [`MobRestorePolicy::OnDemand`]) is not among them, and
+    /// neither is a held or a quarantined one: an empty answer does not say
+    /// the session owns no mob. [`Self::mobs_owned_by_bridge_session`]
+    /// reads every mob the state knows, and loads none.
     #[doc(hidden)]
     pub async fn find_mobs_for_bridge_session(&self, bridge_session_id: &str) -> Vec<MobId> {
         let bridge_session_id = match SessionId::parse(bridge_session_id) {
@@ -14962,6 +15024,181 @@ impl MobMcpState {
                 }
             })
             .collect()
+    }
+
+    /// The mobs the bridge session `bridge_session_id` owns among every mob
+    /// this state knows, whatever the mob's load state, read without
+    /// loading a mob ([`BridgeSessionOwnedMobs`]). Each mob is read where
+    /// its owner is recorded:
+    ///
+    /// - a mob whose actor this state runs (it is managed, or its admitted
+    ///   idle unload is not answered yet) from the machine state behind its
+    ///   record's handle, which is handed to no caller. A mob whose destroy
+    ///   is admitted is nobody's any more.
+    /// - a mob held before activation from its hold, which names its owner.
+    ///   Only a mob that is destroyed with its owner is ever held, and the
+    ///   hold does not say whether it is the owner's implicit delegation
+    ///   mob: it reads as not being it.
+    /// - a mob that is not loaded, one whose one load is in flight and one
+    ///   whose store is quarantined from the journal of its store file
+    ///   ([`MobStorage::read_stored_owner_bridge_binding`]): the file is
+    ///   opened read-only and nothing is created, migrated, leased or
+    ///   fenced. It is the record a restore reads to decide whether the mob
+    ///   ends with its owner's archive. A store filed under another id than
+    ///   its mob's is not counted: its load refuses it, so its mob is never
+    ///   served from it.
+    ///
+    /// A record that cannot be read is never read as "the session does not
+    /// own this mob": the mob is listed in
+    /// [`BridgeSessionOwnedMobs::not_known`] with the cause. A store file
+    /// that is gone because its mob was destroyed since the set was read is
+    /// nobody's.
+    ///
+    /// No input is applied to any record of the hosted set: no mob is
+    /// loaded, no unload is waited for, no quarantined store is
+    /// re-attempted, and no store is opened for writing. Each read of a
+    /// store file reads its whole journal, every time this is asked;
+    /// nothing is kept of it. The answer is of the moment it is read: a mob
+    /// whose create is in flight is not seen.
+    ///
+    /// Fails, rather than answer an empty list, when the restore of the
+    /// persisted mobs fails ([`Self::held_child_mobs`]).
+    pub async fn mobs_owned_by_bridge_session(
+        &self,
+        bridge_session_id: &SessionId,
+    ) -> Result<BridgeSessionOwnedMobs, MobError> {
+        self.ensure_restored().await?;
+        // The set is read once, under its lock, and the lock is released
+        // before anything is read from a handle or a file.
+        let sources = self.hosted.read().await.owner_sources();
+        let mut read = BridgeSessionOwnedMobs::default();
+        for (mob_id, source) in sources {
+            match source {
+                hosted_set::OwnerSource::Actor(handle) => {
+                    if handle.status_observation_snapshot() == MobState::Destroyed {
+                        continue;
+                    }
+                    if let Some(owner) = handle
+                        .owner_bridge_session_lifecycle_authority()
+                        .filter(|owner| owner.bridge_session_id == *bridge_session_id)
+                    {
+                        read.owned.push((mob_id, owner));
+                    }
+                }
+                hosted_set::OwnerSource::Held(owner) => {
+                    if owner == *bridge_session_id {
+                        read.owned.push((
+                            mob_id,
+                            meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority {
+                                bridge_session_id: owner,
+                                destroy_on_owner_archive: true,
+                                implicit_delegation_mob: false,
+                            },
+                        ));
+                    }
+                }
+                hosted_set::OwnerSource::Stored { path, quarantined } => {
+                    self.read_stored_owner_into(
+                        &mut read,
+                        mob_id,
+                        &path,
+                        quarantined,
+                        bridge_session_id,
+                    )
+                    .await;
+                }
+                hosted_set::OwnerSource::Unread { quarantined } => {
+                    read.not_known.push(OwnerNotKnown {
+                        mob_id,
+                        cause: quarantined.map_or(OwnerNotKnownCause::ReadFailed, |class| {
+                            OwnerNotKnownCause::Quarantined { class }
+                        }),
+                    });
+                }
+            }
+        }
+        Ok(read)
+    }
+
+    /// [`Self::mobs_owned_by_bridge_session`] for one mob no actor runs
+    /// for, known as `mob_id` with its store at `path`: its owner record is
+    /// read from the store file, and the mob is added to `read` when the
+    /// record names `bridge_session_id`, or to its `not_known` when the
+    /// record cannot be read.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn read_stored_owner_into(
+        &self,
+        read: &mut BridgeSessionOwnedMobs,
+        mob_id: MobId,
+        path: &Path,
+        quarantined: Option<meerkat_mob::MobQuarantineClass>,
+        bridge_session_id: &SessionId,
+    ) {
+        let error = match MobStorage::read_stored_owner_bridge_binding(path).await {
+            Ok(None) => return,
+            Ok(Some(stored)) => {
+                let Some(owner) = stored
+                    .owner
+                    .filter(|owner| owner.bridge_session_id == *bridge_session_id)
+                else {
+                    return;
+                };
+                // A store filed under another id than its mob's is its
+                // load's to refuse: its mob is never served from it, so it
+                // does not end with anybody's archive. The declared default
+                // store is the default mob's whatever its file is called.
+                if !self.hosted.is_default_store(path)
+                    && Self::judge_store_name(path, &stored.mob_id).await.is_err()
+                {
+                    return;
+                }
+                read.owned.push((stored.mob_id, owner));
+                return;
+            }
+            Err(error) => error,
+        };
+        // The set was read before the file. A file that is gone because its
+        // mob was destroyed since has no record any more, and no owner.
+        if matches!(
+            error,
+            meerkat_mob::MobStoredOwnerReadError::StoreMissing { .. }
+        ) && !self.hosted.read().await.has_live_store_at(path)
+        {
+            return;
+        }
+        tracing::warn!(
+            mob_id = %mob_id,
+            %error,
+            "the owner record of a mob that is not loaded could not be read: whose the mob is \
+             is answered as not known"
+        );
+        let cause = match (quarantined, &error) {
+            (Some(class), _) => OwnerNotKnownCause::Quarantined { class },
+            (None, meerkat_mob::MobStoredOwnerReadError::ForeignSchema { .. }) => {
+                OwnerNotKnownCause::ForeignSchema
+            }
+            (None, _) => OwnerNotKnownCause::ReadFailed,
+        };
+        read.not_known.push(OwnerNotKnown { mob_id, cause });
+    }
+
+    /// A build without persistent stores has no store file to read: a
+    /// record that names one is answered as not known.
+    #[cfg(target_arch = "wasm32")]
+    async fn read_stored_owner_into(
+        &self,
+        read: &mut BridgeSessionOwnedMobs,
+        mob_id: MobId,
+        _path: &Path,
+        quarantined: Option<meerkat_mob::MobQuarantineClass>,
+        _bridge_session_id: &SessionId,
+    ) {
+        read.not_known.push(OwnerNotKnown {
+            mob_id,
+            cause: quarantined.map_or(OwnerNotKnownCause::ReadFailed, |class| {
+                OwnerNotKnownCause::Quarantined { class }
+            }),
+        });
     }
 
     async fn find_bridge_session_scoped_mobs(&self, bridge_session_id: &str) -> Vec<MobId> {
@@ -46231,6 +46468,390 @@ mod tests {
             );
             assert_eq!(mob_store_files(root.path()), 0);
             assert!(inventory(&lazy).await.dormant.is_empty());
+        }
+
+        /// What [`MobMcpState::mobs_owned_by_bridge_session`] reads for
+        /// `session`: each mob it owns with whether the mob is destroyed
+        /// with its owner and whether it is the owner's delegation mob, and
+        /// each mob whose owner is not known with the cause.
+        async fn owned_by(
+            state: &MobMcpState,
+            session: &SessionId,
+        ) -> (Vec<(MobId, bool, bool)>, Vec<(MobId, OwnerNotKnownCause)>) {
+            let read = state
+                .mobs_owned_by_bridge_session(session)
+                .await
+                .expect("the owned mobs read");
+            (
+                read.owned
+                    .into_iter()
+                    .map(|(mob_id, owner)| {
+                        (
+                            mob_id,
+                            owner.destroy_on_owner_archive,
+                            owner.implicit_delegation_mob,
+                        )
+                    })
+                    .collect(),
+                read.not_known
+                    .into_iter()
+                    .map(|unread| (unread.mob_id, unread.cause))
+                    .collect(),
+            )
+        }
+
+        /// The mobs `activated` counted so far.
+        fn activations(activated: &std::sync::Mutex<Vec<MobId>>) -> Vec<MobId> {
+            activated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        /// A mob a session owns that this state has not loaded since its
+        /// start is counted among that session's mobs, read from its store,
+        /// and among no other session's. The read loads nothing: the mob is
+        /// still not loaded, no mob was activated and no store was opened
+        /// for writing. The read of the loaded mobs does not see the mob.
+        #[tokio::test]
+        async fn a_mob_that_is_not_loaded_is_counted_among_its_owners_mobs_and_stays_not_loaded() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let (svc, mob_id, owner, _worker_session) =
+                seat_child_worker_then_exit(&svc, root.path(), "owned-not-loaded").await;
+            let lazy = lazy_state(&svc, root.path());
+            let activated = count_activations(&lazy);
+            assert_eq!(
+                inventory(&lazy).await.dormant,
+                vec![mob_id.clone()],
+                "the census leaves the mob not loaded"
+            );
+            let opens = lazy.store_opens_for_test();
+
+            assert_eq!(
+                owned_by(&lazy, &owner).await,
+                (vec![(mob_id.clone(), true, false)], Vec::new()),
+                "the owner's mobs"
+            );
+            assert_eq!(
+                owned_by(&lazy, &SessionId::new()).await,
+                (Vec::new(), Vec::new()),
+                "another session's mobs"
+            );
+            assert!(
+                lazy.find_mobs_for_bridge_session(&owner.to_string())
+                    .await
+                    .is_empty(),
+                "the read of the loaded mobs does not see a mob that is not loaded"
+            );
+            assert_eq!(
+                (
+                    inventory(&lazy).await.dormant,
+                    activations(&activated),
+                    lazy.store_opens_for_test(),
+                ),
+                (vec![mob_id], Vec::new(), opens),
+                "the reads loaded no mob and opened no store"
+            );
+        }
+
+        /// A mob stays its owner's through its idle unload: it is counted
+        /// while it is loaded; while its unload is admitted and not
+        /// answered, from its record, in a read that does not wait for the
+        /// unload; and once it is not loaded, from its store, in a read
+        /// that loads nothing.
+        #[tokio::test]
+        async fn a_mob_is_counted_among_its_owners_mobs_through_its_idle_unload() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let lazy = lazy_state(&svc, root.path());
+            let owner = SessionId::new();
+            svc.insert_persisted_session(Session::with_id(owner.clone()))
+                .await;
+            let mob_id = lazy
+                .mob_create_definition_with_owner_bridge_session(
+                    explicit_definition("owned-through-unload"),
+                    owner.clone(),
+                    true,
+                    false,
+                )
+                .await
+                .expect("create the owned mob");
+            let owned = (vec![(mob_id.clone(), true, false)], Vec::new());
+            assert_eq!(
+                owned_by(&lazy, &owner).await,
+                owned,
+                "while the mob is loaded"
+            );
+
+            let question = hold_at(&lazy, "unload question");
+            let pass = unload_pass(&lazy);
+            wait_until_reached(&question).await;
+            assert!(
+                lazy.hosted.read().await.unload_in_flight(&mob_id),
+                "the mob's unload is admitted and not answered"
+            );
+            let while_unloading =
+                tokio::time::timeout(Duration::from_secs(10), owned_by(&lazy, &owner))
+                    .await
+                    .expect("the read does not wait for the unload");
+            let still_unloading = lazy.hosted.read().await.unload_in_flight(&mob_id);
+            question.release.notify_one();
+            assert_eq!(
+                while_unloading, owned,
+                "while its unload is admitted and not answered"
+            );
+            assert!(
+                still_unloading,
+                "and the unload is still the one that was admitted"
+            );
+            assert_eq!(
+                finished(pass, "the unload pass").await,
+                vec![mob_id.clone()],
+                "the unload ends as it would have"
+            );
+
+            let activated = count_activations(&lazy);
+            assert_eq!(inventory(&lazy).await.dormant, vec![mob_id.clone()]);
+            assert_eq!(
+                owned_by(&lazy, &owner).await,
+                owned,
+                "once the mob is not loaded"
+            );
+            assert_eq!(
+                (inventory(&lazy).await.dormant, activations(&activated)),
+                (vec![mob_id], Vec::new()),
+                "the read loaded no mob"
+            );
+        }
+
+        /// A mob whose one load is in flight is counted among its owner's
+        /// mobs from its store: the read does not wait for the load, the
+        /// mob is not served yet when it answers, and the load ends as it
+        /// would have.
+        #[tokio::test]
+        async fn a_mob_whose_load_is_in_flight_is_counted_among_its_owners_mobs() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let (svc, mob_id, owner, _worker_session) =
+                seat_child_worker_then_exit(&svc, root.path(), "owned-loading").await;
+            svc.script_observation(
+                &owner,
+                Ok(meerkat_mob::LiveDurableSourceObservation::Committed { revision: None }),
+            );
+            let lazy = lazy_state(&svc, root.path());
+            let activation = Arc::new(InsertHold::default());
+            let parked = Arc::clone(&activation);
+            let hook: meerkat_mob::MobBeforeActivation = Arc::new(move |_handle| {
+                let parked = Arc::clone(&parked);
+                Box::pin(async move {
+                    parked
+                        .reached
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    parked.release.notified().await;
+                    Ok(())
+                })
+            });
+            lazy.set_before_activation(hook)
+                .expect("bind the activation hook");
+
+            let load = {
+                let lazy = Arc::clone(&lazy);
+                let mob_id = mob_id.clone();
+                tokio::spawn(async move { lazy.mob_status(&mob_id).await })
+            };
+            wait_until_reached(&activation).await;
+            let while_loading =
+                tokio::time::timeout(Duration::from_secs(10), owned_by(&lazy, &owner))
+                    .await
+                    .expect("the read does not wait for the load");
+            let loaded_meanwhile = lazy.hosted.read().await.is_loaded(&mob_id);
+            activation.release.notify_one();
+
+            assert_eq!(
+                while_loading,
+                (vec![(mob_id.clone(), true, false)], Vec::new()),
+                "while its load is in flight"
+            );
+            assert!(!loaded_meanwhile, "the mob was not served yet");
+            finished(load, "the load")
+                .await
+                .expect("the load ends as it would have");
+            assert_eq!(managed_ids(&inventory(&lazy).await), vec![mob_id]);
+        }
+
+        /// A quarantined store whose journal reads is read for its mob's
+        /// owner as it is: the mob is counted among its owner's mobs, and
+        /// the read does not re-attempt the store's restore. The store is
+        /// quarantined by the sweep's own load of it, which meets a store
+        /// that does not serve; no lookup re-attempted it.
+        #[tokio::test]
+        async fn a_quarantined_mob_whose_store_reads_is_counted_among_its_owners_mobs() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let (svc, mob_id, owner, _worker_session) =
+                seat_child_worker_then_exit(&svc, root.path(), "owned-quarantined").await;
+            // A child whose owner does not resolve owes the sweep a load.
+            svc.script_observation(
+                &owner,
+                Ok(meerkat_mob::LiveDurableSourceObservation::Absent),
+            );
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(
+                inventory(&lazy).await.dormant,
+                vec![mob_id.clone()],
+                "the census leaves the mob not loaded"
+            );
+            lazy.fail_next_store_restore_for_tests();
+            assert!(
+                tokio::time::timeout(Duration::from_mins(1), lazy.sweep_dormant_mobs())
+                    .await
+                    .expect("the sweep finishes")
+                    .is_empty(),
+                "the sweep tears nothing down"
+            );
+            let quarantined = |inventory: MobInventory| {
+                inventory
+                    .quarantined
+                    .iter()
+                    .map(|row| (row.mob_id.clone(), row.class, row.retrying, row.attempts))
+                    .collect::<Vec<_>>()
+            };
+            let before = quarantined(inventory(&lazy).await);
+            assert_eq!(
+                before
+                    .iter()
+                    .map(|(mob_id, class, _, _)| (mob_id.clone(), *class))
+                    .collect::<Vec<_>>(),
+                vec![(
+                    mob_id.clone(),
+                    meerkat_mob::MobQuarantineClass::StoreUnavailable
+                )],
+                "the mob's store is quarantined"
+            );
+            let activated = count_activations(&lazy);
+
+            assert_eq!(
+                owned_by(&lazy, &owner).await,
+                (vec![(mob_id, true, false)], Vec::new()),
+                "the quarantined mob is its owner's"
+            );
+            assert_eq!(
+                (quarantined(inventory(&lazy).await), activations(&activated)),
+                (before, Vec::new()),
+                "the read re-attempted no restore and loaded no mob"
+            );
+        }
+
+        /// A store that cannot be read leaves its mob's owner not known,
+        /// and that is what every session asked about is answered, never
+        /// that it owns nothing: a quarantined store with the class of its
+        /// quarantine, a store that was never loaded with what its file is.
+        /// The read re-attempts no restore and loads no mob.
+        #[tokio::test]
+        async fn a_mob_whose_store_cannot_be_read_is_not_known_and_never_nobodys() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let (svc, owned, owner, _worker_session) =
+                seat_child_worker_then_exit(&svc, root.path(), "owned-beside-broken").await;
+            let mob_root = MobMcpState::persistent_mob_root(root.path());
+            let quarantined = MobId::from("broken-quarantined");
+            let never_loaded = MobId::from("broken-not-loaded");
+            for mob_id in [&quarantined, &never_loaded] {
+                std::fs::write(
+                    MobMcpState::persistent_storage_path(&mob_root, mob_id),
+                    b"not a sqlite database",
+                )
+                .expect("write an undecodable mob store");
+            }
+            let lazy = lazy_state(&svc, root.path());
+            let lookup = lazy
+                .mob_status(&quarantined)
+                .await
+                .expect_err("the unreadable store has no mob to serve");
+            assert_eq!(
+                quarantine_data(&lookup)["kind"],
+                MOB_QUARANTINED_KIND,
+                "{lookup:?}"
+            );
+            let activated = count_activations(&lazy);
+            let sets = |inventory: MobInventory| {
+                (
+                    inventory.dormant,
+                    inventory
+                        .quarantined
+                        .iter()
+                        .map(|row| (row.mob_id.clone(), row.retrying, row.attempts))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let before = sets(inventory(&lazy).await);
+            let not_known = vec![
+                (never_loaded.clone(), OwnerNotKnownCause::ForeignSchema),
+                (
+                    quarantined.clone(),
+                    OwnerNotKnownCause::Quarantined {
+                        class: meerkat_mob::MobQuarantineClass::StoreUnreadable,
+                    },
+                ),
+            ];
+
+            assert_eq!(
+                owned_by(&lazy, &owner).await,
+                (vec![(owned, true, false)], not_known.clone()),
+                "the owner of a readable mob beside the two"
+            );
+            assert_eq!(
+                owned_by(&lazy, &SessionId::new()).await,
+                (Vec::new(), not_known),
+                "a session that owns no readable mob"
+            );
+            assert_eq!(
+                (sets(inventory(&lazy).await), activations(&activated)),
+                (before, Vec::new()),
+                "the reads re-attempted no restore and loaded no mob"
+            );
+        }
+
+        /// A mob held before activation is counted among its owner's mobs
+        /// from its hold, as one that is destroyed with its owner, and
+        /// stays held.
+        #[tokio::test]
+        async fn a_held_mob_is_counted_among_its_owners_mobs_from_its_hold() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let (svc, mob_id, owner, _worker_session) =
+                seat_child_worker_then_exit(&svc, root.path(), "owned-held").await;
+            svc.script_observation(
+                &owner,
+                Ok(meerkat_mob::LiveDurableSourceObservation::Absent),
+            );
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(
+                inventory(&lazy).await.dormant,
+                vec![mob_id.clone()],
+                "the census leaves the mob not loaded"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_mins(1), lazy.sweep_dormant_mobs())
+                    .await
+                    .expect("the sweep finishes")
+                    .is_empty(),
+                "the sweep tears nothing down"
+            );
+            let held = vec![(mob_id.clone(), owner.clone())];
+            assert_eq!(
+                inventory(&lazy).await.held,
+                held,
+                "the mob whose owner does not resolve is held"
+            );
+
+            assert_eq!(
+                owned_by(&lazy, &owner).await,
+                (vec![(mob_id, true, false)], Vec::new()),
+                "the held mob is its owner's"
+            );
+            assert_eq!(inventory(&lazy).await.held, held, "and it stays held");
         }
 
         /// Who created a dormant mob is read in the one open the sweep over

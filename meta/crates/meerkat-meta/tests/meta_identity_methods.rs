@@ -10378,197 +10378,172 @@ async fn a_refused_archive_leaves_the_agent_managing_its_mob_after_a_turn_and_a_
     let _ = runtime.shutdown().await;
 }
 
-/// Whether the host's mob set knows the mob `child` and does not have it
-/// loaded: the set lists it as not loaded and manages no mob under its id.
-/// The read loads nothing.
-async fn known_and_not_loaded(runtime: &UnifiedRuntime, child: &str) -> bool {
-    let inventory = runtime
-        .mob_runtime()
-        .agent_mob_mcp_state()
-        .expect("the agent mob tools' state")
-        .mob_inventory()
-        .await
-        .expect("the mob set's inventory");
-    let child = meerkat_mob::MobId::from(child);
-    inventory.dormant.contains(&child)
-        && !inventory
-            .managed
-            .iter()
-            .any(|(managed, _)| managed == &child)
-}
-
-/// The host's idle unload unloads the mob `child`: its pass is asked, with
-/// no quiet period, until the mob set knows the mob as not loaded. A pass
-/// that meets the mob busy (its member's seat still settles) leaves it
-/// loaded, and the next pass asks again.
-async fn goes_idle_and_is_unloaded(runtime: &UnifiedRuntime, child: &str) {
-    let mobs = runtime
-        .mob_runtime()
-        .agent_mob_mcp_state()
-        .expect("the agent mob tools' state");
-    let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
-    let mut unloaded = mobs.unload_idle_mobs_for_tests().await;
-    while !known_and_not_loaded(runtime, child).await && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        unloaded = mobs.unload_idle_mobs_for_tests().await;
-    }
-    assert!(
-        known_and_not_loaded(runtime, child).await,
-        "the idle unload unloads the mob {child}: its last pass unloaded {unloaded:?}"
-    );
-}
-
-/// What the host's archive of [`MAKER`] answered and left, read after it:
-/// the outcome's token, the refusal's kind, count and mobs, whether the mob
-/// `child` is still known and not loaded, and what the host reads of the
-/// session the agent ran on.
-async fn archive_asked_while_the_mob_is_not_loaded(
-    runtime: &UnifiedRuntime,
-    session: &meerkat_core::types::SessionId,
-    child: &str,
-) -> Value {
-    let archive = archive_of(runtime, MAKER).await;
-    let outcome = family_change(runtime, &ChangeRequester::host("ops"), "archive-1", archive).await;
-    let refusal = outcome
-        .refusal()
-        .map(meerkat_meta::identity_creation::IdentityRefusal::to_refused);
-    json!({
-        "outcome": outcome.token(),
-        "kind": refusal.as_ref().map(|data| data["kind"].clone()),
-        "count": refusal.as_ref().map(|data| data["count"].clone()),
-        "mobs": refusal.as_ref().map(|data| data["mobs"].clone()),
-        "mob_still_not_loaded": known_and_not_loaded(runtime, child).await,
-        "agents_session": session_observed(runtime, session).await,
-    })
-}
-
-/// What [`archive_asked_while_the_mob_is_not_loaded`] reads when the
-/// archive is refused for the mob `child` and nothing was loaded or written.
-fn refused_for_the_mob_that_is_not_loaded(child: &str) -> Value {
-    json!({
-        "outcome": "refused",
-        "kind": "owns_mobs",
-        "count": 1,
-        "mobs": [child],
-        "mob_still_not_loaded": true,
-        "agents_session": "committed",
-    })
-}
-
-/// The host loads its mobs on demand and unloads a mob once it is idle: the
-/// mob is then its store only, and the agent that created it still owns it.
-/// The host's archive of that agent is refused `owns_mobs` with the mob
-/// named, as it is while the mob is loaded, and the answer loads nothing:
-/// the mob is still not loaded after it, and the agent's session is not
-/// archived.
+/// A store the host cannot read holds a mob that may be anybody's. While
+/// there is one, no archive is made on a read that left it out, and every
+/// answer says so:
+///
+/// - an agent that owns nothing that was read is refused retryable
+///   (`admission_unsettled`), also when it has nothing to do with the mob:
+///   the answer names the mob and why its owner could not be read, so an
+///   operator can act on it;
+/// - an agent that owns a mob that was read is refused `owns_mobs`, as it
+///   is when every mob was read, with the mobs that were read, and the
+///   answer adds that the list may be incomplete and what was not read.
+///
+/// The host is given the names. An agent that asks is given how many mobs
+/// there are of each cause, and no mob's id anywhere in its answer. Nothing
+/// is written.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_archive_of_an_agent_whose_mob_was_unloaded_idle_is_refused_owns_mobs() {
+async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_was_not_read() {
+    const BYSTANDER: &str = "bystander-a";
+    const OWNER: &str = "owner-b";
     let temp = tempfile::tempdir().unwrap();
     let mob_id = fresh_mob_id();
     let child = format!("{mob_id}-child");
+    let kept = format!("{mob_id}-kept");
     let model = OwnToolsModel::default();
-    let runtime = launch_owning(temp.path(), &mob_id, model.clone()).await;
-    host_creates(&runtime, MAKER, "planner").await;
-    creates_a_mob_with_its_own_tool(&runtime, &model, MAKER, &child).await;
-    let seat = seat_of(&runtime, MAKER).await;
-    goes_idle_and_is_unloaded(&runtime, &child).await;
-
-    assert_eq!(
-        archive_asked_while_the_mob_is_not_loaded(&runtime, &seat.0, &child).await,
-        refused_for_the_mob_that_is_not_loaded(&child),
-        "the archive of an agent whose mob was unloaded idle"
-    );
-    let _ = runtime.shutdown().await;
-}
-
-/// After a restart of the gateway the mob an agent created is known and not
-/// loaded until something addresses it. The host's archive of the agent,
-/// asked before anything did, is refused `owns_mobs` with the mob named,
-/// and the answer loads nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_archive_of_an_agent_whose_mob_is_not_loaded_since_the_start_is_refused_owns_mobs() {
-    let temp = tempfile::tempdir().unwrap();
-    let mob_id = fresh_mob_id();
-    let child = format!("{mob_id}-child");
-    let model = OwnToolsModel::default();
-    {
+    let store = {
         let runtime = launch_owning(temp.path(), &mob_id, model.clone()).await;
         host_creates(&runtime, MAKER, "planner").await;
+        host_creates(&runtime, BYSTANDER, "worker").await;
+        host_creates(&runtime, OWNER, "worker").await;
         creates_a_mob_with_its_own_tool(&runtime, &model, MAKER, &child).await;
+        let owner_session = seat_of(&runtime, OWNER).await.0;
+        session_owns_a_mob(&runtime, &owner_session, &kept).await;
+        let store = runtime
+            .mob_runtime()
+            .agent_mob_mcp_state()
+            .expect("the agent mob tools' state")
+            .persistent_mob_store_path(&meerkat_mob::MobId::from(child.as_str()))
+            .expect("the mob tools keep their mobs under a persistent root");
+        assert!(store.exists(), "the mob has a store file: {store:?}");
         let report = runtime.shutdown().await;
         // The next launch reopens this state directory in this process: the
         // teardown is read settled, and the launch waits for the custody.
         custody_wait::teardown_settled(&report);
-    }
+        store
+    };
     custody_wait::predecessor_custody_released(temp.path()).await;
+    // The store is damaged while the gateway is down.
+    for sidecar in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{sidecar}", store.display()));
+    }
+    std::fs::write(&store, b"not a sqlite database").expect("damage the mob's store");
 
     let runtime = launch_owning(temp.path(), &mob_id, model.clone()).await;
-    let seat = seat_of(&runtime, MAKER).await;
-    assert!(
-        known_and_not_loaded(&runtime, &child).await,
-        "after the restart the mob is known and not loaded"
-    );
-    assert_eq!(
-        archive_asked_while_the_mob_is_not_loaded(&runtime, &seat.0, &child).await,
-        refused_for_the_mob_that_is_not_loaded(&child),
-        "the archive of an agent whose mob is not loaded since the start"
-    );
-    let _ = runtime.shutdown().await;
-}
-
-/// What becomes of the mob: it was unloaded idle, its owner's archive was
-/// asked, and then the mob is addressed, which loads it. It is served with
-/// its member, by the session that still owns it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_mob_unloaded_idle_is_served_at_its_next_load_after_its_owners_archive_was_asked() {
-    let temp = tempfile::tempdir().unwrap();
-    let mob_id = fresh_mob_id();
-    let child = format!("{mob_id}-child");
-    let model = OwnToolsModel::default();
-    let runtime = launch_owning(temp.path(), &mob_id, model.clone()).await;
-    host_creates(&runtime, MAKER, "planner").await;
-    creates_a_mob_with_its_own_tool(&runtime, &model, MAKER, &child).await;
-    let seat = seat_of(&runtime, MAKER).await;
-    goes_idle_and_is_unloaded(&runtime, &child).await;
-
-    let archive = archive_of(&runtime, MAKER).await;
-    let asked = family_change(
-        &runtime,
-        &ChangeRequester::host("ops"),
-        "archive-1",
-        archive,
-    )
-    .await;
-    // The next lookup of the mob loads it.
-    let mobs = runtime
+    // A lookup of the mob meets the damaged store, which is quarantined from
+    // then on (when the start's own sweep has not met it first).
+    let lookup = runtime
         .mob_runtime()
         .agent_mob_mcp_state()
-        .expect("the agent mob tools' state");
-    let at_its_next_load = match mobs
+        .expect("the agent mob tools' state")
         .handle_for(&meerkat_mob::MobId::from(child.as_str()))
         .await
-    {
-        Ok(handle) => json!({ "members": handle
-            .list_members()
-            .await
-            .iter()
-            .map(|member| member.agent_identity.to_string())
-            .collect::<Vec<_>>() }),
-        Err(error) => json!({ "no_mob": error.to_string() }),
-    };
-    assert_eq!(
-        json!({
-            "archive": asked.token(),
-            "agents_session": session_observed(&runtime, &seat.0).await,
-            "mob_at_its_next_load": at_its_next_load,
-        }),
-        json!({
-            "archive": "refused",
-            "agents_session": "committed",
-            "mob_at_its_next_load": { "members": [OWNED_WORKER] },
-        }),
-        "the mob at its next load, after its owner's archive was asked"
+        .map(|_| ());
+    assert!(
+        matches!(&lookup, Err(meerkat_mob::MobError::MobQuarantined { .. })),
+        "the damaged store is quarantined: {lookup:?}"
     );
+
+    let host = ChangeRequester::host("ops");
+    let agent = ChangeRequester::agent_recorded(MAKER);
+    let named = format!("the mob `{child}` (its store is quarantined: store_unreadable)");
+    let counted = "1 mob whose store is quarantined (store_unreadable)";
+    let not_known = |unread: &str| {
+        json!({
+            "kind": "admission_unsettled",
+            "correlation": "owned_mobs",
+            "retryable": true,
+            "detail": format!(
+                "Which mobs the agent owns could not be read, so the agent was not archived \
+                 or removed: nothing was changed. Not read: {unread}. An operator must \
+                 resolve the stores that are quarantined or that this build does not read \
+                 before the request can pass: asking it again does not help until then."
+            ),
+        })
+    };
+    let owns = |mobs: Option<&str>, incomplete: &str| {
+        let mut data = json!({
+            "kind": "owns_mobs",
+            "field": "name",
+            "count": 1,
+            "retryable": false,
+            "detail": format!(
+                "The agent still owns mobs it created, and an archive or a removal would \
+                 remove them: have the agent destroy its mobs first, or keep the agent. \
+                 Nothing was changed. {incomplete}"
+            ),
+        });
+        if let Some(mob) = mobs {
+            data["mobs"] = json!([mob]);
+        }
+        data
+    };
+    let asks = [
+        (BYSTANDER, &host, "host", not_known(&named)),
+        (BYSTANDER, &agent, "agent", not_known(counted)),
+        (
+            OWNER,
+            &host,
+            "host",
+            owns(
+                Some(&kept),
+                &format!(
+                    "The list may be incomplete: the owner of 1 other mob could not be read: \
+                     {named}."
+                ),
+            ),
+        ),
+        (
+            OWNER,
+            &agent,
+            "agent",
+            owns(
+                None,
+                &format!(
+                    "The count may be incomplete: the owner of 1 other mob could not be read: \
+                     {counted}."
+                ),
+            ),
+        ),
+    ];
+    for (who, requester, as_whom, expected) in asks {
+        let record = family_agent(&runtime, who).await;
+        let seat = seat_of(&runtime, who).await;
+        // What the host reads of the agent's session before the ask: an
+        // agent that took no turn since the restart has no committed
+        // session yet, and its archive would mark it archived.
+        let session = session_observed(&runtime, &seat.0).await;
+        let archive = archive_of(&runtime, who).await;
+        let refused = family_change(
+            &runtime,
+            requester,
+            &format!("archive-{who}-{as_whom}"),
+            archive,
+        )
+        .await;
+        let data = refused_data(&refused);
+        assert_eq!(
+            data, expected,
+            "the archive of {who}, asked by the {as_whom}"
+        );
+        if as_whom == "agent" {
+            let written = data.to_string();
+            assert!(
+                !written.contains(&child) && !written.contains(&kept),
+                "an agent's answer names no mob: {written}"
+            );
+        }
+        assert_eq!(
+            (
+                family_agent(&runtime, who).await,
+                seat_of(&runtime, who).await,
+                session_observed(&runtime, &seat.0).await,
+            ),
+            (record, seat, session),
+            "nothing was written for {who}"
+        );
+    }
     let _ = runtime.shutdown().await;
 }
 

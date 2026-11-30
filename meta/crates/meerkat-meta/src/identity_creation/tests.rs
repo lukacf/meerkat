@@ -3733,6 +3733,98 @@ fn every_refusal_token_is_the_closed_vocabulary() {
     assert_eq!(takers, ["identity", "removed", "worker", "unreadable"]);
 }
 
+/// While the launch knows mobs whose owner it could not read, an archive and
+/// a removal are refused retryable under the correlation of the unread mobs,
+/// and the answer names each mob with its cause and says who can make the
+/// request pass. A caller that is not given lists is told how many mobs
+/// there are of each cause and no name.
+#[test]
+fn the_answer_for_mobs_whose_owner_is_not_known_names_them_and_their_causes() {
+    use super::executor::{OwnedMobNotKnown, OwnedMobNotKnownCause, owned_mobs_not_known};
+
+    let unread = |mob: &str, cause| OwnedMobNotKnown::new(meerkat_mob::MobId::from(mob), cause);
+    let refusal = owned_mobs_not_known(&[
+        unread("team-b", OwnedMobNotKnownCause::ReadFailed),
+        unread(
+            "team-a",
+            OwnedMobNotKnownCause::Quarantined {
+                class: meerkat_mob::MobQuarantineClass::StoreUnreadable,
+            },
+        ),
+        unread("team-c", OwnedMobNotKnownCause::ForeignSchema),
+        unread("team-d", OwnedMobNotKnownCause::ReadFailed),
+    ]);
+    assert_eq!(
+        refusal.to_refused(),
+        json!({
+            "kind": "admission_unsettled",
+            "correlation": "owned_mobs",
+            "retryable": true,
+            "detail": "Which mobs the agent owns could not be read, so the agent was not \
+                       archived or removed: nothing was changed. Not read: the mob `team-a` \
+                       (its store is quarantined: store_unreadable); the mob `team-b` (its \
+                       store could not be read); the mob `team-c` (its store is not one this \
+                       build reads); the mob `team-d` (its store could not be read). An \
+                       operator must resolve the stores that are quarantined or that this \
+                       build does not read before the request can pass: asking it again does \
+                       not help until then.",
+        })
+    );
+    assert_eq!(
+        refusal.without_mob_list().to_refused(),
+        json!({
+            "kind": "admission_unsettled",
+            "correlation": "owned_mobs",
+            "retryable": true,
+            "detail": "Which mobs the agent owns could not be read, so the agent was not \
+                       archived or removed: nothing was changed. Not read: 1 mob whose store \
+                       is quarantined (store_unreadable); 2 mobs whose store could not be \
+                       read; 1 mob whose store is not one this build reads. An operator must \
+                       resolve the stores that are quarantined or that this build does not \
+                       read before the request can pass: asking it again does not help until \
+                       then.",
+        })
+    );
+
+    // Stores that only could not be read now, or that the launch tries
+    // again by itself: the same request may pass later. More than five mobs
+    // are named by the first five and counted.
+    let later = owned_mobs_not_known(&[
+        unread("m-1", OwnedMobNotKnownCause::ReadFailed),
+        unread("m-2", OwnedMobNotKnownCause::ReadFailed),
+        unread("m-3", OwnedMobNotKnownCause::ReadFailed),
+        unread("m-4", OwnedMobNotKnownCause::ReadFailed),
+        unread("m-5", OwnedMobNotKnownCause::ReadFailed),
+        unread("m-6", OwnedMobNotKnownCause::ReadFailed),
+        unread(
+            "m-7",
+            OwnedMobNotKnownCause::Quarantined {
+                class: meerkat_mob::MobQuarantineClass::StoreUnavailable,
+            },
+        ),
+    ]);
+    assert_eq!(
+        later.to_refused()["detail"],
+        json!(
+            "Which mobs the agent owns could not be read, so the agent was not archived or \
+             removed: nothing was changed. Not read: the mob `m-1` (its store could not be \
+             read); the mob `m-2` (its store could not be read); the mob `m-3` (its store \
+             could not be read); the mob `m-4` (its store could not be read); the mob `m-5` \
+             (its store could not be read); and 2 more. Ask the same request again later; if \
+             it is refused so again, an operator must look at the stores."
+        )
+    );
+    assert_eq!(
+        later.without_mob_list().to_refused()["detail"],
+        json!(
+            "Which mobs the agent owns could not be read, so the agent was not archived or \
+             removed: nothing was changed. Not read: 6 mobs whose store could not be read; 1 \
+             mob whose store is quarantined (store_unavailable). Ask the same request again \
+             later; if it is refused so again, an operator must look at the stores."
+        )
+    );
+}
+
 /// When the launch cannot say which mobs it hosts, an archive and a removal
 /// are refused retryable, and the answer holds none of the launch's own
 /// error: that error can say where the host keeps its mobs.

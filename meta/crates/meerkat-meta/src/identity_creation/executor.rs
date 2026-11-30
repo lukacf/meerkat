@@ -494,7 +494,129 @@ pub trait OwnedMobs: Send + Sync {
     /// is made again when the agent next delegates. An error when the
     /// launch cannot say which mobs it hosts: the change is then not made.
     async fn ending_with_archive_of(&self, session: &SessionId) -> Result<Vec<MobId>, MobError>;
+
+    /// What the launch read of the mobs the session `session` owns
+    /// ([`OwnedMobsRead`]): the mobs [`Self::ending_with_archive_of`]
+    /// answers, and beside them the mobs the launch knows whose owner it
+    /// could not read, each with the cause. Such a mob may be the
+    /// session's, so the seam does not make the change while there is one,
+    /// and its answer names them. The seam asks this.
+    ///
+    /// A launch reads every mob it knows, also one it has not loaded, and
+    /// loads none for the question. As provided, the read is
+    /// [`Self::ending_with_archive_of`] with no mob left unread: a launch
+    /// that implements only that method answers its error for a mob it
+    /// cannot read.
+    async fn read_ending_with_archive_of(
+        &self,
+        session: &SessionId,
+    ) -> Result<OwnedMobsRead, MobError> {
+        self.ending_with_archive_of(session)
+            .await
+            .map(OwnedMobsRead::all_read)
+    }
 }
+
+/// What a launch read of the mobs an agent's session owns
+/// ([`OwnedMobs::read_ending_with_archive_of`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OwnedMobsRead {
+    /// The mobs whose owner is the session and that end with its archive.
+    pub ending_with_archive: Vec<MobId>,
+    /// The mobs the launch knows whose owner it could not read: each may be
+    /// the session's.
+    pub not_known: Vec<OwnedMobNotKnown>,
+}
+
+impl OwnedMobsRead {
+    /// A read that found `ending_with_archive` and could not read the owner
+    /// of `not_known`.
+    pub fn new(ending_with_archive: Vec<MobId>, not_known: Vec<OwnedMobNotKnown>) -> Self {
+        Self {
+            ending_with_archive,
+            not_known,
+        }
+    }
+
+    /// A read that read the owner of every mob the launch knows.
+    pub fn all_read(ending_with_archive: Vec<MobId>) -> Self {
+        Self::new(ending_with_archive, Vec::new())
+    }
+}
+
+/// One mob a launch knows whose owner it could not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OwnedMobNotKnown {
+    /// The mob.
+    pub mob: MobId,
+    /// Why its owner could not be read.
+    pub cause: OwnedMobNotKnownCause,
+}
+
+impl OwnedMobNotKnown {
+    /// The mob `mob`, whose owner could not be read for `cause`.
+    pub fn new(mob: MobId, cause: OwnedMobNotKnownCause) -> Self {
+        Self { mob, cause }
+    }
+}
+
+/// Why a launch could not read the owner of a mob it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OwnedMobNotKnownCause {
+    /// The mob's store is quarantined and its owner could not be read from
+    /// it. `class` is the quarantine's. A store that could not serve a read
+    /// (`store_unavailable`) is tried again by the launch; any other class
+    /// stays until an operator resolves the quarantine.
+    Quarantined {
+        class: meerkat_mob::MobQuarantineClass,
+    },
+    /// The mob's store is not one this build reads. It stays so until an
+    /// operator replaces the file or the build.
+    ForeignSchema,
+    /// The mob's store could not be read now. The same request may pass
+    /// when it is asked again; an operator looks at the store when it does
+    /// not.
+    ReadFailed,
+}
+
+impl OwnedMobNotKnownCause {
+    /// The cause, as the refusal's sentence says it of one mob.
+    fn of_one(self) -> String {
+        match self {
+            Self::Quarantined { class } => format!("its store is quarantined: {class}"),
+            Self::ForeignSchema => "its store is not one this build reads".to_owned(),
+            Self::ReadFailed => "its store could not be read".to_owned(),
+        }
+    }
+
+    /// The cause, as the refusal's sentence says it of a count of mobs.
+    fn of_some(self) -> String {
+        match self {
+            Self::Quarantined { class } => format!("whose store is quarantined ({class})"),
+            Self::ForeignSchema => "whose store is not one this build reads".to_owned(),
+            Self::ReadFailed => "whose store could not be read".to_owned(),
+        }
+    }
+
+    /// Whether the cause stays until an operator resolves it: asking the
+    /// same request again does not help before that.
+    fn needs_an_operator(self) -> bool {
+        match self {
+            Self::Quarantined { class } => {
+                class != meerkat_mob::MobQuarantineClass::StoreUnavailable
+            }
+            Self::ForeignSchema => true,
+            Self::ReadFailed => false,
+        }
+    }
+}
+
+/// How many of the mobs a launch could not read the refusal names; the rest
+/// are counted.
+const NOT_KNOWN_MOBS_NAMED: usize = 5;
 
 /// The refusal of an archive or a removal of the agent `member` of `mob`,
 /// asked by `requester`, while the session its member runs on owns mobs
@@ -507,12 +629,52 @@ pub trait OwnedMobs: Send + Sync {
 /// The answer is of the moment it is read. A mob the agent creates after
 /// it, in a run still going when the change commits, is not seen, and ends
 /// as the mobs of any archived session do.
+///
+/// A launch may know mobs whose owner it could not read, and any of them may
+/// be the session's. When the session owns a mob that was read, the answer
+/// is still `owns_mobs`, of the mobs that were read: one owned mob is enough
+/// to refuse, and the caller can act on it. Its sentence then adds that the
+/// list may be incomplete and what was not read ([`OwnedMobsUnreadSaid`]).
+/// When nothing that was read is the session's, the answer is the refusal
+/// of what could not be read ([`owned_mobs_not_known`]): the change is
+/// never made on a read that left a mob out.
 pub(crate) async fn refused_while_owning_mobs(
     owned: &dyn OwnedMobs,
     mob: &MobHandle,
     requester: &ChangeRequester,
     member: &meerkat_mob::AgentIdentity,
 ) -> Result<Option<IdentityRefusal>, MobError> {
+    Ok(
+        match judged_by_owned_mobs(owned, mob, requester, member).await? {
+            OwnedMobsJudgement::Owns(refusal) | OwnedMobsJudgement::NotKnown(refusal) => {
+                Some(refusal)
+            }
+            OwnedMobsJudgement::OwnsNone => None,
+        },
+    )
+}
+
+/// What the mobs an agent's session owns say of its archive or removal.
+enum OwnedMobsJudgement {
+    /// The agent is not seated, or its session owns no mob that ends with
+    /// its archive, and the launch read the owner of every mob it knows.
+    OwnsNone,
+    /// The session owns mobs: `owns_mobs`.
+    Owns(IdentityRefusal),
+    /// The launch knows mobs whose owner it could not read
+    /// ([`owned_mobs_not_known`]): any of them may be the session's.
+    NotKnown(IdentityRefusal),
+}
+
+/// [`refused_while_owning_mobs`], telling a session that owns a mob that
+/// was read from one of which nothing read is owned while something was not
+/// read.
+async fn judged_by_owned_mobs(
+    owned: &dyn OwnedMobs,
+    mob: &MobHandle,
+    requester: &ChangeRequester,
+    member: &meerkat_mob::AgentIdentity,
+) -> Result<OwnedMobsJudgement, MobError> {
     use meerkat_mob::{EntryStanding, IdentityEntryRead};
 
     let session = match mob.identity_entry(member)? {
@@ -523,16 +685,24 @@ pub(crate) async fn refused_while_owning_mobs(
         _ => None,
     };
     let Some(session) = session else {
-        return Ok(None);
+        return Ok(OwnedMobsJudgement::OwnsNone);
     };
-    let mut mobs: Vec<String> = owned
-        .ending_with_archive_of(&session)
-        .await?
+    let read = owned.read_ending_with_archive_of(&session).await?;
+    let shown_to = |refusal: IdentityRefusal| match requester {
+        ChangeRequester::Agent { .. } => refusal.without_mob_list(),
+        _ => refusal,
+    };
+    let mut mobs: Vec<String> = read
+        .ending_with_archive
         .iter()
         .map(ToString::to_string)
         .collect();
     if mobs.is_empty() {
-        return Ok(None);
+        return Ok(if read.not_known.is_empty() {
+            OwnedMobsJudgement::OwnsNone
+        } else {
+            OwnedMobsJudgement::NotKnown(shown_to(owned_mobs_not_known(&read.not_known)))
+        });
     }
     mobs.sort();
     mobs.dedup();
@@ -541,10 +711,125 @@ pub(crate) async fn refused_while_owning_mobs(
         mobs: Some(mobs),
     })
     .at("name");
-    Ok(Some(match requester {
-        ChangeRequester::Agent { .. } => refusal.without_mob_list(),
-        _ => refusal,
-    }))
+    let refusal = if read.not_known.is_empty() {
+        refusal
+    } else {
+        // One owned mob is enough to refuse. What was not read is said
+        // beside it: the list, and the count, are of the mobs that were
+        // read.
+        let unread = OwnedMobsUnreadSaid::of(&read.not_known);
+        let said = refusal.detail();
+        let others = unread.others();
+        refusal
+            .with_detail(format!(
+                "{said} The list may be incomplete: the owner of {others} could not be read: \
+                 {}.",
+                unread.named
+            ))
+            .with_unlisted_detail(format!(
+                "{said} The count may be incomplete: the owner of {others} could not be read: \
+                 {}.",
+                unread.counted
+            ))
+    };
+    Ok(OwnedMobsJudgement::Owns(shown_to(refusal)))
+}
+
+/// How a refusal says the mobs a launch could not read the owner of: by
+/// name, for a caller that is given lists, and by count, for one that is
+/// not. No sentence holds where the host keeps a store.
+struct OwnedMobsUnreadSaid {
+    /// How many mobs were not read.
+    mobs: usize,
+    /// Each mob with its cause, in mob order: the first
+    /// [`NOT_KNOWN_MOBS_NAMED`] of them, and how many more there are.
+    named: String,
+    /// How many mobs there are of each cause, and no name.
+    counted: String,
+    /// Whether a cause among them stays until an operator resolves it.
+    needs_an_operator: bool,
+}
+
+impl OwnedMobsUnreadSaid {
+    fn of(not_known: &[OwnedMobNotKnown]) -> Self {
+        let mut not_known: Vec<&OwnedMobNotKnown> = not_known.iter().collect();
+        not_known.sort_by(|left, right| left.mob.cmp(&right.mob));
+        let named = not_known
+            .iter()
+            .take(NOT_KNOWN_MOBS_NAMED)
+            .map(|unread| format!("the mob `{}` ({})", unread.mob, unread.cause.of_one()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let more = not_known.len().saturating_sub(NOT_KNOWN_MOBS_NAMED);
+        let named = if more == 0 {
+            named
+        } else {
+            format!("{named}; and {more} more")
+        };
+        let mut causes: Vec<(OwnedMobNotKnownCause, usize)> = Vec::new();
+        for unread in &not_known {
+            match causes.iter_mut().find(|(cause, _)| *cause == unread.cause) {
+                Some((_, count)) => *count += 1,
+                None => causes.push((unread.cause, 1)),
+            }
+        }
+        let counted = causes
+            .iter()
+            .map(|(cause, count)| {
+                let mobs = if *count == 1 { "mob" } else { "mobs" };
+                format!("{count} {mobs} {}", cause.of_some())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Self {
+            mobs: not_known.len(),
+            named,
+            counted,
+            needs_an_operator: not_known
+                .iter()
+                .any(|unread| unread.cause.needs_an_operator()),
+        }
+    }
+
+    /// The mobs that were not read, as a count beside the mobs that were.
+    fn others(&self) -> String {
+        match self.mobs {
+            1 => "1 other mob".to_owned(),
+            mobs => format!("{mobs} other mobs"),
+        }
+    }
+}
+
+/// The refusal of an archive or a removal while the launch knows mobs whose
+/// owner it could not read (`not_known`, not empty) and nothing it did read
+/// is the agent's: any of those mobs may be the agent's, so the change is
+/// not made (`admission_unsettled`, correlation [`OWNED_MOBS_UNREAD`]). Its
+/// sentence names each mob with the cause, the first
+/// [`NOT_KNOWN_MOBS_NAMED`] of them, and says whether the same request can
+/// pass when it is asked again or an operator must resolve the named stores
+/// first. A caller that is not given lists is told how many mobs there are
+/// of each cause and no name ([`IdentityRefusal::without_mob_list`]). No
+/// sentence holds where the host keeps a store.
+pub(crate) fn owned_mobs_not_known(not_known: &[OwnedMobNotKnown]) -> IdentityRefusal {
+    let unread = OwnedMobsUnreadSaid::of(not_known);
+    let next = if unread.needs_an_operator {
+        "An operator must resolve the stores that are quarantined or that this build does not \
+         read before the request can pass: asking it again does not help until then."
+    } else {
+        "Ask the same request again later; if it is refused so again, an operator must look at \
+         the stores."
+    };
+    let sentence = |unread: &str| {
+        format!(
+            "Which mobs the agent owns could not be read, so the agent was not archived or \
+             removed: nothing was changed. Not read: {unread}. {next}"
+        )
+    };
+    IdentityRefusal::new(IdentityRefusalKind::AdmissionUnsettled {
+        correlation: OWNED_MOBS_UNREAD.to_owned(),
+    })
+    .with_detail(sentence(&unread.named))
+    .with_unlisted_detail(sentence(&unread.counted))
 }
 
 /// The correlation of the `admission_unsettled` that answers an archive or
@@ -638,9 +923,10 @@ impl CoreChangeExecutor {
     /// ([`refused_while_owning_mobs`]). An operation that committed before
     /// is not judged again: Core answers it from its receipt and writes
     /// nothing. An executor that was given nothing to ask refuses neither.
-    /// When the launch cannot say which mobs it hosts, the commit ends with
-    /// no outcome: nothing was written, and the same request asked again is
-    /// judged again.
+    /// When the launch cannot say which mobs it hosts, or knows a mob whose
+    /// owner it could not read while nothing it did read is the agent's,
+    /// the commit ends with no outcome: nothing was written, and the same
+    /// request asked again is judged again.
     pub(super) async fn refused_while_owning_mobs(
         &self,
         commit: &ChangeCommit<'_>,
@@ -655,9 +941,19 @@ impl CoreChangeExecutor {
         {
             return Ok(None);
         }
-        refused_while_owning_mobs(owned.as_ref(), commit.mob, commit.requester, member)
+        match judged_by_owned_mobs(owned.as_ref(), commit.mob, commit.requester, member)
             .await
-            .map_err(|error| ExecutorError::Core(Box::new(error)))
+            .map_err(|error| ExecutorError::Core(Box::new(error)))?
+        {
+            OwnedMobsJudgement::OwnsNone => Ok(None),
+            OwnedMobsJudgement::Owns(refusal) => Ok(Some(refusal)),
+            // No outcome, as when the launch cannot say which mobs it hosts:
+            // a change that was decided is not settled on what could not be
+            // read, and the sentence that names no mob is the error's.
+            OwnedMobsJudgement::NotKnown(refusal) => Err(ExecutorError::Core(Box::new(
+                MobError::Internal(refusal.without_mob_list().detail()),
+            ))),
+        }
     }
 
     /// The instruction outcome of a committed update in `mob` that changed

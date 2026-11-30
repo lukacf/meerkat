@@ -37,6 +37,10 @@ pub struct IdentityRefusal {
     /// refusal's source gave one (Core's commit path does). `None` leaves
     /// [`Self::detail`] to describe the kind.
     pub detail: Option<String>,
+    /// The sentence for a caller that is not given lists, when
+    /// [`Self::detail`] names what such a caller is not told
+    /// ([`Self::with_unlisted_detail`]).
+    unlisted_detail: Option<String>,
 }
 
 impl IdentityRefusal {
@@ -46,6 +50,7 @@ impl IdentityRefusal {
             kind,
             field: None,
             detail: None,
+            unlisted_detail: None,
         }
     }
 
@@ -64,13 +69,26 @@ impl IdentityRefusal {
         self
     }
 
+    /// This refusal, whose detail names mobs, with `detail` as the sentence
+    /// for a caller that is not given lists
+    /// ([`Self::without_mob_list`]).
+    #[must_use]
+    pub(crate) fn with_unlisted_detail(mut self, detail: impl Into<String>) -> Self {
+        self.unlisted_detail = Some(detail.into());
+        self
+    }
+
     /// This refusal for a caller that is not given lists: an `owns_mobs`
-    /// says how many mobs there are and names none. Every other refusal is
-    /// as it was.
+    /// says how many mobs there are and names none, and a refusal whose
+    /// detail names mobs says its sentence without them
+    /// ([`Self::with_unlisted_detail`]). Every other refusal is as it was.
     #[must_use]
     pub(crate) fn without_mob_list(mut self) -> Self {
         if let IdentityRefusalKind::OwnsMobs { mobs, .. } = &mut self.kind {
             *mobs = None;
+        }
+        if let Some(unlisted) = self.unlisted_detail.take() {
+            self.detail = Some(unlisted);
         }
         self
     }

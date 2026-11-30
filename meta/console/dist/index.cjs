@@ -59547,6 +59547,96 @@ function foldWorkGraphItem(state, value, frameIso) {
   });
   return itemId2;
 }
+function foldWorkGraphReceipt(state, value, frameIso) {
+  if (!value || typeof value !== "object") return null;
+  const record12 = value;
+  const itemId2 = workGraphString(record12.id);
+  if (!itemId2) return null;
+  const revision = typeof record12.revision === "number" ? record12.revision : void 0;
+  const existing = state.items.get(itemId2);
+  if (existing && existing.revision !== void 0 && (revision === void 0 || existing.revision >= revision)) {
+    if (frameIso) existing.lastEventAt = frameIso;
+    return itemId2;
+  }
+  const changed = record12.changed && typeof record12.changed === "object" ? record12.changed : {};
+  const kind = workGraphString(changed.kind);
+  const fields = Array.isArray(changed.fields) ? changed.fields.filter((field) => typeof field === "string") : [];
+  const wrote = (field) => kind === "created" || fields.includes(field);
+  const owner = record12.owner && typeof record12.owner === "object" ? record12.owner : null;
+  const writtenAt = workGraphString(record12.updated_at);
+  let evidence = existing?.evidence;
+  if (kind === "evidence_added") {
+    const line = [workGraphString(changed.evidence_kind), workGraphString(changed.evidence_id)].filter(Boolean).join(" ");
+    if (line) evidence = [...existing?.evidence ?? [], line];
+  }
+  state.items.set(itemId2, {
+    itemId: itemId2,
+    title: (wrote("title") ? workGraphString(changed.title) : void 0) || existing?.title || itemId2,
+    status: workGraphString(record12.status) || existing?.status || "open",
+    priority: (wrote("priority") ? workGraphString(changed.priority) : void 0) ?? existing?.priority,
+    ownerLabel: owner ? workGraphString(owner.display_name) || workGraphString(owner.id) : void 0,
+    revision,
+    dueAt: wrote("due_at") ? workGraphString(changed.due_at) : existing?.dueAt,
+    description: wrote("description") ? void 0 : existing?.description,
+    labels: wrote("labels") ? void 0 : existing?.labels,
+    evidence,
+    createdAt: existing?.createdAt ?? (kind === "created" ? writtenAt : void 0),
+    updatedAt: writtenAt ?? existing?.updatedAt,
+    lastEventAt: frameIso || existing?.lastEventAt
+  });
+  return itemId2;
+}
+function foldWorkGraphSummaryRow(state, value, frameIso) {
+  if (!value || typeof value !== "object") return null;
+  const record12 = value;
+  const itemId2 = workGraphString(record12.id);
+  if (!itemId2) return null;
+  const revision = typeof record12.revision === "number" ? record12.revision : void 0;
+  const existing = state.items.get(itemId2);
+  const owner = record12.owner && typeof record12.owner === "object" ? record12.owner : null;
+  const rowLabels = Array.isArray(record12.labels) ? record12.labels.filter((label2) => typeof label2 === "string") : [];
+  const labelsCut = typeof record12.labels_total === "number";
+  const row = {
+    title: workGraphString(record12.title),
+    status: workGraphString(record12.status),
+    priority: workGraphString(record12.priority),
+    ownerLabel: owner ? workGraphString(owner.display_name) || workGraphString(owner.id) : void 0,
+    dueAt: workGraphString(record12.due_at),
+    labels: rowLabels.length > 0 ? rowLabels : void 0,
+    createdAt: workGraphString(record12.created_at),
+    updatedAt: workGraphString(record12.updated_at)
+  };
+  if (existing && existing.revision !== void 0) {
+    if (revision === void 0 || existing.revision > revision) {
+      if (frameIso) existing.lastEventAt = frameIso;
+      return itemId2;
+    }
+    if (existing.revision === revision) {
+      existing.priority = existing.priority ?? row.priority;
+      existing.labels = existing.labels ?? row.labels;
+      existing.createdAt = existing.createdAt ?? row.createdAt;
+      existing.updatedAt = existing.updatedAt ?? row.updatedAt;
+      if (frameIso) existing.lastEventAt = frameIso;
+      return itemId2;
+    }
+  }
+  state.items.set(itemId2, {
+    itemId: itemId2,
+    title: row.title || existing?.title || itemId2,
+    status: row.status || existing?.status || "open",
+    priority: row.priority ?? existing?.priority,
+    ownerLabel: row.ownerLabel,
+    revision,
+    dueAt: row.dueAt,
+    description: existing?.description,
+    labels: labelsCut ? existing?.labels ?? row.labels : row.labels,
+    evidence: existing?.evidence,
+    createdAt: row.createdAt ?? existing?.createdAt,
+    updatedAt: row.updatedAt ?? existing?.updatedAt,
+    lastEventAt: frameIso || existing?.lastEventAt
+  });
+  return itemId2;
+}
 function workGraphBindingStatus(value) {
   const record12 = value && typeof value === "object" ? value : null;
   const state = workGraphString(record12?.state) || "active";
@@ -59953,8 +60043,22 @@ function buildWorkGraphEntries(agent, frames, namesByCallId) {
           if (bindingId) contribution.bindingIds.push(bindingId);
         };
         foldItem(result.item);
+        if (!isRefresh) {
+          const receiptItemId = foldWorkGraphReceipt(state, result.receipt, frameIso);
+          if (receiptItemId) {
+            contribution.itemIds.push(receiptItemId);
+            state.directItemIds.add(receiptItemId);
+          }
+        }
         if (Array.isArray(result.items)) {
           for (const value of result.items) foldItem(value, true);
+        }
+        if (Array.isArray(result.rows)) {
+          for (const value of result.rows) {
+            if (isRefresh && !knownItem(value)) continue;
+            const rowItemId = foldWorkGraphSummaryRow(state, value, frameIso);
+            if (rowItemId) contribution.itemIds.push(rowItemId);
+          }
         }
         foldBinding(result.attention);
         foldBinding(result.previous);
@@ -95856,7 +95960,7 @@ function useQuestionSets(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "83ee4fee553f".trim() : "";
+  const named = true ? "ae128239b545".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

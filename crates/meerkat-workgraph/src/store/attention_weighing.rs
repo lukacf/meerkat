@@ -309,6 +309,24 @@ impl AttentionMarkedWriteError {
     }
 }
 
+/// The answer of a marked write as the service's entries answer it: the
+/// write's own error as it is, and the two answers of the ledger's part
+/// each as a typed variant of its own. They ask for opposite next steps
+/// (ask again; read the item first), so neither is ever folded into a
+/// store failure's text. The methods without the suffix do not come this
+/// way: see `into_write_error`.
+impl From<AttentionMarkedWriteError> for WorkGraphError {
+    fn from(error: AttentionMarkedWriteError) -> Self {
+        match error {
+            AttentionMarkedWriteError::Write(error) => error,
+            AttentionMarkedWriteError::MarkNotMade { binding_id, detail } => {
+                Self::AttentionMarkNotMade { binding_id, detail }
+            }
+            AttentionMarkedWriteError::CommitNotKnown { detail } => Self::CommitNotKnown { detail },
+        }
+    }
+}
+
 /// The answer of an item-moving transaction that may have ended with a
 /// typed answer of its own: `typed` when the transaction was let go for a
 /// mark it could not make, or when its commit call failed; the
@@ -18359,6 +18377,72 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// THE ANSWERS OF A MARKED WRITE BECOME TYPED ERRORS OF THE WORKGRAPH
+    /// ENUM. A service entry that makes a marked write answers
+    /// `WorkGraphError`: the write's own error comes through as it is, a
+    /// mark that could not be made as `AttentionMarkNotMade` with its
+    /// binding and detail, and a commit call that failed as
+    /// `CommitNotKnown`. Neither of the two is a store failure's text. The
+    /// methods without the suffix carry no mark and keep answering a failed
+    /// commit call as `Store`, as they always did.
+    #[test]
+    fn attention_marked_write_answers_become_typed_work_graph_errors() {
+        let own: WorkGraphError = AttentionMarkedWriteError::Write(WorkGraphError::StaleRevision {
+            id: crate::WorkItemId::generated(),
+            expected: 1,
+            actual: 2,
+        })
+        .into();
+        assert!(
+            matches!(
+                own,
+                WorkGraphError::StaleRevision {
+                    expected: 1,
+                    actual: 2,
+                    ..
+                }
+            ),
+            "{own:?}"
+        );
+
+        for binding_id in [Some("the binding".to_string()), None] {
+            let not_made: WorkGraphError = AttentionMarkedWriteError::MarkNotMade {
+                binding_id: binding_id.clone(),
+                detail: "the record does not read".to_string(),
+            }
+            .into();
+            assert!(
+                matches!(
+                    &not_made,
+                    WorkGraphError::AttentionMarkNotMade { binding_id: named, detail }
+                        if *named == binding_id && detail == "the record does not read"
+                ),
+                "{not_made:?}"
+            );
+        }
+
+        let not_known: WorkGraphError = AttentionMarkedWriteError::CommitNotKnown {
+            detail: "the commit call failed".to_string(),
+        }
+        .into();
+        assert!(
+            matches!(
+                &not_known,
+                WorkGraphError::CommitNotKnown { detail } if detail == "the commit call failed"
+            ),
+            "{not_known:?}"
+        );
+
+        let plain = AttentionMarkedWriteError::CommitNotKnown {
+            detail: "the commit call failed".to_string(),
+        }
+        .into_write_error();
+        assert!(
+            matches!(&plain, WorkGraphError::Store(detail) if detail == "the commit call failed"),
+            "{plain:?}"
+        );
     }
 
     /// A TARGET WHOSE KEY CANNOT BE READ IS NEITHER THE WRITER NOR ANOTHER.

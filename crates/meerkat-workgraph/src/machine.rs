@@ -1497,6 +1497,10 @@ fn work_graph_error_kind(error: &WorkGraphError) -> wg_dsl::WorkGraphErrorKind {
             wg_dsl::WorkGraphErrorKind::UnpairedAdmissionIdentity
         }
         WorkGraphError::SchemaMismatch { .. } => wg_dsl::WorkGraphErrorKind::SchemaMismatch,
+        WorkGraphError::AttentionMarkNotMade { .. } => {
+            wg_dsl::WorkGraphErrorKind::AttentionMarkNotMade
+        }
+        WorkGraphError::CommitNotKnown { .. } => wg_dsl::WorkGraphErrorKind::CommitNotKnown,
     }
 }
 
@@ -3017,6 +3021,19 @@ mod tests {
             (
                 WorkGraphError::UnsupportedBackend("backend".to_string()),
                 WorkGraphPublicErrorClass::CapabilityUnavailable,
+            ),
+            (
+                WorkGraphError::AttentionMarkNotMade {
+                    binding_id: Some("binding".to_string()),
+                    detail: "the record does not read".to_string(),
+                },
+                WorkGraphPublicErrorClass::StoreError,
+            ),
+            (
+                WorkGraphError::CommitNotKnown {
+                    detail: "the commit call failed".to_string(),
+                },
+                WorkGraphPublicErrorClass::StoreError,
             ),
         ];
 

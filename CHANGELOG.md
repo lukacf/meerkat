@@ -139,6 +139,38 @@ them.
     `WorkAttentionLifecycleInput` and `WorkAttentionLifecycleInputVariant` the
     same twelve variants, and `WorkAttentionLifecycleEffect` and
     `WorkAttentionLifecycleEffectVariant` the same nine.
+- Rust API: a WorkGraph item write that carries a mark for the attention
+  weighing ledger and does not simply commit now answers one of two typed
+  errors, and three published exhaustive enums gain two variants each,
+  appended last. An exhaustive `match` on one of them no longer compiles
+  until it has an arm for each new variant (or a wildcard arm):
+  - `meerkat_workgraph::WorkGraphError` gains
+    `AttentionMarkNotMade { binding_id: Option<String>, detail: String }` (the
+    write was valid and was not made, because its part in the ledger could
+    not be recorded; nothing was committed, and the operation may be asked
+    again) and `CommitNotKnown { detail: String }` (the commit call failed
+    and whether the write was committed is not known; read the item before
+    asking again). A `From<AttentionMarkedWriteError>` maps the answers of
+    the store's `_written_by` methods onto them; the methods without the
+    suffix answer as before.
+  - the generated `WorkGraphErrorKind`
+    (`meerkat_machine_schema::catalog::dsl::workgraph_lifecycle` and
+    `meerkat_machine_kernels::generated::work_graph_lifecycle`) gains
+    `AttentionMarkNotMade` and `CommitNotKnown`, both classified
+    `store_error`; existing discriminants and ordering positions are
+    unchanged.
+  - `meerkat_workgraph::WorkGraphToolErrorCode` gains `AttentionMarkNotMade`
+    and `CommitNotKnown`, with the wire tokens `attention_mark_not_made` and
+    `commit_not_known`: a WorkGraph tool call answers them for the two
+    cases, in the tool error's `code` and in its message as
+    `(code <token>)`. A client that takes the token as a closed set must
+    add the two values. The MCP server answers both with the JSON-RPC
+    number it answers a store error with, so the protocol number a client
+    receives does not change. Only a write that carries a mark for the
+    ledger can answer either, and only a host that opted in to attention
+    turn starts makes such a write: a host that did not opt in makes the
+    plain write, never answers either code, and answers a failed commit
+    call as a store error, as before.
 
 ### Added
 

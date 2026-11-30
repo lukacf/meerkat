@@ -6538,6 +6538,8 @@ pub fn workgraph_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "BackingStoreUnavailable",
                     "UnpairedAdmissionIdentity",
                     "SchemaMismatch",
+                    "AttentionMarkNotMade",
+                    "CommitNotKnown",
                 ],
             ),
             NamedTypeBinding::string_enum(

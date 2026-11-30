@@ -278,6 +278,20 @@ whether the write and its part in the ledger were committed is not known.
 They went the same way, and the item read again tells which; a caller
 neither reports the write as not made nor makes it again on that answer.
 
+Those two answers are typed errors of their own, since they ask for
+opposite next steps. A write that was valid and was not made answers the
+WorkGraph error `AttentionMarkNotMade`, and a WorkGraph tool call answers
+the code `attention_mark_not_made`: nothing was committed, and the same
+call may be made again later. A commit call that failed answers
+`CommitNotKnown`, code `commit_not_known`: read the item before asking
+again. A tool error carries its code as a token in its message, as in
+`(code commit_not_known)`. Over MCP both arrive under the protocol number
+a store error always had; the number does not change. Only a host that
+opted in to attention turn starts makes writes that carry a writer for
+the ledger: a host that did not opt in makes the plain write, never
+answers either code, and answers a failed commit call as a store error,
+as before.
+
 One consequence: while the ledger's head does not read, every write made
 through one of those methods, through a store that holds a witness, is
 refused as a mark that could not be made, until the head reads again. The

@@ -1511,6 +1511,19 @@ mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-ve
 #     crates/xtask/tests/ci_gate_requires_rmat.rs and
 #     crates/xtask/tests/buildbuddy_static_lanes.rs, each against a list
 #     of its own, and nothing compares audit_shards with them.
+# shard_form_names: every name of a shard's form, one per line, in the
+# order the probe takes them.
+shard_form_names() {
+  local letter
+  for letter in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
+    printf '%s\n' "audits-$letter" "audits-a$letter"
+  done
+}
+# lane_arm_shard_names <lane script>: the audit shards the lane names in the
+# one arm of its audit_shard function, one per line, in the arm's order.
+lane_arm_shard_names() {
+  sed -n 's/^    \(audits-[a-z|-]*\)) return 0 ;;$/\1/p' "$1" | tr '|' '\n'
+}
 # lane_census_run <work dir> <lane script> <tree files>: run every part of
 # <lane script> against a stand-in workspace holding the shell files
 # <tree files> lists; a part's record is <work dir>/rec/<part>, its output
@@ -1521,7 +1534,7 @@ mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-ve
 # name the lane neither refused nor completed in <work dir>/probe-stopped.
 lane_census_run() {
   local work="$1" lane="$2" tree_files="$3"
-  local shadow="$work/src/tree" rel part letter rc
+  local shadow="$work/src/tree" rel part rc
   local -a part_args
   mkdir -p "$shadow/specs/compositions/adaptive_mob_bundle" "$work/rec" "$work/out"
   : > "$shadow/specs/compositions/adaptive_mob_bundle/model.tla"
@@ -1556,23 +1569,21 @@ lane_census_run() {
   # so for every name): the probe stops there and says how it ended.
   : > "$work/unlisted-parts"
   : > "$work/probe-stopped"
-  for letter in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
-    for part in "audits-$letter" "audits-a$letter"; do
-      case " $audit_shards " in *" $part "*) continue ;; esac
-      [ ! -s "$work/probe-stopped" ] || continue
-      rc=0
-      PATH="$tlc_env_tmp:$PATH" \
-        TEST_SRCDIR="$work/src" TEST_WORKSPACE=tree \
-        LANE_CENSUS_ROOT="$shadow" LANE_CENSUS_RECORD="$work/rec-unlisted" \
-        bash "$lane" "$true_bin" --part "$part" > "$work/out-unlisted" 2>&1 || rc=$?
-      if [ "$rc" = 2 ] && grep -Fq "unknown lane part '$part'" "$work/out-unlisted"; then
-        continue
-      elif [ "$rc" = 0 ] && grep -Fxq "machine-verify lane part $part passed" "$work/out-unlisted"; then
-        echo "$part" >> "$work/unlisted-parts"
-      else
-        echo "$part (rc $rc: $(tail -n 1 "$work/out-unlisted"))" > "$work/probe-stopped"
-      fi
-    done
+  for part in $(shard_form_names); do
+    case " $audit_shards " in *" $part "*) continue ;; esac
+    [ ! -s "$work/probe-stopped" ] || continue
+    rc=0
+    PATH="$tlc_env_tmp:$PATH" \
+      TEST_SRCDIR="$work/src" TEST_WORKSPACE=tree \
+      LANE_CENSUS_ROOT="$shadow" LANE_CENSUS_RECORD="$work/rec-unlisted" \
+      bash "$lane" "$true_bin" --part "$part" > "$work/out-unlisted" 2>&1 || rc=$?
+    if [ "$rc" = 2 ] && grep -Fq "unknown lane part '$part'" "$work/out-unlisted"; then
+      continue
+    elif [ "$rc" = 0 ] && grep -Fxq "machine-verify lane part $part passed" "$work/out-unlisted"; then
+      echo "$part" >> "$work/unlisted-parts"
+    else
+      echo "$part (rc $rc: $(tail -n 1 "$work/out-unlisted"))" > "$work/probe-stopped"
+    fi
   done
 }
 # lane_census_findings <work dir>: judge the records of lane_census_run.
@@ -1729,15 +1740,28 @@ census_lane_case run-by-the-whole-lane-only \
 census_lane_case shard-without-an-audit \
   "shard audits-g runs no hand audit" \
   's/^if run_part audits-g; then$/if run_part audits-i; then/'
-# The lane accepts a shard this script's list lacks (audits-p, a name of a
-# shard's form that the lane does not have) and runs the audit there: the
-# first finding is the accepted name's, which only the edit of the lane's
-# own list of shards can cause; the second is the audit's, which only the
-# gate's edit can cause.
-census_lane_case shard-missing-from-the-list \
-  "the lane accepts part audits-p, which this script's list of shards lacks
+# The lane accepts a shard this script's list lacks and runs the audit
+# there. The name is read from the lane, not written here: the first name
+# of a shard's form that neither the lane nor this script's list has, put
+# into the lane's own arm of shard names after its last one, whatever
+# shards the lane has. The first finding is the accepted name's, which only
+# the edit of the lane's arm can cause; the second is the audit's, which
+# only the gate's edit can cause.
+lane_last_shard="$(lane_arm_shard_names "$lane_script" | tail -n 1)"
+lane_free_shard=""
+while IFS= read -r shard_name; do
+  case " $audit_shards $(lane_arm_shard_names "$lane_script" | tr '\n' ' ')" in *" $shard_name "*) continue ;; esac
+  lane_free_shard="$shard_name"
+  break
+done < <(shard_form_names)
+if [ -z "$lane_last_shard" ] || [ -z "$lane_free_shard" ]; then
+  census_cases_not_set_up+=" shard-missing-from-the-list"
+else
+  census_lane_case shard-missing-from-the-list \
+    "the lane accepts part $lane_free_shard, which this script's list of shards lacks
 $ack_run is run by the whole lane and by no shard" \
-  "s/audits-aa|audits-ab) return 0 ;;/audits-aa|audits-ab|audits-p) return 0 ;;/;$(ack_gate 'if run_part audits-p; then')"
+    "s/|$lane_last_shard) return 0 ;;\$/|$lane_last_shard|$lane_free_shard) return 0 ;;/;$(ack_gate "if run_part $lane_free_shard; then")"
+fi
 # The audit runs under no "running " line.
 census_lane_case run-without-its-line \
   'part audits-h: hand audits run without a "running " line of their own before them: 1' \
@@ -1752,10 +1776,21 @@ part audits-h: "running " lines that no hand audit follows: 1 (expected 0)' \
   '/^  echo "running bounded superseded-ack retention TLC audit"$/d;/^  echo "running bounded instruction boundary TLC audit"$/p'
 # The lane fails before it reads its part: no name is refused as unknown
 # and none completes. The probe must say so of the first name and stop,
-# not report every name as a part the lane accepts.
-census_lane_case lane-fails-before-its-part \
-  'the lane neither refuses as unknown nor completes part audits-ac (rc 1: error: this copy of the lane fails first); the names after it were not probed' \
-  '2s/^set -euo pipefail$/set -euo pipefail; echo "error: this copy of the lane fails first" >\&2; exit 1/'
+# not report every name as a part the lane accepts. The first name the
+# probe takes is the first of a shard's form that this script's list lacks.
+first_probed_shard=""
+while IFS= read -r shard_name; do
+  case " $audit_shards " in *" $shard_name "*) continue ;; esac
+  first_probed_shard="$shard_name"
+  break
+done < <(shard_form_names)
+if [ -z "$first_probed_shard" ]; then
+  census_cases_not_set_up+=" lane-fails-before-its-part"
+else
+  census_lane_case lane-fails-before-its-part \
+    "the lane neither refuses as unknown nor completes part $first_probed_shard (rc 1: error: this copy of the lane fails first); the names after it were not probed" \
+    '2s/^set -euo pipefail$/set -euo pipefail; echo "error: this copy of the lane fails first" >\&2; exit 1/'
+fi
 # A runner the lane names is gone from the tree: every part fails, and the
 # finding carries the lane's own last line, which names the missing runner.
 grep -vFx "$ack_runner" "$census_tmp/tree-files" > "$census_tmp/tree-files-gone"

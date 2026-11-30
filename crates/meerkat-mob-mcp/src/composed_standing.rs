@@ -86,7 +86,11 @@
 //! between the two rounds. `busy` needs one witness over a covered tree: a
 //! mob below that reads busy in either round. A busy mob is a leaf of the
 //! read: its roster is read, for the accounting of the mob above it, and
-//! nothing below it is.
+//! nothing below it is. The mob that was asked about answers for itself by
+//! its FIRST observation only: its second observation is compared with the
+//! first and is no answer of its own, so a mob that turned busy, idle or
+//! anything else between the rounds composes nothing in that read and
+//! answers its first observation; the next read says what it turned into.
 //!
 //! A mob met twice in one read (its owner session is on two rosters of the
 //! tree, or the ownership runs in a circle) ends the read with the mob's
@@ -1835,6 +1839,20 @@ mod tests {
             compose(&differs)
         );
         assert_eq!(compose(&differs), None);
+
+        // The mob that was asked about turned busy, or idle, between the
+        // rounds. Its second observation is compared with the first and is
+        // no answer of its own: nothing is composed, not busy either.
+        for turned_into in [busy(quiet), *quiet] {
+            let mut asked_moved = planner_and_quiet_helper(quiet, &s);
+            asked_moved[0].second = Some(turned_into);
+            println!(
+                "ROW the asked mob's second observation {}: {:?}",
+                turned_into.standing().as_str(),
+                compose(&asked_moved)
+            );
+            assert_eq!(compose(&asked_moved), None);
+        }
     }
 
     /// THE COUNTS OF A COMPOSED ANSWER ARE ZERO. A composed answer carries

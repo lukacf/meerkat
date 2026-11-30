@@ -4,7 +4,7 @@ description: "Runtime-owned R0-R3 policy evaluation, pending approvals, safe-dra
 icon: "shield-check"
 ---
 
-*Mirrored from Meerkat Meta main at [6d2809d21f87](https://github.com/lukacf/meerkat/commit/6d2809d21f8747ed910dabe0bd5b47dd365b1bb4) on 2026-11-28; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [0f4bd1a1052b](https://github.com/lukacf/meerkat/commit/0f4bd1a1052b707dca0f9df120735b83aff701e2) on 2026-11-30; Meta version 0.9.19 at that commit.*
 
 Gating is a policy service owned by the Meta runtime. A caller submits an action, actor, and risk tier. The runtime evaluates that request, records the result, and may create a pending approval entry.
 
@@ -205,7 +205,18 @@ sets are read with [`meta/gating/questions`](/meta/api/rpc#meta%2Fgating%2Fquest
   a set is answered as an id that is not pending; a set of a member private
   to someone else is not listed to anyone else. Over the SDK transport the
   embedding host names `approver_id`, as for every `meta/gating/decide`.
-- **How an embedding host hears of a set.** The stdio gateway writes a
+- **How an embedding host hears of a set.** On **Meta 0.9.19**, register
+  the decision notice handler and call `meta/decisions/list` to receive
+  notices for open sets. Waiting for the handler alone will not discover
+  a new question. A list writes a `held` notice for each open decision of
+  the page this connection has not noticed yet (a decision that waits for
+  a person and that the stdio operator may decide gets a `presented` notice
+  instead, also where it was noticed `held` before), so register the handler
+  before the first list on a
+  connection: a `held` notice missed there is not sent again on that
+  connection, and neither is a `presented` notice once its presentation is
+  recorded; a list on a new connection notices the
+  decision again. In the **development version**, the stdio gateway writes a
   `meta/decisions/notice` with `event` `held` and `kind`
   `ask_user.questions` when a set is held, and once for each set still open
   when the gateway starts again, with no list call. A host registers a

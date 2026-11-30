@@ -677,7 +677,10 @@ fn forwarded_host_member_event(
     ForwardedMemberEvent {
         envelope: EventEnvelope {
             event_id: format!("evt-host-{}", uuid::Uuid::new_v4().simple()),
-            source: "host".to_string(),
+            // The envelope's source names the event's kind, not its author:
+            // an agent event's is `agent`, and the transport refuses any
+            // other word for it.
+            source: "agent".to_string(),
             timestamp_ms,
             event: UnifiedEvent::Agent {
                 agent_id: crate::member_comms_id::runtime_event_alias(&event.runtime_id),

@@ -59,23 +59,31 @@
 \*     the item's revision with its count and its claims kept, in a row of
 \*     the ledger's epoch, so nothing is owed for that revision; it is the
 \*     one write the machine takes on a record that is not trusted;
-\*   - a pursuer's write (a write to the item by the binding's own target
-\*     or another pursuer of it, which a running process weighs for
-\*     nobody) moves a record that stands at a revision by exactly one
-\*     revision, to the revision the write left the item at and never past
-\*     the item, in an Active or Paused binding; it is refused on a started
-\*     record, on a marked or unresolved one and on a missing one, and it
-\*     changes nothing but the weighed revision; who wrote is the
-\*     pursuit's word;
+\*   - the write of the binding's own target, as the store tells it inside
+\*     that write's own transaction, moves a record that stands at a
+\*     revision by exactly one revision, to the revision the write left the
+\*     item at and never past the item, in an Active or Paused binding; it
+\*     is refused on a marked or unresolved record and on a missing one,
+\*     and it changes nothing but the weighed revision. On a started
+\*     record it leaves the weighed revision where the turn was started and
+\*     moves one member of its own, the revision through which the store
+\*     recorded the turn's own writes: by exactly one revision past the
+\*     started revision or past the last own write recorded, never past the
+\*     item, and never while a write by another is marked past the started
+\*     revision; who wrote is the store's comparison of the commit's origin
+\*     with the binding's target;
 \*   - a mark reopens nothing and brings nothing into being: it is refused
 \*     with no record, on an unresolved or started record and on a record
 \*     baselined or weighed at the item's revision;
 \*   - a completion counts only for the revision its turn was started at and
 \*     only for its own start (the count is its offer's plus one), never
 \*     moves the count, and is taken in every phase of the binding; it
-\*     leaves the record weighed at the revision the executor says the
-\*     turn's own writes left the item at, never before the started
-\*     revision and never past the item; marks,
+\*     clears only what the store recorded: it leaves the record weighed at
+\*     the last of the turn's own writes the store recorded, and at the
+\*     started revision when it recorded none, whatever value its caller
+\*     passes for how far the turn wrote; it keeps a mark of another's
+\*     write past the started revision, with or without the marker of an
+\*     incomplete end, and clears a mark at or before it; marks,
 \*     completions, withdrawals and reconciliations do not ask the host's
 \*     switch;
 \*   - continuity is carried when the host's witness names the ledger, is of
@@ -197,6 +205,17 @@
 \*     the record was started at.
 \*   AuditCompletionOnlyOfItsOwnStart: such a step was offered under the count
 \*     one below the record's.
+\*   AuditACompletionWeighsOnlyWhatTheStoreRecorded: such a step leaves the
+\*     record weighed at the last own write the store recorded for the turn,
+\*     and at the started revision when none is recorded, whatever value
+\*     the completion's caller passed.
+\*   AuditOwnWritesAreAChainFromTheStart: the member that holds a turn's own
+\*     writes moves only on a trusted started record of an Active or Paused
+\*     binding, by exactly one revision past the started revision or past
+\*     its own value, never past the item, and only while no mark stands
+\*     past the started revision, with nothing else of the record changed;
+\*     it goes back to nothing only with a step that takes the record out
+\*     of Started.
 \*   AuditNoMarkAtAnUnchangedRevision: a step that takes the record to never
 \*     weighed is a withdrawal, or is taken from a record baselined or weighed
 \*     behind the item's revision. As worded it also refuses a mark with no
@@ -232,8 +251,8 @@
 \* "Under the marker" means an incomplete end stands unacknowledged
 \* (incomplete_end_starts is not 0). The audit draws the receipt's three
 \* words freely, as it draws a grant: what backs them is the caller's. It
-\* draws who a mark names freely too (a pursuer or not stated, another
-\* than a pursuer, and whether that writer is the binding's target): that
+\* draws who a mark names freely too (nobody, or a named writer, and
+\* whether that writer is the binding's target): that
 \* the name comes from the write's authenticated origin is the store's.
 \*   AuditEndOnlyOfTheStandingStart: the end is taken in an Active binding,
 \*     of a record at Started, at the revision and under the count it
@@ -262,7 +281,7 @@
 \*   AuditStartOnlyWhenOwed also says what owes a start under the marker: a
 \*     write past the revision the record stands at that was marked for a
 \*     named writer. The audit keeps those marks itself, by the item's
-\*     revision, and only for a mark that named another than a pursuer who
+\*     revision, and only for a mark that named a writer who
 \*     is not the binding's target.
 \*   AuditNoStartUnderTheMarkerWithoutANamedMark: a start under the marker
 \*     is made from a record that stands at a revision or ended incomplete,
@@ -281,11 +300,13 @@
 \*   AuditAMarkOfAnothersWriteKeepsTheRecord: such a mark is taken on a
 \*     trusted record at Started or ended incomplete, or under the marker
 \*     on a record that stands at a revision; at the item's revision, past
-\*     the record's and past the mark that stands; it changes nothing else,
+\*     the record's, past the mark that stands and past the own writes the
+\*     store recorded for a started turn; it changes nothing else,
 \*     and is cleared only by a start, the end of the start, a
 \*     reconciliation or the unweighed mark.
-\*   AuditACompletionKeepsAMarkOnlyUnderTheMarker: a completion clears the
-\*     mark, except under the marker a mark past what the turn weighed.
+\*   AuditACompletionKeepsAMarkPastItsStart: a completion keeps a mark past
+\*     the started revision, with or without the marker, and clears a mark
+\*     at or before it.
 \*   AuditAnEndedStartTakesNoOtherEnd (state): at ended incomplete no
 \*     completion, withdrawal or second end is enabled, whatever it names.
 \*   AuditNothingStartsUnderTheMarkerWithoutANamedMark (state): under the
@@ -302,8 +323,10 @@
 \*     started record under the marker.
 \*   AuditNoUnweighedMarkUnderTheMarker (state): the unweighed mark is not
 \*     enabled under the marker.
-\*   AuditNoPursuerWriteOverAMark (state): a pursuer's write is not enabled
-\*     on a record that carries a mark.
+\*   AuditNoPursuerWriteOverAMark (state): the write of the binding's own
+\*     target is not enabled on a record that carries a mark past the
+\*     revision it stands at; a started record whose mark is the one its
+\*     start was made for, at or before the started revision, takes it.
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. The runner's
@@ -319,17 +342,16 @@
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* attention_turn_start_audit.sh. The least bound is 6:
 \*   specs/machines/work_attention_lifecycle/attention_turn_start_audit.sh 6
-\* One witness and one seeded defect lie one machine step deeper (a later
-\* start withdrawn while its binding is paused; the completion of the later
-\* start that clears a mark it did not weigh): the runner makes those two
-\* runs at the given bound plus one. The runs whose violation lies eight
+\* One witness lies one machine step deeper (a later start withdrawn while
+\* its binding is paused): the runner makes that run at the given bound
+\* plus one. The runs whose violation lies eight
 \* states or more from the initial state and comes after an incomplete end
 \* are made under AuditQuietWorld (see there); every witness and seeded
-\* defect run takes one worker. Two families of arms are first taken at
-\* the deeper step (the completion that keeps another's mark, the
-\* withdrawal under the marker off Active), so the whole-space run never
-\* steps through them: the runner also checks every property of this
-\* module at the bound plus one inside AuditQuietWorld, which does.
+\* defect run takes one worker. One family of arms is first taken at
+\* the deeper step (the withdrawal under the marker off Active), so the
+\* whole-space run never steps through it: the runner also checks every
+\* property of this module at the bound plus one inside AuditQuietWorld,
+\* which does.
 \*
 \* Scope limits: where a store reads the observations (one lock or one
 \* transaction with the start), the ledger's rows and what a reopen reads are
@@ -400,10 +422,11 @@ markVars == <<audit_marks_of_another, audit_marks_served>>
 historyVars == <<turnVars, reconcileVars, withdrawVars, continuityVars, endVars, markVars>>
 auditVars == <<itemVars, hostVars, ledgerVars, historyVars>>
 
-\* The nine members of the weighing record.
+\* The ten members of the weighing record.
 recordVars == <<weighing_record, weighed_item_revision, bound_claimed_at_utc_ms, weighing_starts,
                 started_claimed_at_utc_ms, incomplete_end_starts, marked_item_revision,
-                started_over_record, started_over_item_revision>>
+                started_over_record, started_over_item_revision,
+                own_writes_through_item_revision>>
 
 AuditBindingKey == "workattentionbindingkey_1"
 AuditItemRevisions == 1..3
@@ -411,7 +434,8 @@ AuditOfferedCounts == 0..2
 AuditGrants == {"NotGranted", "HostOperator"}
 AuditOrigins == {"BindingCreated", "EarlierStartUnresolved"}
 AuditScopes == {"NamedRecord", "RecordsBehindTheBoundary"}
-\* Who a mark says made the write: nobody, or another than a pursuer.
+\* Who a mark says made the write: nobody, or a named writer (the machine's
+\* value for it keeps its name).
 AuditWriters == {"NotStated", "AnotherThanAPursuer"}
 \* Who made the binding, and two modes: the one that pursues and one that
 \* does not.
@@ -619,7 +643,7 @@ AuditInitialize ==
 \* mark says made the write: the unweighed mark, which does not ask who
 \* wrote, or, on a record at "started" or "ended incomplete", the mark of
 \* another's write. The audit keeps a marked revision itself, and only for
-\* a mark that said the write was another's than a pursuer's: a mark with
+\* a mark that named its writer, another than the binding's target: a mark with
 \* no attribution that an arm took all the same leaves the audit's own
 \* record empty, and what then starts or reads as owed is refused by the
 \* properties that ask that record.
@@ -687,22 +711,27 @@ AuditBind ==
                          audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     /\ UNCHANGED historyVars
 
-\* A pursuer's write told to the ledger, for any written revision, in the
-\* binding's phase.
+\* The write of the binding's own target told to the ledger, for any written
+\* revision, in the binding's phase: on a record that stands at a revision,
+\* and on a started one.
 AuditWeighPursuerWrite ==
     /\ \E written \in AuditItemRevisions :
          \/ WeighPursuerWriteBaselinedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          \/ WeighPursuerWriteBaselinedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          \/ WeighPursuerWriteWeighedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          \/ WeighPursuerWriteWeighedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+         \/ WeighPursuerWriteStartedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+         \/ WeighPursuerWriteStartedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     /\ UNCHANGED historyVars
 
-\* A pursuer's write that left the item at `written` is taken now.
+\* Such a write that left the item at `written` is taken now.
 AuditPursuerWriteEnabled(written) ==
     \/ ENABLED WeighPursuerWriteBaselinedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     \/ ENABLED WeighPursuerWriteBaselinedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     \/ ENABLED WeighPursuerWriteWeighedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     \/ ENABLED WeighPursuerWriteWeighedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED WeighPursuerWriteStartedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED WeighPursuerWriteStartedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 
 \* The committed start, under any offered count, for a projection at or one
 \* behind the item.
@@ -752,6 +781,14 @@ AuditComplete ==
                 \/ TurnCompletedKeepingAnothersMarkPaused(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
                 \/ TurnCompletedKeepingAnothersMarkSuperseded(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
                 \/ TurnCompletedKeepingAnothersMarkStopped(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedOverItsOwnWritesActive(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedOverItsOwnWritesPaused(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedOverItsOwnWritesSuperseded(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedOverItsOwnWritesStopped(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+                \/ TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
              /\ audit_completed' = completed
              /\ audit_completion_offered' = offered
              /\ audit_resolution_continuity' = continuity
@@ -1093,10 +1130,51 @@ AuditCompletionWeighsFromItsStartToTheItem ==
          /\ weighed_item_revision' >= weighed_item_revision
          /\ weighed_item_revision' <= audit_item_revision]_<<vars, auditVars>>
 
+\* And only at what the store recorded: the last own write of the turn it
+\* holds, or the started revision when it holds none. The value the
+\* completion's caller passes for how far the turn wrote (the audit draws
+\* it freely) decides nothing, and the member is spent.
+AuditACompletionWeighsOnlyWhatTheStoreRecorded ==
+    [][AuditCompletionStep =>
+         /\ weighed_item_revision' =
+              IF own_writes_through_item_revision # 0
+                THEN own_writes_through_item_revision
+                ELSE weighed_item_revision
+         /\ own_writes_through_item_revision' = 0]_<<vars, auditVars>>
+
+\* The member that holds a started turn's own writes changes in two ways
+\* only. It moves by the write of the binding's own target: on a trusted
+\* record at "started" that stays started, in an Active or Paused binding,
+\* by exactly one revision past the started revision (when it holds
+\* nothing) or past its own value, never past the item, only while no mark
+\* stands past the started revision, and with nothing else of the record
+\* changed. Or it goes back to nothing, with a step that takes the record
+\* out of "started".
+AuditOwnWritesAreAChainFromTheStart ==
+    [][own_writes_through_item_revision' # own_writes_through_item_revision =>
+         \/ /\ own_writes_through_item_revision' = 0
+            /\ weighing_record = "Started"
+            /\ weighing_record' # "Started"
+         \/ /\ weighing_record = "Started"
+            /\ AuditRecordTrusted
+            /\ phase \in {"Active", "Paused"}
+            /\ own_writes_through_item_revision' =
+                 (IF own_writes_through_item_revision = 0
+                    THEN weighed_item_revision
+                    ELSE own_writes_through_item_revision) + 1
+            /\ own_writes_through_item_revision' <= audit_item_revision
+            /\ marked_item_revision <= weighed_item_revision
+            /\ UNCHANGED <<weighing_record, weighed_item_revision, bound_claimed_at_utc_ms,
+                           weighing_starts, started_claimed_at_utc_ms,
+                           incomplete_end_starts, marked_item_revision,
+                           started_over_record, started_over_item_revision>>]_<<vars, auditVars>>
+
 \* The weighed revision moves under an unchanged record, outside a
-\* reconciliation, only by a pursuer's write: on a record that stands at a
+\* reconciliation, only by the write of the binding's own target: on a
+\* record that stands at a
 \* revision, by exactly one revision, never past the item, in an Active or
-\* Paused binding, and with nothing else of the record changed.
+\* Paused binding, and with nothing else of the record changed. On a
+\* started record that write never moves the weighed revision.
 AuditRevisionMovesUnderTheSameRecord ==
     /\ weighing_record' = weighing_record
     /\ weighed_item_revision' # weighed_item_revision
@@ -1398,16 +1476,22 @@ AuditStartEnabledUnder(offered) ==
 AuditNoStartEnabled == \A offered \in AuditOfferedCounts : ~AuditStartEnabledUnder(offered)
 
 \* A completion of the started revision offered under `offered` is enabled
-\* now.
+\* now, by whichever of the four completion arms of an Active binding
+\* takes the record as it stands (with or without own writes of the turn
+\* recorded, with or without a mark past the started revision).
 AuditCompletionEnabledWith(offered, continuity) ==
-    ENABLED TurnCompletedActive(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED TurnCompletedActive(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED TurnCompletedKeepingAnothersMarkActive(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED TurnCompletedOverItsOwnWritesActive(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 AuditCompletionEnabledUnder(offered) == AuditCompletionEnabledWith(offered, "carried")
 
 \* The same for a binding that is paused.
 AuditCompletionEnabledWhilePausedUnder(offered) ==
-    ENABLED TurnCompletedPaused(weighed_item_revision, offered, audit_item_revision,
-                                weighed_item_revision, TRUE,
-                                audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED TurnCompletedPaused(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED TurnCompletedKeepingAnothersMarkPaused(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED TurnCompletedOverItsOwnWritesPaused(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 
 \* A mark is enabled now, by either arm.
 AuditMarkEnabled ==
@@ -1567,10 +1651,12 @@ AuditAMarkOfAnothersWriteKeepsTheRecord ==
             /\ marked_item_revision' = audit_item_revision
             /\ marked_item_revision' > marked_item_revision
             /\ marked_item_revision' > weighed_item_revision
+            /\ marked_item_revision' > own_writes_through_item_revision
             /\ UNCHANGED <<weighing_record, weighed_item_revision, bound_claimed_at_utc_ms,
                            weighing_starts, started_claimed_at_utc_ms,
                            incomplete_end_starts, started_over_record,
-                           started_over_item_revision>>]_<<vars, auditVars>>
+                           started_over_item_revision,
+                           own_writes_through_item_revision>>]_<<vars, auditVars>>
 
 \* Some end of the record's start is enabled now: a completion, a
 \* withdrawal or an end of a run that did not complete, in any phase, for
@@ -1588,6 +1674,14 @@ AuditSomeEndOfTheStartEnabled ==
                \/ ENABLED TurnCompletedKeepingAnothersMarkPaused(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
                \/ ENABLED TurnCompletedKeepingAnothersMarkSuperseded(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
                \/ ENABLED TurnCompletedKeepingAnothersMarkStopped(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+               \/ ENABLED TurnCompletedOverItsOwnWritesActive(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+               \/ ENABLED TurnCompletedOverItsOwnWritesPaused(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+               \/ ENABLED TurnCompletedOverItsOwnWritesSuperseded(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+               \/ ENABLED TurnCompletedOverItsOwnWritesStopped(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+               \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+               \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+               \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+               \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
           \/ ENABLED WithdrawTurnStartActive(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
           \/ ENABLED WithdrawTurnStartPaused(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
           \/ ENABLED WithdrawTurnStartSuperseded(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
@@ -1720,19 +1814,28 @@ AuditAcknowledgmentIsDeferredOnlyBesideAStart ==
 AuditNoUnweighedMarkUnderTheMarker ==
     AuditUnderTheMarker => ~AuditMarkEnabled
 
-\* A completion clears the mark, except under the marker a mark past what
-\* the turn weighed, which it keeps.
-AuditACompletionKeepsAMarkOnlyUnderTheMarker ==
+\* A completion keeps a mark past the revision its turn was started at,
+\* with or without the marker of an incomplete end: that write was
+\* another's, the turn did not weigh it, and one more turn is owed for it.
+\* It clears a mark at or before the started revision: the one a start
+\* under the marker was made for.
+AuditACompletionKeepsAMarkPastItsStart ==
     [][AuditCompletionStep =>
          marked_item_revision' =
-           IF AuditUnderTheMarker /\ marked_item_revision > weighed_item_revision'
+           IF marked_item_revision > weighed_item_revision
              THEN marked_item_revision
              ELSE 0]_<<vars, auditVars>>
 
-\* A pursuer's write is weighed for nobody only while no mark stands.
+\* The write of the binding's own target is taken only while no mark stands
+\* past the revision the record stands at. (A record that stands at a
+\* revision carries no mark at or before it, so there it is taken only
+\* with no mark at all; a started record takes it over the mark its start
+\* was made for.)
 AuditNoPursuerWriteOverAMark ==
     \A written \in AuditItemRevisions :
-      AuditPursuerWriteEnabled(written) => marked_item_revision = 0
+      AuditPursuerWriteEnabled(written) =>
+        /\ marked_item_revision <= weighed_item_revision
+        /\ (weighing_record # "Started" => marked_item_revision = 0)
 
 \* Reachability goals, each checked as an expected violation of its negation.
 \* A start commits under a live claim in the target's key.
@@ -2107,9 +2210,10 @@ NotAuditWitnessStandingStartIsReconciledOnlyByName ==
 NotAuditWitnessStartOfAnotherEpochIsBehindTheBoundary ==
     ~AuditWitnessStartOfAnotherEpochIsBehindTheBoundary
 NotAuditWitnessBindOnlyUnderTheCarriedReading == ~AuditWitnessBindOnlyUnderTheCarriedReading
-\* A turn that wrote its own item ended, and its completion weighed the
-\* record through that write: the record stands past the revision the turn
-\* was started at, at the item's, and no start is enabled.
+\* A turn that wrote its own item ended; the store had recorded that write
+\* and the completion weighed the record there: the record stands past the
+\* revision the turn was started at, at the item's, and no start is
+\* enabled.
 AuditWitnessCompletionWeighsThroughTheTurnsOwnWrite ==
     /\ phase = "Active"
     /\ audit_enabled
@@ -2130,19 +2234,62 @@ AuditWitnessPursuerWriteMovesOneRevisionAtATime ==
     /\ weighed_item_revision + 2 = audit_item_revision
     /\ AuditPursuerWriteEnabled(weighed_item_revision + 1)
     /\ ~AuditPursuerWriteEnabled(weighed_item_revision + 2)
-\* A record at "started" behind its item takes no pursuer's write, at any
-\* revision.
-AuditWitnessStartedRecordTakesNoPursuerWrite ==
+\* A record at "started" two revisions behind its item, with nothing
+\* recorded of its turn and no mark: the write of the binding's own target
+\* is taken for the revision after the started one and for no other.
+AuditWitnessStartedRecordTakesItsOwnWriteOnlyInAChain ==
     /\ phase = "Active"
     /\ weighing_record = "Started"
     /\ AuditRecordTrusted
-    /\ weighed_item_revision < audit_item_revision
+    /\ own_writes_through_item_revision = 0
+    /\ marked_item_revision = 0
+    /\ weighed_item_revision + 2 = audit_item_revision
+    /\ AuditPursuerWriteEnabled(weighed_item_revision + 1)
+    /\ ~AuditPursuerWriteEnabled(weighed_item_revision + 2)
+\* The store recorded an own write of a started turn, and a write by
+\* another was then marked past it: the write of the binding's own target
+\* is taken at no revision any more.
+AuditWitnessStartedRecordTakesNoOwnWritePastAnothersMark ==
+    /\ phase = "Active"
+    /\ weighing_record = "Started"
+    /\ AuditRecordTrusted
+    /\ own_writes_through_item_revision # 0
+    /\ marked_item_revision > own_writes_through_item_revision
     /\ \A written \in AuditItemRevisions : ~AuditPursuerWriteEnabled(written)
+\* A completion kept another's mark where no incomplete end stands
+\* unacknowledged: a weighed record with a mark past it and no marker. No
+\* other step leaves that state (outside the marker a mark on a record that
+\* stands at a revision takes it to never weighed). One start is owed.
+AuditWitnessACompletionKeepsAnothersMarkWithNoMarker ==
+    /\ phase = "Active"
+    /\ audit_enabled
+    /\ weighing_record = "Weighed"
+    /\ AuditRecordTrusted
+    /\ ~AuditUnderTheMarker
+    /\ marked_item_revision > weighed_item_revision
+    /\ audit_completed = weighed_item_revision
+    /\ AuditSomeStartEnabledWith("carried")
+\* The same after a turn whose own write the store recorded: the record is
+\* weighed past the revision the turn was started at, at that write, and
+\* the other's mark past it is kept.
+AuditWitnessACompletionOverItsOwnWritesKeepsAnothersMark ==
+    /\ weighing_record = "Weighed"
+    /\ AuditRecordTrusted
+    /\ ~AuditUnderTheMarker
+    /\ audit_completed # 0
+    /\ audit_completed < weighed_item_revision
+    /\ marked_item_revision > weighed_item_revision
 
 NotAuditWitnessPursuerWriteMovesOneRevisionAtATime ==
     ~AuditWitnessPursuerWriteMovesOneRevisionAtATime
-NotAuditWitnessStartedRecordTakesNoPursuerWrite ==
-    ~AuditWitnessStartedRecordTakesNoPursuerWrite
+NotAuditWitnessStartedRecordTakesItsOwnWriteOnlyInAChain ==
+    ~AuditWitnessStartedRecordTakesItsOwnWriteOnlyInAChain
+NotAuditWitnessStartedRecordTakesNoOwnWritePastAnothersMark ==
+    ~AuditWitnessStartedRecordTakesNoOwnWritePastAnothersMark
+NotAuditWitnessACompletionKeepsAnothersMarkWithNoMarker ==
+    ~AuditWitnessACompletionKeepsAnothersMarkWithNoMarker
+NotAuditWitnessACompletionOverItsOwnWritesKeepsAnothersMark ==
+    ~AuditWitnessACompletionOverItsOwnWritesKeepsAnothersMark
 \* A turn stands started while the item was never written since it was
 \* made: only a creation that owed its first turn gets there.
 AuditWitnessCreationByAnotherStartsWithNoSecondWrite ==
@@ -2410,12 +2557,12 @@ AuditWitnessAcknowledgmentDeferredBesideALaterStart ==
     /\ AuditAcknowledgmentDeferredEnabled
 \* A named write marked during the later start is kept by its completion:
 \* on the started record a mark stands past the started revision, the
-\* completion that keeps it is enabled for a turn that weighed only its own
-\* start, and the ordinary completion is not. The witness is the step's
-\* enabledness: the state after that completion is also the state after an
-\* ordinary completion and a later mark, so no state says the step was
-\* taken. The step itself is what the seeded defect
-\* completion_clears_a_mark_it_did_not_weigh is refused by.
+\* completion that keeps it is enabled, and the completion that clears a
+\* mark is not. The witness is the step's
+\* enabledness: under the marker the state after that completion is also
+\* the state after a completion with no mark and a later mark, so no state
+\* says the step was taken. The step itself is what the seeded defect
+\* completion_clears_a_mark_past_its_start is refused by.
 AuditWitnessNamedWriteDuringTheLaterStartIsKeptByItsCompletion ==
     /\ weighing_record = "Started"
     /\ weighing_starts = 2

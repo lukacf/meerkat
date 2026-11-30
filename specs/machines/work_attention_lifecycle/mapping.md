@@ -379,6 +379,36 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AcknowledgeIncompleteEndAwaitsTheLaterStartStopped`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteStartedActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `WeighPursuerWriteStartedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 
 ### Effects
 - `AttentionPaused`
@@ -461,6 +491,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `a_start_under_the_marker_remembers_what_it_was_made_over`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `own_writes_are_recorded_only_past_a_standing_start`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `anothers_mark_past_a_start_is_past_the_turns_own_writes`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 
 <!-- GENERATED_COVERAGE_END -->

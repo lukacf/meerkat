@@ -97,9 +97,9 @@ pub enum AttentionWeighingRecord {
     /// for it was staged: what the run did is not known. The started
     /// revision, the count and the claim the start was made under are
     /// kept. Nothing is weighed and nothing starts for that revision
-    /// again; a turn is owed only once a write by another than a pursuer
-    /// is on record past it, and the record leaves otherwise only by a
-    /// reconciliation.
+    /// again; a turn is owed only once a write by a named writer other
+    /// than the binding's target is on record past it, and the record
+    /// leaves otherwise only by a reconciliation.
     EndedIncomplete,
 }
 
@@ -141,10 +141,11 @@ pub enum AttentionWeighingVerdict {
     /// the witness and the record is reconciled.
     ContinuityNotCarried,
     /// An incomplete end, with effects unknown, stands unacknowledged and
-    /// no write by a named writer other than a pursuer is on record past
-    /// the revision the record stands at: nothing starts. It is answered
-    /// for a record whose latest start ended incomplete, and for a record
-    /// that was reconciled or weighed since while the end's marker stands.
+    /// no write by a named writer other than the binding's target is on
+    /// record past the revision the record stands at: nothing starts. It
+    /// is answered for a record whose latest start ended incomplete, and
+    /// for a record that was reconciled or weighed since while the end's
+    /// marker stands.
     EndedIncomplete,
 }
 
@@ -368,15 +369,18 @@ pub enum AttentionRunTerminal {
     EndedWithoutCompleting,
 }
 
-/// Whether the write a mark is sent for has a named writer, as the
-/// pursuit read it from the origin of the commit it was told of. The
-/// origin is set by the host on the service a write is made through and is
-/// never read from a request or from stored text. Only the positive value
-/// says anything: a commit whose origin names nobody, and a write by the
-/// binding's own target or another pursuer of the item, are "not stated".
-/// The positive value is never given without the writer's name: the store
-/// takes the two together, keeps the name beside the marked revision, and
-/// tells the machine whether that writer is the binding's own target.
+/// Whether the write a mark is sent for has a named writer, as the store
+/// read it from the origin of the commit, inside that write's own
+/// transaction. The origin is set by the host on the service a write is
+/// made through and is never read from a request or from stored text. Only
+/// the positive value says anything: a commit whose origin names nobody is
+/// "not stated". The positive value is never given without the writer's
+/// name: the store takes the two together, keeps the name beside the
+/// marked revision, and tells the machine whether that writer is the
+/// binding's own target. Every named writer that is not the binding's
+/// target is another for its record, whatever else it holds of the item;
+/// the target's own write is never sent as a mark: the store tells it as
+/// the writer's own write (`WeighAttentionPursuerWrite`).
 #[derive(
     Debug,
     Clone,
@@ -396,8 +400,8 @@ pub enum AttentionWriteAttribution {
     #[default]
     NotStated,
     /// The commit's origin names a writer (a member's owner key or the
-    /// host operator's principal), and the pursuit read it as another than
-    /// a pursuer of the item.
+    /// host operator's principal). Whether that writer is the binding's
+    /// own target is a second fact, told beside this one.
     AnotherThanAPursuer,
 }
 
@@ -418,13 +422,16 @@ machine! {
             // the latest start was made under (0 = made with no claim); the
             // count of the latest start that ended incomplete with effects
             // unknown (0 = none, or acknowledged) and the item's revision at
-            // which a write by another than a pursuer was last marked while
+            // which a write by a named writer other than the binding's
+            // target was last marked while
             // a start was outstanding or after it ended incomplete (0 =
             // none); and, for a start made while an incomplete end stands
             // unacknowledged, the record value and the revision that start
-            // was made over (no record and 0 = no such start stands). These
-            // nine members are not part of the stored binding: the wire
-            // struct below does not carry them.
+            // was made over (no record and 0 = no such start stands); and
+            // the revision through which the store recorded a started
+            // turn's own writes (0 = none). These ten members are not part
+            // of the stored binding: the wire struct below does not carry
+            // them.
             weighing_record: Enum<AttentionWeighingRecord>,
             weighed_item_revision: u64,
             bound_claimed_at_utc_ms: u64,
@@ -434,6 +441,13 @@ machine! {
             marked_item_revision: u64,
             started_over_record: Enum<AttentionWeighingRecord>,
             started_over_item_revision: u64,
+            // The item's revision through which the store recorded the
+            // started turn's own writes, in an unbroken chain from the
+            // started revision: every revision above the started one up
+            // to it was written by the binding's own target, each recorded
+            // inside that write's own transaction. 0 = none recorded. It
+            // is 0 whenever the record is not "started".
+            own_writes_through_item_revision: u64,
         }
 
         init(Active) {
@@ -450,6 +464,7 @@ machine! {
             marked_item_revision = 0,
             started_over_record = AttentionWeighingRecord::NoRecord,
             started_over_item_revision = 0,
+            own_writes_through_item_revision = 0,
         }
 
         terminal [Superseded, Stopped]
@@ -539,16 +554,17 @@ machine! {
             // The unweighed mark. `item_revision` is the item's revision as
             // the store reads it with the claim: a mark reopens nothing at a
             // revision the record already stands at. `written_by` is who
-            // made the write the mark is sent for, as the pursuit read it
+            // made the write the mark is sent for, as the store read it
             // from the commit's origin. The unweighed mark does not ask it.
             // On a record at "started" and on a record whose start ended
             // incomplete a mark is taken only when it says the write was
-            // another's than a pursuer's: that mark is what owes a turn
-            // after an incomplete end, so it is never taken on a caller's
-            // choice of verb alone. `writer_is_the_bindings_target` is the
-            // store's comparison of the named writer with the binding's
-            // own target, made where the ledger holds that key: a writer
-            // that is the target is a pursuer, whatever the mark says.
+            // another's than the binding's target's: that mark is what owes
+            // a turn after an incomplete end, so it is never taken on a
+            // caller's choice of verb alone. `writer_is_the_bindings_target`
+            // is the store's comparison of the named writer with the
+            // binding's own target, made where the ledger holds that key:
+            // a writer that is the target is never another, whatever the
+            // mark says.
             MarkAttentionUnweighed {
                 expected_revision: u64,
                 item_revision: u64,
@@ -561,15 +577,16 @@ machine! {
                 written_by: Enum<AttentionWriteAttribution>,
                 writer_is_the_bindings_target: bool,
             },
-            // A write to the item by one of its pursuers (the binding's own
-            // target or another pursuer of the same item), as the pursuit
-            // is told of it. In a running process such a write is weighed
-            // for nobody; this input lets the record say the same, so that
-            // a host's start owes no turn for it. `written_item_revision`
-            // is the revision the write left the item at and
-            // `item_revision` the item's revision as the store reads it.
-            // The machine cannot know who wrote: that is the pursuit's
-            // word, taken from the origin of the commit it was told of.
+            // A write to the item by the binding's own target, as the store
+            // tells it inside that write's own transaction, once for each
+            // revision the write made and in their order. Nobody tells it
+            // after a commit. `written_item_revision` is the revision the
+            // write left the item at and `item_revision` the item's
+            // revision as the store reads it. The machine cannot know who
+            // wrote: that the writer is the binding's target is the
+            // store's comparison of the commit's origin with the target,
+            // and that nobody else wrote in between is the item's own
+            // compare-and-set.
             WeighAttentionPursuerWrite {
                 expected_revision: u64,
                 item_revision: u64,
@@ -617,14 +634,11 @@ machine! {
             // binding revision: a turn that ran did end, whatever was done
             // to its binding meanwhile, and its identity is the started
             // revision and the count. `weighed_through_item_revision` is
-            // the revision the turn's own writes left the item at: the
-            // highest revision such that every revision above the started
-            // one up to it was written by the turn itself; the started
-            // revision when the turn wrote nothing. An item write is a
-            // compare-and-set on the item's revision, so a turn that wrote
-            // a revision read the one before it. The machine cannot know
-            // whose a write was: that is the executor's word. It takes the
-            // value only from the started revision up to the item's.
+            // what the turn's caller says of how far the turn's own writes
+            // took the item. It is kept in the input and decides nothing:
+            // no arm reads it. A completion leaves the record at what the
+            // store itself recorded of the turn's own writes, and keeps a
+            // mark past the started revision.
             RecordAttentionTurnCompleted {
                 item_revision: u64,
                 offered_starts: u64,
@@ -1097,6 +1111,18 @@ machine! {
             self.weighing_record != AttentionWeighingRecord::Started
                 || self.incomplete_end_starts == 0
                 || self.started_over_record != AttentionWeighingRecord::NoRecord
+        }
+
+        invariant own_writes_are_recorded_only_past_a_standing_start {
+            self.own_writes_through_item_revision == 0
+                || (self.weighing_record == AttentionWeighingRecord::Started
+                    && self.own_writes_through_item_revision > self.weighed_item_revision)
+        }
+
+        invariant anothers_mark_past_a_start_is_past_the_turns_own_writes {
+            self.own_writes_through_item_revision == 0
+                || self.marked_item_revision <= self.weighed_item_revision
+                || self.marked_item_revision > self.own_writes_through_item_revision
         }
 
         disposition AttentionPaused => local seam NoOwnerRealization,
@@ -2044,6 +2070,7 @@ machine! {
             update {
                 self.weighing_record = AttentionWeighingRecord::Baselined;
                 self.weighed_item_revision = item_revision;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2085,6 +2112,7 @@ machine! {
             guard "pursues" { mode == WorkAttentionMode::Pursue }
             update {
                 self.weighing_record = AttentionWeighingRecord::NeverWeighed;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2140,6 +2168,7 @@ machine! {
             }
             update {
                 self.weighing_record = AttentionWeighingRecord::Unresolved;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2169,6 +2198,7 @@ machine! {
             guard "names_a_real_revision" { item_revision > 0 }
             update {
                 self.weighing_record = AttentionWeighingRecord::Unresolved;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2199,6 +2229,7 @@ machine! {
             guard "names_a_real_revision" { item_revision > 0 }
             update {
                 self.weighing_record = AttentionWeighingRecord::Unresolved;
+                self.own_writes_through_item_revision = 0;
             }
             to Paused
             emit AttentionWeighingRecorded {
@@ -2267,6 +2298,7 @@ machine! {
                 self.weighed_item_revision = 0;
                 self.bound_claimed_at_utc_ms = claimed_at_utc_ms;
                 self.marked_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2319,6 +2351,7 @@ machine! {
                 self.weighing_record = AttentionWeighingRecord::NeverWeighed;
                 self.weighed_item_revision = 0;
                 self.marked_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2327,22 +2360,26 @@ machine! {
             }
         }
 
-        // The arm that binds and re-binds: a live claim in the target's own
+        // The arm that binds and re-binds (`BindClaimActive`, below the two
+        // arms of the writer's own write): a live claim in the target's own
         // key that the record is not bound to. It writes the claim and
         // nothing else, so what was owed stays owed.
-        // A pursuer's write, weighed for nobody: the record moves to the
-        // revision the write left the item at, and nothing else changes. It
-        // is taken only on a record that stands at a revision (baselined or
-        // weighed) and only when the chain is unbroken: the record stands
-        // at exactly the revision before the write, so a write by anybody
-        // else in between is never passed over, and the write is not past
-        // the item. Those two bounds also refuse a record ahead of its
-        // item. A record at "started" takes none: its turn's completion
-        // says how far the turn's own writes went. A marked record takes
-        // none: its turn is owed. It asks no claim and no continuity, like
-        // a mark: it starts nothing and raises no count. It is taken while
-        // the binding is paused as well: a pause governs starts, not what
-        // a pursuer's write owes.
+        //
+        // The write of the binding's own target, weighed for nobody: the
+        // record moves to the revision the write left the item at, and
+        // nothing else changes. It is taken only on a record that stands
+        // at a revision (baselined or weighed) and only when the chain is
+        // unbroken: the record stands at exactly the revision before the
+        // write, so a write by anybody else in between is never passed
+        // over, and the write is not past the item. Those two bounds also
+        // refuse a record ahead of its item. A record at "started" has an
+        // arm of its own, appended last (`WeighPursuerWriteStarted`): it
+        // keeps the record where it stands and stores the written revision
+        // in a member of its own. A marked record takes none: its turn is
+        // owed. It asks no claim and no continuity, like a mark: it starts
+        // nothing and raises no count. It is taken while the binding is
+        // paused as well: a pause governs starts, not what the target's
+        // own write owes.
         transition WeighPursuerWriteBaselined {
             per_phase [Active, Paused]
             on input WeighAttentionPursuerWrite {
@@ -2494,6 +2531,7 @@ machine! {
                 self.weighing_starts += 1;
                 self.started_claimed_at_utc_ms = self.bound_claimed_at_utc_ms;
                 self.marked_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2506,18 +2544,23 @@ machine! {
         // started at, and for exactly the start its offer made: the count is
         // the offer's plus one. A completion of an earlier start, or of a
         // start that was never made, completes nothing. It never moves the
-        // count. It leaves the record weighed at the revision the turn's
-        // own writes left the item at, never before the started revision
-        // and never past the item: a write the turn made itself owes no
-        // turn, and a write by anybody else after it still does. It is
-        // taken in every phase and asks no binding revision: a
-        // pause governs starts, not whether a turn that ran has weighed its
+        // count. It clears only what the store itself recorded: this arm is
+        // the completion of a turn of which the store recorded no own
+        // write and during which no write by another was marked past the
+        // started revision. It leaves the record weighed at the started
+        // revision, so a write made during the turn that the store could
+        // not attribute still owes a turn, by the ordinary rule. What the
+        // turn's caller says of how far the turn wrote is not read. A mark
+        // at or below the started revision is the one a start under the
+        // marker was made for, and the turn weighed it: it is cleared. It
+        // is taken in every phase and asks no binding revision: a pause
+        // governs starts, not whether a turn that ran has weighed its
         // revision, and a turn whose binding was paused or replaced while
-        // it ran did end. It clears a mark of another's write: the record
-        // then stands behind the item by the ordinary rule. While an
-        // incomplete end stands unacknowledged the ordinary rule owes
-        // nothing, so a mark past what the turn weighed is kept there, by
-        // an arm of its own at the end.
+        // it ran did end. The three other completions are further down: a
+        // mark past the started revision is kept, in every regime
+        // (`TurnCompletedKeepingAnothersMark`), and a turn whose own
+        // writes the store recorded is weighed at the last of them (the
+        // two arms appended last).
         transition TurnCompleted {
             per_phase [Active, Paused, Superseded, Stopped]
             on input RecordAttentionTurnCompleted {
@@ -2539,27 +2582,24 @@ machine! {
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "completes_the_started_revision" { self.weighed_item_revision == item_revision }
             guard "completes_its_own_start" { self.weighing_starts == offered_starts + 1 }
-            guard "weighs_no_less_than_its_start" {
-                weighed_through_item_revision >= item_revision
+            guard "the_store_recorded_no_write_of_the_turn" {
+                self.own_writes_through_item_revision == 0
             }
-            guard "weighs_no_more_than_the_item" {
-                weighed_through_item_revision <= observed_item_revision
-            }
-            guard "no_marked_write_is_owed_past_what_the_turn_weighed" {
-                self.incomplete_end_starts == 0
-                    || self.marked_item_revision <= weighed_through_item_revision
+            guard "no_write_by_another_is_marked_past_the_started_revision" {
+                self.marked_item_revision <= self.weighed_item_revision
             }
             update {
                 self.weighing_record = AttentionWeighingRecord::Weighed;
-                self.weighed_item_revision = weighed_through_item_revision;
+                self.weighed_item_revision = item_revision;
                 self.marked_item_revision = 0;
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
                 record: AttentionWeighingRecord::Weighed,
-                item_revision: weighed_through_item_revision
+                item_revision: item_revision
             }
         }
 
@@ -2602,6 +2642,7 @@ machine! {
                 self.weighing_record = AttentionWeighingRecord::NeverWeighed;
                 self.weighed_item_revision = 0;
                 self.marked_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2676,6 +2717,7 @@ machine! {
                 self.marked_item_revision = 0;
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingReconciled {
@@ -2700,8 +2742,9 @@ machine! {
         // is weighed, and the count of that start is kept on the record as
         // the marker of an end with unknown effects. No old request is
         // sent again, and no start is enabled for the started revision
-        // under any count: a turn is owed only once a write by another
-        // than a pursuer is on record past it (the two mark arms below),
+        // under any count: a turn is owed only once a write by a named
+        // writer other than the binding's target is on record past it (the
+        // two mark arms below),
         // and otherwise the record waits for a reconciliation. A receipt
         // that is missing, unreadable or of another input is "none on
         // record" and has no arm; a completed run is settled by its
@@ -2750,6 +2793,7 @@ machine! {
                 self.incomplete_end_starts = self.weighing_starts;
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2803,6 +2847,7 @@ machine! {
                 self.weighing_record = AttentionWeighingRecord::NeverWeighed;
                 self.weighed_item_revision = 0;
                 self.marked_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -2811,19 +2856,20 @@ machine! {
             }
         }
 
-        // The mark of a write by another than a pursuer, taken while a
-        // start is outstanding. Who wrote is a raw fact of the mark, as
-        // the pursuit read it from the origin of the commit it was told
-        // of: the arm takes only a mark that names its writer as another
-        // than a pursuer, and only when the store's own comparison says
-        // that writer is not the binding's target. A mark that names
-        // nobody, and a mark that names the target, leave the record as it
-        // is. It keeps the
+        // The mark of a write by a named writer other than the binding's
+        // target, taken while a start is outstanding. Who wrote is a raw
+        // fact of the mark, as the store read it from the origin of the
+        // commit inside the write's own transaction: the arm takes only a
+        // mark that names its writer, and only when the store's own
+        // comparison says that writer is not the binding's target. A mark
+        // that names nobody, and a mark that names the target, leave the
+        // record as it is. It keeps the
         // record's state and stores the item's revision as the mark
-        // reads it, only past the started revision and never lowered. It
-        // reopens nothing and starts nothing: the completion of the start
-        // clears it (the record then stands behind the item by the
-        // ordinary rule), and so do the withdrawal and a reconciliation.
+        // reads it, only past the started revision, past what the store
+        // recorded of the turn's own writes, and never lowered. It
+        // reopens nothing and starts nothing. The completion of the start
+        // keeps it, in every regime: one more turn is owed for that write.
+        // The withdrawal and a reconciliation clear it.
         // If the start ends incomplete instead, the mark is what says
         // that a later revision is positively another's. Like every mark
         // it asks no claim and no continuity and is no resolution.
@@ -2858,6 +2904,9 @@ machine! {
                 item_revision > self.weighed_item_revision
             }
             guard "the_mark_is_never_lowered" { item_revision > self.marked_item_revision }
+            guard "the_write_is_past_the_turns_own_recorded_writes" {
+                item_revision > self.own_writes_through_item_revision
+            }
             update {
                 self.marked_item_revision = item_revision;
             }
@@ -3073,6 +3122,7 @@ machine! {
                 self.weighed_item_revision = item_revision;
                 self.weighing_starts += 1;
                 self.started_claimed_at_utc_ms = self.bound_claimed_at_utc_ms;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -3160,6 +3210,7 @@ machine! {
                 self.weighed_item_revision = item_revision;
                 self.marked_item_revision = 0;
                 self.incomplete_end_starts = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingReconciled {
@@ -3227,6 +3278,7 @@ machine! {
                 self.weighed_item_revision = item_revision;
                 self.marked_item_revision = 0;
                 self.incomplete_end_starts = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingReconciled {
@@ -3261,12 +3313,16 @@ machine! {
         // named for nobody owes a turn; a write that is marked when it is
         // taken was owed and stays owed.
 
-        // The completion of a start made under the marker when a named
-        // write was marked during it past what the turn itself weighed:
-        // the record is weighed as by any completion, and the mark is
-        // kept, because under the marker that mark is the only thing that
-        // owes the next turn. Every other completion clears the mark
-        // (`TurnCompleted`).
+        // The completion of a start during which a write by another was
+        // marked past the started revision, when the store recorded no own
+        // write of the turn: the record is weighed at the started
+        // revision and the mark is kept as it is stored, in every regime.
+        // One more turn is owed for that write: by the ordinary rule where
+        // no incomplete end stands unacknowledged (the record stands
+        // behind the item), and by the mark itself under the marker, where
+        // it is the only thing that owes the next turn. What the turn's
+        // caller says of how far the turn wrote is not read, so no caller
+        // clears a mark.
         transition TurnCompletedKeepingAnothersMark {
             per_phase [Active, Paused, Superseded, Stopped]
             on input RecordAttentionTurnCompleted {
@@ -3288,26 +3344,23 @@ machine! {
             guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
             guard "completes_the_started_revision" { self.weighed_item_revision == item_revision }
             guard "completes_its_own_start" { self.weighing_starts == offered_starts + 1 }
-            guard "weighs_no_less_than_its_start" {
-                weighed_through_item_revision >= item_revision
+            guard "the_store_recorded_no_write_of_the_turn" {
+                self.own_writes_through_item_revision == 0
             }
-            guard "weighs_no_more_than_the_item" {
-                weighed_through_item_revision <= observed_item_revision
-            }
-            guard "an_incomplete_end_stands_unacknowledged" { self.incomplete_end_starts != 0 }
-            guard "a_write_by_another_is_marked_past_what_the_turn_weighed" {
-                weighed_through_item_revision < self.marked_item_revision
+            guard "a_write_by_another_is_marked_past_the_started_revision" {
+                self.marked_item_revision > self.weighed_item_revision
             }
             update {
                 self.weighing_record = AttentionWeighingRecord::Weighed;
-                self.weighed_item_revision = weighed_through_item_revision;
+                self.weighed_item_revision = item_revision;
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
                 record: AttentionWeighingRecord::Weighed,
-                item_revision: weighed_through_item_revision
+                item_revision: item_revision
             }
         }
 
@@ -3525,6 +3578,7 @@ machine! {
                 self.weighed_item_revision = item_revision;
                 self.weighing_starts += 1;
                 self.started_claimed_at_utc_ms = self.bound_claimed_at_utc_ms;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -3585,6 +3639,7 @@ machine! {
                 self.weighed_item_revision = self.started_over_item_revision;
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -3640,6 +3695,7 @@ machine! {
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
                 self.marked_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -3684,6 +3740,7 @@ machine! {
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
                 self.marked_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Paused
             emit AttentionWeighingRecorded {
@@ -3747,6 +3804,7 @@ machine! {
                 self.weighed_item_revision = self.started_over_item_revision;
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -3808,6 +3866,7 @@ machine! {
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
                 self.marked_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -3864,6 +3923,7 @@ machine! {
                 self.marked_item_revision = 0;
                 self.started_over_record = AttentionWeighingRecord::NoRecord;
                 self.started_over_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingRecorded {
@@ -3920,6 +3980,7 @@ machine! {
             update {
                 self.weighing_record = AttentionWeighingRecord::Baselined;
                 self.incomplete_end_starts = 0;
+                self.own_writes_through_item_revision = 0;
             }
             to Active
             emit AttentionWeighingReconciled {
@@ -4033,6 +4094,162 @@ machine! {
                 outstanding_starts: self.weighing_starts
             }
         }
+
+        // --- The started turn's own writes ---
+        //
+        // A write to the item by the binding's own target while its turn is
+        // started, as the store tells it inside that write's own
+        // transaction and nowhere else. The record stays "started" at the
+        // started revision; the revision the write made is recorded in a
+        // member of its own, and only while the chain from the started
+        // revision is unbroken: the write is exactly the next revision
+        // after the last one recorded (after the started revision when
+        // none is), it is not past the item, and no write by another is
+        // marked past the started revision. A write by anybody else in
+        // between breaks the chain for good: a named one is marked and
+        // refuses every later own write here, an unnamed one leaves a
+        // revision nobody recorded, which the next own write does not
+        // follow. A mark at or below the started revision is the one a
+        // start under the marker was made for and stops nothing. It is
+        // taken while the binding is paused as well, like the same input on
+        // a record that stands at a revision, and it asks no claim and no
+        // continuity: it starts nothing and raises no count.
+        transition WeighPursuerWriteStarted {
+            per_phase [Active, Paused]
+            on input WeighAttentionPursuerWrite {
+                expected_revision,
+                item_revision,
+                written_item_revision,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "the_write_is_not_past_the_item" { written_item_revision <= item_revision }
+            guard "the_chain_from_the_started_revision_is_unbroken" {
+                (self.own_writes_through_item_revision == 0
+                    && written_item_revision == self.weighed_item_revision + 1)
+                    || (self.own_writes_through_item_revision != 0
+                        && written_item_revision == self.own_writes_through_item_revision + 1)
+            }
+            guard "no_write_by_another_is_marked_past_the_started_revision" {
+                self.marked_item_revision <= self.weighed_item_revision
+            }
+            update {
+                self.own_writes_through_item_revision = written_item_revision;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::Started,
+                item_revision: written_item_revision
+            }
+        }
+
+        // The completion of a started turn whose own writes the store
+        // recorded: the record is left weighed at the last revision of that
+        // chain, so the turn's own writes owe no turn and whatever was
+        // written past the chain still does. The caller's weighed-through
+        // value is not read. A mark at or below the started revision is the
+        // one the start was made for, and the turn weighed it: it is
+        // cleared. An item that reads behind what the store recorded (a
+        // store put back to an earlier copy) completes nothing: no
+        // completion leaves a record ahead of its item, and the record
+        // then waits, started, for a reconciliation.
+        transition TurnCompletedOverItsOwnWrites {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input RecordAttentionTurnCompleted {
+                item_revision,
+                offered_starts,
+                observed_item_revision,
+                weighed_through_item_revision,
+                continuity_carried,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= observed_item_revision
+            }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "completes_the_started_revision" { self.weighed_item_revision == item_revision }
+            guard "completes_its_own_start" { self.weighing_starts == offered_starts + 1 }
+            guard "the_store_recorded_writes_of_the_turn" {
+                self.own_writes_through_item_revision != 0
+            }
+            guard "the_recorded_writes_are_not_ahead_of_the_item" {
+                self.own_writes_through_item_revision <= observed_item_revision
+            }
+            guard "no_write_by_another_is_marked_past_the_started_revision" {
+                self.marked_item_revision <= self.weighed_item_revision
+            }
+            update {
+                self.weighing_record = AttentionWeighingRecord::Weighed;
+                self.weighed_item_revision = self.own_writes_through_item_revision;
+                self.marked_item_revision = 0;
+                self.started_over_record = AttentionWeighingRecord::NoRecord;
+                self.started_over_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::Weighed,
+                item_revision: item_revision
+            }
+        }
+
+        // The same completion when a write by another was marked past the
+        // started revision during the turn: that write broke the chain, so
+        // the store recorded nothing past it, and the mark is kept as it is
+        // stored. One more turn is owed for it.
+        transition TurnCompletedOverItsOwnWritesKeepingAnothersMark {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input RecordAttentionTurnCompleted {
+                item_revision,
+                offered_starts,
+                observed_item_revision,
+                weighed_through_item_revision,
+                continuity_carried,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding
+            }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= observed_item_revision
+            }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "completes_the_started_revision" { self.weighed_item_revision == item_revision }
+            guard "completes_its_own_start" { self.weighing_starts == offered_starts + 1 }
+            guard "the_store_recorded_writes_of_the_turn" {
+                self.own_writes_through_item_revision != 0
+            }
+            guard "the_recorded_writes_are_not_ahead_of_the_item" {
+                self.own_writes_through_item_revision <= observed_item_revision
+            }
+            guard "a_write_by_another_is_marked_past_the_started_revision" {
+                self.marked_item_revision > self.weighed_item_revision
+            }
+            update {
+                self.weighing_record = AttentionWeighingRecord::Weighed;
+                self.weighed_item_revision = self.own_writes_through_item_revision;
+                self.started_over_record = AttentionWeighingRecord::NoRecord;
+                self.started_over_item_revision = 0;
+                self.own_writes_through_item_revision = 0;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::Weighed,
+                item_revision: item_revision
+            }
+        }
     }
 }
 
@@ -4102,7 +4319,7 @@ impl From<WorkAttentionLifecycleMachineStateWire> for WorkAttentionLifecycleMach
             terminal_at_utc_ms: wire.terminal_at_utc_ms,
             // The weighing record is not part of the stored binding: a state
             // read from the wire carries the init values, and the wire form
-            // above never writes the nine members.
+            // above never writes the ten members.
             weighing_record: AttentionWeighingRecord::NoRecord,
             weighed_item_revision: 0,
             bound_claimed_at_utc_ms: 0,
@@ -4112,6 +4329,7 @@ impl From<WorkAttentionLifecycleMachineStateWire> for WorkAttentionLifecycleMach
             marked_item_revision: 0,
             started_over_record: AttentionWeighingRecord::NoRecord,
             started_over_item_revision: 0,
+            own_writes_through_item_revision: 0,
         }
     }
 }

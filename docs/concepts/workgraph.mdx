@@ -239,7 +239,7 @@ record that stands at a revision is marked, since the store cannot prove
 whose write it was (a record closed by an unacknowledged incomplete end
 stays closed for it, as above).
 
-A write that names its writer does two things to the records of the item:
+A write that names its writer does three things to the records of the item:
 
 - The writer's own records move with the write. A record of a binding
   whose target is the writer, whatever the binding's mode, stands at the
@@ -250,8 +250,20 @@ A write that names its writer does two things to the records of the item:
   or a readiness observation that first refreshes the item makes two, and
   the record moves over both. A host never infers this after the commit
   and tells no weighing for it. A record of the writer's own that already
-  owed a turn (it stood behind the item, was never weighed, or its turn
-  runs) is left as it is stored and still owes that turn.
+  owed a turn (it stood behind the item, or was never weighed) is left as
+  it is stored and still owes that turn.
+- A writer whose own attention turn is running keeps its record started.
+  The store records the written revision beside the started record, in
+  the same transaction, as long as every revision since the turn started
+  was the writer's own. When the turn completes, the record is weighed at
+  the last revision so recorded, and the turn's own writes owe no second
+  turn. A completion clears only what the store recorded this way: what
+  the turn's caller says of how far the turn wrote decides nothing. A
+  write made during the turn that the store could not attribute to the
+  writer (a plain write, a write that names nobody, the writer's own write
+  after anybody else's) still owes a turn, and a write by a named other is
+  marked on the started record, keeps its mark and its writer's name
+  through the completion, and owes one more turn.
 - Nobody else's record moves. Every writer that is named is another for
   every record but its own, whoever it is: a member that pursues the item,
   a holder of a binding of another mode, a member with no binding of the
@@ -284,9 +296,11 @@ WorkGraph error `AttentionMarkNotMade`, and a WorkGraph tool call answers
 the code `attention_mark_not_made`: nothing was committed, and the same
 call may be made again later. A commit call that failed answers
 `CommitNotKnown`, code `commit_not_known`: read the item before asking
-again. A tool error carries its code as a token in its message, as in
-`(code commit_not_known)`. Over MCP both arrive under the protocol number
-a store error always had; the number does not change. Only a host that
+again. The agent tool surface carries the code as a token in the tool
+error's message, as in `(code commit_not_known)`. An MCP client does not
+receive the token: over MCP both arrive under the protocol number a store
+error always had, which does not change, with the error's own sentence as
+the message. Only a host that
 opted in to attention turn starts makes writes that carry a writer for
 the ledger: a host that did not opt in makes the plain write, never
 answers either code, and answers a failed commit call as a store error,

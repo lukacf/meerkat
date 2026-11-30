@@ -3830,6 +3830,16 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "AcknowledgeIncompleteEndAwaitsTheLaterStartPaused",
                             "AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded",
                             "AcknowledgeIncompleteEndAwaitsTheLaterStartStopped",
+                            "WeighPursuerWriteStartedActive",
+                            "WeighPursuerWriteStartedPaused",
+                            "TurnCompletedOverItsOwnWritesActive",
+                            "TurnCompletedOverItsOwnWritesPaused",
+                            "TurnCompletedOverItsOwnWritesSuperseded",
+                            "TurnCompletedOverItsOwnWritesStopped",
+                            "TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive",
+                            "TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused",
+                            "TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded",
+                            "TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",
@@ -3990,6 +4000,16 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "AcknowledgeIncompleteEndAwaitsTheLaterStartPaused",
                             "AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded",
                             "AcknowledgeIncompleteEndAwaitsTheLaterStartStopped",
+                            "WeighPursuerWriteStartedActive",
+                            "WeighPursuerWriteStartedPaused",
+                            "TurnCompletedOverItsOwnWritesActive",
+                            "TurnCompletedOverItsOwnWritesPaused",
+                            "TurnCompletedOverItsOwnWritesSuperseded",
+                            "TurnCompletedOverItsOwnWritesStopped",
+                            "TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive",
+                            "TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused",
+                            "TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded",
+                            "TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",

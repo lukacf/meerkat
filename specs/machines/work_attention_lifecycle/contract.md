@@ -20,6 +20,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `marked_item_revision`: `u64`
 - `started_over_record`: `AttentionWeighingRecord`
 - `started_over_item_revision`: `u64`
+- `own_writes_through_item_revision`: `u64`
 
 ## Inputs
 - `Pause`(expected_revision: u64, until_utc_ms: Option<u64>)
@@ -92,6 +93,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `anothers_write_is_marked_only_past_a_start`
 - `only_a_start_under_the_marker_remembers_what_it_was_made_over`
 - `a_start_under_the_marker_remembers_what_it_was_made_over`
+- `own_writes_are_recorded_only_past_a_standing_start`
+- `anothers_mark_past_a_start_is_past_the_turns_own_writes`
 
 ## Transitions
 ### `PauseActive`
@@ -790,9 +793,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
-  - `weighs_no_less_than_its_start`
-  - `weighs_no_more_than_the_item`
-  - `no_marked_write_is_owed_past_what_the_turn_weighed`
+  - `the_store_recorded_no_write_of_the_turn`
+  - `no_write_by_another_is_marked_past_the_started_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 
@@ -807,9 +809,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
-  - `weighs_no_less_than_its_start`
-  - `weighs_no_more_than_the_item`
-  - `no_marked_write_is_owed_past_what_the_turn_weighed`
+  - `the_store_recorded_no_write_of_the_turn`
+  - `no_write_by_another_is_marked_past_the_started_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Paused`
 
@@ -824,9 +825,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
-  - `weighs_no_less_than_its_start`
-  - `weighs_no_more_than_the_item`
-  - `no_marked_write_is_owed_past_what_the_turn_weighed`
+  - `the_store_recorded_no_write_of_the_turn`
+  - `no_write_by_another_is_marked_past_the_started_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Superseded`
 
@@ -841,9 +841,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
-  - `weighs_no_less_than_its_start`
-  - `weighs_no_more_than_the_item`
-  - `no_marked_write_is_owed_past_what_the_turn_weighed`
+  - `the_store_recorded_no_write_of_the_turn`
+  - `no_write_by_another_is_marked_past_the_started_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Stopped`
 
@@ -1028,6 +1027,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `the_writer_is_not_the_bindings_target`
   - `the_write_is_past_the_started_revision`
   - `the_mark_is_never_lowered`
+  - `the_write_is_past_the_turns_own_recorded_writes`
 - Emits: `AttentionAnothersWriteMarked`
 - To: `Active`
 
@@ -1295,10 +1295,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
-  - `weighs_no_less_than_its_start`
-  - `weighs_no_more_than_the_item`
-  - `an_incomplete_end_stands_unacknowledged`
-  - `a_write_by_another_is_marked_past_what_the_turn_weighed`
+  - `the_store_recorded_no_write_of_the_turn`
+  - `a_write_by_another_is_marked_past_the_started_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Active`
 
@@ -1313,10 +1311,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
-  - `weighs_no_less_than_its_start`
-  - `weighs_no_more_than_the_item`
-  - `an_incomplete_end_stands_unacknowledged`
-  - `a_write_by_another_is_marked_past_what_the_turn_weighed`
+  - `the_store_recorded_no_write_of_the_turn`
+  - `a_write_by_another_is_marked_past_the_started_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Paused`
 
@@ -1331,10 +1327,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
-  - `weighs_no_less_than_its_start`
-  - `weighs_no_more_than_the_item`
-  - `an_incomplete_end_stands_unacknowledged`
-  - `a_write_by_another_is_marked_past_what_the_turn_weighed`
+  - `the_store_recorded_no_write_of_the_turn`
+  - `a_write_by_another_is_marked_past_the_started_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Superseded`
 
@@ -1349,10 +1343,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `started`
   - `completes_the_started_revision`
   - `completes_its_own_start`
-  - `weighs_no_less_than_its_start`
-  - `weighs_no_more_than_the_item`
-  - `an_incomplete_end_stands_unacknowledged`
-  - `a_write_by_another_is_marked_past_what_the_turn_weighed`
+  - `the_store_recorded_no_write_of_the_turn`
+  - `a_write_by_another_is_marked_past_the_started_revision`
 - Emits: `AttentionWeighingRecorded`
 - To: `Stopped`
 
@@ -1821,6 +1813,170 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `an_incomplete_end_is_on_record`
   - `names_the_start_that_ended_incomplete`
 - Emits: `AttentionIncompleteEndAcknowledgmentDeferred`
+- To: `Stopped`
+
+### `WeighPursuerWriteStartedActive`
+- From: `Active`
+- On: `WeighAttentionPursuerWrite`(expected_revision, item_revision, written_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `revision_current`
+  - `started`
+  - `the_write_is_not_past_the_item`
+  - `the_chain_from_the_started_revision_is_unbroken`
+  - `no_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `WeighPursuerWriteStartedPaused`
+- From: `Paused`
+- On: `WeighAttentionPursuerWrite`(expected_revision, item_revision, written_item_revision, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `revision_current`
+  - `started`
+  - `the_write_is_not_past_the_item`
+  - `the_chain_from_the_started_revision_is_unbroken`
+  - `no_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Paused`
+
+### `TurnCompletedOverItsOwnWritesActive`
+- From: `Active`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+  - `the_store_recorded_writes_of_the_turn`
+  - `the_recorded_writes_are_not_ahead_of_the_item`
+  - `no_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `TurnCompletedOverItsOwnWritesPaused`
+- From: `Paused`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+  - `the_store_recorded_writes_of_the_turn`
+  - `the_recorded_writes_are_not_ahead_of_the_item`
+  - `no_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Paused`
+
+### `TurnCompletedOverItsOwnWritesSuperseded`
+- From: `Superseded`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+  - `the_store_recorded_writes_of_the_turn`
+  - `the_recorded_writes_are_not_ahead_of_the_item`
+  - `no_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Superseded`
+
+### `TurnCompletedOverItsOwnWritesStopped`
+- From: `Stopped`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+  - `the_store_recorded_writes_of_the_turn`
+  - `the_recorded_writes_are_not_ahead_of_the_item`
+  - `no_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Stopped`
+
+### `TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive`
+- From: `Active`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+  - `the_store_recorded_writes_of_the_turn`
+  - `the_recorded_writes_are_not_ahead_of_the_item`
+  - `a_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused`
+- From: `Paused`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+  - `the_store_recorded_writes_of_the_turn`
+  - `the_recorded_writes_are_not_ahead_of_the_item`
+  - `a_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Paused`
+
+### `TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded`
+- From: `Superseded`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+  - `the_store_recorded_writes_of_the_turn`
+  - `the_recorded_writes_are_not_ahead_of_the_item`
+  - `a_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Superseded`
+
+### `TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped`
+- From: `Stopped`
+- On: `RecordAttentionTurnCompleted`(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, continuity_carried, record_epoch, ledger_epoch, record_names_binding)
+- Guards:
+  - `continuity_carried`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `started`
+  - `completes_the_started_revision`
+  - `completes_its_own_start`
+  - `the_store_recorded_writes_of_the_turn`
+  - `the_recorded_writes_are_not_ahead_of_the_item`
+  - `a_write_by_another_is_marked_past_the_started_revision`
+- Emits: `AttentionWeighingRecorded`
 - To: `Stopped`
 
 ## Coverage

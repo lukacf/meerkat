@@ -787,6 +787,7 @@ pub struct State {
     pub marked_item_revision: u64,
     pub started_over_record: AttentionWeighingRecord,
     pub started_over_item_revision: u64,
+    pub own_writes_through_item_revision: u64,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1290,6 +1291,16 @@ pub enum TransitionId {
     AcknowledgeIncompleteEndAwaitsTheLaterStartPaused,
     AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded,
     AcknowledgeIncompleteEndAwaitsTheLaterStartStopped,
+    WeighPursuerWriteStartedActive,
+    WeighPursuerWriteStartedPaused,
+    TurnCompletedOverItsOwnWritesActive,
+    TurnCompletedOverItsOwnWritesPaused,
+    TurnCompletedOverItsOwnWritesSuperseded,
+    TurnCompletedOverItsOwnWritesStopped,
+    TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive,
+    TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused,
+    TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded,
+    TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1375,5 +1386,6 @@ pub fn initial_state() -> State {
         marked_item_revision: 0,
         started_over_record: AttentionWeighingRecord::NoRecord,
         started_over_item_revision: 0,
+        own_writes_through_item_revision: 0,
     }
 }

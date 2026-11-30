@@ -47,10 +47,10 @@ them.
   with a struct literal adds the fields; an exhaustive `match` over one of the
   enums adds arms.
   - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::State`
-    gains nine fields: `weighing_record`, `weighed_item_revision`,
+    gains ten fields: `weighing_record`, `weighed_item_revision`,
     `bound_claimed_at_utc_ms`, `weighing_starts`, `started_claimed_at_utc_ms`,
-    `incomplete_end_starts`, `marked_item_revision`, `started_over_record` and
-    `started_over_item_revision`.
+    `incomplete_end_starts`, `marked_item_revision`, `started_over_record`,
+    `started_over_item_revision` and `own_writes_through_item_revision`.
   - `meerkat-machine-kernels`: `generated::work_attention_lifecycle::Input` and
     `generated::work_attention_lifecycle::InputKind` each gain twelve variants:
     `ClassifyAttentionWeighing`, `MarkAttentionUnweighed`,
@@ -66,7 +66,7 @@ them.
     `AttentionAttemptClassified`, `AttentionContinuityObserved`,
     `AttentionAnothersWriteMarked`, `AttentionIncompleteEndAcknowledged` and
     `AttentionIncompleteEndAcknowledgmentDeferred`.
-  - `meerkat-machine-kernels` adds 105 variants to
+  - `meerkat-machine-kernels` adds 115 variants to
     `generated::work_attention_lifecycle::TransitionId`:
     `ClassifyWeighingOptedOut`, `ClassifyWeighingContinuityNotCarried`,
     `ClassifyWeighingNoRecord`, `ClassifyWeighingUntrusted`,
@@ -132,10 +132,19 @@ them.
     `AcknowledgeIncompleteEndKeepingAnothersMarkStopped`,
     `AcknowledgeIncompleteEndAwaitsTheLaterStartActive`,
     `AcknowledgeIncompleteEndAwaitsTheLaterStartPaused`,
-    `AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded` and
-    `AcknowledgeIncompleteEndAwaitsTheLaterStartStopped`.
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded`,
+    `AcknowledgeIncompleteEndAwaitsTheLaterStartStopped`,
+    `WeighPursuerWriteStartedActive`, `WeighPursuerWriteStartedPaused`,
+    `TurnCompletedOverItsOwnWritesActive`,
+    `TurnCompletedOverItsOwnWritesPaused`,
+    `TurnCompletedOverItsOwnWritesSuperseded`,
+    `TurnCompletedOverItsOwnWritesStopped`,
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive`,
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused`,
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded` and
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped`.
   - `meerkat-machine-schema`: in `catalog::dsl::work_attention_lifecycle`,
-    `WorkAttentionLifecycleMachineState` gains the same nine fields,
+    `WorkAttentionLifecycleMachineState` gains the same ten fields,
     `WorkAttentionLifecycleInput` and `WorkAttentionLifecycleInputVariant` the
     same twelve variants, and `WorkAttentionLifecycleEffect` and
     `WorkAttentionLifecycleEffectVariant` the same nine.
@@ -162,11 +171,13 @@ them.
   - `meerkat_workgraph::WorkGraphToolErrorCode` gains `AttentionMarkNotMade`
     and `CommitNotKnown`, with the wire tokens `attention_mark_not_made` and
     `commit_not_known`: a WorkGraph tool call answers them for the two
-    cases, in the tool error's `code` and in its message as
-    `(code <token>)`. A client that takes the token as a closed set must
-    add the two values. The MCP server answers both with the JSON-RPC
-    number it answers a store error with, so the protocol number a client
-    receives does not change. Only a write that carries a mark for the
+    cases, in the tool error's `code`; the agent tool surface also puts
+    the token into the error's message as `(code <token>)`. A client that
+    takes the token as a closed set must add the two values. The MCP
+    server answers both with the JSON-RPC number it answers a store error
+    with, so the protocol number a client receives does not change; an
+    MCP client receives that number and the error's own sentence, and no
+    token. Only a write that carries a mark for the
     ledger can answer either, and only a host that opted in to attention
     turn starts makes such a write: a host that did not opt in makes the
     plain write, never answers either code, and answers a failed commit
@@ -207,7 +218,17 @@ them.
   claim or a readiness observation that first refreshes the item makes
   two); a host never infers this after the commit and tells no weighing
   for it, and a record of the writer's own that already owed a turn is
-  left as stored and still owes it. It moves nobody else's record: every
+  left as stored and still owes it. A record of the writer's own whose
+  turn is started stays started: the store records the written revision
+  beside it while every revision since the start was the writer's own,
+  and the completion of that turn leaves the record weighed at the last
+  revision so recorded, so a turn's own writes owe no second turn. A
+  completion clears only what the store recorded: the value its caller
+  passes for how far the turn wrote decides nothing, a write the store
+  could not attribute to the writer still owes a turn, and a mark
+  another's write left during the turn is kept through the completion,
+  with its writer's name, and owes one more turn. It moves nobody else's
+  record: every
   named writer is another for every record but its own, whoever it is (a
   member that pursues the item, a holder of a binding of another mode, a
   member with no binding of the item, the host's operator), so another

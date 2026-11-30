@@ -352,8 +352,16 @@ pub trait WorkGraphStore: Send + Sync {
     ///   record is moved over both. The store does this itself and only
     ///   here: a host never infers it after the commit and tells no
     ///   weighing for it. A record of the writer's own that already owed a
-    ///   turn (it stood behind the item, or was never weighed, or its turn
-    ///   runs) is left as stored and still owes it.
+    ///   turn (it stood behind the item, or was never weighed) is left as
+    ///   stored and still owes it. A record of the writer's own whose turn
+    ///   is started stays started where it was: the store records the
+    ///   written revision beside it, while every revision since the start
+    ///   was the writer's own, and the completion of that turn leaves the
+    ///   record weighed at the last revision so recorded. A completion
+    ///   clears only that: whatever its caller says of how far the turn
+    ///   wrote, a write the store could not attribute to the writer still
+    ///   owes a turn, and a mark another's write left during the turn is
+    ///   kept, with its writer's name, and owes one more turn.
     /// - Nobody else's record moves. Every named writer is another for
     ///   every record but its own, whoever it is: a member that pursues
     ///   the item, a holder of a binding of another mode, a member with no

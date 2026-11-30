@@ -51,13 +51,12 @@
 # generated model, and requires TLC to refuse each with the one property it
 # names (the run checks the generated invariants and that property only).
 # Each defect is described where it is seeded. The least bound is 6. One
-# witness and one seeded defect lie one machine step deeper than the rest;
-# those two runs are made at the given bound plus one, and the whole-space
-# run stays at the given bound. Two families of arms (the completion that
-# keeps another's mark, the withdrawal under the marker in a binding that
-# is not Active) are first taken at that deeper step, so the whole-space
-# run never steps through them: the quiet-world space run, at the bound
-# plus one with every audit property and invariant, does.
+# witness lies one machine step deeper than the rest; that run is made at
+# the given bound plus one, and the whole-space run stays at the given
+# bound. One family of arms (the withdrawal under the marker in a binding
+# that is not Active) is first taken at that deeper step, so the
+# whole-space run never steps through it: the quiet-world space run, at
+# the bound plus one with every audit property and invariant, does.
 # A witness or mutant run uses one worker, so the violation TLC reports is
 # the shallowest one and its trace is whole (for a run listed in
 # narrow_runs: the shallowest in the quiet world, see there). Such a run
@@ -102,10 +101,9 @@ if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 6 )); then
   echo "error: max-steps must be an integer >= 6 (the deepest witness run at the given bound takes 6 machine steps)" >&2
   exit 2
 fi
-# One witness and one seeded defect lie one machine step deeper than the
-# rest (a later start withdrawn while its binding is paused; the completion
-# of the later start that clears a mark it did not weigh). They run at the
-# given bound plus one; the whole-space run stays at the bound.
+# One witness lies one machine step deeper than the rest (a later start
+# withdrawn while its binding is paused). It runs at the given bound plus
+# one; the whole-space run stays at the bound.
 deep_steps=$(( max_steps + 1 ))
 deep_witnesses=" StartWithdrawnWhilePausedIsPutBackWithoutItsMark "
 # The runs whose violation lies eight states or more from the initial state
@@ -117,7 +115,7 @@ deep_witnesses=" StartWithdrawnWhilePausedIsPutBackWithoutItsMark "
 # defect refused under it are found and refused in the whole space; with
 # one worker and without it the deepest of these runs took longer than the
 # per-run cap.
-narrow_runs=" witness-StartOverABaselineUnderTheMarker witness-WithdrawnStartIsPutBackWithItsMark witness-WithdrawnStartIsPutBackWithoutItsMark witness-NeverStagedEndIsPutBackWithItsMark witness-SecondIncompleteEndClearsItsOwnMark witness-KeptMarkOwesOneTurn witness-AcknowledgmentDeferredBesideALaterStart witness-NamedWriteDuringTheLaterStartIsKeptByItsCompletion witness-StartWithdrawnWhilePausedIsPutBackWithoutItsMark mutant-start_under_the_marker_clears_its_mark mutant-kept_mark_owes_a_second_turn mutant-acknowledgment_beside_an_outstanding_start mutant-withdrawal_without_its_claim_keeps_the_mark mutant-never_staged_end_without_its_claim_keeps_the_mark mutant-withdrawal_puts_the_mark_back_without_asking_the_claim mutant-withdrawal_under_the_marker_leaves_never_weighed mutant-second_incomplete_end_keeps_its_own_mark mutant-completion_clears_a_mark_it_did_not_weigh "
+narrow_runs=" witness-StartOverABaselineUnderTheMarker witness-WithdrawnStartIsPutBackWithItsMark witness-WithdrawnStartIsPutBackWithoutItsMark witness-NeverStagedEndIsPutBackWithItsMark witness-SecondIncompleteEndClearsItsOwnMark witness-KeptMarkOwesOneTurn witness-AcknowledgmentDeferredBesideALaterStart witness-NamedWriteDuringTheLaterStartIsKeptByItsCompletion witness-StartWithdrawnWhilePausedIsPutBackWithoutItsMark mutant-start_under_the_marker_clears_its_mark mutant-kept_mark_owes_a_second_turn mutant-acknowledgment_beside_an_outstanding_start mutant-withdrawal_without_its_claim_keeps_the_mark mutant-never_staged_end_without_its_claim_keeps_the_mark mutant-withdrawal_puts_the_mark_back_without_asking_the_claim mutant-withdrawal_under_the_marker_leaves_never_weighed mutant-second_incomplete_end_keeps_its_own_mark "
 # usage: narrow_cfg <run name> <cfg>; adds the quiet world to the
 # constraints of a run listed in narrow_runs
 narrow_cfg() {
@@ -214,6 +212,13 @@ arms = [
     "AcknowledgeIncompleteEndAwaitsTheLaterStartPaused",
     "AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded",
     "AcknowledgeIncompleteEndAwaitsTheLaterStartStopped",
+    "WeighPursuerWriteStartedActive", "WeighPursuerWriteStartedPaused",
+    "TurnCompletedOverItsOwnWritesActive", "TurnCompletedOverItsOwnWritesPaused",
+    "TurnCompletedOverItsOwnWritesSuperseded", "TurnCompletedOverItsOwnWritesStopped",
+    "TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive",
+    "TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused",
+    "TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded",
+    "TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped",
 ]
 for arm in arms:
     count = text.count("\n" + arm + "(")
@@ -226,7 +231,7 @@ expected = sorted(["phase", "model_step_count", "revision", "paused_until_utc_ms
                    "weighed_item_revision", "bound_claimed_at_utc_ms", "weighing_starts",
                    "started_claimed_at_utc_ms", "incomplete_end_starts",
                    "marked_item_revision", "started_over_record",
-                   "started_over_item_revision"])
+                   "started_over_item_revision", "own_writes_through_item_revision"])
 assert variables == expected, f"the audit names the generated variables {expected}, model.tla declares {variables}"
 PY
 
@@ -273,6 +278,8 @@ audit_action_properties=(
   AuditCompletionOnlyOfTheStartedRevision
   AuditCompletionOnlyOfItsOwnStart
   AuditCompletionWeighsFromItsStartToTheItem
+  AuditACompletionWeighsOnlyWhatTheStoreRecorded
+  AuditOwnWritesAreAChainFromTheStart
   AuditPursuerWriteMovesTheRecordOneRevision
   AuditStartOnlyWhenOwed
   AuditStartOnlyForTheCurrentProjection
@@ -303,7 +310,7 @@ audit_action_properties=(
   AuditAStartClearsItsMarkOrRemembersWhatItWasMadeOver
   AuditAStartThatStartedNothingPutsTheRecordBack
   AuditAnAcknowledgmentKeepsAMarkedWriteOwed
-  AuditACompletionKeepsAMarkOnlyUnderTheMarker
+  AuditACompletionKeepsAMarkPastItsStart
 )
 
 # usage: write_cfg <file> <only> [<steps>]
@@ -416,9 +423,8 @@ expect_violation() {
 
 if [[ -z "${part}" || "${part}" == "quiet" ]]; then
 # First, because it is quick: every audit property and invariant one machine
-# step past the bound, in the quiet world. The completion that keeps
-# another's mark and the withdrawal under the marker off Active are first
-# taken at that step; this run steps through both.
+# step past the bound, in the quiet world. The withdrawal under the marker
+# off Active is first taken at that step; this run steps through it.
 quiet_cfg="${work_dir}/safety-quiet.cfg"
 write_cfg "${quiet_cfg}" "" "${deep_steps}"
 replace_exact_line "  AuditStateConstraint" "  AuditStateConstraint
@@ -469,7 +475,9 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   AttemptOfATargetThatClaimedAfterItsStart StandingStartIsReconciledOnlyByName \
   StartOfAnotherEpochIsBehindTheBoundary BindOnlyUnderTheCarriedReading \
   CompletionWeighsThroughTheTurnsOwnWrite \
-  PursuerWriteMovesOneRevisionAtATime StartedRecordTakesNoPursuerWrite \
+  PursuerWriteMovesOneRevisionAtATime StartedRecordTakesItsOwnWriteOnlyInAChain \
+  StartedRecordTakesNoOwnWritePastAnothersMark \
+  ACompletionKeepsAnothersMarkWithNoMarker ACompletionOverItsOwnWritesKeepsAnothersMark \
   CreationByAnotherStartsWithNoSecondWrite \
   ReplacementOfABindingBehindItsItemByWhoMadeIt \
   EndedIncompleteStartsNothing EndThatStagedNothingIsOwedAgain \
@@ -645,28 +653,31 @@ PY
 replace_arm_line("TurnCompletedActive", "weighed_item_revision = item_revision", "    /\\ TRUE")
 PY
 
-  # A completion that weighs the record before the revision its turn was
-  # started at, and one that weighs it past the item.
-  mutate completion_weighs_before_its_start AuditCompletionWeighsFromItsStartToTheItem \
-    "Action property AuditCompletionWeighsFromItsStartToTheItem" <<'PY'
+  # A completion that takes its caller's word for how far the turn wrote
+  # (the record is weighed at the value the caller passes), and a
+  # completion of a turn whose own writes the store recorded that weighs
+  # the record at its start all the same.
+  mutate completion_weighs_what_its_caller_says AuditACompletionWeighsOnlyWhatTheStoreRecorded \
+    "Action property AuditACompletionWeighsOnlyWhatTheStoreRecorded" <<'PY'
 replace_arm_line(
     "TurnCompletedActive",
-    "    /\\ (weighed_through_item_revision >= item_revision)",
-    "    /\\ TRUE",
+    "    /\\ weighed_item_revision' = item_revision",
+    "    /\\ weighed_item_revision' = weighed_through_item_revision",
     whole_line=True,
 )
 PY
-  mutate completion_weighs_past_the_item AuditCompletionWeighsFromItsStartToTheItem \
-    "Action property AuditCompletionWeighsFromItsStartToTheItem" <<'PY'
+  mutate completion_drops_the_turns_own_writes AuditACompletionWeighsOnlyWhatTheStoreRecorded \
+    "Action property AuditACompletionWeighsOnlyWhatTheStoreRecorded" <<'PY'
 replace_arm_line(
-    "TurnCompletedActive",
-    "    /\\ (weighed_through_item_revision <= observed_item_revision)",
-    "    /\\ TRUE",
+    "TurnCompletedOverItsOwnWritesActive",
+    "    /\\ weighed_item_revision' = own_writes_through_item_revision",
+    "    /\\ weighed_item_revision' = item_revision",
     whole_line=True,
 )
 PY
 
-  # A pursuer's write that passes over a revision, one that weighs past the
+  # The write of the binding's own target on a record that stands at a
+  # revision: one that passes over a revision, one that weighs past the
   # item, and one taken on any record (a started one, a marked one, none).
   # usage: pursuer_write_defect <name> <the conjunct's generated line>
   pursuer_write_defect() {
@@ -683,14 +694,48 @@ PY
     '    /\ (written_item_revision = (weighed_item_revision + 1))'
   pursuer_write_past_the_item_line='    /\ (written_item_revision <= item_revision)'
   pursuer_write_defect pursuer_write_past_the_item "${pursuer_write_past_the_item_line}"
-  # Taken on a started record as well: the turn's completion is then not
-  # the only word on how far the turn wrote.
+  # Taken by the arm of a record that stands at a revision on a started
+  # record as well: the weighed revision of a started record is then moved
+  # under its turn.
   mutate pursuer_write_on_a_started_record AuditPursuerWriteMovesTheRecordOneRevision \
     "Action property AuditPursuerWriteMovesTheRecordOneRevision" <<'PY'
 replace_arm_line(
     "WeighPursuerWriteBaselinedActive",
     '    /\\ (weighing_record = "Baselined")',
     '    /\\ (weighing_record = "Baselined" \\/ weighing_record = "Started")',
+    whole_line=True,
+)
+PY
+
+  # The write of the binding's own target on a started record: one that
+  # is taken past the next revision of the chain (any revision past the
+  # started one), and one past the item.
+  # usage: own_write_defect <name> <the conjunct's generated line> <its replacement>
+  own_write_defect() {
+    local name="$1"
+    export AUDIT_DEFECT_LINE="$2" AUDIT_DEFECT_NEW="$3"
+    mutate "${name}" AuditOwnWritesAreAChainFromTheStart \
+      "Action property AuditOwnWritesAreAChainFromTheStart" <<'PY'
+replace_arm_line(
+    "WeighPursuerWriteStartedActive",
+    os.environ["AUDIT_DEFECT_LINE"],
+    os.environ["AUDIT_DEFECT_NEW"],
+    whole_line=True,
+)
+PY
+  }
+  own_write_defect own_write_over_a_broken_chain \
+    '    /\ (IF ((own_writes_through_item_revision = 0) /\ (written_item_revision = (weighed_item_revision + 1))) THEN TRUE ELSE ((own_writes_through_item_revision # 0) /\ (written_item_revision = (own_writes_through_item_revision + 1))))' \
+    '    /\ (written_item_revision > weighed_item_revision)'
+  own_write_defect own_write_past_the_item "${pursuer_write_past_the_item_line}" '    /\ TRUE'
+  # One taken although a write by another is marked past the started
+  # revision: the state itself is refused, before the step.
+  mutate own_write_past_anothers_mark AuditNoPursuerWriteOverAMark \
+    "Invariant AuditNoPursuerWriteOverAMark" <<'PY'
+replace_arm_line(
+    "WeighPursuerWriteStartedActive",
+    "    /\\ (marked_item_revision <= weighed_item_revision)",
+    "    /\\ TRUE",
     whole_line=True,
 )
 PY
@@ -819,17 +864,26 @@ PY
   for pair in start:TurnStartFirst claimed_mark:MarkUnweighedClaimed \
     unclaimed_mark:MarkUnweighedUnclaimed bind:BindClaimActive \
     completion:TurnCompletedActive withdrawal:WithdrawTurnStartActive \
-    pursuer_write:WeighPursuerWriteBaselinedActive; do
+    pursuer_write:WeighPursuerWriteBaselinedActive \
+    own_write:WeighPursuerWriteStartedActive \
+    completion_over_own_writes:TurnCompletedOverItsOwnWritesActive; do
     trust_defect "${pair%%:*}_on_a_row_of_another_epoch" "${pair##*:}" "${epoch_line}"
     trust_defect "${pair%%:*}_on_a_row_of_another_binding" "${pair##*:}" "${names_line}"
   done
   trust_defect reconciliation_on_a_row_of_another_binding ReconcileWeighingActive "${names_line}"
   trust_defect bind_on_a_record_ahead_of_its_item BindClaimActive "${ahead_line}"
-  # No defect drops the completion's own "not ahead of the item" conjunct:
-  # a completion weighs from its started revision up to the item's, and
-  # those two bounds alone refuse a record ahead of its item, so the model
-  # without that conjunct takes the same steps. The defect that drops the
-  # upper bound (completion_weighs_past_the_item) is the refutable one.
+  # A completion no longer takes a bound from its caller, so its own "not
+  # ahead of the item" conjunct is what refuses a started record whose item
+  # reads behind it. The write of the binding's own target has no such
+  # conjunct on either kind of record: it is taken only for a revision past
+  # the record's and not past the item, which implies it. The completion of
+  # a turn whose own writes the store recorded asks in addition that the
+  # last of them is not past the item; no defect drops that conjunct, since
+  # in this module's world an item is read older only under a record that
+  # stands at its revision, and a record with an own write recorded never
+  # does: the meerkat-workgraph rows hold that refusal.
+  trust_defect completion_on_a_record_ahead_of_its_item TurnCompletedActive \
+    "${ahead_line_of_the_completion}"
   trust_defect withdrawal_on_a_record_ahead_of_its_item WithdrawTurnStartActive \
     "${ahead_line_of_the_completion}"
 
@@ -1622,18 +1676,56 @@ replace_arm_line(
 )
 PY
 
-  # One machine step deeper than the rest: the completion of the later
-  # start clears a mark the turn did not weigh.
-  mutant_steps="${deep_steps}"
-  mutate completion_clears_a_mark_it_did_not_weigh AuditACompletionKeepsAMarkOnlyUnderTheMarker \
-    "Action property AuditACompletionKeepsAMarkOnlyUnderTheMarker" <<'PY'
+  # A completion that clears a mark of another's write past the revision
+  # its turn was started at: of a turn the store recorded no own write of,
+  # and of one it did.
+  mutate completion_clears_a_mark_past_its_start AuditACompletionKeepsAMarkPastItsStart \
+    "Action property AuditACompletionKeepsAMarkPastItsStart" <<'PY'
 replace_arm_line(
     "TurnCompletedActive",
-    "marked_item_revision <= weighed_through_item_revision",
+    "    /\\ (marked_item_revision <= weighed_item_revision)",
     "    /\\ TRUE",
+    whole_line=True,
 )
 PY
-  unset mutant_steps
+  mutate completion_over_own_writes_clears_a_mark_past_its_start \
+    AuditACompletionKeepsAMarkPastItsStart \
+    "Action property AuditACompletionKeepsAMarkPastItsStart" <<'PY'
+replace_arm_line(
+    "TurnCompletedOverItsOwnWritesActive",
+    "    /\\ (marked_item_revision <= weighed_item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # A mark of another's write taken at a revision the store recorded as the
+  # started turn's own: the generated invariant refuses what it leaves.
+  mutate mark_at_a_revision_the_turn_itself_wrote AuditAMarkOfAnothersWriteKeepsTheRecord \
+    "Invariant anothers_mark_past_a_start_is_past_the_turns_own_writes" <<'PY'
+replace_arm_line(
+    "MarkAnothersWriteWhileStarted",
+    "    /\\ (item_revision > own_writes_through_item_revision)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+
+  # An end of a start that keeps what the store recorded of the turn's own
+  # writes: a withdrawal, and an end with effects unknown. The generated
+  # invariant refuses what each leaves.
+  for pair in withdrawal:WithdrawTurnStartActive incomplete_end:TurnEndedIncomplete; do
+    export AUDIT_DEFECT_ARM="${pair##*:}"
+    mutate "${pair%%:*}_keeps_the_turns_own_writes" AuditOwnWritesAreAChainFromTheStart \
+      "Invariant own_writes_are_recorded_only_past_a_standing_start" <<'PY'
+replace_arm_line(
+    os.environ["AUDIT_DEFECT_ARM"],
+    "    /\\ own_writes_through_item_revision' = 0",
+    "    /\\ own_writes_through_item_revision' = own_writes_through_item_revision",
+    whole_line=True,
+)
+PY
+  done
 fi
 # The runner's own check of its parts: the quiet and the space part make
 # exactly one run each, and no part makes none.

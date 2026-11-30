@@ -2095,3 +2095,81 @@ async fn a_governed_submission_is_read_by_its_key_live_and_after_a_restart() {
         "after a restart over the same store: the key still observes A; B's id still names nothing"
     );
 }
+
+/// A plain message that is not admitted keeps no sender record and is owed
+/// no answer. The drain records a message's verified sender with the machine
+/// before it hands the message to the runtime; a binding refused for good
+/// ends the delivery by the released refusal and the record ends with it,
+/// and a binding that cannot be answered now keeps the delivery for a later
+/// attempt, which records the sender again when it admits the message.
+#[tokio::test]
+async fn a_message_not_admitted_keeps_no_sender_record_and_is_owed_no_answer() {
+    for answer in [Answer::Deny, Answer::NotReady] {
+        let fixture = Governed::storeless(true);
+        let session_id = fixture.session().await;
+        let handle = Arc::clone(
+            fixture
+                .adapter
+                .prepare_bindings(session_id.clone())
+                .await
+                .expect("the session's bindings")
+                .peer_interaction(),
+        );
+        fixture.binder.answer(&session_id, [answer]);
+        let candidate = actionable_message_candidate(0);
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(candidate.interaction.id.0);
+        let sender = candidate.from_peer_id().expect("the message's sender");
+        let runtime = Arc::new(OneShotPeerRequestRuntime::with_complete_authority(
+            candidate,
+            handle.clone(),
+        ));
+
+        fixture
+            .drain(
+                &session_id,
+                &runtime,
+                SenderAuthentication::SignatureVerified,
+            )
+            .await;
+        assert_eq!(
+            (
+                fixture.input_count(&session_id).await,
+                handle.inbound_message_sender(corr_id),
+                handle.end_answer_owed(corr_id),
+            ),
+            (0, None, None),
+            "{answer:?}: (inputs admitted, the sender on record, an answer owed)"
+        );
+        if matches!(answer, Answer::Deny) {
+            assert!(
+                matches!(
+                    runtime.queue.committed_outcomes().as_slice(),
+                    [Some(Terminal::RuntimeRejected { .. })]
+                ),
+                "the refusal before admission is the released one: {:?}",
+                runtime.queue.committed_outcomes()
+            );
+            continue;
+        }
+        assert_eq!(
+            runtime.queue.remaining(),
+            1,
+            "the delivery is kept for a later attempt"
+        );
+        fixture
+            .drain(
+                &session_id,
+                &runtime,
+                SenderAuthentication::SignatureVerified,
+            )
+            .await;
+        assert_eq!(
+            (
+                fixture.input_count(&session_id).await,
+                handle.inbound_message_sender(corr_id),
+            ),
+            (1, Some(sender)),
+            "the later attempt admits the message and records its sender"
+        );
+    }
+}

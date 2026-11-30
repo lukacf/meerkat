@@ -510,8 +510,8 @@ pub use ops_lifecycle::{
 };
 pub use peer_correlation::{
     InboundIdClaim, InboundPeerRequestState, InteractionStreamAbandonReason,
-    InteractionStreamState, OutboundPeerRequestState, PeerCorrelationId,
-    PeerResponseAddresseeVerdict, PeerResponseSenderVerdict,
+    InteractionStreamState, OutboundPeerRequestState, OwedPeerEndAnswer, PeerCorrelationId,
+    PeerInputEndOutcome, PeerResponseAddresseeVerdict, PeerResponseSenderVerdict,
 };
 pub use peer_meta::PeerMeta;
 pub use persistence_contract::{

@@ -1551,3 +1551,10 @@ async fn a_run_admitted_long_before_a_graceful_restart_resumes_and_completes_onc
 async fn a_run_admitted_long_before_a_graceful_restart_resumes_and_completes_once_whole_blob() {
     a_run_admitted_long_before_a_graceful_restart_resumes_and_completes_once(false).await;
 }
+
+/// An ephemeral input's turn: its stored row is never bound to its run.
+mod ephemeral_input_turn;
+/// A resumed run whose dispatch is refused ahead of the session service.
+mod resumed_dispatch_refused;
+/// A run a terminal peer response started, across a restart.
+mod terminal_peer_response_resumes;

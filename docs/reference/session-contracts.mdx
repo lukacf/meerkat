@@ -891,6 +891,31 @@ the committed authority is preserved.
   before they requeue, so it starts over from its inputs; a cursor tail left
   behind with requeued inputs is closed as interrupted, and the inputs its
   cursor binds are consumed with it, so they do not run twice.
+  One failure is settled in the process, without a start: a resumed run that
+  fails ahead of the session service in a way the runtime would replay for
+  an ordinary run, or whose request is refused with nothing applied. Its
+  inputs are not queued for another attempt. In the
+  commit of the run's terminal every input its cursor binds ends abandoned
+  with the stored reason `resumed_run_failed` and keeps the failed run's
+  receipt, and then the tail is closed as interrupted. For those inputs this
+  is an exception to the close described here and below: they are ended
+  first, as a stop ends them, and not consumed with the tail. Before this
+  change the failure queued them again and the run's input was dispatched
+  again; now `session/input_status` reads `abandoned`
+  for both the state and the terminal outcome, with the failed run as
+  `last_run_id`, and `session/recall_input` answers `already_terminal` with
+  `abandoned`. The status carries no reason, and its history shows no
+  applied step for the run's own input although the run's rounds took its
+  content, so `abandoned` there does not say that the input did not run, and
+  it is not a reason to send the input again. A caller that may read the
+  session's history (`session/history` on the host that serves the session)
+  finds there what the run committed before it failed. A caller that holds
+  only the status cannot learn the outcome from it: for that caller the
+  outcome is unknown, neither that the input ran nor that it did not.
+  "Not dispatched again" is about the runtime and this input. A caller's
+  own retry is new work: a flow that allows step retries
+  (`max_step_retries` above 0) dispatches a failed step again, as a new
+  input, when the failure is reported to it.
 - A completed tail (single run, `EndTurn` terminal, structurally coherent) is
   committed as a recovered run boundary in one atomic store transaction:
   recovered snapshot, boundary receipt, and input terminalization land

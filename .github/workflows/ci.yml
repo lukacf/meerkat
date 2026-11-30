@@ -285,6 +285,17 @@ env:
   # 3167 s with every lane green and 2817 s of runner queue).
   # Queue wait on the critical path at or above CI_QUEUE_WARN_SECONDS is a
   # warning with a typed verdict (queue_delayed), never a failure.
+  # The wait before an attempt's first job exists is left out of the
+  # ceiling the same way: an attempt's clock starts when the run is
+  # requested, and a run the Actions service lets in later (one behind its
+  # concurrency group, say) has no job until then, so nothing of it runs or
+  # waits for a runner. Meta CI run 46417545300 failed the ceiling at 1235 s
+  # with 26 s of execution: its first job was created 1209 s after the run
+  # started. That wait is reported with the queue (a "CI run held before its
+  # first job" warning at CI_QUEUE_WARN_SECONDS, and the step's held_seconds
+  # output), never budgeted. Under 30 s it is not read at all: an ordinary
+  # run's first job is created a second or two after the attempt starts, and
+  # such a run is measured exactly as before.
   #
   # Both budgets hold every lane a pull request plans for ordinary reasons.
   # An exact-profile lane (governed-jsonl, mcp-confinement-positive) that
@@ -361,6 +372,7 @@ jobs:
       guard_lane_reasons: ${{ steps.plan.outputs.guard_lane_reasons }}
       deferred_to_push: ${{ steps.plan.outputs.deferred_to_push }}
       reader_not_run: ${{ steps.plan.outputs.reader_not_run }}
+      reader_whole_library: ${{ steps.plan.outputs.reader_whole_library }}
       shard_count: ${{ steps.plan.outputs.shard_count }}
       shard_first_count: ${{ steps.plan.outputs.shard_first_count }}
       shard_rest_count: ${{ steps.plan.outputs.shard_rest_count }}
@@ -2146,15 +2158,73 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
+      # The runner's size and 12 GiB of swap for a row whose packages name
+      # meerkat-meta (see main-unit, whose steps the unit job and this job
+      # copy; the copies keep that job's words, so a reader row's warnings
+      # speak of a unit row). A push that changes only a file Meta's library
+      # tests read plans no main-unit row for it, and this job's reader rows
+      # of that library then build it ("reader meta:lib part 1 of 3": the
+      # planner gives such a row the part of the library test binary that
+      # holds its tests, and names a row that keeps the whole binary in
+      # reader_whole_library). Main push 46356936382, whose row built the
+      # whole binary, lost its runner 82 minutes into the test step,
+      # without a log. Not selected: a row that builds Meta's library only as
+      # a dependency of another package. Not carried: the unit jobs' choice
+      # of a runner for such a row (MEERKAT_CI_META_UNIT_RUNNER); this job
+      # keeps its runner.
+      - name: Show the runner's size and add swap (meerkat-meta rows)
+        if: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          show_resources() {
+            nproc
+            free -m
+            if [[ -d /mnt ]]; then
+              df -h / /mnt
+            else
+              df -h /
+            fi
+            swapon --show || true
+          }
+          show_resources
+          vmstat -t 30 >"${RUNNER_TEMP}/meta-unit-vmstat.log" 2>&1 </dev/null &
+          swapfile=/meta-unit-swapfile
+          need_gib=40
+          if mountpoint -q /mnt; then
+            mnt_avail_kib="$(df --output=avail -k /mnt | tail -n 1 | tr -d ' ')"
+            if ((mnt_avail_kib >= 20 * 1024 * 1024)); then
+              swapfile=/mnt/meta-unit-swapfile
+              need_gib=20
+            fi
+          fi
+          avail_kib="$(df --output=avail -k "$(dirname "${swapfile}")" | tail -n 1 | tr -d ' ')"
+          if ((avail_kib < need_gib * 1024 * 1024)); then
+            echo "::warning title=Meta unit row swap::under ${need_gib} GiB free for ${swapfile}: no swap added"
+            exit 0
+          fi
+          echo "Adding 12 GiB of swap at ${swapfile}"
+          sudo fallocate -l 12GiB "${swapfile}"
+          sudo chmod 600 "${swapfile}"
+          sudo mkswap "${swapfile}"
+          sudo swapon "${swapfile}"
+          show_resources
+
       - name: Integration tests (tests/*.rs binaries of the suite package, its named targets, or a reader row's targets)
         shell: bash
         env:
           PACKAGES: ${{ matrix.packages }}
           # A suite may name its test targets; otherwise every tests/*.rs one.
           TESTS: ${{ matrix.tests }}
+          # One build job for a row whose packages name meerkat-meta (see main-unit).
+          META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in an integration lane"; exit 1; }
+          if [[ "${META_ROW}" == "true" ]]; then
+            export CARGO_BUILD_JOBS=1
+          fi
           if [[ -n "${TESTS}" ]]; then
             read -r -a test_flags <<<"${TESTS}"
           else
@@ -2191,6 +2261,62 @@ jobs:
           # timeout overrides in .config/nextest.toml; their durations stay visible.
           ./scripts/repo-cargo nextest run ${PACKAGES} "${test_flags[@]}" --profile ci-pr \
             --no-tests=fail --no-fail-fast --status-level slow --final-status-level slow
+
+      # Memory, swap and disk after a meerkat-meta row's tests (see main-unit).
+      - name: Show memory after the tests (meerkat-meta rows)
+        if: ${{ always() && contains(matrix.packages, '-p meerkat-meta') }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          nproc
+          free -m
+          if [[ -d /mnt ]]; then
+            df -h / /mnt
+          else
+            df -h /
+          fi
+          swapon --show || true
+          echo "Since boot, in pages of $(getconf PAGESIZE) bytes:"
+          grep -E '^(pswpin|pswpout|oom_kill) ' /proc/vmstat || true
+          if [[ -r /proc/pressure/memory ]]; then
+            cat /proc/pressure/memory
+          fi
+          vmstat_log="${RUNNER_TEMP}/meta-unit-vmstat.log"
+          if [[ -f "${vmstat_log}" ]]; then
+            awk '
+              $1 ~ /^[0-9]+$/ {
+                if (line == "" || $3 + 0 > peak) { peak = $3 + 0; line = $0 }
+                if (low == "" || $4 + 0 < low) low = $4 + 0
+              }
+              END {
+                if (line != "") printf "Most swap in use: %d KiB. Least free memory: %d KiB. The sample with the most swap:\n%s\n", peak, low, line
+              }
+            ' "${vmstat_log}"
+            # Memory in use at each sample: the runner's memory less what is
+            # free, in buffers and in the page cache, plus what is in swap.
+            # A peak above 14 GiB is a warning on the job, never a failure:
+            # a compile of meerkat-meta grows with the crate (for the unit
+            # rows, UNIT_SPLIT_PACKAGES in scripts/ci-cargo-lanes.mjs holds
+            # the measured figures and the part count to raise), and a row
+            # that reaches the runner's memory is lost without a log.
+            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '
+              $1 ~ /^[0-9]+$/ {
+                used = total - $4 - $5 - $6 + $3
+                if (used > peak) peak = used
+              }
+              END {
+                if (total + 0 == 0 || peak + 0 == 0) exit
+                printf "Most memory in use: %.2f GiB of %.2f GiB (free, buffers and cache left out, swap added).\n", peak / 1048576, total / 1048576
+                if (peak > 14 * 1048576) {
+                  printf "::warning title=Meta row memory::%.2f GiB in use at the peak, above 14 GiB on a runner of %.2f GiB: a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost\n", peak / 1048576, total / 1048576
+                }
+              }
+            ' "${vmstat_log}"
+            echo "::group::vmstat every 30 seconds"
+            cat "${vmstat_log}"
+            echo "::endgroup::"
+          fi
 
       - name: Upload sccache server log
         if: ${{ always() }}
@@ -4375,6 +4501,7 @@ jobs:
           MCP_CONFINEMENT_POSITIVE: ${{ needs.changes.outputs.mcp_confinement_positive }}
           DEFERRED_TO_PUSH: ${{ needs.changes.outputs.deferred_to_push }}
           READER_NOT_RUN: ${{ needs.changes.outputs.reader_not_run }}
+          READER_WHOLE_LIBRARY: ${{ needs.changes.outputs.reader_whole_library }}
           SDK_HOST: ${{ needs.changes.outputs.sdk_host }}
           BAZEL_GRAPH: ${{ needs.changes.outputs.bazel_graph }}
           EXAMPLES_BROWSER: ${{ needs.changes.outputs.examples_browser }}
@@ -4472,6 +4599,12 @@ jobs:
           fi
           if [[ -n "${READER_NOT_RUN}" ]]; then
             echo "::notice::readers of changed files that need live-provider credentials run in no CI lane: ${READER_NOT_RUN}"
+          fi
+          # A reader row the planner could not place in a part of a library
+          # whose tests compile in parts builds the whole library test binary
+          # (the plan's reader_whole_library, each row with its reason).
+          if [[ -n "${READER_WHOLE_LIBRARY}" ]]; then
+            echo "::warning title=Reader row builds a whole library test binary::a reader row keeps the whole library test binary of a package whose library tests compile in parts: ${READER_WHOLE_LIBRARY}"
           fi
           echo "changes=${CHANGES_RESULT} fmt-governance=${FMT_GOVERNANCE_RESULT} ci-lanes-selftest=${CI_LANES_SELFTEST_RESULT} path-classifier-selftest=${PATH_CLASSIFIER_SELFTEST_RESULT} ratchets=${RATCHETS_RESULT} governance-gates=${GOVERNANCE_GATES_RESULT} tlc-audits=${TLC_AUDITS_RESULT}"
           echo "clippy=${CLIPPY_RESULT} unit=${UNIT_RESULT} governed-jsonl=${GOVERNED_JSONL_RESULT} mcp-confinement-positive=${MCP_CONFINEMENT_POSITIVE_RESULT} integration=${INTEGRATION_RESULT} (${INTEGRATION_COUNT} suites) closure-tests=${CLOSURE_TESTS_RESULT} (${CLOSURE_TEST_COUNT} rows, ${HOOK_BINARY_COUNT} hook binaries, ${HOOK_RETAINED_COUNT} of them lib binaries left to the main and nightly unit lanes, ${TEST_SCOPE_COUNT}-package scope) main-unit=${MAIN_UNIT_RESULT} closure-check=${CLOSURE_CHECK_RESULT} rustdoc=${RUSTDOC_RESULT} feature-check=${FEATURE_CHECK_RESULT} wasm-check=${WASM_CHECK_RESULT} sdk-host=${SDK_HOST_RESULT} example-web=${EXAMPLE_WEB_RESULT} wasm-timers=${WASM_TIMERS_RESULT} bazel-graph=${BAZEL_GRAPH_RESULT}"
@@ -4816,9 +4949,11 @@ jobs:
         # stagger job, the stagger job's. The budgets:
         #   - execution path <= CI_MAX_EXEC_SECONDS: fails (exec_over_budget)
         #   - terminal minus path queue <= CI_MAX_TERMINAL_SECONDS: fails
-        #     (runaway); runner queue never counts toward a failure
-        #   - critical-path queue >= CI_QUEUE_WARN_SECONDS: warns
-        #     (queue_delayed), never fails
+        #     (runaway); runner queue never counts toward a failure, and
+        #     neither does the wait before the attempt's first job was
+        #     created (held), when it is 30 s or more
+        #   - critical-path queue, or that wait, >= CI_QUEUE_WARN_SECONDS:
+        #     warns (queue_delayed), never fails
         # Run times belong to the job, so re-running only this gate cannot
         # launder an execution overrun. Terminals use per-attempt clocks: a
         # re-run lane gets a fresh clock, a carried-over lane keeps its own
@@ -4878,6 +5013,13 @@ jobs:
 
           API_RETRY_DELAYS = [int(delay) for delay in os.environ.get("API_RETRY_DELAYS", "").split()]
           SERVER_ERROR = re.compile(r"HTTP 5\d\d")
+          # An attempt whose first job was created less than this many seconds
+          # after the attempt started reads as not held. The Actions service
+          # creates an ordinary run's first job a second or two after the attempt
+          # starts (0 to 2 s on the pull request runs of 2026-11-29 and 30), and
+          # such a run prints and decides exactly as it did before the wait was
+          # read: those seconds stay in the ceiling's figure.
+          HELD_FLOOR_SECONDS = 30
 
 
           def api(path):
@@ -4957,14 +5099,18 @@ jobs:
                   page = api(f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}")[0]
                   attempt_starts.append((n, ts(page["run_started_at"])))
 
+              listings = {}
+
               def attempt_jobs(n):
-                  return [
-                      job
-                      for page in api(
-                          f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
-                      )
-                      for job in page["jobs"]
-                  ]
+                  if n not in listings:
+                      listings[n] = [
+                          job
+                          for page in api(
+                              f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
+                          )
+                          for job in page["jobs"]
+                      ]
+                  return listings[n]
 
               def ran_in(started):
                   number, clock = attempt_starts[0]
@@ -5019,6 +5165,39 @@ jobs:
                           "conclusion": job["conclusion"],
                       }
                   )
+
+              # An attempt's clock starts when the run is requested, but its
+              # first job is created only when the Actions service lets the run
+              # in. Until then the attempt has no job: nothing of it runs and
+              # nothing of it waits for a runner (Meta CI run 46417545300: first
+              # job created 1209 s after the run started, 26 s of execution in
+              # all, verdict runaway at 1235 s). Those seconds are the attempt's
+              # held time. They are read from the attempt's own job listing, over
+              # the jobs that started in that attempt (a listing gives a job it
+              # carried over the re-run's creation time): the earliest creation
+              # time among them. That is the attempt's first job as long as the
+              # jobs that wait for no other job are created together when the
+              # run is let in and one of them starts, which is how the service
+              # creates jobs and is not judged here. A listing that names a job
+              # of the attempt as created after it started does not hold that
+              # attempt's creation times, and the attempt then reads as not held;
+              # so does one whose first job came within HELD_FLOOR_SECONDS.
+              clocks = dict(attempt_starts)
+              held = {}
+              for lane in lanes:
+                  ran = lane["attempt"]
+                  if ran not in held:
+                      own = [
+                          (ts(job["created_at"]), ts(job["started_at"]))
+                          for job in attempt_jobs(ran)
+                          if job.get("created_at") and job.get("started_at") and ran_in(ts(job["started_at"]))[0] == ran
+                      ]
+                      held[ran] = 0
+                      if own and all(created <= started for created, started in own):
+                          wait = int((min(created for created, _ in own) - clocks[ran]).total_seconds())
+                          if wait >= HELD_FLOOR_SECONDS:
+                              held[ran] = wait
+                  lane["held"] = held[ran]
               return lanes
 
 
@@ -5071,8 +5250,9 @@ jobs:
               )
               # The runaway ceiling is measured without runner queue: the
               # 40-job account cap is shared, so queue is reported, never
-              # budgeted.
-              lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"])
+              # budgeted. Neither is the attempt's held time, before its first
+              # job existed.
+              lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
 
           # Lanes that also wait for other lanes (LANE_UPSTREAMS; this
           # workflow's lanes wait for none and leave it unset; Meta CI, which
@@ -5111,7 +5291,7 @@ jobs:
                       lane["path_queued"] = lane["queued"] + (
                           longest["path_queued"] if longest["attempt"] == lane["attempt"] else 0
                       )
-                      lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"])
+                      lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
                       extended = True
               if not extended:
                   break
@@ -5141,6 +5321,7 @@ jobs:
           exec_path = exec_critical["exec_path"]
           terminal = critical["terminal"]
           queued = critical["path_queued"]
+          held = critical["held"]
           exec_terminal = runaway_critical["exec_terminal"]
 
           # The verdict is the measurement; only pull requests fail on it.
@@ -5148,7 +5329,7 @@ jobs:
               verdict_type = "runaway"
           elif exec_path > max_exec:
               verdict_type = "exec_over_budget"
-          elif queued >= queue_warn:
+          elif queued >= queue_warn or held >= queue_warn:
               verdict_type = "queue_delayed"
           else:
               verdict_type = "within_budget"
@@ -5171,17 +5352,34 @@ jobs:
               f"timeout-minutes bounds it."
               for lane in outside
           ]
+          # What a held attempt's lines add; an attempt that was not held
+          # prints what it always printed.
+          def before_first(lane):
+              return f" and {lane['held']} s before the attempt's first job was created" if lane["held"] else ""
+
+          left_out = "runner queue" + (
+              " and the wait for the attempt's first job" if runaway_critical["held"] else ""
+          )
+          held_notes = [
+              f"Attempt {ran}: of its jobs that started, the first was created {seconds} s after the attempt "
+              f"started. The ceiling and the table's last time column leave those seconds out, as they leave "
+              f"out runner queue."
+              for ran, seconds in sorted({lane["attempt"]: lane["held"] for lane in lanes}.items())
+              if seconds
+          ]
           verdict = (
               f"Lane execution: {exec_path}/{max_exec} s (execution critical path: {exec_critical['name']}); "
               f"push-to-terminal: {terminal} s (critical path: {critical['name']}, "
-              f"attempt {critical['attempt']}, {queued} s of it runner queue); "
-              f"push-to-terminal excluding runner queue: {exec_terminal}/{max_terminal} s "
+              f"attempt {critical['attempt']}, {queued} s of it runner queue{before_first(critical)}); "
+              f"push-to-terminal excluding {left_out}: {exec_terminal}/{max_terminal} s "
               f"(critical path: {runaway_critical['name']}); "
               f"slowest lane: {slowest['name']}, ran {slowest['duration']} s; verdict: {verdict_type}"
               + "".join(f"; outside the budget: {lane['name']}, ran {lane['duration']} s" for lane in outside)
           )
           print(verdict)
           print("\n".join(table))
+          for note in held_notes:
+              print(note)
           for note in outside_notes:
               print(f"::warning title=Guard lane outside the budget::{note}")
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -5192,6 +5390,7 @@ jobs:
                       + "".join(f"Guard lane outside the budget: {note}\n\n" for note in outside_notes)
                       + "\n".join(table)
                       + "\n"
+                      + "".join(f"\n{note}\n" for note in held_notes)
                   )
           output = os.environ.get("GITHUB_OUTPUT")
           if output:
@@ -5201,6 +5400,7 @@ jobs:
                       f"terminal_seconds={terminal}\n"
                       f"terminal_excluding_queue_seconds={exec_terminal}\n"
                       f"queue_seconds={queued}\n"
+                      f"held_seconds={held}\n"
                       f"budget_verdict={verdict_type}\n"
                       "guard_lanes_outside_budget="
                       + json.dumps(
@@ -5224,6 +5424,12 @@ jobs:
                   f"runners on the critical path (classification included); runner queue is reported, "
                   f"not budgeted."
               )
+          if held >= queue_warn:
+              print(
+                  f"::warning title=CI run held before its first job::attempt {critical['attempt']}'s first "
+                  f"job was created {held} s after the attempt started ({critical['name']} is on the critical "
+                  f"path); the wait is reported, not budgeted."
+              )
           failed = False
           if enforce and exec_path > max_exec:
               print(
@@ -5235,8 +5441,9 @@ jobs:
           if enforce and exec_terminal > max_terminal:
               print(
                   f"::error::CI exceeded the {max_terminal}-second push-to-terminal runaway ceiling "
-                  f"excluding runner queue ({exec_terminal} s; critical path {runaway_critical['name']}, "
-                  f"which also waited {runaway_critical['path_queued']} s for runners, not counted)."
+                  f"excluding {left_out} ({exec_terminal} s; critical path {runaway_critical['name']}, "
+                  f"which also waited {runaway_critical['path_queued']} s for runners"
+                  f"{before_first(runaway_critical)}, not counted)."
               )
               failed = True
           if failed:

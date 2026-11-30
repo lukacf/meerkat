@@ -24,12 +24,14 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use crate::input_state::InputLifecycleState;
 
 mod acknowledged_before_registration;
+mod ephemeral_input_row_never_bound;
 mod next_request;
 mod next_request_recovery;
 mod recall;
 mod recycle_beside_a_steer;
 mod request_only_context;
 mod requester;
+mod resumed_run_not_replayed;
 mod waits_across_a_restart;
 
 /// How long a test makes the runner's append record lag the boundary take.

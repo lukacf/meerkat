@@ -712,6 +712,105 @@ the [Mobs guide](/guides/mobs#flows)). `send_request` remains the correlated
 ask/reply protocol for its closed intent set, not a general "ask a peer and
 block" call.
 
+### When a peer ends an accepted input
+
+A peer that accepted a request or a plain message and then ended it before a
+run finished with it answers the sender once, with one of two outcomes
+(`ended_without_run`, `ended_unfinished`; see
+[Comms concepts](/concepts/comms)). This section lists where a receiving
+session ends for that answer, and what is not promised.
+
+An input that a committed round of a run had already applied is answered, as
+`ended_unfinished`, only when its session ends before it replied. A session
+ends at:
+
+- a retire of its runtime, also one whose later step fails;
+- the sweep of a retired runtime's pending inputs, once its durable step has
+  succeeded and its publication has been prepared;
+- a destroy of its runtime, once every step of it has succeeded;
+- a stop of its runtime that leaves the registration standing;
+- an unregister of its registration, whose teardown stops the runtime, also
+  the one the runtime starts itself when an executor reports that its session
+  requires teardown and the loop exits.
+
+Each of these runs a pass that sends what is owed. The pass of a retire, of a
+stop and of an unregister runs in work the runtime owns. The pass of a
+destroy and of the sweep runs in the future that called it, once the
+publication of the inputs it ended has returned.
+
+A mob's retirement of a member ends the member's session through these, and
+so does a respawn that seats the successor on a new session: a sender reads
+at such a respawn what it reads at a retirement, and the successor holds none
+of the retired incarnation's records and answers nothing for them. A respawn
+that keeps the member's session retires and destroys no session. It cancels
+the member's current run, which is no end, then releases the old
+incarnation's registration by an unregister (the last entry above) and keeps
+the session for the successor. Where the session commits each round, that
+unregister keeps the eligible queued inputs queued for the successor's first
+wake; every other input ends stopped. A seat session that no build created
+has no registration, and a mob without a runtime adapter unregisters none:
+nothing is ended or sent then.
+
+These are not ends, and the session's record of such an input stands: a
+reset, the recall of one queued input (which ends that input and no other), a
+cancelled run, a run that was resumed and then failed (the runtime settles it
+in the process), the replacement of the runtime's executor, and a recycle.
+
+What is not promised. The answer tells a sender what became of its input when
+it arrives. It is not a delivery promise, and a sender that reads nothing has
+learned nothing about its input.
+
+- An owed answer is held in memory. It stops being owed when the receiving
+  runtime claims it to send it, before the transport is tried: when the
+  input's own end is observed, or in the pass an end of its session runs.
+  A claimed answer's send is tried once, no timer sends what stays owed, and
+  no store holds it.
+- That pass is bounded at 5 seconds. An answer whose send is in flight when
+  the bound is reached is already claimed: it is not owed any more and its
+  send is not repeated. The send is cut where it stands, and the runtime
+  that owed the answer does not learn whether it reached the peer. An answer
+  the pass had not reached stays owed and is sent at the next end of the
+  same registration, if one comes.
+- An input whose run failed and that went back to its lane has not ended,
+  and the peer's record stands. Its delivery has no waiter left to observe a
+  later end: when it ends while its session lives on, its answer is owed and
+  is sent at the session's next end, if one comes. The same holds for an
+  input whose run a store fence gap suspended. Its waiter was answered at the
+  suspension, and the run resumes in the same process with the peer's record
+  standing: when the input then ends while its session lives on, for one
+  because the resumed run failed, its answer is owed and is sent at the
+  session's next end, if one comes.
+- A session whose comms drain serves no runtime runs no pass.
+- A stop whose cleanup fails runs no pass: what is still owed then is sent at
+  a retry of the stop or at the registration's next end, if one comes. An
+  unregister that fails after it has stopped the session's comms drain has no
+  runtime left to send through, also at its retry.
+- A sweep of a retired runtime whose durable step fails or ends before it
+  answers, or whose publication cannot be prepared, runs no pass: what is
+  owed then is sent at the registration's next end, if one comes. A sweep
+  that is refused before it starts (the runtime is not retired, its
+  registration is gone, or the session is degraded) ends no input and runs no
+  pass.
+- A destroy whose step fails after its durable commit (the archival of the
+  inputs it ended fails, the session's own transition is not applied, or the
+  publication of those inputs cannot be prepared or fails), or whose task
+  ends before it answers, runs no pass: what is owed then stays owed, unsent,
+  unless a later end of the same registration runs its pass.
+- A destroy or a sweep of a retired runtime whose calling future is dropped
+  before the pass leaves what it ended committed and runs no pass: what is
+  owed then stays owed, unsent, unless a later end of the same registration
+  runs its pass.
+- An archive of a session that has no registration in the process retires a
+  registration loaded from the store for the archive. It holds no record of
+  the peers the session's inputs came from, and it is removed again before
+  the pass, which then sends nothing.
+- Degraded reload. A registration that needs a durability reload is discarded
+  with no stop, retire or unregister, and the senders of the inputs it had
+  accepted read nothing: nothing is sent at the discard, and the registration
+  loaded from the store in its place holds no record of the peers those
+  inputs came from, so it owes nothing when it ends them. This is a limit of
+  the same class as a restart.
+
 ## Inbox
 
 The `Inbox` (`crates/meerkat-comms/src/inbox.rs`) is a bounded queue (default capacity: 1024) with a `Notify` mechanism for waking waiting tasks.

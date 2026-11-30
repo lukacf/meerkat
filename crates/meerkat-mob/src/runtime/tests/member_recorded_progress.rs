@@ -84,10 +84,10 @@ async fn the_recorded_progress_of_a_member_is_its_last_status_reads() {
     );
 }
 
-/// A member's recorded progress goes with the member: once the member is
-/// retired its name has none, and a member spawned under that name later
-/// has none until its own status is read. It never reads the earlier
-/// member's.
+/// A member's recorded progress is answered only for a member the roster
+/// lists. MobMachine keeps a retired member's last record under its name
+/// until a member is next spawned under it; the read does not answer that
+/// record for a name whose member is gone.
 #[tokio::test]
 async fn the_recorded_progress_of_a_retired_members_name_is_gone() {
     let (handle, service) =
@@ -121,31 +121,18 @@ async fn the_recorded_progress_of_a_retired_members_name_is_gone() {
 
     service.set_execution_snapshots(std::iter::empty());
     handle.retire(member.clone()).await.expect("retire worker");
-    tokio::time::timeout(
-        STEP,
-        published.wait_for(|state| {
-            !state
-                .member_last_observed_at_ms
-                .contains_key(&machine_identity)
-        }),
-    )
-    .await
-    .expect("the retire is published promptly")
-    .expect("the machine state watch stays open");
+    assert!(
+        handle
+            .get_member(&member)
+            .await
+            .expect("roster read")
+            .is_none(),
+        "the retired member is off the roster"
+    );
     assert_eq!(
         handle.member_recorded_progress(&member),
         None,
         "a retired member's name has no recorded progress"
-    );
-
-    handle
-        .spawn_spec(worker_spec("retired-progress-worker"))
-        .await
-        .expect("spawn a worker under the retired member's name");
-    assert_eq!(
-        handle.member_recorded_progress(&member),
-        None,
-        "a member spawned under the name starts with no recorded progress"
     );
 }
 

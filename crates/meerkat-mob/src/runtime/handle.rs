@@ -18792,9 +18792,14 @@ impl MobHandle {
     /// read ([`Self::member_status`]), so this is as fresh as the last such
     /// read; `last_progress_at_ms` says when the member last advanced. `None`
     /// when the machine holds no observation of the member: it was never
-    /// read, or the mob holds no member under the name. A member the machine
-    /// holds Dormant has no run open here and reads as [`Self::member_status`]
-    /// reads it, with no observation needed.
+    /// read, or the mob holds no member under the name. The machine keeps a
+    /// retired member's last record under its name until a member is next
+    /// spawned under it, so the record is answered only for a member the
+    /// roster lists: a retired member's name reads `None`. The roster is
+    /// read without waiting, and a call that meets it while it is being
+    /// written answers `None` too. A member the machine holds Dormant has no
+    /// run open here and reads as [`Self::member_status`] reads it, with no
+    /// observation needed.
     ///
     /// Observation only: nothing that decides routing, admission or
     /// membership reads this.
@@ -18811,6 +18816,13 @@ impl MobHandle {
             return Some(super::actor::dormant_member_progress(&state, &dsl_identity));
         }
         state.member_last_observed_at_ms.get(&dsl_identity)?;
+        // MobMachine keeps the last record under a name until a member is
+        // next spawned, recovered, seated or rotated under it, so a retired
+        // member's name still holds the retired member's record. Only a
+        // member the roster lists is answered. A roster that is being
+        // written cannot be read without waiting: this call then answers
+        // `None`.
+        self.roster.try_read().ok()?.get(member)?;
         let run_state = if state
             .member_run_open
             .get(&dsl_identity)

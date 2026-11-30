@@ -115,16 +115,22 @@ starter's work may still be resumed; it does not itself record that an end
 was already handed over.
 
 A job's end waits for its governed turn. A session keeps a bounded number of
-its ended operations. From the moment a job of a governed run ends, and until
-a turn has taken that end or the delivery owner has refused it for good, the
+its ended operations. From the moment a job of a governed run ends with an end
+its running attempt observed (completed, failed, or a cancellation the attempt
+applied), and until a turn has taken that end or the delivery owner has
+refused it for good, the
 session keeps the ended job and its completion past that bound: while the end
 waits to be handed over, while its delivery waits for the delivery owner, and
 after its admission until its turn starts. So the delivery owner can still
 confirm the end however many of the session's other operations end in the
 meantime, a later end that waits behind an earlier delivery is still handed
 over, and a turn that starts first still reports the end. What is kept past
-the bound is the agent's own ended jobs whose end no turn has taken and whose
-delivery was not refused; one turn takes every such end at once.
+the bound is the agent's own ended jobs with such an end, whose end no turn
+has taken and whose
+delivery was not refused; one turn takes every such end at once, and they
+leave when the session's next operation ends. An end the attempt did not
+observe (a lost worker, a job that needs attention) starts no turn and is not
+kept.
 
 An end that a turn reports only by the ordinary notice has two limits. If
 the host is killed in that turn, the end is reported again after the restart,

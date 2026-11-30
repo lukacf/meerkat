@@ -4642,7 +4642,7 @@ mod tests {
                     "next_actions": ["Run the legs."],
                 }),
             ),
-            answer_row(&run, "noted"),
+            answer_row(Some(&run), "noted"),
             user("the next action changed"),
             handover_call_row(&run, "h2"),
             handover_receipt_row(
@@ -4652,7 +4652,7 @@ mod tests {
             // Refused: its result is an error, whatever the model asked.
             handover_call_row(&run, "h3"),
             failed_result_row("h3"),
-            answer_row(&run, "done"),
+            answer_row(Some(&run), "done"),
             // Kept by this fold.
             user("later"),
             handover_call_row(&run, "h4"),
@@ -4703,7 +4703,7 @@ mod tests {
                 "h1",
                 serde_json::json!({"decisions": ["Ship it."], "ids": []}),
             ),
-            answer_row(&run, "noted"),
+            answer_row(Some(&run), "noted"),
         ];
         let carried = carried_handover(&messages, &discard_all_but(&messages, &[]))
             .expect("the fold carries the handover on");
@@ -4726,6 +4726,164 @@ mod tests {
             })),
             Some(untouched)
         );
+    }
+
+    /// The summary row of a rebuild holds its text alone when the fold
+    /// carries no handover, and its text followed by exactly the handover's
+    /// block when it does. The rebuild's summary and its row in the rebuilt
+    /// transcript hold the same content either way.
+    #[test]
+    fn the_summary_row_holds_its_text_alone_or_its_text_and_exactly_the_handover_block() {
+        let run = crate::lifecycle::RunId::new();
+        let text =
+            crate::types::ContentBlock::text_vec(format!("{COMPACTION_SUMMARY_PREFIX}the summary"));
+        // A rebuild that folds every row into the one summary row.
+        let rebuild = |messages: &[Message]| CompactionResult {
+            messages: vec![summary_row("the summary")],
+            summary: CompactionSummary::new(0, summary_row("the summary")),
+            retained: Vec::new(),
+            discarded: discard_all_but(messages, &[]),
+        };
+        let content_of = |message: &Message| match message {
+            Message::User(row) => row.content.clone(),
+            other => panic!("the summary row is a user row: {other:?}"),
+        };
+
+        let without = vec![user("first"), answer_row(Some(&run), "ok")];
+        let carried = carry_handover(&without, rebuild(&without)).unwrap();
+        assert_eq!(content_of(&carried.messages[0]), text);
+        assert_eq!(content_of(&carried.summary.message), text);
+
+        let with = vec![
+            user("first"),
+            handover_call_row(&run, "h1"),
+            handover_receipt_row(
+                "h1",
+                serde_json::json!({"obligations": ["Answer the owner."]}),
+            ),
+            answer_row(Some(&run), "ok"),
+        ];
+        let carried = carry_handover(&with, rebuild(&with)).unwrap();
+        let content = content_of(&carried.messages[0]);
+        assert_eq!(content.len(), 2, "the text and one block: {content:?}");
+        assert_eq!(content[..1], text[..]);
+        assert_eq!(
+            content[1]
+                .structured_data()
+                .map(|data| serde_json::from_str::<serde_json::Value>(data.get()).unwrap()),
+            Some(serde_json::json!({"handover": {"obligations": ["Answer the owner."]}}))
+        );
+        assert_eq!(content_of(&carried.summary.message), content);
+    }
+
+    /// The types a released reader reads a user row with, copied from the
+    /// last release (`MessageWire`, `UserMessage`, `TranscriptUserRole` and
+    /// `ContentBlock` of `types.rs`): the same tags, the same closed sets,
+    /// content as a string or a list of blocks. The payload of the block
+    /// kinds a summary row never holds is not modelled.
+    #[allow(dead_code)]
+    mod released_reader {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "role", rename_all = "snake_case")]
+        pub(super) enum Row {
+            User(UserRow),
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(super) struct UserRow {
+            pub(super) content: Content,
+            #[serde(default)]
+            pub(super) transcript_role: Role,
+        }
+
+        #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(super) enum Role {
+            #[default]
+            Conversational,
+            CompactionSummary,
+            InjectedContext,
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(untagged)]
+        pub(super) enum Content {
+            Text(String),
+            Blocks(Vec<Block>),
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub(super) enum Block {
+            Text { text: String },
+            Image(serde_json::Value),
+            Video(serde_json::Value),
+            Structured { data: serde_json::Value },
+            SkillContext(serde_json::Value),
+        }
+    }
+
+    /// A released reader reads a summary row that carries a handover: the
+    /// row is stored with the tags and the block kinds the last release
+    /// declares and with nothing else, so that reader's types take it, with
+    /// the handover as a structured block after the text. It does not know
+    /// to carry the block: its own next compaction replaces the row by one
+    /// that holds a summary's text only.
+    #[test]
+    fn a_released_reader_reads_a_summary_row_that_carries_a_handover() {
+        let handover = crate::compact::CompactionHandover {
+            obligations: vec!["Answer the release owner.".to_string()],
+            ids: vec![crate::compact::HandoverId {
+                label: "work item".to_string(),
+                id: "work_1".to_string(),
+            }],
+            ..Default::default()
+        };
+        let mut row =
+            UserMessage::compaction_summary(format!("{COMPACTION_SUMMARY_PREFIX}the summary"));
+        row.content.push(handover.summary_block().unwrap());
+        let stored = serde_json::to_value(Message::User(row)).unwrap();
+
+        // The stored form, member for member.
+        let block = serde_json::json!({
+            "handover": {
+                "obligations": ["Answer the release owner."],
+                "ids": [{"label": "work item", "id": "work_1"}],
+            }
+        });
+        assert_eq!(stored["role"], "user");
+        assert_eq!(stored["transcript_role"], "compaction_summary");
+        assert_eq!(
+            stored["content"],
+            serde_json::json!([
+                {"type": "text", "text": format!("{COMPACTION_SUMMARY_PREFIX}the summary")},
+                {"type": "structured", "data": block},
+            ])
+        );
+
+        // The released reader's types take it.
+        let released_reader::Row::User(read) =
+            serde_json::from_value::<released_reader::Row>(stored).unwrap();
+        assert_eq!(
+            read.transcript_role,
+            released_reader::Role::CompactionSummary
+        );
+        match read.content {
+            released_reader::Content::Blocks(blocks) => match blocks.as_slice() {
+                [
+                    released_reader::Block::Text { text },
+                    released_reader::Block::Structured { data },
+                ] => {
+                    assert_eq!(text, &format!("{COMPACTION_SUMMARY_PREFIX}the summary"));
+                    assert_eq!(data, &block);
+                }
+                other => panic!("the text and the structured block: {other:?}"),
+            },
+            released_reader::Content::Text(text) => {
+                panic!("a row with two blocks is stored as a list: {text}")
+            }
+        }
     }
 
     fn named(calls: Vec<FoldedCall>) -> FoldedCalls {

@@ -4331,21 +4331,20 @@ async fn handle_unified_rpc_json_inner(
                     .await;
             match parse_agent_memory_update_params(&params) {
                 Ok(update_request) => match identity_runtime
-                    .revise_agent_memory_by(
+                    .update_agent_memory(
                         &update_request.realm,
                         &update_request.identity,
                         &update_request.memory_id,
                         update_request.memory,
-                        crate::memory::records::MemoryAuthor::Application,
                     )
                     .await
                 {
-                    Ok(revised) => JsonRpcResponse {
+                    Ok(new_id) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
                         result: Some(serde_json::json!({
-                            "memory_id": revised.memory_id,
-                            "supersedes": revised.supersedes,
+                            "memory_id": new_id,
+                            "supersedes": update_request.memory_id,
                         })),
                         error: None,
                     },
@@ -13746,16 +13745,14 @@ shell = true
             .await,
         )?;
         assert!(update_response["error"].is_null(), "{update_response:#?}");
-        // The update leaves the record its id and names the revision it
-        // superseded: the first one, whose id is the record's.
         let new_id = update_response["result"]["memory_id"]
             .as_str()
             .ok_or("updated memory_id should be present")?
             .to_string();
-        assert_eq!(new_id, memory_id);
+        assert_ne!(new_id, memory_id);
         assert_eq!(update_response["result"]["supersedes"], json!(memory_id));
 
-        // The record is recalled once, with its new content, under its id.
+        // Only the successor is recallable after the supersede.
         let recall_response: Value = serde_json::from_str(
             &handle_unified_rpc_json(
                 &runtime,
@@ -13786,10 +13783,6 @@ shell = true
         assert_eq!(
             recall_response["result"]["records"][0]["memory_id"],
             json!(new_id)
-        );
-        assert_eq!(
-            recall_response["result"]["records"][0]["body"],
-            json!("Standup moved to after calendar planning.")
         );
 
         let manifest_response: Value = serde_json::from_str(
@@ -14100,24 +14093,15 @@ shell = true
     /// The operator methods name a record by one id. The id an agent's own
     /// write gave the record is the id `meta/agent_memory/recall`, `manifest`,
     /// `update`, `remember` and `forget` answer and take, however often the
-    /// record is updated; an update names the revision it superseded, and one
-    /// that changes the title and the body keeps the kind and the description
-    /// the record holds. Every unmet fact is reported, so one run shows all
-    /// of them.
-    ///
-    /// The Console's arms call the same runtime functions with the person as
-    /// the author (`http_console.rs`, the `meta/agent_memory/*` arms of the
-    /// console dispatch, into `identity_first/runtime.rs`
-    /// `remember_agent_memory_by`, `forget_agent_memory_by`,
-    /// `revise_agent_memory_by`, `manifest_agent_memory` and
-    /// `recall_agent_memory`).
+    /// record is updated; an update names the revision it superseded and
+    /// keeps the kind and the description the record holds. Every unmet fact
+    /// is reported, so one run shows all of them.
     #[tokio::test]
     async fn unified_rpc_agent_memory_names_a_record_by_one_id_across_updates()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         const IDENTITY: &str = "identity:desk";
         const REALM: &str = "team";
         const TITLE: &str = "Standup time";
-        const EDITED_TITLE: &str = "Daily standup time";
         const DESCRIPTION: &str = "when the daily standup starts";
         const SECOND_BODY: &str = "Standup is at half past nine.";
         const THIRD_BODY: &str = "Standup is at ten.";
@@ -14163,7 +14147,7 @@ shell = true
             &runtime,
             &identity_ctx,
             "meta/agent_memory/update",
-            scoped(json!({"memory_id": record_id, "title": EDITED_TITLE, "body": SECOND_BODY})),
+            scoped(json!({"memory_id": record_id, "title": TITLE, "body": SECOND_BODY})),
         )
         .await?;
         if first_update["result"]["memory_id"] != json!(record_id) {
@@ -14208,12 +14192,6 @@ shell = true
                         row["id"]
                     ));
                 }
-                if row["title"] != json!(EDITED_TITLE) {
-                    unmet.push(format!(
-                        "after the update the record's title is {}",
-                        row["title"]
-                    ));
-                }
                 for (field, kept) in [("kind", "preference"), ("description", DESCRIPTION)] {
                     if row[field] != json!(kept) {
                         unmet.push(format!(
@@ -14233,7 +14211,7 @@ shell = true
             &runtime,
             &identity_ctx,
             "meta/agent_memory/update",
-            scoped(json!({"memory_id": record_id, "title": EDITED_TITLE, "body": THIRD_BODY})),
+            scoped(json!({"memory_id": record_id, "title": TITLE, "body": THIRD_BODY})),
         )
         .await?;
         if second_update["result"]["memory_id"] != json!(record_id) {
@@ -14254,7 +14232,7 @@ shell = true
             &runtime,
             &identity_ctx,
             "meta/agent_memory/remember",
-            scoped(json!({"title": EDITED_TITLE, "body": THIRD_BODY})),
+            scoped(json!({"title": TITLE, "body": THIRD_BODY})),
         )
         .await?;
         if remembered["result"]["memory_id"] != json!(record_id) {

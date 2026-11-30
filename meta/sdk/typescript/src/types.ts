@@ -621,7 +621,7 @@ export function parseAgentMemoryForgetResult(raw: unknown): AgentMemoryForgetRes
   };
 }
 
-/** Result of meta/agent_memory/update: the record's id and the version the update replaced. */
+/** Result of meta/agent_memory/update: the superseding record's id. */
 export interface AgentMemoryUpdateResult {
   readonly memoryId: string;
   readonly supersedes: string;

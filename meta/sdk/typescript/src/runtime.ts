@@ -5181,12 +5181,9 @@ export class MobHandle {
   }
 
   /**
-   * Edit a durable memory record: the new title/body/tags become the
-   * record's active content; its kind and description stay, and the earlier
-   * version stays retrievable with provenance and is no longer recalled.
-   * With the bundled store the record keeps its id: the result's `memory_id`
-   * is the record's id, and `supersedes` names the version the update
-   * replaced. An id an earlier update answered still names the record.
+   * Supersede a durable memory record within its lineage: the new
+   * title/body/tags become the active record; the prior stays retrievable
+   * with provenance and is no longer recalled.
    */
   async updateAgentMemory(
     identity: string,

@@ -1411,7 +1411,7 @@ class AgentMemoryForgetResult:
 
 @dataclass(frozen=True)
 class AgentMemoryUpdateResult:
-    """Result of meta/agent_memory/update: the record's id and the version the update replaced."""
+    """Result of meta/agent_memory/update: the superseding record's id."""
     memory_id: str
     supersedes: str
 

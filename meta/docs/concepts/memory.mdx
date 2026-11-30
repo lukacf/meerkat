@@ -231,23 +231,10 @@ or were changed since they were ranked, at most twice `k` together. None of
 the `meta/agent_memory/*` methods reads one record by its id: a host reads a
 body with a recall.
 
-**A record's id.** With the bundled store, `memory_id` (and the manifest's
-`id`) names a record, not one version of it: it is the id the record's first
-`remember` answered, and it stays the same however often the record is
-updated. It is the id the agent's own `memory` tool and the memory index in
-its context name the record by, so an id an agent wrote into a work item or a
-message names the same record for a host. `remember`, `recall`, `manifest`,
-`update` and `forget` answer that id, and `update` and `forget` take it. The
-store keeps every earlier version as a revision with an id of its own
-(`update` answers the one it superseded as `supersedes`, and the Console's
-Memory panel lists them); a revision's id names its record too wherever a
-`memory_id` is taken, so an id a caller kept from an earlier `update` answer
-still works.
-
 `meta/agent_memory/update` (`update_agent_memory`, `updateAgentMemory`)
-edits a record: the new title, body and tags become its active content, and
-its kind and description stay as they were. The record keeps its id, and the
-replaced version is no longer recalled or listed.
+replaces an active record: the new title, body and tags become a new active
+record with its own id, and the replaced one is no longer recalled or
+listed.
 
 ### Operator memory
 

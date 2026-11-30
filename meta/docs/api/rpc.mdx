@@ -4013,9 +4013,7 @@ use [`meta/agent_memory/manifest`](#meta%2Fagent_memory%2Fmanifest).
 </Accordion>
 
 The result is `{ "records": [...] }`; a record has `memory_id`, `title`,
-`body`, `tags`, `created_at_ms` and `updated_at_ms`. With the bundled store
-`memory_id` is the record's id, which stays the same across updates
-([A record's id](/concepts/memory#reading-agent-memory)).
+`body`, `tags`, `created_at_ms` and `updated_at_ms`.
 
 ### `meta/agent_memory/manifest`
 
@@ -4034,41 +4032,34 @@ bodies. The tier `full` returns every active record in one answer.
 <Accordion title="Result">
 | Field | Type | Description |
 |-------|------|-------------|
-| `records` | `object[]` | One entry per record: `id` (the record's id, the `memory_id` of the other methods), `kind`, `title`, `description`, `age_days` and, for a ranked record, `rank` |
+| `records` | `object[]` | One entry per record: `id`, `kind`, `title`, `description`, `age_days` and, for a ranked record, `rank` |
 </Accordion>
 
 ### `meta/agent_memory/update`
 
-Edit an agent memory record. The new title, body and tags become the record's
-active content; its kind and description stay as they were, and with the
-bundled store the record keeps its id. The replaced version is no longer
-recalled or listed, and with the bundled store its text stays in the store
-like a forgotten record's.
-
-With the bundled store `memory_id` names the record: the record's id, or the
-id of any earlier version of it (an id an earlier `update` answered), which
-reaches the record's active version. A `memory_id` that is unknown, names a
-record that was forgotten or is held for review, or belongs to another
-identity is refused invalid params (`-32602`). A provider that keeps no
-record ids replaces the record as a whole under a new id, and refuses a
-`memory_id` that is not active.
+Replace an active agent memory record. The new title, body and tags become a
+new active record; the replaced one is no longer recalled or listed, and
+with the bundled store its text stays in the store like a forgotten
+record's. A
+`memory_id` that is unknown, is not active (already replaced or forgotten)
+or belongs to another identity is refused invalid params (`-32602`).
 
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|
 | `identity` | `string` | yes | Durable `AgentIdentity` that owns the memory |
-| `memory_id` | `string` | yes | The record to edit |
+| `memory_id` | `string` | yes | The active record to replace |
 | `title` | `string` | yes | Short record title, max 200 bytes |
 | `body` | `string` | yes | Memory body, max 64 KiB |
 | `realm` | `string` | no | Memory realm, default `"default"` |
-| `tags` | `string[]` | no | Optional labels, max 32 entries and 64 bytes each. Without them the record has no labels, except the one that records how an agent learned the fact |
+| `tags` | `string[]` | no | Optional labels, max 32 entries and 64 bytes each |
 </Accordion>
 
 <Accordion title="Result">
 | Field | Type | Description |
 |-------|------|-------------|
-| `memory_id` | `string` | The record's id. With the bundled store it is the id the record had before the update; with a provider that keeps no record ids, the id of the new record |
-| `supersedes` | `string` | Id of the version that was the record's active one when the update was made. With a provider that keeps no record ids, the `memory_id` the request named |
+| `memory_id` | `string` | Id of the new active record |
+| `supersedes` | `string` | Id of the record it replaced |
 </Accordion>
 
 ### `meta/agent_memory/forget`
@@ -4100,13 +4091,13 @@ stays and how a realm's memory is removed.
 |-------|------|----------|-------------|
 | `identity` | `string` | yes | Durable `AgentIdentity` that owns the memory |
 | `realm` | `string` | no | Memory realm. Without one: `"default"` for the launch mob; for any other mob the request names with `mob_id` on the stdio gateway, that mob's own memory realm. A realm the request names is used as given |
-| `memory_id` | `string` | yes | The record to forget: the id `remember`, `recall` or `update` answered. With the bundled store the id of any earlier version of the record reaches the record too, and forgets it: its active version is withdrawn, not only the version the id was first given for |
+| `memory_id` | `string` | yes | Durable memory record id returned by `remember` or `recall` |
 </Accordion>
 
 <Accordion title="Result">
 | Field | Type | Description |
 |-------|------|-------------|
-| `memory_id` | `string` | With the bundled store, the id of the record that was withdrawn; the requested id when nothing was withdrawn, and with a provider that keeps no record ids |
+| `memory_id` | `string` | Requested memory id |
 | `deleted` | `boolean` | `true` when this call withdrew the record, `false` when there was nothing to withdraw: an unknown id, a record already forgotten, or a record of another identity. With the bundled store `true` means the record was marked tombstoned; its text stays in the store |
 </Accordion>
 

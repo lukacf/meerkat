@@ -158,20 +158,11 @@ async fn console_memory_write_records_person() -> TestResult {
     )
     .await;
     assert!(updated["error"].is_null(), "{updated:#}");
-    // The update leaves the record its id; the revision it wrote is the
-    // record's active one, and names the person too.
-    assert_eq!(
-        updated["result"]["memory_id"],
-        json!(memory_id),
-        "{updated:#}"
-    );
-    let actives = memory_store
-        .records_page("default", None, None, Some("active"), 8, None)
-        .await?
-        .records;
-    assert_eq!(actives.len(), 1, "one active revision after the update");
-    assert_ne!(actives[0].id, memory_id, "the update wrote a revision");
-    assert_eq!(serde_json::to_value(&actives[0].provenance.author)?, person);
+    let successor = updated["result"]["memory_id"]
+        .as_str()
+        .ok_or("the update answers the new memory id")?
+        .to_string();
+    assert_eq!(author_of(successor).await, person);
     let _ = runtime.handle().stop().await;
     Ok(())
 }

@@ -19386,7 +19386,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             };
             match parse_agent_memory_update_params(&request.params) {
                 Ok(update_request) => match identity_runtime
-                    .revise_agent_memory_by(
+                    .update_agent_memory_by(
                         &update_request.realm,
                         &update_request.identity,
                         &update_request.memory_id,
@@ -19395,11 +19395,11 @@ async fn handle_console_runtime_rpc_with_visibility(
                     )
                     .await
                 {
-                    Ok(revised) => response_value(
+                    Ok(new_id) => response_value(
                         response_id,
                         Some(json!({
-                            "memory_id": revised.memory_id,
-                            "supersedes": revised.supersedes,
+                            "memory_id": new_id,
+                            "supersedes": update_request.memory_id,
                         })),
                         None,
                     ),

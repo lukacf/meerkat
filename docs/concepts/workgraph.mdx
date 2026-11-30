@@ -199,10 +199,10 @@ did before it was cut is not known, and the ledger never reads it as done.
 
 This section describes the ledger's part: what a record reads once the
 ledger is told how the turn's input ended, and what may start after that.
-Telling the ledger is the part of the host's runtime. In this line nothing
-calls the ledger's entry for an end yet, and what a restarted runtime does
-with the cut turn's input (whether it is run again, sent again or resumed)
-is not the ledger's and is not described here.
+Telling the ledger is the part of the host's runtime: the ledger acts only
+on an end it is told of, with the facts of the input's receipt. What a
+restarted runtime does with the cut turn's input (whether it is run again,
+sent again or resumed) is not the ledger's and is not described here.
 
 For an end it is told of, the ledger's rows show:
 
@@ -218,11 +218,11 @@ For an end it is told of, the ledger's rows show:
   record stays started. If a receipt never comes, only a reconciliation
   opens it.
 
-The rows hand the ledger the receipt's facts directly: no row cuts a real
-model request, and none hands a turn over. They hand it the writer's name
-as well: in this line no service entry sends the ledger a mark that names
-its writer, a member or the operator, so which write counts as a named
-one is the part of the path that marks, not the ledger's.
+The ledger's own rows hand it the receipt's facts directly: no such row
+cuts a real model request, and none hands a turn over. They hand it the
+writer's name as well. The ledger takes that name from its caller and
+derives it from nothing: which write counts as a named one, a member's or
+the operator's, is the part of the path that marks, not the ledger's.
 
 One limit follows from how the first two cases are told apart: the ledger
 reads the count of stage attempts and nothing else. A turn the runtime
@@ -280,8 +280,9 @@ records who saw the end, never that its effects are known or safe.
 
 An operator therefore has three choices for such a record: wait for the
 next write by a named writer other than the pursuers; make such a write
-as the operator, which is a new instruction (in this line no entry names
-the operator as a writer yet: the rows build that name themselves); or
+as the operator, through a door that names the operator as its writer,
+which is a new instruction (the ledger has no such door of its own: it
+takes the name from the path that marks); or
 reconcile the named record, and acknowledge the end when the ordinary
 rule should hold again.
 

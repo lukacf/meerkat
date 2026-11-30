@@ -33,6 +33,32 @@ guides give the conditional wording for Connect 0.9.14.
 
 ## [Unreleased]
 
+### Security
+
+- `cookie` is updated from 0.18.2 to 0.18.3 for RUSTSEC-2026-0594.
+  `meerkat-connect` depends on `cookie` directly and now requires exactly
+  0.18.3; it is also taken through the `cookies` feature of `reqwest` and
+  through `cookie_store`. Of the workspace's packages only
+  `meerkat-connect` asks for it; a Cargo build of any other package alone
+  does not hold `cookie`. A build that unifies features across the
+  workspace does: a whole-workspace Cargo build and the Bazel graph build
+  one `reqwest` with the `cookies` feature, so `cookie` is linked wherever
+  `reqwest` is, as before this change and with the same features of
+  `cookie`. By RUSTSEC-2026-0594, private (encrypted) cookies were sealed
+  with a nonce drawn from `rand`'s thread-local generator, which continues
+  from the same buffered bytes on both sides of a `fork()`, so private
+  cookies sealed after a fork in two such processes under one key can
+  share a nonce; 0.18.3 obtains nonces directly from the operating system.
+  Connect does not use private cookies: no Connect crate names
+  `PrivateJar`, `cookie` is resolved with the features `percent-encode` and
+  `percent-encoding` alone
+  (`cargo tree --workspace --all-features -i cookie`), and its entry in
+  `Cargo.lock` depends on `percent-encoding`, `time` and `version_check`
+  only, with no AES-GCM or `rand` crate. What Connect calls is
+  `Cookie::parse`, `Cookie::build` and the `SameSite` and expiry
+  attributes (`src/forge.rs`, `src/paired_host.rs`,
+  `src/paired_host_device.rs`).
+
 ## [0.9.17] - 2026-11-18
 
 ### Breaking

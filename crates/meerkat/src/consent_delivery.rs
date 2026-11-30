@@ -41,7 +41,9 @@
 //! and the owner withdraws it after checking the exact parked row, receipt
 //! and destination again
 //! ([`ApprovalService::settle_consent_notice_input_ended`]). Any other
-//! report changes nothing.
+//! report changes nothing, and so does one abandonment: an input that ended
+//! with a failed resumed run, whose committed rounds may have taken it. Its
+//! consent stays parked until it expires or its owner withdraws it.
 //!
 //! There is no consent producer variant and no mirrored job table. The
 //! obligation stays owed until its receipt is recorded
@@ -471,8 +473,9 @@ impl ConsentNoticeProjector {
     /// can never be staged for a resumed run, so the owner withdraws the
     /// parked consent, after checking the exact parked row, its receipt and
     /// the full destination again under its own reservation. An input still
-    /// pending, one a run consumed (that run's close decides), and an input
-    /// or session this runtime does not know prove nothing and change
+    /// pending, one a run consumed (that run's close decides), one that
+    /// ended with a failed resumed run (its run may have taken it), and an
+    /// input or session this runtime does not know prove nothing and change
     /// nothing; the next round asks again.
     async fn settle_ended_notice_input(
         &self,
@@ -647,13 +650,26 @@ fn consent_notice_delivery(
 /// superseded or coalesced into another input, which never inherits the
 /// consent. A consumed input proves nothing here (the close of the run that
 /// consumed it decides), and neither does any other terminal.
+///
+/// One abandonment proves nothing either: an input that ended with a failed
+/// resumed run (`ResumedRunFailed`). That run continued from its committed
+/// rounds, which may have taken the input, so "never taken by a run" is not
+/// true of it. It is read as a consumed input is: nothing is concluded. No
+/// agent run scope closes for a run the runtime settled that way, so
+/// nothing else settles the consent then: it stays parked until it expires
+/// or its own owner withdraws it. It is not withdrawn because of that
+/// failure, and it is not granted by it. A notice input a run consumed and
+/// whose run a crash interrupted is in the same position.
 fn ends_notice_input(terminal: &InputTerminalOutcome) -> bool {
-    matches!(
-        terminal,
+    match terminal {
+        InputTerminalOutcome::Abandoned {
+            reason: meerkat_runtime::input_state::InputAbandonReason::ResumedRunFailed,
+        } => false,
         InputTerminalOutcome::Abandoned { .. }
-            | InputTerminalOutcome::Superseded { .. }
-            | InputTerminalOutcome::Coalesced { .. }
-    )
+        | InputTerminalOutcome::Superseded { .. }
+        | InputTerminalOutcome::Coalesced { .. } => true,
+        _ => false,
+    }
 }
 
 fn now_ms() -> u64 {
@@ -673,26 +689,35 @@ mod tests {
 
     use super::ends_notice_input;
 
-    /// Every abandonment, a supersession and a coalescing end a parked
-    /// consent's notice input; a consumption does not.
+    /// Every abandonment but one, a supersession and a coalescing end a
+    /// parked consent's notice input; a consumption does not. The one
+    /// abandonment that concludes nothing is the end of an input with a
+    /// failed resumed run: that run's committed rounds may have taken the
+    /// input, so it is read as a consumed input is, and the consent is
+    /// neither withdrawn nor granted because of it.
     #[test]
     fn only_an_input_no_run_can_take_ends_its_parked_consent() {
-        for reason in [
-            InputAbandonReason::Retired,
-            InputAbandonReason::Reset,
-            InputAbandonReason::Stopped,
-            InputAbandonReason::Destroyed,
-            InputAbandonReason::Cancelled,
-            InputAbandonReason::MaxAttemptsExhausted { attempts: 3 },
-            InputAbandonReason::NeverExecuted,
-            InputAbandonReason::ToolProcessInterrupted,
-            InputAbandonReason::RequeueExpired,
-            InputAbandonReason::ResumeRefused,
+        for (reason, ends) in [
+            (InputAbandonReason::Retired, true),
+            (InputAbandonReason::Reset, true),
+            (InputAbandonReason::Stopped, true),
+            (InputAbandonReason::Destroyed, true),
+            (InputAbandonReason::Cancelled, true),
+            (
+                InputAbandonReason::MaxAttemptsExhausted { attempts: 3 },
+                true,
+            ),
+            (InputAbandonReason::NeverExecuted, true),
+            (InputAbandonReason::ToolProcessInterrupted, true),
+            (InputAbandonReason::RequeueExpired, true),
+            (InputAbandonReason::ResumeRefused, true),
+            (InputAbandonReason::ResumedRunFailed, false),
         ] {
-            assert!(
+            assert_eq!(
                 ends_notice_input(&InputTerminalOutcome::Abandoned {
                     reason: reason.clone()
                 }),
+                ends,
                 "{reason:?}"
             );
         }

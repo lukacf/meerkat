@@ -24,6 +24,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use crate::input_state::InputLifecycleState;
 
 mod acknowledged_before_registration;
+mod ephemeral_input_row_never_bound;
 mod next_request;
 mod next_request_recovery;
 mod recall;

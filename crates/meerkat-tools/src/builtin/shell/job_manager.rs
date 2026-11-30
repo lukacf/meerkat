@@ -7790,7 +7790,8 @@ mod durable_tests {
     /// around the step could not stop it between jobs: without the check a
     /// step whose deadline had passed still asked every job. With a deadline
     /// that has passed no job is asked and each is listed as not reached;
-    /// with one that holds, and with none, every job is asked.
+    /// with one that holds every job is asked; a step without a deadline
+    /// then finds nothing left to ask.
     #[tokio::test]
     async fn the_end_of_a_sessions_jobs_asks_no_job_once_its_deadline_has_passed() {
         let temp = TempDir::new().expect("tempdir");

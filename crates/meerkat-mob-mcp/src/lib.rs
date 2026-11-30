@@ -1233,9 +1233,10 @@ impl DormantStoreDuty {
     /// store that cannot be read, at once, and nothing else does. A
     /// failure the store did not type is given no meaning here.
     ///
-    /// No store the set opens gives the typed answer today: it opens the
-    /// bundled SQLite store, which types none of its failures so. Until a
-    /// store does, every store is treated as before.
+    /// The bundled SQLite store, which the set opens, gives the typed
+    /// answer when its database is busy or locked or another holder has
+    /// its maintenance fence, at its open and in its reads. Every other
+    /// failure of it is treated as before.
     fn of_failed_read(read: DormantStoreRead, unavailable: bool, error: String) -> Self {
         if unavailable {
             Self::NotKnown { read, error }
@@ -46861,8 +46862,9 @@ mod tests {
         /// reads it as a store a load owes nothing, and the mob stays not
         /// loaded.
         ///
-        /// The typed answer comes from the test seam: no store the set
-        /// opens gives it today.
+        /// The typed answer comes from the test seam here; the row
+        /// `a_dormant_store_another_holder_fences_is_asked_again_and_quarantined_as_unavailable`
+        /// gets it from the store itself.
         #[tokio::test]
         async fn a_dormant_store_the_sweep_could_not_read_once_is_asked_again_and_not_loaded() {
             let svc = Arc::new(MockSessionSvc::new());
@@ -47060,8 +47062,9 @@ mod tests {
         /// is done at the ask that answers. Here the store is empty, which
         /// its load sweeps away.
         ///
-        /// The typed answer comes from the test seam: no store the set
-        /// opens gives it today.
+        /// The typed answer comes from the test seam here; the row
+        /// `a_dormant_store_another_holder_fences_is_asked_again_and_quarantined_as_unavailable`
+        /// gets it from the store itself.
         #[tokio::test]
         async fn a_dormant_store_that_owes_work_at_a_later_ask_is_loaded_for_it() {
             let svc = Arc::new(MockSessionSvc::new());
@@ -47108,8 +47111,9 @@ mod tests {
         /// millisecond and reads what was asked and what was loaded, never
         /// how long it took.
         ///
-        /// The typed answer comes from the test seam: no store the set
-        /// opens gives it today.
+        /// The typed answer comes from the test seam here; the row
+        /// `a_dormant_store_another_holder_fences_is_asked_again_and_quarantined_as_unavailable`
+        /// gets it from the store itself.
         #[tokio::test]
         async fn a_dormant_store_the_sweep_could_never_read_is_loaded_once_after_its_last_ask() {
             let svc = Arc::new(MockSessionSvc::new());
@@ -47159,6 +47163,85 @@ mod tests {
                 managed_ids(&after),
                 mobs,
                 "a store that can be read after all is served by its load"
+            );
+        }
+
+        /// The same against the bundled SQLite store itself, with no test
+        /// seam: another holder has the store's maintenance fence (a lock
+        /// on the fence's own lock file through another descriptor, as
+        /// another process's fence is), so the store's open answers its
+        /// typed `MobStoreError::Unavailable` to every ask. The sweep does
+        /// not load the mob at an ask before its last, loads it once after
+        /// the last, and says which read stayed not known. That load meets
+        /// the fence too: the mob is quarantined as one a later attempt may
+        /// restore (`store_unavailable`), not as a store that needs a
+        /// repair. Once the holder releases the fence, a lookup of the mob
+        /// by id restores it.
+        ///
+        /// The fence refuses at once and the sweep's unit is one
+        /// millisecond: the row waits for nothing and reads what was asked,
+        /// loaded and quarantined, never how long it took.
+        #[tokio::test]
+        async fn a_dormant_store_another_holder_fences_is_asked_again_and_quarantined_as_unavailable()
+         {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["sweep-fenced"]).await;
+            let path = store_path(root.path(), &mobs[0]);
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+
+            let fence = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(meerkat_sqlite::fence_lock_path(&path))
+                .expect("the fence's lock file");
+            fence.try_lock().expect("another holder takes the fence");
+
+            let sweep = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
+
+            assert_eq!(
+                sweep.loaded,
+                vec![(
+                    mobs[0].clone(),
+                    DormantSweepLoad::StayedNotKnown {
+                        read: DormantStoreRead::Open,
+                        asks: DORMANT_STORE_ASKS,
+                    }
+                )],
+                "the fenced store's open stayed not known at every ask: it is loaded once, \
+                 after the last, and at no ask before"
+            );
+            assert!(sweep.torn_down.is_empty(), "{:?}", sweep.torn_down);
+            let after = inventory(&lazy).await;
+            assert_eq!(
+                after
+                    .quarantined
+                    .iter()
+                    .map(|row| (row.mob_id.clone(), row.class.to_string()))
+                    .collect::<Vec<_>>(),
+                vec![(mobs[0].clone(), "store_unavailable".to_string())],
+                "the load met the fence too: a store a later attempt may restore"
+            );
+            assert!(managed_ids(&after).is_empty(), "{:?}", managed_ids(&after));
+
+            fence.unlock().expect("the other holder releases the fence");
+            drop(fence);
+            lazy.handle_for(&mobs[0])
+                .await
+                .expect("a lookup of the mob by id restores it once the fence is released");
+            let restored = inventory(&lazy).await;
+            assert_eq!(managed_ids(&restored), mobs, "the mob is served");
+            assert!(
+                restored.quarantined.is_empty(),
+                "{:?}",
+                restored
+                    .quarantined
+                    .iter()
+                    .map(|row| row.mob_id.clone())
+                    .collect::<Vec<_>>()
             );
         }
 

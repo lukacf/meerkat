@@ -4016,6 +4016,7 @@ impl ContinuityIncrementalSessions for LocalContinuityStore {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

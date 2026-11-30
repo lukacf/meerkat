@@ -978,5 +978,6 @@ impl UnifiedRuntime {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "cross_mob_routes_tests.rs"]
 mod tests;

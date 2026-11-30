@@ -831,5 +831,6 @@ fn withdraw(decisions: &RuntimeDecisions, viewer: &Viewer<'_>, id: &Value, param
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "console_standing_mob_tests.rs"]
 mod standing_mob_tests;

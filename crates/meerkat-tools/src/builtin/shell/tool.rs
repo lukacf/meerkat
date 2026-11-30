@@ -1911,7 +1911,9 @@ mod tests {
         // A durable submission answers before a worker claims the job.
         assert_eq!(val["status"], "queued");
 
-        // The job then runs on the default shell to its end.
+        // The job then runs to its end on the shell the tool resolved: Nushell
+        // where it is found (a run that asked for it has it, by the guard
+        // above), the fallback shell otherwise.
         let job_id = JobId(val["job_id"].as_str().unwrap().to_string());
         let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
@@ -1930,7 +1932,7 @@ mod tests {
                 &finished,
                 JobStatus::Completed { exit_code: Some(0), stdout, .. } if stdout.trim() == "test"
             ),
-            "the job ran `echo test` on the default shell to its end: {finished:?}"
+            "the job ran `echo test` to its end on the shell the tool resolved: {finished:?}"
         );
     }
 

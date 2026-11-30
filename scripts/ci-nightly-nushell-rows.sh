@@ -1,31 +1,45 @@
 #!/usr/bin/env bash
-# The shell tool's rows that launch a real Nushell, run to a verdict against
-# the one Nushell release the tree pins.
+# The shell tool's ignored real-shell rows, run to a verdict against the one
+# Nushell release the tree pins.
 #
 #   bash scripts/ci-nightly-nushell-rows.sh DIR
 #
 # DIR is where the pinned archive is fetched and its binary unpacked
 # (scripts/fetch-pinned-nushell.py, which verifies the archive's sha256
-# against ci/nushell-pin.json first). Nothing is installed: the binary's
+# against ci/nushell-pin.json first); a relative DIR is taken from the
+# directory this script is called from. No Nushell is installed: the binary's
 # directory is put in front of PATH for the one Cargo command below, because
 # the shell tool and its rows find `nu` by name.
 #
 # The rows are the ignored lib tests of meerkat-tools behind the feature
-# integration-real-tests that the filter names. MEERKAT_REQUIRE_NUSHELL=1
-# makes a row that finds no `nu` fail: without it such a row prints that it
-# skips and passes, which is right on a developer's host and wrong for a run
-# that asked for these rows. A run that selects no row fails too
-# (--no-tests=fail).
+# integration-real-tests that the filter's two prefixes name:
+#   - the shell tool's own rows (builtin::shell::tool::tests::integration_real_):
+#     most run the default shell, Nushell; the ones that set the shell to `sh`
+#     need no Nushell and run here too;
+#   - the composite tests' Nushell launches
+#     (builtin::composite::shell_beside_file_tools_tests::a_nushell_launch_).
+#     The contracts print how many rows of each prefix the sources hold; a
+#     prefix without rows selects nothing, and nothing else says so here:
+#     --no-tests=fail fails only a run that selects no row at all.
 #
-# The nightly job nushell-rows runs exactly this command; it gates nothing.
-# Its contracts: node scripts/ci-nightly-nushell-selftest.mjs
+# MEERKAT_REQUIRE_NUSHELL=1 makes a row that needs Nushell fail where no `nu`
+# is on PATH. Without the variable such a row passes without running
+# Nushell: it prints that it skips, or runs on the shell the tool falls back
+# to. That is right on a developer's host and wrong for a run that asked for
+# these rows.
+#
+# The nightly job nushell-rows runs exactly this command; no gate reads its
+# result. Its contracts: node scripts/ci-nightly-nushell-selftest.mjs
 set -euo pipefail
 
 if [[ $# -ne 1 || -z "$1" ]]; then
   echo "usage: bash scripts/ci-nightly-nushell-rows.sh DIR" >&2
   exit 2
 fi
-dir="$1"
+case "$1" in
+  /*) dir="$1" ;;
+  *) dir="${PWD}/$1" ;;
+esac
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 nu="$(python3 -I scripts/fetch-pinned-nushell.py "${dir}")"

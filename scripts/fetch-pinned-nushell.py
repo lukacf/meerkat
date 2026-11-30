@@ -18,10 +18,22 @@ binary, for example for one command:
 
     PATH="$(dirname "$(python3 -I scripts/fetch-pinned-nushell.py DIR)"):$PATH" ...
 
-Exit status: 0 the path was printed; 1 a refusal (said on standard error:
-no archive for this platform, a digest that is not the pinned one, an archive
-without the pinned member, a binary of another version, a failed download);
-2 a usage error. After a refusal DIR holds no binary and no partial file.
+Exit status: 0 the path was printed; 1 a refusal, said in one line on
+standard error (no archive for this platform, a digest that is not the pinned
+one, an archive without the pinned member or that cannot be read, a binary of
+another version, a failed download, a directory that cannot be written);
+2 a usage error.
+
+What a refusal leaves in DIR. A call that gets as far as the archive first
+removes this version's unpacked binary and any partial download, and builds
+the binary again from the verified archive, so a refusal from there on leaves
+no binary of the pinned version and no partial file. A refusal before that
+(the pin cannot be read, the host's platform has no archive in it, a refused
+name, member or address) writes and removes nothing: DIR is not created, and
+whatever an earlier call left in it stays. An archive already in DIR whose
+digest is not the pinned one is replaced only by a download that verified;
+when that download fails it stays, unused. Other versions' files in DIR are
+never touched.
 
 Standard library only. `--pin FILE` reads another pin; only such a pin may
 name a `file:` address (the contracts in scripts/ci-nightly-nushell-selftest.mjs
@@ -147,7 +159,10 @@ def fetch(directory, pin_path, fixture_pin):
     version, archives = read_pin(pin_path)
     name_of_platform = host_platform()
     fields, top = pinned_archive(version, archives, name_of_platform, pin_path, fixture_pin)
-    os.makedirs(directory, exist_ok=True)
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as error:
+        raise Refusal("the directory %s cannot be made: %s" % (directory, error)) from error
     directory = os.path.abspath(directory)
     archive = os.path.join(directory, fields["name"])
     part = archive + ".part"
@@ -155,46 +170,63 @@ def fetch(directory, pin_path, fixture_pin):
     binary = os.path.join(unpacked, "nu")
     # Whatever an earlier call left of this version is rebuilt from the
     # verified archive: the binary on disk is never trusted on its own.
-    remove(unpacked)
-    remove(part)
     try:
-        if os.path.isfile(archive) and sha256_of(archive) == fields["sha256"]:
-            say("using %s (sha256 %s, the pinned one); nothing downloaded" % (archive, fields["sha256"]))
-        else:
-            say("downloading %s" % fields["url"])
-            download(fields["url"], part)
-            actual = sha256_of(part)
-            if actual != fields["sha256"]:
-                raise Refusal(
-                    "%s: sha256 %s is not the pinned %s; nothing is unpacked" % (fields["name"], actual, fields["sha256"])
-                )
-            os.replace(part, archive)
-            say("%s: sha256 %s, the pinned one" % (fields["name"], actual))
-        with tarfile.open(archive, "r:gz") as tar:
-            try:
-                member = tar.getmember(fields["binary"])
-            except KeyError as error:
-                raise Refusal("%s has no member %s" % (fields["name"], fields["binary"])) from error
-            if not member.isfile():
-                raise Refusal("%s: the member %s is not a regular file" % (fields["name"], fields["binary"]))
-            source = tar.extractfile(member)
-            os.makedirs(unpacked)
-            with source, open(binary, "wb") as out:
-                shutil.copyfileobj(source, out)
-        os.chmod(binary, 0o755)
-        try:
-            ran = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise Refusal("%s --version could not be run: %s" % (binary, error)) from error
-        printed = ran.stdout.strip()
-        if ran.returncode != 0 or printed != version:
-            raise Refusal('%s prints version "%s", the pin says "%s"' % (binary, printed, version))
-        say("%s: version %s, sha256 %s" % (binary, printed, sha256_of(binary)))
-        return binary
-    except BaseException:
         remove(unpacked)
         remove(part)
+    except OSError as error:
+        raise Refusal("what an earlier call left in %s cannot be removed: %s" % (directory, error)) from error
+    try:
+        return unpack_verified(fields, version, archive, part, unpacked, binary)
+    except (OSError, tarfile.TarError) as error:
+        remove_quietly(unpacked, part)
+        raise Refusal("%s cannot be read or unpacked: %s" % (fields["name"], error)) from error
+    except BaseException:
+        remove_quietly(unpacked, part)
         raise
+
+
+def remove_quietly(*paths):
+    for path in paths:
+        try:
+            remove(path)
+        except OSError:
+            pass
+
+
+def unpack_verified(fields, version, archive, part, unpacked, binary):
+    if os.path.isfile(archive) and sha256_of(archive) == fields["sha256"]:
+        say("using %s (sha256 %s, the pinned one); nothing downloaded" % (archive, fields["sha256"]))
+    else:
+        say("downloading %s" % fields["url"])
+        download(fields["url"], part)
+        actual = sha256_of(part)
+        if actual != fields["sha256"]:
+            raise Refusal(
+                "%s: sha256 %s is not the pinned %s; nothing is unpacked" % (fields["name"], actual, fields["sha256"])
+            )
+        os.replace(part, archive)
+        say("%s: sha256 %s, the pinned one" % (fields["name"], actual))
+    with tarfile.open(archive, "r:gz") as tar:
+        try:
+            member = tar.getmember(fields["binary"])
+        except KeyError as error:
+            raise Refusal("%s has no member %s" % (fields["name"], fields["binary"])) from error
+        if not member.isfile():
+            raise Refusal("%s: the member %s is not a regular file" % (fields["name"], fields["binary"]))
+        source = tar.extractfile(member)
+        os.makedirs(unpacked)
+        with source, open(binary, "wb") as out:
+            shutil.copyfileobj(source, out)
+    os.chmod(binary, 0o755)
+    try:
+        ran = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refusal("%s --version could not be run: %s" % (binary, error)) from error
+    printed = ran.stdout.strip()
+    if ran.returncode != 0 or printed != version:
+        raise Refusal('%s prints version "%s", the pin says "%s"' % (binary, printed, version))
+    say("%s: version %s, sha256 %s" % (binary, printed, sha256_of(binary)))
+    return binary
 
 
 def main(arguments):

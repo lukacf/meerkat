@@ -29,11 +29,10 @@ name: Nightly
 #                       audit over the whole domains of the inputs its CI
 #                       profile samples, which ci.yml's audit runs sampled
 #   sdk-host          - Python + TypeScript SDK suites, unconditional
-#   nushell-rows      - the shell tool's rows that launch a real Nushell
-#                       (ignored rows behind a feature, which no other lane
-#                       runs), against the one Nushell release the tree pins
-#                       (ci/nushell-pin.json); a row that finds no `nu` fails
-#                       there instead of skipping
+#   nushell-rows      - the shell tool's ignored real-shell rows (which no
+#                       other lane runs) against the one Nushell release the
+#                       tree pins (ci/nushell-pin.json); a row that needs
+#                       Nushell and finds no `nu` fails there
 #   gcp-buildbuddy    - the whole BuildBuddy/Bazel graph in `full-fresh`
 #                       mode: prebuild, fmt/static, native nextest lanes,
 #                       governance (seam-inventory, rmat-audit, machine
@@ -981,23 +980,30 @@ jobs:
       - name: Python + TypeScript SDK tests
         run: make -j2 test-sdk-python test-sdk-typescript
 
-  # The shell tool's default program is Nushell, and its rows that launch a
-  # real `nu` are ignored rows behind the feature integration-real-tests: no
-  # push or pull-request lane runs them, and where `nu` is absent each prints
-  # that it skips and passes. This job runs them to a verdict against the ONE
-  # Nushell release the tree pins (ci/nushell-pin.json): the rows script
-  # fetches that archive (scripts/fetch-pinned-nushell.py verifies its sha256
-  # before it unpacks the binary), puts the binary's directory in front of
-  # PATH for its one Cargo command and sets MEERKAT_REQUIRE_NUSHELL=1 there,
-  # under which a row that finds no `nu` fails instead of skipping. It
-  # installs nothing on the runner. The same command runs the rows on a
+  # The shell tool's default program is Nushell, and its real-shell rows are
+  # ignored rows behind the feature integration-real-tests: no push or
+  # pull-request lane runs them, and where `nu` is absent a row that needs
+  # it passes without running Nushell (it prints that it skips, or runs on
+  # the shell the tool falls back to). This job runs them to a verdict
+  # against the ONE Nushell release the tree pins (ci/nushell-pin.json): the
+  # rows script fetches that archive (scripts/fetch-pinned-nushell.py verifies
+  # its sha256 before it unpacks the binary), puts the binary's directory in
+  # front of PATH for its one Cargo command and sets MEERKAT_REQUIRE_NUSHELL=1
+  # there, under which a row that needs Nushell and finds no `nu` fails. The
+  # rows script installs no Nushell on the runner: the binary stays in the
+  # job's temporary directory. The rows that set the shell to `sh` are under
+  # the same filter and run too. The same command runs the rows on a
   # developer's host.
   #
-  # It is here and not in ci.yml, and no gate reads it: it cannot hold a
-  # pull request, a push or a release, and a pull request that changes the
-  # shell tool gets no result of these rows before it merges. Its contracts
-  # (scripts/ci-nightly-nushell-selftest.mjs) run here too, as the first
-  # step, and in no push or pull-request lane.
+  # It is here and not in ci.yml, and no gate reads its result: a red night
+  # cannot hold a pull request, a push or a release, and a pull request that
+  # changes the shell tool gets no result of these rows before it merges.
+  # (The xtask row that lists what nightly runs does require this job's
+  # command line to stay in this file, as for every nightly command.) A red
+  # night shows as one line in the "Nightly failures" issue, the run's
+  # address and the failed jobs' names (nightly-failure-issue.yml). Its
+  # contracts (scripts/ci-nightly-nushell-selftest.mjs) run here too, as the
+  # first step, and in no push or pull-request lane.
   #
   # Not run here: any Nushell version but the pinned one, and the crate's
   # other ignored rows of that feature (the job tools' rows, which launch

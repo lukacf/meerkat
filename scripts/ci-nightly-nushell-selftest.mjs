@@ -2,15 +2,15 @@
 // Contracts of the nightly workflow's Nushell job, of the pin it reads and of
 // the two scripts it runs.
 //
-// The shell tool's default program is Nushell, and its rows that launch a
-// real `nu` are ignored rows behind the feature integration-real-tests. The
-// job nushell-rows fetches the ONE Nushell release the tree pins
+// The shell tool's default program is Nushell, and its real-shell rows are
+// ignored rows behind the feature integration-real-tests. The job
+// nushell-rows fetches the ONE Nushell release the tree pins
 // (ci/nushell-pin.json, through scripts/fetch-pinned-nushell.py), puts it in
 // front of PATH for the rows alone and runs them with MEERKAT_REQUIRE_NUSHELL=1,
-// under which a row that finds no `nu` fails instead of skipping
+// under which a row that needs Nushell and finds no `nu` fails
 // (scripts/ci-nightly-nushell-rows.sh). It stands in nightly.yml, at the end
 // of one of its chains, and in no push or pull-request workflow: no gate
-// reads it.
+// reads its result.
 //
 // This file runs as the first step of that job and in no push or
 // pull-request lane (the Makefile's lane self-test target does not name it).
@@ -154,40 +154,87 @@ let top = start;
 while (top > 0 && /^  #/.test(nightlyLines[top - 1])) top -= 1;
 const told = nightlyLines.slice(top, start).map((line) => line.replace(/^  # ?/, "")).join(" ");
 for (const pattern of [
-  /default program is Nushell/, /ci\/nushell-pin\.json/, /MEERKAT_REQUIRE_NUSHELL=1/, /fails instead of skipping/,
-  /no gate reads it/, /in no push or pull-request lane/, /installs nothing/,
+  /default program is Nushell/, /ci\/nushell-pin\.json/, /MEERKAT_REQUIRE_NUSHELL=1/,
+  /a row that needs Nushell and finds no `nu` fails/, /passes without running Nushell/,
+  /The rows script installs no Nushell on the runner/, /The rows that set the shell to `sh` are under the same filter/,
+  /no gate reads its result/, /in no push or pull-request lane/, /one line in the "Nightly failures" issue/,
+  /does require this job's command line to stay in this file/,
 ]) {
   assert.match(told, pattern, `the job's comment says ${pattern}`);
 }
+// The job's own steps do install tools on the runner (the compiler cache,
+// the linker, the test runner): the comment's sentence is about Nushell.
+assert.doesNotMatch(told, /installs nothing/, "the job's comment does not say that the job installs nothing");
 const page = read("docs/reference/build-and-ci.mdx");
 const row = page.split("\n").find((line) => line.startsWith("|") && line.includes(`\`${ROWS}\``));
 assert.ok(row, "the reference page has the job's row");
-for (const pattern of [/`ci\/nushell-pin\.json`/, /`MEERKAT_REQUIRE_NUSHELL=1`/, /Read by no gate/, /\| - \| - \| yes \| - \|$/]) {
+for (const pattern of [
+  /`ci\/nushell-pin\.json`/, /`MEERKAT_REQUIRE_NUSHELL=1`/, /a row that needs Nushell and finds no `nu` fails/,
+  /installs no Nushell/, /Read by no gate/, /one line in the "Nightly failures" issue/, /\| - \| - \| yes \| - \|$/,
+]) {
   assert.match(row, pattern, `the reference page's row says ${pattern}`);
 }
+// The failure workflow names every failed nightly job, this one too: it
+// reads the jobs' conclusions, not a list of names.
+const failure = read(".github/workflows/nightly-failure-issue.yml");
+assert.ok(
+  failure.includes(`failed="$(jq -rs '[.[].jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled") | .name] | join(", ")' "\${jobs_json}")"`),
+  "the failure workflow lists every job that failed, timed out or was cancelled",
+);
 
-// 5. The rows the filter selects, read from the sources: every ignored
-// real-shell row of the shell tool's own tests is under the filter's first
-// prefix, the rows that need Nushell go through one helper, and that helper
-// reads the variable the rows script sets.
+// 5. The rows the filter selects, read from the sources. Under the first
+// prefix: every ignored real-shell row of the shell tool's own tests, and
+// each of them either takes the Nushell guard or sets the shell to `sh`, so
+// none can pass on another shell in a run that asked for Nushell. Under the
+// second prefix: the composite tests' Nushell launches, when the tree has
+// them. The numbers are printed, since the rows script's --no-tests=fail
+// judges the filter as a whole and says nothing of a prefix without rows.
 const tool = read(TOOL).split("\n");
 const MARK = '    #[ignore = "integration-real: executes shell commands"]';
-const marked = tool.flatMap((line, index) => (line === MARK ? [tool[index + 1]] : []));
+const marked = tool.flatMap((line, index) => (line === MARK ? [index + 1] : []));
 assert.ok(marked.length > 0, "the shell tool has ignored real-shell rows");
-for (const line of marked) {
-  assert.match(line, /^    async fn integration_real_[a-z0-9_]+\(\) \{$/, `an ignored real-shell row of the shell tool is under the filter's prefix: ${line.trim()}`);
+let guarded = 0;
+let onSh = 0;
+for (const at of marked) {
+  assert.match(tool[at], /^    async fn integration_real_[a-z0-9_]+\(\) \{$/, `an ignored real-shell row of the shell tool is under the filter's prefix: ${tool[at].trim()}`);
+  const end = tool.findIndex((line, index) => index > at && line === "    }");
+  assert.ok(end > at, `the row's end is found: ${tool[at].trim()}`);
+  const body = tool.slice(at + 1, end);
+  const takesGuard = body.some((line) => line === "        if skip_if_no_nu() {" || line === "        let _ = nushell_prerequisite_here();");
+  const setsSh = body.some((line) => line === '        config.shell = "sh".to_string();');
+  assert.ok(takesGuard !== setsSh, `the row takes the Nushell guard or sets the shell to sh, and not both: ${tool[at].trim()}`);
+  if (takesGuard) guarded += 1;
+  else onSh += 1;
 }
-assert.ok(tool.filter((line) => line === "        if skip_if_no_nu() {").length > 0, "rows of the shell tool go through the skip helper");
+assert.ok(guarded > 0, "rows of the shell tool take the Nushell guard");
 assert.equal(tool.filter((line) => line.includes(`"${VARIABLE}"`)).length, 1, "the shell tool's tests read the variable in one place");
+// The guard itself: both of its entries go through the one decision, which
+// fails a run that asked for Nushell and has none.
+const text = tool.join("\n");
+assert.ok(
+  text.includes("    fn skip_if_no_nu() -> bool {\n        if nushell_prerequisite_here() == NushellPrerequisite::Run {\n"),
+  "the skip helper goes through the decision",
+);
+assert.ok(
+  text.includes("        assert_ne!(\n            decision,\n            NushellPrerequisite::Fail,\n"),
+  "the decision fails the row where Nushell was asked for and is absent",
+);
+let launches = 0;
 if (existsSync(resolve(root, COMPOSITE))) {
   const composite = read(COMPOSITE).split("\n");
   composite.forEach((line, index) => {
     const name = /^\s*(?:async )?fn ([a-z0-9_]*nushell[a-z0-9_]*)\(/.exec(line)?.[1];
     if (name && composite.slice(Math.max(0, index - 4), index).some((above) => above.includes("#[ignore"))) {
       assert.match(name, /^a_nushell_launch_/, `an ignored Nushell row of the composite tests is under the filter's second prefix: ${name}`);
+      launches += 1;
     }
   });
 }
+console.log(
+  `rows under the filter, by the sources: ${marked.length} of the shell tool (${guarded} take the Nushell guard, ${onSh} set sh), ` +
+    `${launches} Nushell launches of the composite tests` +
+    (launches === 0 ? " (the second prefix selects no row on this tree)" : ""),
+);
 
 // 6. The rows script, as text and as run against stand-ins: it fetches
 // through the fetch script alone, runs one Cargo command with the fetched
@@ -211,7 +258,7 @@ function scratch() {
   return mkdtempSync(join(tmpdir(), "nightly-nushell-"));
 }
 
-function runRows({ fetchStatus = 0, cargoStatus = 0, version = pin.version, args = null }) {
+function runRows({ fetchStatus = 0, cargoStatus = 0, version = pin.version, args = null, cwd = null }) {
   const work = scratch();
   try {
     mkdirSync(join(work, "scripts"));
@@ -232,7 +279,11 @@ function runRows({ fetchStatus = 0, cargoStatus = 0, version = pin.version, args
     );
     chmodSync(join(work, "scripts", "repo-cargo"), 0o755);
     const target = join(work, "target-dir");
-    const run = spawnSync("bash", [join(work, ROWS), ...(args ?? [target])], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: work } });
+    const run = spawnSync("bash", [join(work, ROWS), ...(args ?? [target])], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: work },
+      ...(cwd ? { cwd } : {}),
+    });
     return { run, calls: existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [], target, nu: join(fetched, "nu") };
   } finally {
     rmSync(work, { recursive: true, force: true });
@@ -269,6 +320,18 @@ function runRows({ fetchStatus = 0, cargoStatus = 0, version = pin.version, args
   assert.equal(run.status, 2, "no directory: a usage error");
   assert.deepEqual(calls, [], "and nothing runs");
 }
+{
+  // A relative directory is the caller's, not the repository's: the script
+  // changes to the repository root only after it has read it.
+  const from = scratch();
+  try {
+    const { run, calls } = runRows({ args: ["pinned here"], cwd: from });
+    assert.equal(run.status, 0, `a relative directory is taken (${run.stderr})`);
+    assert.equal(calls[0], `fetch ${join(from, "pinned here")}`, "from the directory the script was called from");
+  } finally {
+    rmSync(from, { recursive: true, force: true });
+  }
+}
 
 // 7. The fetch script against a fixture archive on disk (no network): it
 // verifies the digest before it unpacks, unpacks the one binary, checks the
@@ -280,7 +343,7 @@ const platform = platformRun.stdout.trim();
 assert.match(platform, /^[a-z0-9_]+-[a-z]+-[a-z]+(-[a-z]+)?$/);
 assert.equal(python([]).status, 2, "no directory: a usage error");
 
-function fixture({ version = "9.9.9", prints = version, member = null, sha256 = null, url = null, forPlatform = platform, binary = null }) {
+function fixture({ version = "9.9.9", prints = version, member = null, sha256 = null, url = null, forPlatform = platform, binary = null, notAnArchive = false }) {
   const work = scratch();
   const top = `nu-${version}-${forPlatform}`;
   const name = `${top}.tar.gz`;
@@ -289,8 +352,12 @@ function fixture({ version = "9.9.9", prints = version, member = null, sha256 = 
   chmodSync(join(work, "source", top, member ?? "nu"), 0o755);
   writeFileSync(join(work, "source", top, "README.txt"), "a second member that is never unpacked\n");
   const archive = join(work, name);
-  const packed = spawnSync("tar", ["-czf", archive, "-C", join(work, "source"), top], { encoding: "utf8" });
-  assert.equal(packed.status, 0, packed.stderr);
+  if (notAnArchive) {
+    writeFileSync(archive, "these bytes are no gzip tar\n");
+  } else {
+    const packed = spawnSync("tar", ["-czf", archive, "-C", join(work, "source"), top], { encoding: "utf8" });
+    assert.equal(packed.status, 0, packed.stderr);
+  }
   const actual = createHash("sha256").update(readFileSync(archive)).digest("hex");
   const pinPath = join(work, "pin.json");
   writeFileSync(
@@ -328,10 +395,31 @@ const files = (dir) => (existsSync(dir) ? readdirSync(dir, { recursive: true }).
     rmSync(f.work, { recursive: true, force: true });
   }
 }
+// A refusal that comes after the script reached the archive: it is said in
+// one line, no path is printed, and DIR holds no binary of the pinned
+// version and no partial file.
 for (const [label, options, said] of [
   ["a digest that is not the pinned one", { sha256: "0".repeat(64) }, /sha256 [0-9a-f]{64} is not the pinned 0{64}/],
   ["an archive without the pinned member", { member: "not-nu" }, /has no member/],
   ["a binary of another version", { prints: "9.9.8" }, /prints version "9\.9\.8", the pin says "9\.9\.9"/],
+  ["an archive that is no gzip tar", { notAnArchive: true }, /cannot be read or unpacked/],
+]) {
+  const f = fixture(options);
+  try {
+    const run = python(["--pin", f.pinPath, f.into]);
+    assert.equal(run.status, 1, `${label}: refused (${run.stderr})`);
+    assert.equal(run.stdout, "", `${label}: no path is printed`);
+    assert.match(run.stderr, said, `${label}: it says why`);
+    assert.doesNotMatch(run.stderr, /Traceback/, `${label}: a refusal, not a crash`);
+    assert.ok(existsSync(f.into), `${label}: the script had reached the directory`);
+    assert.ok(!files(f.into).some((name) => name.endsWith("/nu") || name.endsWith(".part")), `${label}: no binary and no partial file is left (${files(f.into)})`);
+  } finally {
+    rmSync(f.work, { recursive: true, force: true });
+  }
+}
+// A refusal that comes before that: nothing is written, DIR is not even
+// created.
+for (const [label, options, said] of [
   ["a pin without this platform", { forPlatform: "riscv64gc-unknown-none-elf" }, /has no archive for/],
   ["an address that is neither https nor a file of a fixture pin", { url: "http://example.invalid/nu.tar.gz" }, /refused address/],
   ["a member outside the archive's own directory", { binary: "../nu" }, /refused member/],
@@ -342,7 +430,33 @@ for (const [label, options, said] of [
     assert.equal(run.status, 1, `${label}: refused (${run.stderr})`);
     assert.equal(run.stdout, "", `${label}: no path is printed`);
     assert.match(run.stderr, said, `${label}: it says why`);
-    assert.ok(!files(f.into).some((name) => name.endsWith("/nu") || name.endsWith(".part")), `${label}: no binary and no partial file is left (${files(f.into)})`);
+    assert.ok(!existsSync(f.into), `${label}: the directory is not created`);
+  } finally {
+    rmSync(f.work, { recursive: true, force: true });
+  }
+}
+// What an earlier call left. A later refusal that reaches the archive takes
+// this version's binary away (it is rebuilt from a verified archive or not
+// at all); a refusal before that leaves the directory as it was.
+{
+  const f = fixture({});
+  try {
+    const binary = join(f.into, f.top, "nu");
+    assert.equal(python(["--pin", f.pinPath, f.into]).status, 0);
+    assert.ok(existsSync(binary), "an earlier call's binary is there");
+    const pinned = JSON.parse(readFileSync(f.pinPath, "utf8"));
+    const elsewhere = { ...pinned, archives: { "riscv64gc-unknown-none-elf": pinned.archives[platform] } };
+    writeFileSync(f.pinPath, JSON.stringify(elsewhere));
+    const early = python(["--pin", f.pinPath, f.into]);
+    assert.equal(early.status, 1, `a pin without this platform is refused (${early.stderr})`);
+    assert.ok(existsSync(binary), "a refusal before the archive leaves the earlier call's binary where it was");
+    pinned.archives[platform].sha256 = "0".repeat(64);
+    writeFileSync(f.pinPath, JSON.stringify(pinned));
+    const late = python(["--pin", f.pinPath, f.into]);
+    assert.equal(late.status, 1, `another pinned digest is refused (${late.stderr})`);
+    assert.match(late.stderr, /is not the pinned 0{64}/);
+    assert.ok(!existsSync(binary), "a refusal at the archive takes the earlier call's binary of this version away");
+    assert.ok(!files(f.into).some((name) => name.endsWith(".part")), "and leaves no partial file");
   } finally {
     rmSync(f.work, { recursive: true, force: true });
   }

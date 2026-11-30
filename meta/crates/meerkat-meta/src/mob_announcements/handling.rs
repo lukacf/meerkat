@@ -165,6 +165,30 @@ pub enum HandlingRead {
     Unknown,
 }
 
+/// The abandon reason of an input whose run failed when it was resumed.
+/// The runtime ends every own input of such a run with it, in the commit
+/// of the run's failure terminal, and leaves the run's failure receipt as
+/// it is: the turn may have run before it failed, so a replay could
+/// mislead.
+const RESUMED_RUN_FAILED: &str = "resumed_run_failed";
+
+/// Every abandon reason this Meta knows, by the name each serializes
+/// under: the runtime's, `resumed_run_failed` among them. An abandoned input
+/// whose reason is none of them is read closed, as unknown.
+const KNOWN_ABANDON_REASONS: [&str; 11] = [
+    "retired",
+    "reset",
+    "stopped",
+    "destroyed",
+    "cancelled",
+    "max_attempts_exhausted",
+    "never_executed",
+    "tool_process_interrupted",
+    "requeue_expired",
+    "resume_refused",
+    RESUMED_RUN_FAILED,
+];
+
 /// What one reading of an admitted input says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Classified {
@@ -187,21 +211,35 @@ pub(crate) enum Classified {
 /// Classify one reading `{phase, terminal_outcome, completion}` of an
 /// admitted input: the terminal receipt first, the terminal outcome and its
 /// abandon reason only when there is no receipt.
+///
+/// One abandon reason is read beside the receipt too: `resumed_run_failed`.
+/// A receipt that says the turn ended before completing still names the
+/// cause, and the item is held for an operator whatever the receipt would
+/// have decided alone. A receipt that says the turn completed contradicts
+/// that reason, and the reading is unknown. And a failure receipt beside an
+/// abandon reason this Meta does not know is unknown too, as that reason is
+/// without a receipt.
 pub(crate) fn classify(reading: &Value) -> Classified {
     if reading.get("unavailable").is_some() {
         return Classified::Unreadable;
     }
+    let abandon = abandoned_for(reading);
+    let failed_on_resume = abandon == Abandoned::For(RESUMED_RUN_FAILED);
     match reading.get("completion") {
         Some(Value::String(completion)) => {
             return match completion.as_str() {
+                "completed" | "completed_without_result" if failed_on_resume => Classified::Unknown,
                 "completed" | "completed_without_result" => Classified::Handled,
                 "abandoned_with_error"
                 | "abandoned"
                 | "cancelled"
                 | "runtime_terminated"
-                | "completed_with_finalization_failure" => Classified::Unhandled {
-                    cause: completion.clone(),
-                    held: false,
+                | "completed_with_finalization_failure" => match abandon {
+                    Abandoned::ForAReasonNotKnown => Classified::Unknown,
+                    Abandoned::Not | Abandoned::For(_) => Classified::Unhandled {
+                        cause: completion.clone(),
+                        held: failed_on_resume,
+                    },
                 },
                 // `outcome_unknown`: a recovery committed the boundary that
                 // consumed the input without a receipt, so what its run did
@@ -251,12 +289,17 @@ pub(crate) fn classify(reading: &Value) -> Classified {
             // `resume_refused`: a turn a restart left open was settled
             // instead of resumed, and only an operator knows whether its
             // work was done.
-            Some(cause @ ("reset" | "tool_process_interrupted" | "resume_refused")) => {
-                Classified::Unhandled {
-                    cause: cause.to_string(),
-                    held: true,
-                }
-            }
+            // `resumed_run_failed`: the input's run failed when it was
+            // resumed, and may have run before that.
+            Some(
+                cause @ ("reset"
+                | "tool_process_interrupted"
+                | "resume_refused"
+                | RESUMED_RUN_FAILED),
+            ) => Classified::Unhandled {
+                cause: cause.to_string(),
+                held: true,
+            },
             _ => Classified::Unknown,
         },
         Some(_) => Classified::Unknown,
@@ -275,6 +318,33 @@ fn follow(input_id: Option<&Value>) -> Classified {
         },
         None => Classified::Unknown,
     }
+}
+
+/// What a reading's terminal outcome says of an abandon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Abandoned {
+    /// The input was not abandoned, or its outcome is not there to read.
+    Not,
+    /// Abandoned for this reason, one of [`KNOWN_ABANDON_REASONS`].
+    For(&'static str),
+    /// Abandoned for a reason this Meta does not know, or for none it can
+    /// read.
+    ForAReasonNotKnown,
+}
+
+/// The abandon a reading's terminal outcome carries.
+fn abandoned_for(reading: &Value) -> Abandoned {
+    let Some(outcome) = reading.get("terminal_outcome") else {
+        return Abandoned::Not;
+    };
+    if outcome.get("outcome_type").and_then(Value::as_str) != Some("abandoned") {
+        return Abandoned::Not;
+    }
+    let name = outcome.get("reason").and_then(abandon_reason);
+    KNOWN_ABANDON_REASONS
+        .into_iter()
+        .find(|known| name.as_deref() == Some(*known))
+        .map_or(Abandoned::ForAReasonNotKnown, Abandoned::For)
 }
 
 /// An abandon reason's name: a unit reason is its string, a reason with
@@ -304,6 +374,7 @@ pub(crate) fn ended(cause: &str) -> &'static str {
         "tool_process_interrupted" => "with a tool process interrupted",
         "requeue_expired" => "when a stop kept it past its requeue max age",
         "resume_refused" => "when its resume after a restart was refused",
+        "resumed_run_failed" => "when its resumed run failed",
         "outcome_unknown" => "with an outcome a recovery could not confirm",
         _ => "early",
     }

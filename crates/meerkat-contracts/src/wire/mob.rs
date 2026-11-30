@@ -1628,12 +1628,13 @@ tolerant_wire_vocabulary! {
         /// error only for the read's own refusals: a caller without the
         /// list scope, or a host that is standing down.
         ObservationFailed => "observation_failed",
-        /// The caller may not view every member this answer would be read
-        /// from (the mob's own members, or those of a mob its members
-        /// own), so the surface does not tell them where the mob stands.
-        /// Answered only by a surface that filters members by the
-        /// caller's access, as the one cause and without counts, whatever
-        /// the members the caller cannot view are doing. Core's own
+        /// The surface does not tell this caller where the mob stands:
+        /// the caller is not entitled to every member a mob's standing
+        /// is read from (the mob's own members, or those of a mob its
+        /// members own). Answered only by a host surface that tells its
+        /// callers apart, as the one cause and without counts, whatever
+        /// those members are doing. Such a surface may give it to a
+        /// whole class of callers, whatever the mob holds. Core's own
         /// surfaces (`mob/standing` and the agent tools) never answer it.
         MembersNotVisible => "members_not_visible",
     }

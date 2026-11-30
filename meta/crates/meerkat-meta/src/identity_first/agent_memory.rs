@@ -552,6 +552,88 @@ pub trait AgentMemoryProvider: Send + Sync {
         false
     }
 
+    // ---- whole records under a record id ----
+    //
+    // An edit stores a new revision of a record. A record id
+    // ([`crate::memory::records::WholeMemoryRecord::record_id`]) names the
+    // record across its revisions, and any revision's id names its record
+    // where one is taken. Default-unsupported, like the surfaces above: the
+    // Recorder uses them where `supports_whole_records` answers true.
+
+    /// The active records of `scope` that `request` selects (its selection,
+    /// query and bound; its `identity` and `realm` are not consulted), each
+    /// as a whole and under its record id.
+    async fn recall_whole(
+        &self,
+        _scope: &MemoryScope,
+        _request: AgentMemoryRecallRequest,
+    ) -> Result<Vec<crate::memory::records::WholeMemoryRecord>, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support whole records".to_string(),
+        ))
+    }
+
+    /// The record `memory_id` names in `scope`, as a whole and under its
+    /// record id. `None` when `memory_id` names no record of `scope`, or one
+    /// whose latest revision is not active (it was forgotten, or is held
+    /// for review).
+    async fn read_whole(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+    ) -> Result<Option<crate::memory::records::WholeMemoryRecord>, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support whole records".to_string(),
+        ))
+    }
+
+    /// Agent-authored field-level edit of the record `memory_id` names in
+    /// the author's own writable scope: the fields `edit` names replace
+    /// those of the record's active revision, read in the same store
+    /// operation that writes the new one, and every other field is kept.
+    /// The receipt names the record's id, which the edit does not change,
+    /// and the status the new revision landed with.
+    async fn edit_authored(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _edit: crate::memory::records::MemoryRecordEdit,
+        _author: crate::memory::records::MemoryAuthor,
+    ) -> Result<AuthoredWriteReceipt, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support whole records".to_string(),
+        ))
+    }
+
+    /// Agent-authored tombstone of the record `memory_id` names in the
+    /// author's own scope: its active revision, whichever revision's id was
+    /// given. The result names the record's id.
+    async fn forget_record_authored(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _author: crate::memory::records::MemoryAuthor,
+    ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support whole records".to_string(),
+        ))
+    }
+
+    /// The record id of each of the revisions `ids` of `realm`, in order. An
+    /// id the provider does not know stands for itself, as does every id of
+    /// a provider that keeps no revisions (the default).
+    async fn record_ids(
+        &self,
+        _realm: &str,
+        ids: &[MemoryId],
+    ) -> Result<Vec<MemoryId>, AgentMemoryError> {
+        Ok(ids.to_vec())
+    }
+
+    fn supports_whole_records(&self) -> bool {
+        false
+    }
+
     // ------------------------------------------------------------------
     // Judgment-plane capability accessors (M4 de-weld). These replace the
     // old `as_sqlite_store()` downcast: wiring probes for the ABSTRACT
@@ -1310,7 +1392,9 @@ decisions, gotchas, open loops. When the operator says \"remember\" or states a 
 that goes to `memory`. Do NOT use a task/workflow tool (e.g. task_create) for this: task tools \
 track work to DO, `memory` stores what is TRUE or PREFERRED.\n\
 - Check the memory index in your context before writing; if a record already covers the fact, \
-use action \"update\" on its id instead of creating a duplicate.\n\
+use action \"update\" on its id instead of creating a duplicate. An update names only the fields \
+that change; the others stay and the record keeps its id, so an id you wrote down still names it. \
+`recall` with a `memory_id` reads that one record whole.\n\
 - One fact per record. Write the `description` for your future self's retrieval — it is what \
 selection reads when deciding whether to recall the record.\n\
 - Mark epistemic status honestly: \"operator_said\" for facts the operator told you, \
@@ -1429,7 +1513,9 @@ fn memory_tool_description() -> String {
      Durable identity-scoped memory: remember, update, forget, recall, and propose_to_mob. \
      Records persist across session resets and respawns and are injected into future builds. \
      Protocol: check your injected memory index first and prefer `update` on an existing \
-     record id over writing a near-duplicate; keep one fact per record; write `description` \
+     record id over writing a near-duplicate (an update passes only the fields that change; the \
+     record keeps the others and its id, and `recall` with `memory_id` reads it whole); keep one \
+     fact per record; write `description` \
      for future retrieval; set `epistemic` to \"operator_said\" when the operator told you the \
      fact (with operator memory on, such a fact is filed only for the person whose own message \
      started the run), \"observed\" (default) when you inferred or observed it yourself, or \
@@ -1454,25 +1540,25 @@ fn memory_tool_input_schema() -> serde_json::Value {
             },
             "title": {
                 "type": "string",
-                "description": "Short title (remember/update/propose_to_mob)."
+                "description": "Short title (required for remember/propose_to_mob; in update, only to change it)."
             },
             "body": {
                 "type": "string",
-                "description": "The fact itself (remember/update/propose_to_mob)."
+                "description": "The fact itself (required for remember/propose_to_mob; in update, only to change it)."
             },
             "description": {
                 "type": "string",
-                "description": "One-line retrieval hook written for your future self's selector."
+                "description": "One-line retrieval hook written for your future self's selector (in update, only to change it)."
             },
             "tags": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional lowercase tags."
+                "description": "Optional lowercase tags (in update, the new list of tags)."
             },
             "kind": {
                 "type": "string",
                 "enum": ["preference", "fact", "gotcha", "procedure", "relationship", "open_loop", "reference"],
-                "description": "Record kind (default: fact)."
+                "description": "Record kind (default: fact; in update, only to change it)."
             },
             "epistemic": {
                 "type": "string",
@@ -1485,7 +1571,7 @@ fn memory_tool_input_schema() -> serde_json::Value {
             },
             "memory_id": {
                 "type": "string",
-                "description": "Target record id (update/forget)."
+                "description": "The record's id (update/forget; in recall, to read that one record whole). A record keeps its id across updates."
             },
             "query_text": {
                 "type": "string",
@@ -1715,35 +1801,8 @@ impl MemoryRecorder {
                 .ok_or_else(|| format!("unknown record kind '{kind}'"))?,
         };
         let mut tags = args.tags.clone().unwrap_or_default();
-        let verification = match args.epistemic.as_deref().unwrap_or("observed") {
-            "observed" => None,
-            // Epistemic attribution, not a tier: recorded as a tag on the
-            // record so recall and the steward see the claim's nature.
-            "operator_said" => {
-                tags.push("epistemic:operator_said".to_string());
-                None
-            }
-            // A verification CLAIM in provenance (§10.2). The trust tier
-            // stays AgentObserved; the upgrade to AgentVerified is a
-            // steward-only staged op after evidence review.
-            "verified_claim" => {
-                let checked = args
-                    .verification_evidence
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|evidence| !evidence.is_empty())
-                    .ok_or_else(|| {
-                        "`verification_evidence` is required with epistemic=\"verified_claim\": \
-                         describe what you checked"
-                            .to_string()
-                    })?;
-                Some(crate::memory::records::VerificationClaim {
-                    checked: checked.to_string(),
-                    evidence: Vec::new(),
-                })
-            }
-            other => return Err(format!("unknown epistemic status '{other}'")),
-        };
+        let (epistemic_tag, verification) = epistemic_marks(args)?;
+        tags.extend(epistemic_tag);
         Ok(NewMemoryRecord {
             kind,
             title,
@@ -1755,6 +1814,43 @@ impl MemoryRecorder {
             body,
             tags,
             evidence: Vec::new(),
+            verification,
+        })
+    }
+
+    /// The field-level edit an `update` call names: each of title, body,
+    /// description, tags and kind it passes, and what its `epistemic` adds.
+    /// A title or body it passes is not empty.
+    fn record_edit(
+        &self,
+        args: &MemoryToolArgs,
+    ) -> Result<crate::memory::records::MemoryRecordEdit, String> {
+        let title = args.title.as_deref().map(compact_whitespace);
+        if title.as_deref().is_some_and(str::is_empty) {
+            return Err("`title` must not be empty when an update names it".to_string());
+        }
+        let body = args.body.as_deref().map(|body| body.trim().to_string());
+        if body.as_deref().is_some_and(str::is_empty) {
+            return Err("`body` must not be empty when an update names it".to_string());
+        }
+        let kind = match args.kind.as_deref() {
+            None => None,
+            Some(kind) => Some(
+                crate::memory::records::MemoryKind::parse(kind)
+                    .ok_or_else(|| format!("unknown record kind '{kind}'"))?,
+            ),
+        };
+        let (epistemic_tag, verification) = match args.epistemic {
+            None => (None, None),
+            Some(_) => epistemic_marks(args)?,
+        };
+        Ok(crate::memory::records::MemoryRecordEdit {
+            kind,
+            title,
+            description: args.description.as_deref().map(compact_whitespace),
+            body,
+            tags: args.tags.clone(),
+            added_tags: epistemic_tag.into_iter().collect(),
             verification,
         })
     }
@@ -1774,6 +1870,68 @@ impl MemoryRecorder {
                 receipt.memory_id
             ),
         }
+    }
+
+    /// `receipt` under the id of the record its revision belongs to (a
+    /// remembered fact the store already holds answers with that record). A
+    /// provider that keeps no revisions, or cannot say, leaves the id: a
+    /// revision's id names its record too.
+    async fn under_its_record_id(
+        &self,
+        scope: &MemoryScope,
+        mut receipt: AuthoredWriteReceipt,
+    ) -> AuthoredWriteReceipt {
+        if self.provider.supports_whole_records()
+            && let Ok(record_ids) = self
+                .provider
+                .record_ids(scope.realm(), std::slice::from_ref(&receipt.memory_id))
+                .await
+            && let [record_id] = record_ids.as_slice()
+        {
+            receipt.memory_id = record_id.clone();
+        }
+        receipt
+    }
+
+    /// §9.2: an explicit pull is the strongest mechanical usefulness signal,
+    /// counted on the revisions that were read. Telemetry never fails the
+    /// read.
+    async fn mark_explicit_recall(&self, revisions: &[MemoryId]) {
+        if revisions.is_empty() {
+            return;
+        }
+        if let Err(err) = self
+            .provider
+            .mark_usage(revisions, UsageEvent::ExplicitRecall)
+            .await
+        {
+            tracing::debug!(error = %err, "recorder recall usage marking skipped");
+        }
+    }
+
+    /// One record as the `recall` action renders it: the whole record under
+    /// its record id.
+    fn render_whole_record(whole: &crate::memory::records::WholeMemoryRecord) -> serde_json::Value {
+        let record = &whole.record;
+        let mut rendered = serde_json::json!({
+            "memory_id": whole.record_id,
+            "kind": record.kind.as_str(),
+            "title": record.title,
+            "description": record.description,
+            "body": record.body,
+            "tags": record.tags,
+            "trust": record.trust.as_str(),
+            "updated_at_ms": record.updated_at_ms,
+        });
+        if let (Some(fields), Some(claim)) =
+            (rendered.as_object_mut(), &record.provenance.verification)
+        {
+            fields.insert(
+                "verification_evidence".to_string(),
+                serde_json::Value::String(claim.checked.clone()),
+            );
+        }
+        rendered
     }
 
     /// Whether this call files a person's own fact while operator memory is
@@ -1845,6 +2003,7 @@ impl MemoryRecorder {
                     .remember_authored(&own_scope, record, self.author())
                     .await
                     .map_err(|err| err.to_string())?;
+                let receipt = self.under_its_record_id(&own_scope, receipt).await;
                 Ok(self.describe_receipt("Stored", &receipt))
             }
             "update" => {
@@ -1857,6 +2016,31 @@ impl MemoryRecorder {
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| "`memory_id` is required for action \"update\"".to_string())?;
+                if self.provider.supports_whole_records() {
+                    // A field-level edit: the fields the call names change,
+                    // the others stay, and the record keeps its id.
+                    let edit = self.record_edit(&args)?;
+                    if edit.is_empty() {
+                        return Err("an update names at least one field to change: `title`, \
+                                    `body`, `description`, `tags`, `kind`, or an `epistemic` \
+                                    other than \"observed\""
+                            .to_string()
+                            .into());
+                    }
+                    let receipt = self
+                        .provider
+                        .edit_authored(&own_scope, prior, edit, self.author())
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    let mut message = self.describe_receipt("Updated", &receipt);
+                    if matches!(
+                        receipt.status,
+                        crate::memory::records::RecordStatus::Quarantined { .. }
+                    ) {
+                        message.push_str(" The record keeps its content until review.");
+                    }
+                    return Ok(message);
+                }
                 let record = self.new_record(&args, "update")?;
                 let receipt = self
                     .provider
@@ -1879,11 +2063,19 @@ impl MemoryRecorder {
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| "`memory_id` is required for action \"forget\"".to_string())?;
-                let result = self
-                    .provider
-                    .forget_authored(&own_scope, memory_id, self.author())
-                    .await
-                    .map_err(|err| err.to_string())?;
+                // Where the provider keeps revisions, the id names the
+                // record: its active revision is forgotten, whichever
+                // revision's id the call holds.
+                let forgotten = if self.provider.supports_whole_records() {
+                    self.provider
+                        .forget_record_authored(&own_scope, memory_id, self.author())
+                        .await
+                } else {
+                    self.provider
+                        .forget_authored(&own_scope, memory_id, self.author())
+                        .await
+                };
+                let result = forgotten.map_err(|err| err.to_string())?;
                 if result.deleted {
                     Ok(format!(
                         "Forgot memory {}. It stops being injected immediately; text already in \
@@ -1895,6 +2087,25 @@ impl MemoryRecorder {
                 }
             }
             "recall" => {
+                // A recall by id reads one record, whole.
+                if self.provider.supports_whole_records()
+                    && let Some(memory_id) = args
+                        .memory_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                {
+                    let whole = self
+                        .provider
+                        .read_whole(&own_scope, memory_id)
+                        .await
+                        .map_err(|err| err.to_string())?
+                        .ok_or_else(|| format!("memory {memory_id} was not found in your scope"))?;
+                    self.mark_explicit_recall(std::slice::from_ref(&whole.record.id))
+                        .await;
+                    return serde_json::to_string_pretty(&[Self::render_whole_record(&whole)])
+                        .map_err(|err| MemoryToolFailure::Failed(err.to_string()));
+                }
                 let max_entries = args
                     .max_entries
                     .unwrap_or(self.config.max_entries)
@@ -1918,6 +2129,27 @@ impl MemoryRecorder {
                     selection,
                     max_entries,
                 };
+                // Where the provider keeps revisions, each record is answered
+                // as a whole and under its record id.
+                if self.provider.supports_whole_records() {
+                    let records = self
+                        .provider
+                        .recall_whole(&own_scope, request)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    if records.is_empty() {
+                        return Ok("No matching memory records.".to_string());
+                    }
+                    let revisions: Vec<MemoryId> = records
+                        .iter()
+                        .map(|whole| whole.record.id.clone())
+                        .collect();
+                    self.mark_explicit_recall(&revisions).await;
+                    let rendered: Vec<serde_json::Value> =
+                        records.iter().map(Self::render_whole_record).collect();
+                    return serde_json::to_string_pretty(&rendered)
+                        .map_err(|err| MemoryToolFailure::Failed(err.to_string()));
+                }
                 // A scope kept under an owner is no identity's: it is
                 // recalled as a scope, never as the request's identity,
                 // which would be the member's bare name.
@@ -1927,24 +2159,14 @@ impl MemoryRecorder {
                     self.provider.recall(request).await
                 };
                 let records = recalled.map_err(|err| err.to_string())?;
-                // §9.2: an explicit pull is the strongest mechanical
-                // usefulness signal. Telemetry never fails the read.
-                if !records.is_empty() {
-                    let ids: Vec<MemoryId> = records
-                        .iter()
-                        .map(|record| record.memory_id.clone())
-                        .collect();
-                    if let Err(err) = self
-                        .provider
-                        .mark_usage(&ids, UsageEvent::ExplicitRecall)
-                        .await
-                    {
-                        tracing::debug!(error = %err, "recorder recall usage marking skipped");
-                    }
-                }
                 if records.is_empty() {
                     return Ok("No matching memory records.".to_string());
                 }
+                let ids: Vec<MemoryId> = records
+                    .iter()
+                    .map(|record| record.memory_id.clone())
+                    .collect();
+                self.mark_explicit_recall(&ids).await;
                 let rendered: Vec<serde_json::Value> = records
                     .iter()
                     .map(|record| {
@@ -1984,6 +2206,55 @@ impl MemoryRecorder {
             }
             other => Err(unknown_memory_action(other).into()),
         }
+    }
+}
+
+/// What a call's `epistemic` adds to its record: the tag that records how
+/// the fact was learned, and the verification claim the call makes. A call
+/// that passes none is `observed`, which adds neither.
+fn epistemic_marks(
+    args: &MemoryToolArgs,
+) -> Result<
+    (
+        Option<String>,
+        Option<crate::memory::records::VerificationClaim>,
+    ),
+    String,
+> {
+    match args.epistemic.as_deref().unwrap_or("observed") {
+        "observed" => Ok((None, None)),
+        // Epistemic attribution, not a tier: recorded as a tag on the
+        // record so recall and the steward see the claim's nature.
+        "operator_said" => Ok((
+            Some(format!(
+                "{}operator_said",
+                crate::memory::records::EPISTEMIC_TAG_PREFIX
+            )),
+            None,
+        )),
+        // A verification CLAIM in provenance (§10.2). The trust tier
+        // stays AgentObserved; the upgrade to AgentVerified is a
+        // steward-only staged op after evidence review.
+        "verified_claim" => {
+            let checked = args
+                .verification_evidence
+                .as_deref()
+                .map(str::trim)
+                .filter(|evidence| !evidence.is_empty())
+                .ok_or_else(|| {
+                    "`verification_evidence` is required with epistemic=\"verified_claim\": \
+                     describe what you checked"
+                        .to_string()
+                })?;
+            Ok((
+                None,
+                Some(crate::memory::records::VerificationClaim {
+                    checked: checked.to_string(),
+                    evidence: Vec::new(),
+                }),
+            ))
+        }
+        other => Err(format!("unknown epistemic status '{other}'")),
     }
 }
 
@@ -4252,6 +4523,122 @@ memory = false
         }
 
         assert!(unmet.is_empty(), "{unmet:#?}");
+        Ok(())
+    }
+
+    /// An id the agent holds from before an edit still names the record: an
+    /// update on it edits the record's current content and leaves one active
+    /// record, and a forget of it forgets the record.
+    #[tokio::test]
+    async fn memory_tool_takes_any_earlier_id_of_a_record_and_never_forks_it()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+        let active_revisions = || async {
+            provider
+                .recall(AgentMemoryRecallRequest {
+                    identity: identity()?,
+                    realm: "default".to_string(),
+                    query_text: None,
+                    query_terms: Vec::new(),
+                    selection: AgentMemorySelection::Always,
+                    max_entries: 8,
+                })
+                .await
+                .map_err(Box::<dyn Error>::from)
+        };
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": "Deploy window",
+                "body": "Deploys go out on Tuesdays.",
+                "description": "when deploys go out",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let first_revision = active_revisions().await?[0].memory_id.clone();
+        assert!(
+            text.contains(&first_revision),
+            "a new record is named by its first revision: {text}"
+        );
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": first_revision,
+                "body": "Deploys go out on Wednesdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains(&first_revision),
+            "the update answers the record's id: {text}"
+        );
+        let second_revision = active_revisions().await?[0].memory_id.clone();
+        assert_ne!(second_revision, first_revision, "an edit stores a revision");
+
+        // The id from before the edit, and the revision's own id, both edit
+        // the record as it is now.
+        for (id, tags) in [(&first_revision, "ops"), (&second_revision, "release")] {
+            let (text, is_error) = call_memory_tool(
+                &dispatcher,
+                serde_json::json!({"action": "update", "memory_id": id, "tags": [tags]}),
+            )
+            .await?;
+            assert!(!is_error, "{text}");
+            let active = active_revisions().await?;
+            assert_eq!(active.len(), 1, "one active record: {active:?}");
+            assert_eq!(active[0].body, "Deploys go out on Wednesdays.");
+            assert_eq!(active[0].tags, [tags.to_string()]);
+        }
+        let recalled = recall_rows(
+            &dispatcher,
+            serde_json::json!({"action": "recall", "memory_id": second_revision}),
+        )
+        .await?;
+        assert_eq!(recalled[0]["memory_id"], first_revision.as_str());
+        assert_eq!(recalled[0]["description"], "when deploys go out");
+
+        // An update that names no field is refused, and one that changes
+        // nothing stores no revision.
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "update", "memory_id": first_revision}),
+        )
+        .await?;
+        assert!(is_error, "{text}");
+        let before = active_revisions().await?[0].memory_id.clone();
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "update", "memory_id": first_revision, "tags": ["release"]}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert_eq!(active_revisions().await?[0].memory_id, before);
+
+        // Forgetting by the id from before the edits forgets the record.
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "forget", "memory_id": first_revision}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(active_revisions().await?.is_empty());
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "recall", "memory_id": first_revision}),
+        )
+        .await?;
+        assert!(is_error, "a forgotten record is not read: {text}");
         Ok(())
     }
 

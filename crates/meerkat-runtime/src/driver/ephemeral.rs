@@ -2809,6 +2809,9 @@ impl EphemeralRuntimeDriver {
                         InputAbandonReason::RequeueExpired
                     }
                     mm_dsl::InputAbandonReason::ResumeRefused => InputAbandonReason::ResumeRefused,
+                    mm_dsl::InputAbandonReason::ResumedRunFailed => {
+                        InputAbandonReason::ResumedRunFailed
+                    }
                 };
                 Some(InputTerminalOutcome::Abandoned { reason })
             }
@@ -7754,6 +7757,37 @@ impl EphemeralRuntimeDriver {
                 // As above: a contributor a committed round of the run
                 // already applied did execute, and ends consumed.
                 self.consume_applied_contributors_of_run(run_id, contributing_input_ids)
+            }
+            FailedRunContributorDisposition::EndedWithResumedRun => {
+                // A resumed run continues from its provisional tail, so a
+                // call of its committed rounds may already have run: none of
+                // its contributors returns to a lane, where it would be
+                // dispatched again as a new run over that tail. They end
+                // here, inside this realization and so in the commit of the
+                // run's terminal, every one with the stored reason
+                // `ResumedRunFailed`: the staged ones, and the ones a
+                // committed round already applied. A consumed terminal
+                // would carry no reason, and the reason is what tells a
+                // reader that the run may have carried the input out and
+                // that nothing may deliver it again on its own. The run's
+                // failure receipt is the batch's, unchanged. The loop
+                // closes the run's tail after this commit.
+                tracing::warn!(
+                    run_id = ?run_id,
+                    contributors = contributing_input_ids.len(),
+                    "runtime ended the contributors of a failed resumed run with the run; they \
+                     are not queued for another attempt"
+                );
+                self.abandon_staged_inputs(
+                    contributing_input_ids,
+                    InputAbandonReason::ResumedRunFailed,
+                )?;
+                self.abandon_applied_contributors_of_run(
+                    run_id,
+                    contributing_input_ids,
+                    &InputAbandonReason::ResumedRunFailed,
+                )
+                .map(|_| ())
             }
             FailedRunContributorDisposition::Replayed => {
                 tracing::debug!(

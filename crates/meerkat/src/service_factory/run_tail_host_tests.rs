@@ -1551,3 +1551,6 @@ async fn a_run_admitted_long_before_a_graceful_restart_resumes_and_completes_onc
 async fn a_run_admitted_long_before_a_graceful_restart_resumes_and_completes_once_whole_blob() {
     a_run_admitted_long_before_a_graceful_restart_resumes_and_completes_once(false).await;
 }
+
+/// A resumed run whose dispatch is refused ahead of the session service.
+mod resumed_dispatch_refused;

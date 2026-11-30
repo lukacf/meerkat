@@ -83,6 +83,18 @@ export function parseNonRustReaders(document) {
         throw new Error(`${where}: sources must list the Rust files that hold the reference`);
       }
       if (reader.scope !== "target" && reader.scope !== "package") throw new Error(`${where}: scope must be target or package`);
+      // `parts`: the parts of the library test binary that hold the named
+      // tests, for a library whose unit tests compile in parts (the
+      // planner's UNIT_SPLIT_PACKAGES), where the planner's reading of the
+      // sources' paths would not find them. The guard checks it like a part
+      // the planner reads itself, and refuses it on any other row.
+      if (reader.parts !== undefined) {
+        const parts = reader.parts;
+        if (!Array.isArray(parts) || parts.length === 0 || parts.some((part) => !Number.isInteger(part) || part < 1) || new Set(parts).size !== parts.length) {
+          throw new Error(`${where}: parts must be a list of distinct part numbers`);
+        }
+        if (reader.target !== "lib" || !reader.tests?.length) throw new Error(`${where}: parts are stated only for a library row with named tests`);
+      }
       const key = `${path}\0${reader.package}\0${reader.target}`;
       if (seen.has(key)) throw new Error(`${where}: duplicate reader row`);
       seen.add(key);
@@ -94,6 +106,7 @@ export function parseNonRustReaders(document) {
         tests: reader.tests ? [...reader.tests] : null,
         features: reader.features ? [...reader.features] : [],
         sources: [...reader.sources],
+        parts: reader.parts ? [...reader.parts].sort((a, b) => a - b) : null,
       });
     }
   }

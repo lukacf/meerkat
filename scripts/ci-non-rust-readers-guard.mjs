@@ -61,8 +61,12 @@
 // that runs them: the row's features, or, for a library row of a package
 // whose library test binary compiles in parts (the planner's
 // UNIT_SPLIT_PACKAGES), those features with the split and part features of
-// each part the planner places the row in. Every such part row must compile
-// at least one of the named tests: a row that selects no test fails its job.
+// each part the row states ("parts") or, without them, the planner places
+// the row in. Such a row is judged by its own tests: where one of its
+// sources defines a named test, only those definitions count. Every part
+// row must compile at least one of the named tests: a row that selects no
+// test fails its job. Stated parts on any other row, or a part the split
+// does not have, fail too.
 //
 // Scope: a reference in test-only code (a test target, a #[cfg(test)]
 // module, a #[test] function) is read by that target's tests ("target"); a
@@ -89,7 +93,7 @@ const { loadNonRustReaders, INVENTORY_PATH } = await import("./ci-non-rust-reade
 const { CORE, loadProducts } = await import("./ci-products.mjs");
 // The planner's split of a package's library test binary into parts, and
 // the parts it places a reader row's sources in (see checkInventory).
-const { UNIT_SPLIT_PACKAGES, readerLibraryParts } = await import("./ci-cargo-lanes.mjs");
+const { UNIT_SPLIT_PACKAGES, readerEntryParts } = await import("./ci-cargo-lanes.mjs");
 // A crate of a product other than Core (ci/products.json) lives under that
 // product's root, and its root-relative literals ("docs/...", ".claude/...")
 // name the product's own tree: they resolve against the product root.
@@ -1364,22 +1368,44 @@ export function checkInventory(refs, inventory, model) {
     }
     // The builds that run the row's named tests. A library row of a package
     // whose library test binary compiles in parts (the planner's
-    // UNIT_SPLIT_PACKAGES) runs in the parts the planner places its sources
-    // in (readerLibraryParts), each with the split feature and that part's
+    // UNIT_SPLIT_PACKAGES) runs in the parts the row states ("parts") or,
+    // without them, the parts the planner places its sources in
+    // (readerEntryParts), each with the split feature and that part's
     // feature; every other row is one build with the row's features.
     const split = row.target === "lib" && row.tests?.length ? UNIT_SPLIT_PACKAGES.find((entry) => entry.package === row.package) : undefined;
-    const placed = split ? readerLibraryParts(split, pkg, row.sources) : null;
+    if (row.parts && !split) {
+      problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) states parts, and the library tests of ${row.package} do not compile in parts`);
+    }
+    const beyond = split ? (row.parts ?? []).filter((part) => part > split.parts) : [];
+    if (beyond.length > 0) {
+      problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) states part ${beyond.join(", ")}, and the library tests of ${row.package} compile in ${split.parts} parts`);
+      continue;
+    }
+    const placed = split ? readerEntryParts(split, pkg, row) : null;
+    const placedBy = row.parts
+      ? `the row states those parts`
+      : `the planner places the row in the parts whose modules its sources (${row.sources.join(", ")}) hold`;
     const builds = placed?.parts
       ? placed.parts.map((part) => ({ part, features: [...row.features, split.split, `${split.part}${part}`], selects: 0 }))
       : [{ part: null, features: row.features, selects: 0 }];
     const describe = (build) => (build.features.length ? `--features ${build.features.join(",")}` : "default features");
+    // A part row is judged by the row's own tests: where one of the row's
+    // sources defines a named test, only those definitions count, so a test
+    // of the same name in another module (an ungated one compiles in every
+    // part) cannot stand in for a row placed in a part that compiles its own
+    // test out. A named test none of the sources defines is read from every
+    // file of the target, as for a row that is not in parts.
+    const ownFiles = new Set(placed?.parts ? row.sources.map((source) => resolve(root, source)) : []);
     let defined = true;
     for (const test of row.tests ?? []) {
       const files = targetFiles.get(`${row.package}\0${row.target}`) ?? [];
-      const sites = files.flatMap((file) => {
-        const chains = model.files.get(file).get(row.package).gates.get(row.target) ?? [[]];
-        return fnCfgs(model.parse(file).tokens, test).flatMap((site) => chains.map((chain) => [...chain, ...site]));
-      });
+      const sitesIn = (list) =>
+        list.flatMap((file) => {
+          const chains = model.files.get(file).get(row.package).gates.get(row.target) ?? [[]];
+          return fnCfgs(model.parse(file).tokens, test).flatMap((site) => chains.map((chain) => [...chain, ...site]));
+        });
+      const own = sitesIn(files.filter((file) => ownFiles.has(file)));
+      const sites = own.length > 0 ? own : sitesIn(files);
       if (sites.length === 0) {
         problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which no file of that target defines`);
         defined = false;
@@ -1400,19 +1426,21 @@ export function checkInventory(refs, inventory, model) {
       if (placed?.parts) {
         const rowsSaid = builds.map((build) => `part ${build.part}: ${describe(build)}`).join("; ");
         const gates = [...new Set(builds.flatMap(gatesOf))];
-        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which none of its part rows compiles (${rowsSaid}): cfg(${gates.join("), cfg(")}); the planner places the row in the parts whose modules its sources (${row.sources.join(", ")}) hold, so a named test must be defined where one of those parts compiles it`);
+        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which none of its part rows compiles (${rowsSaid}): cfg(${gates.join("), cfg(")}); ${placedBy}, so a named test must be defined where one of those parts compiles it (a row whose sources do not show its tests' parts states them: "parts")`);
       } else {
         const gates = gatesOf(builds[0]);
         const build = row.features.length ? `--features ${row.features.join(",")}` : "default features";
         problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which its build (${build}) compiles out: cfg(${gates.join("), cfg(")}); list the feature that compiles it in the row's "features" (a feature another dev-dependency turns on is not counted)`);
       }
     }
-    // A part row that compiles none of the row's named tests selects no
-    // test: its `--no-tests=fail` would fail the job.
+    // A part row that compiles none of the row's named tests (its own
+    // definitions of them, where its sources hold any) runs no test that
+    // reads the file, and selects no test at all unless another module
+    // defines one of the names: its `--no-tests=fail` would fail the job.
     if (placed?.parts && defined) {
       for (const build of builds) {
         if (build.selects > 0) continue;
-        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) gets a row of part ${build.part} (${describe(build)}) for its sources (${row.sources.join(", ")}), and that part compiles none of its named tests (${row.tests.join(", ")}): the row would select no test`);
+        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) gets a row of part ${build.part} (${describe(build)}) for its sources (${row.sources.join(", ")}), and that part compiles none of its named tests (${row.tests.join(", ")}): the row would select no test of its own`);
       }
     }
   }

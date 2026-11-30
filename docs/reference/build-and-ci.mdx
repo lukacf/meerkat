@@ -463,9 +463,15 @@ its tests, read from the inventory's sources and the part list
 Vite configuration); readers of several parts are one row per part, and a
 reader with no named tests becomes the unit lane's own part rows. A source
 outside the library's source directory keeps the whole binary, and the plan
-names it (`reader_whole_library`, also in its summary line; none today).
-The guard fails a named test that none of its part rows compiles and a part
-row that compiles none of its tests, so no part row selects zero tests. The
+names it (`reader_whole_library`: in the plan, its summary line and its
+GitHub output, and printed by the `CI gate` as a warning; none today). An
+inventory row may state its parts (`"parts": [2]`) where its sources' paths
+do not show them, such as a file that is the parent of gated modules of
+several parts. The guard judges a part row by the row's own tests (the
+definitions in its sources, where they hold one; another module's test of
+the same name does not stand in): it fails a named test that none of its
+part rows compiles and a part row that would select no test of its own.
+`scripts/affected-tests.mjs` prints the same part rows for a local run. The
 `integration` job
 gives a row whose packages name meerkat-meta the unit jobs' steps for it: 12 GiB of
 swap before the build, one build job, and the memory readings after it. A

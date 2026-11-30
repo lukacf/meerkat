@@ -2122,30 +2122,23 @@ export function readerRows({ selections, result, byName, heavyChain, deferToPush
     // target) every part, as the unit lane's own part rows. A row that
     // cannot be placed keeps the whole binary and the plan names it
     // (reader_whole_library).
-    const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === selection.package);
-    if (split && targets.some((word) => word === "--lib" || word === "--tests")) {
-      const mine = entries.filter((entry) => entry.package === selection.package && entry.target === selection.target && selection.reads.includes(entry.path));
-      const placed = readerPartRows(split, pkg, targets, tests, mine);
-      if (placed.whole) {
-        wholeLibrary.push(`${label} (${placed.whole})`);
-      } else {
-        for (const [part, names] of placed.parts) {
-          const own = names ? `test(/(^|::)(${names.join("|")})$/)` : unitPartFilter(split, part);
-          // Only the first part keeps the package's bin targets (see
-          // unitRowsSplit).
-          const partTargets = part === 1 ? targets : ["--lib"];
-          rows.push({
-            name: `reader ${label} part ${part} of ${split.parts}`,
-            packages: [selection.package],
-            package_flags: withTestFeatures(withRowFeatures(flags, [split.split, `${split.part}${part}`]), byName),
-            test_flags: [...partTargets, ...(own ? ["-E", own] : [])].join(" "),
-            targets: partTargets,
-            filtered: own !== null,
-            reads: selection.paths,
-          });
-        }
-        continue;
+    const mine = entries.filter((entry) => entry.package === selection.package && entry.target === selection.target && selection.reads.includes(entry.path));
+    const planned = readerSplitRows({ packageName: selection.package, pkg, targets, tests, entries: mine });
+    if (planned?.whole) {
+      wholeLibrary.push(`${label} (${planned.whole})`);
+    } else if (planned) {
+      for (const row of planned.rows) {
+        rows.push({
+          name: `reader ${label} part ${row.part} of ${planned.split.parts}`,
+          packages: [selection.package],
+          package_flags: withTestFeatures(withRowFeatures(flags, row.features), byName),
+          test_flags: [...row.targets, ...(row.filter ? ["-E", row.filter] : [])].join(" "),
+          targets: row.targets,
+          filtered: row.filter !== null,
+          reads: selection.paths,
+        });
       }
+      continue;
     }
     const filter = tests?.length ? ["-E", `test(/(^|::)(${tests.join("|")})$/)`] : [];
     rows.push({
@@ -2405,6 +2398,20 @@ export function readerLibraryParts(split, pkg, sources) {
   return { parts: [...parts].sort((a, b) => a - b) };
 }
 
+// The parts of a split package's library test binary that hold an inventory
+// entry's named tests: the parts the entry states (`parts`, for a source the
+// path reading below cannot place: the parent of gated modules of several
+// parts, say), else the parts its sources are read into
+// (readerLibraryParts). The reader guard checks either against the gates.
+export function readerEntryParts(split, pkg, entry) {
+  if (!entry.parts?.length) return readerLibraryParts(split, pkg, entry.sources);
+  const beyond = entry.parts.find((part) => part > split.parts);
+  if (beyond !== undefined) {
+    throw new Error(`the non-Rust reader inventory row "${entry.path}" states part ${beyond} of ${split.package}, whose library tests compile in ${split.parts} parts`);
+  }
+  return { parts: [...entry.parts].sort((a, b) => a - b) };
+}
+
 // The part rows of a reader row that builds a split package's library test
 // binary (`targets` hold --lib): Map of part to the test names its row
 // selects, or to null for a row that runs the part's whole share (the unit
@@ -2418,7 +2425,7 @@ function readerPartRows(split, pkg, targets, tests, entries) {
   const parts = new Map();
   for (const entry of entries) {
     if (!entry.tests?.length) continue;
-    const placed = readerLibraryParts(split, pkg, entry.sources);
+    const placed = readerEntryParts(split, pkg, entry);
     if (placed.whole) return placed;
     for (const part of placed.parts) parts.set(part, [...new Set([...(parts.get(part) ?? []), ...entry.tests])].sort());
   }
@@ -2426,6 +2433,31 @@ function readerPartRows(split, pkg, targets, tests, entries) {
   const unplaced = tests.filter((test) => !named.has(test));
   if (unplaced.length > 0) return { whole: `no inventory entry names the test ${unplaced.join(", ")}` };
   return { parts: new Map([...parts].sort(([a], [b]) => a - b)) };
+}
+
+// What a reader row that would build a package's library test binary runs
+// instead when that binary compiles in parts (UNIT_SPLIT_PACKAGES): null for
+// any other row; { whole: <reason> } for one that keeps the whole binary;
+// else { split, rows }, one row per part: its number, the features it adds
+// (the split's and the part's), its targets (only the first part keeps the
+// package's bin targets, see unitRowsSplit) and its nextest filter (the
+// named tests placed in the part, or the part's own share, or none). The
+// planner's reader rows and the local selection (scripts/affected-tests.mjs)
+// both read it, so they run the same builds.
+export function readerSplitRows({ packageName, pkg, targets, tests, entries }) {
+  const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === packageName);
+  if (!split || !targets.some((word) => word === "--lib" || word === "--tests")) return null;
+  const placed = readerPartRows(split, pkg, targets, tests, entries);
+  if (placed.whole) return placed;
+  return {
+    split,
+    rows: [...placed.parts].map(([part, names]) => ({
+      part,
+      features: [split.split, `${split.part}${part}`],
+      targets: part === 1 ? targets : ["--lib"],
+      filter: names ? `test(/(^|::)(${names.join("|")})$/)` : unitPartFilter(split, part),
+    })),
+  };
 }
 
 // A split package's features leave test modules out of a test build and must
@@ -4173,6 +4205,9 @@ function githubOutput(result) {
   const integrationRows = [...result.integration_suites, ...result.reader_rows];
   scalar("integration_count", String(integrationRows.length));
   scalar("reader_not_run", result.reader_not_run.join(" "));
+  // The reader rows that keep a split library's whole test binary, each with
+  // its reason: the gate prints them.
+  scalar("reader_whole_library", result.reader_whole_library.join("; "));
   scalar("integration_matrix", matrixOf(integrationRows));
   scalar("test_scope_count", String(result.test_scope.length));
   scalar("hook_binary_count", String(result.hook_coverage.hook_binaries));

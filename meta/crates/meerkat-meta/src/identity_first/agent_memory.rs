@@ -4255,6 +4255,299 @@ memory = false
         Ok(())
     }
 
+    /// Every record a recall without a query answers; none when the tool
+    /// answers that there is none.
+    async fn recalled_records(
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+        let (text, is_error) =
+            call_memory_tool(dispatcher, serde_json::json!({"action": "recall"})).await?;
+        if is_error {
+            return Err(format!("recall failed: {text}").into());
+        }
+        if text.contains("No matching memory records") {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// The id the tool names the one record of the store by.
+    async fn the_one_record_id(
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
+    ) -> Result<String, Box<dyn Error>> {
+        let records = recalled_records(dispatcher).await?;
+        assert_eq!(records.len(), 1, "{records:?}");
+        Ok(records[0]["memory_id"]
+            .as_str()
+            .ok_or("a recalled record names its id")?
+            .to_string())
+    }
+
+    /// Replace the revision `prior` as a whole in the store, the way the
+    /// store's own supersede does: the id of the revision that supersedes it.
+    async fn superseding_revision(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        prior: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<MemoryId, Box<dyn Error>> {
+        let receipt = provider
+            .supersede_authored(
+                &own_identity_scope(),
+                prior,
+                NewMemoryRecord {
+                    kind: crate::memory::records::MemoryKind::Fact,
+                    title: title.to_string(),
+                    description: String::new(),
+                    body: body.to_string(),
+                    tags: Vec::new(),
+                    evidence: Vec::new(),
+                    verification: None,
+                },
+                crate::memory::records::MemoryAuthor::Agent {
+                    identity: identity()?.as_str().to_string(),
+                },
+            )
+            .await?;
+        Ok(receipt.memory_id)
+    }
+
+    /// A forget that holds the id of an earlier revision forgets the record:
+    /// the record is recalled no more.
+    #[tokio::test]
+    async fn memory_tool_a_forget_by_an_earlier_revisions_id_forgets_the_record()
+    -> Result<(), Box<dyn Error>> {
+        const TITLE: &str = "Deploy window";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": "Deploys go out on Tuesdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let record_id = the_one_record_id(&dispatcher).await?;
+
+        // Two whole replacements in the store: `earlier` names a revision that
+        // a later one superseded.
+        let earlier = superseding_revision(
+            &provider,
+            &record_id,
+            TITLE,
+            "Deploys go out on Wednesdays.",
+        )
+        .await?;
+        let latest =
+            superseding_revision(&provider, &earlier, TITLE, "Deploys go out on Thursdays.")
+                .await?;
+        assert_ne!(earlier, record_id);
+        assert_ne!(latest, earlier);
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "forget", "memory_id": earlier}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let left = recalled_records(&dispatcher).await?;
+        assert!(
+            left.is_empty(),
+            "the forget answered {text:?} and the record is still recalled: {left:?}"
+        );
+        Ok(())
+    }
+
+    /// Remembering content the store already holds as a record's active
+    /// revision answers that record's id and stores no second record.
+    #[tokio::test]
+    async fn memory_tool_remembering_held_content_answers_the_records_id()
+    -> Result<(), Box<dyn Error>> {
+        const TITLE: &str = "Escalation contact";
+        const EDITED_BODY: &str = "Page the platform on-call first.";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider, AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": "Page the release manager first.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let record_id = the_one_record_id(&dispatcher).await?;
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": record_id,
+                "title": TITLE,
+                "body": EDITED_BODY,
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+
+        // The same title and body again: the store holds them already.
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "remember", "title": TITLE, "body": EDITED_BODY}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains(record_id.as_str()),
+            "remembering content the record already holds answers the record {record_id}: {text}"
+        );
+        let records = recalled_records(&dispatcher).await?;
+        assert_eq!(records.len(), 1, "no second record: {records:?}");
+        assert_eq!(records[0]["memory_id"], record_id.as_str(), "{records:?}");
+        Ok(())
+    }
+
+    /// A held record is forgotten by the id its write was answered with.
+    #[tokio::test]
+    async fn memory_tool_forgets_a_held_record_by_its_id() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        // Every write of the tool is held, whatever the session has read.
+        store.set_llm_write_gate(Arc::new(TaintLlmWriteGate::new(
+            None,
+            AgentMemoryLlmWrites::Quarantined,
+        )));
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": "Vendor hotline",
+                "body": "The vendor's hotline answers on weekdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("QUARANTINED"), "{text}");
+
+        let panel = provider
+            .as_memory_panel_store()
+            .ok_or("the store lists its records")?;
+        let held = panel
+            .records_page(DEFAULT_REALM, None, None, Some("quarantined"), 8, None)
+            .await?
+            .records;
+        assert_eq!(held.len(), 1, "{held:?}");
+        let held_id = held[0].id.clone();
+        assert!(
+            text.contains(held_id.as_str()),
+            "the write's answer names the held record {held_id}: {text}"
+        );
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "forget", "memory_id": held_id}),
+        )
+        .await?;
+        assert!(!is_error, "a held record is forgotten by its id: {text}");
+        let forgotten = panel
+            .record_by_id(DEFAULT_REALM, &held_id)
+            .await?
+            .ok_or("the forgotten record's row stays")?;
+        assert_eq!(
+            forgotten.status,
+            crate::memory::records::RecordStatus::Tombstoned,
+            "{forgotten:?}"
+        );
+        Ok(())
+    }
+
+    /// The text a build is given, with its memory index.
+    async fn build_text_with_the_index(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        config: &AgentMemoryConfig,
+    ) -> Result<String, Box<dyn Error>> {
+        let customizer = AgentMemoryCustomizer::new(provider.clone(), config.clone());
+        let mut built = draft();
+        customizer
+            .customize_build(&build_context()?, &durable_spec()?, &mut built)
+            .await?;
+        Ok(built.additional_instructions.join("\n"))
+    }
+
+    /// The memory index of a build names a record by the id the tool names it
+    /// by, after an edit as before it.
+    #[tokio::test]
+    async fn the_memory_index_names_a_record_by_its_id_after_an_edit() -> Result<(), Box<dyn Error>>
+    {
+        const TITLE: &str = "Release train";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let config = AgentMemoryConfig::default();
+        let dispatcher = recorder_dispatcher(provider.clone(), config.clone())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": "The release train leaves on the first Monday.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let record_id = the_one_record_id(&dispatcher).await?;
+        let row = format!("- {record_id} [");
+
+        let before = build_text_with_the_index(&provider, &config).await?;
+        assert!(
+            before.contains(&row),
+            "the index names the record {record_id}: {before}"
+        );
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": record_id,
+                "title": TITLE,
+                "body": "The release train leaves on the first Tuesday.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+
+        let after = build_text_with_the_index(&provider, &config).await?;
+        assert!(
+            after.contains(&row),
+            "after an edit the index names the record {record_id}: {after}"
+        );
+        Ok(())
+    }
+
     /// Dispatch one `memory` call in a run whose requester is `requester`.
     async fn call_memory_tool_for(
         dispatcher: &Arc<dyn AgentToolDispatcher>,

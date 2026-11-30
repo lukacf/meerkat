@@ -551,6 +551,20 @@ fn engine_error(error: rusqlite::Error) -> MobStoreError {
     }
 }
 
+/// The options a door of the store opens with: `options` as given. In this
+/// crate's own test builds, and nowhere else, a row may have shortened the
+/// busy wait for its thread ([`door_busy_wait`]); that wait then takes the
+/// place of the profile's.
+#[cfg_attr(not(test), allow(clippy::missing_const_for_fn))]
+fn door_options(options: meerkat_sqlite::OpenOptions) -> meerkat_sqlite::OpenOptions {
+    #[cfg(test)]
+    let options = meerkat_sqlite::OpenOptions {
+        busy_timeout: door_busy_wait::get().or(options.busy_timeout),
+        ..options
+    };
+    options
+}
+
 /// Test seam: the busy wait the store's doors hand the engine on this
 /// thread, in place of the profile's own (a minute). A row that holds a
 /// database locked reads the door's answer without waiting the minute out.
@@ -2744,14 +2758,12 @@ fn open_connection(path: &Path) -> Result<MobConn, MobStoreError> {
     let mut conn = meerkat_sqlite::open_with(
         path,
         meerkat_sqlite::ConnectionProfile::PRIMARY,
-        meerkat_sqlite::OpenOptions {
+        door_options(meerkat_sqlite::OpenOptions {
             // Schema-eligibility refusal precedes the Primary profile's WAL
             // conversion.
             schema_preflight: &[&MOB_DOMAIN],
-            #[cfg(test)]
-            busy_timeout: door_busy_wait::get(),
             ..meerkat_sqlite::OpenOptions::default()
-        },
+        }),
     )
     .map_err(door_error)?;
     meerkat_sqlite::apply_domain_migrations(&mut conn, &MOB_DOMAIN).map_err(door_error)?;
@@ -2780,11 +2792,7 @@ fn open_existing_read_connection(path: &Path) -> Result<Connection, MobStoreErro
     let conn = meerkat_sqlite::open_with(
         path,
         meerkat_sqlite::ConnectionProfile::ReadOnly,
-        meerkat_sqlite::OpenOptions {
-            #[cfg(test)]
-            busy_timeout: door_busy_wait::get(),
-            ..meerkat_sqlite::OpenOptions::default()
-        },
+        door_options(meerkat_sqlite::OpenOptions::default()),
     )
     .map_err(door_error)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -5522,11 +5530,7 @@ fn read_mob_store_file<T>(
     let conn = meerkat_sqlite::open_with(
         path,
         meerkat_sqlite::ConnectionProfile::ReadOnly,
-        meerkat_sqlite::OpenOptions {
-            #[cfg(test)]
-            busy_timeout: door_busy_wait::get(),
-            ..meerkat_sqlite::OpenOptions::default()
-        },
+        door_options(meerkat_sqlite::OpenOptions::default()),
     )
     .map_err(|error| mob_store_file_refusal(path, error))?;
     let snapshot = conn.unchecked_transaction().map_err(engine_error)?;

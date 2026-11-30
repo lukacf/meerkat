@@ -2423,6 +2423,8 @@ pub enum InputAbandonReason {
     RequeueExpired,
     #[serde(rename = "ResumeRefused")]
     ResumeRefused,
+    #[serde(rename = "ResumedRunFailed")]
+    ResumedRunFailed,
 }
 impl InputAbandonReason {
     pub fn as_str(&self) -> &'static str {
@@ -2437,6 +2439,7 @@ impl InputAbandonReason {
             Self::ToolProcessInterrupted => "ToolProcessInterrupted",
             Self::RequeueExpired => "RequeueExpired",
             Self::ResumeRefused => "ResumeRefused",
+            Self::ResumedRunFailed => "ResumedRunFailed",
         }
     }
 }
@@ -2454,6 +2457,7 @@ impl std::convert::TryFrom<&str> for InputAbandonReason {
             "ToolProcessInterrupted" => Ok(Self::ToolProcessInterrupted),
             "RequeueExpired" => Ok(Self::RequeueExpired),
             "ResumeRefused" => Ok(Self::ResumeRefused),
+            "ResumedRunFailed" => Ok(Self::ResumedRunFailed),
             other => Err(format!("invalid InputAbandonReason value `{other}`")),
         }
     }

@@ -2088,6 +2088,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                     "ToolProcessInterrupted",
                     "RequeueExpired",
                     "ResumeRefused",
+                    "ResumedRunFailed",
                 ],
             ),
             NamedTypeBinding::string_enum("InputLane", &["Queue", "Steer"]),

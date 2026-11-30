@@ -4753,6 +4753,10 @@ mod tests {
     use super::*;
     use crate::classify::test_support;
 
+    #[cfg(feature = "workspace-tests")]
+    #[path = "inbox_read_rows.rs"]
+    mod inbox_read_rows;
+
     async fn snapshot_runtime_candidates(
         runtime: &CommsRuntime,
     ) -> Vec<meerkat_core::interaction::PeerInputCandidate> {

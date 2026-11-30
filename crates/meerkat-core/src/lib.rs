@@ -414,6 +414,10 @@ pub use interaction::{
     format_peer_request_projection, format_peer_response_projection,
     render_peer_ingress_admitted_text,
 };
+pub use interaction::{
+    PEER_INGRESS_COUNTED_SENDERS_CAPACITY, PEER_INGRESS_RECENT_DELIVERED_CAPACITY,
+    PeerIngressDeliveredOutcome, PeerIngressDeliveredSnapshot, PeerIngressSenderDeliveryCounts,
+};
 pub use lifecycle::run_primitive::{
     ProviderParamsCarrier, ProviderParamsMergeError, ProviderParamsOverride, ProviderTag,
     ToolChoice,

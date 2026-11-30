@@ -146,6 +146,8 @@ pub(crate) struct ClassifiedInboxEntry {
     /// The governed work the item was sent under, when an in-process sender
     /// carried one.
     pub(crate) governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+    /// Wall-clock time at which the queue admitted the item.
+    pub(crate) enqueued_at: meerkat_core::time_compat::SystemTime,
 }
 
 /// Internal admission decision paired with the peer-trust diagnostic that the
@@ -190,6 +192,16 @@ struct ClassifiedInboxQueue {
     runtime_handover_count: u64,
     terminal_outcomes: meerkat_core::interaction::PeerIngressTerminalOutcomeCounts,
     last_delivery_correlation: Option<meerkat_core::interaction::PeerIngressDeliveryCorrelation>,
+    /// The items handed off most recently, oldest first, at most
+    /// `PEER_INGRESS_RECENT_DELIVERED_CAPACITY` of them. Written at the exact
+    /// hand-off and nowhere else.
+    recent_delivered: VecDeque<meerkat_core::PeerIngressDeliveredSnapshot>,
+    /// Hand-offs per sender over the queue's life, in the order the senders
+    /// were first seen, for at most `PEER_INGRESS_COUNTED_SENDERS_CAPACITY`
+    /// distinct senders.
+    delivered_by_sender: Vec<meerkat_core::PeerIngressSenderDeliveryCounts>,
+    /// Hand-offs of items whose sender is beyond the counted ones.
+    delivered_from_uncounted_senders: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -291,7 +303,84 @@ impl ClassifiedInboxQueue {
             runtime_handover_count: 0,
             terminal_outcomes: Default::default(),
             last_delivery_correlation: None,
+            recent_delivered: VecDeque::new(),
+            delivered_by_sender: Vec::new(),
+            delivered_from_uncounted_senders: 0,
         }
+    }
+
+    /// Record one exact hand-off as typed state of the queue: the delivered
+    /// row, and the sender's count. Called where an item leaves the queue for
+    /// its consumer, with the item that left; it holds none of the content.
+    fn record_delivered(
+        &mut self,
+        entry: &ClassifiedInboxEntry,
+        interaction_id: Option<InteractionId>,
+        runtime_input_id: Option<meerkat_core::lifecycle::InputId>,
+        outcome: meerkat_core::PeerIngressDeliveredOutcome,
+    ) {
+        use meerkat_core::PeerIngressDeliveredOutcome as Delivered;
+        use meerkat_core::interaction::PeerIngressTerminalOutcomeKind as Kind;
+
+        if self.recent_delivered.len() >= meerkat_core::PEER_INGRESS_RECENT_DELIVERED_CAPACITY {
+            self.recent_delivered.pop_front();
+        }
+        self.recent_delivered
+            .push_back(meerkat_core::PeerIngressDeliveredSnapshot {
+                raw_item_id: entry.raw_item_id,
+                interaction_id,
+                class: entry.class,
+                kind: entry.kind,
+                canonical_peer_id: entry.ingress_fact.canonical_peer_id,
+                display_name: entry.ingress_fact.display_name.clone(),
+                runtime_input_id,
+                enqueued_at: entry.enqueued_at,
+                delivered_at: meerkat_core::time_compat::SystemTime::now(),
+                outcome,
+            });
+
+        let Some(sender) = entry.ingress_fact.canonical_peer_id else {
+            return;
+        };
+        let known = self
+            .delivered_by_sender
+            .iter()
+            .position(|counts| counts.canonical_peer_id == sender);
+        let position = match known {
+            Some(position) => position,
+            None if self.delivered_by_sender.len()
+                < meerkat_core::PEER_INGRESS_COUNTED_SENDERS_CAPACITY =>
+            {
+                self.delivered_by_sender
+                    .push(meerkat_core::PeerIngressSenderDeliveryCounts {
+                        canonical_peer_id: sender,
+                        display_name: None,
+                        accepted: 0,
+                        deduplicated: 0,
+                        rejected: 0,
+                        volatile_handed_off: 0,
+                    });
+                self.delivered_by_sender.len().saturating_sub(1)
+            }
+            None => {
+                self.delivered_from_uncounted_senders =
+                    self.delivered_from_uncounted_senders.saturating_add(1);
+                return;
+            }
+        };
+        let Some(counts) = self.delivered_by_sender.get_mut(position) else {
+            return;
+        };
+        if let Some(name) = entry.ingress_fact.display_name.clone() {
+            counts.display_name = Some(name);
+        }
+        let count = match outcome {
+            Delivered::Runtime(Kind::Accepted) => &mut counts.accepted,
+            Delivered::Runtime(Kind::Deduplicated) => &mut counts.deduplicated,
+            Delivered::Runtime(Kind::Rejected) => &mut counts.rejected,
+            Delivered::VolatileHandedOff => &mut counts.volatile_handed_off,
+        };
+        *count = count.saturating_add(1);
     }
 
     fn dropped_counter(&self) -> Arc<AtomicU64> {
@@ -464,6 +553,7 @@ impl ClassifiedInboxQueue {
             text_projection: prepared.text_projection,
             sender_authentication: prepared.sender_authentication,
             governed_send_origin: prepared.governed_send_origin,
+            enqueued_at: meerkat_core::time_compat::SystemTime::now(),
         };
         let is_actionable = entry.actionable;
         self.entries.push_back(entry);
@@ -516,6 +606,12 @@ impl ClassifiedInboxQueue {
             self.handed_off_count = self.handed_off_count.saturating_add(1);
             self.note_peer_dequeue(entry_ref);
             self.capacity_notify.notify_one();
+            self.record_delivered(
+                entry_ref,
+                queued_interaction_id(entry_ref),
+                None,
+                meerkat_core::PeerIngressDeliveredOutcome::VolatileHandedOff,
+            );
             if let Some(completion) = &entry_ref.ingress_completion {
                 completion.resolve(IngressDeliveryOutcome::VolatileHandedOff);
             }
@@ -635,6 +731,12 @@ impl ClassifiedInboxQueue {
                 (Kind::Rejected, Some(input_id), None)
             }
         };
+        self.record_delivered(
+            &entry,
+            interaction_id,
+            runtime_input_id.clone(),
+            meerkat_core::PeerIngressDeliveredOutcome::Runtime(kind),
+        );
         self.last_delivery_correlation =
             Some(meerkat_core::interaction::PeerIngressDeliveryCorrelation {
                 raw_item_id: entry.raw_item_id,
@@ -682,6 +784,12 @@ impl ClassifiedInboxQueue {
         if !self.entries.is_empty() {
             self.ingress_notify.notify_waiters();
         }
+        self.record_delivered(
+            &entry,
+            queued_interaction_id(&entry),
+            None,
+            meerkat_core::PeerIngressDeliveredOutcome::VolatileHandedOff,
+        );
         if let Some(completion) = entry.ingress_completion {
             completion.resolve(IngressDeliveryOutcome::VolatileHandedOff);
         }
@@ -760,6 +868,10 @@ impl ClassifiedInboxQueue {
             terminal_outcomes: self.terminal_outcomes,
             last_delivery_correlation: self.last_delivery_correlation.clone(),
             queued_entries,
+            recent_delivered: self.recent_delivered.iter().cloned().collect(),
+            delivered_by_sender: self.delivered_by_sender.clone(),
+            delivered_from_uncounted_senders: self.delivered_from_uncounted_senders,
+            capacity: self.capacity,
         }
     }
 
@@ -1548,13 +1660,19 @@ impl Drop for Inbox {
     }
 }
 
+/// The interaction id a queued item is known by: the envelope's id for an
+/// item from a peer, the event's own id for a plain event that carries one.
+fn queued_interaction_id(entry: &ClassifiedInboxEntry) -> Option<InteractionId> {
+    match &entry.item {
+        InboxItem::External { envelope } => Some(InteractionId(envelope.id)),
+        InboxItem::PlainEvent { interaction_id, .. } => interaction_id.map(InteractionId),
+    }
+}
+
 fn snapshot_entry(entry: &ClassifiedInboxEntry) -> PeerIngressEntrySnapshot {
     PeerIngressEntrySnapshot {
         raw_item_id: entry.raw_item_id,
-        interaction_id: match &entry.item {
-            InboxItem::External { envelope } => Some(InteractionId(envelope.id)),
-            InboxItem::PlainEvent { interaction_id, .. } => interaction_id.map(InteractionId),
-        },
+        interaction_id: queued_interaction_id(entry),
         class: entry.class,
         actionable: entry.actionable,
         delivery_contract: entry.delivery_contract,
@@ -1578,6 +1696,7 @@ fn snapshot_entry(entry: &ClassifiedInboxEntry) -> PeerIngressEntrySnapshot {
         },
         admission_diagnostic: entry.admission_diagnostic,
         response_terminality: entry.response_terminality,
+        enqueued_at: entry.enqueued_at,
     }
 }
 

@@ -58,6 +58,14 @@ interaction id has one holder on the receiving side while a request, a
 message that has not ended or an owed answer holds it: another input under
 the same id is refused, not queued.
 
+That answer is not a delivery promise. It is held in memory until the
+receiving runtime claims it to send it, once, and nothing retries or stores
+it: a sender that reads nothing has learned nothing about its input. A
+registration that is discarded for a durability reload answers nothing, as a
+process that restarts answers nothing. The
+[comms guide](/guides/comms#when-a-peer-ends-an-accepted-input) lists where a
+receiving session ends and what is not promised.
+
 Live trust is installed through generated machine or composition authority,
 such as mob wiring or a pairing/binding ceremony. A non-empty
 `trusted_peers.json` is a persisted projection, not a supported startup seed,

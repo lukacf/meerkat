@@ -4717,6 +4717,331 @@ mod tests {
         );
     }
 
+    // Byte-exact released v0.9.19 terminal-outcome enums, commit
+    // 36533a7c8a5f7d12875c1fe512daf56a5332fe44, src/input_state.rs blob
+    // bce082f55be24c2e429b9a2b079f4ceddc9d8960, lines 47-122: what the 0.9.19
+    // reader decodes a row's terminal outcome with.
+    #[allow(dead_code)]
+    mod released_v0_9_19_terminal_outcome {
+        use meerkat_core::lifecycle::InputId;
+        use serde::{Deserialize, Serialize};
+
+        include!("../tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt");
+
+        /// Stands in for the 0.9.19 row decoder (its `InputStateSerde`,
+        /// lines 2649-2716 of the same blob). It names four of that
+        /// decoder's members under their released names: the version stamp,
+        /// the input id and the lifecycle state, all three required there
+        /// as here, and the terminal outcome, optional there as here and
+        /// read with the released enums above. The lifecycle state is
+        /// taken as its stored word. Every other member of a row is left
+        /// unread, so a refusal of this type is a refusal of one of these
+        /// four members.
+        #[derive(Debug, Deserialize)]
+        pub(super) struct StoredRow {
+            pub(super) stored_input_state_version: u32,
+            pub(super) input_id: InputId,
+            pub(super) current_state: String,
+            pub(super) terminal_outcome: Option<InputTerminalOutcome>,
+        }
+
+        /// Stands in for the 0.9.19 body import of a runtime scope by the
+        /// host store adapter's in-memory store (the loop over a scope's
+        /// entries, src/store/memory/journal_image.rs lines 746-759 at the
+        /// same commit): every entry of the group `is` is decoded with the
+        /// row decoder, and the import returns its error, with the released
+        /// error's prefix, at the first it cannot decode. One difference:
+        /// the released loop places each row in its store as it decodes
+        /// it, so a row decoded before the refused one is already placed
+        /// when the error returns; this stand-in returns no rows with an
+        /// error. Entries of the other groups are not read here.
+        pub(super) fn import_body(
+            image: &std::collections::BTreeMap<String, std::sync::Arc<Vec<u8>>>,
+        ) -> Result<Vec<StoredRow>, String> {
+            let mut rows = Vec::new();
+            for (entry, bytes) in image {
+                let group = entry
+                    .split_once('/')
+                    .map_or(entry.as_str(), |(group, _)| group);
+                if group == "is" {
+                    rows.push(
+                        serde_json::from_slice::<StoredRow>(bytes)
+                            .map_err(|error| format!("host store input state: {error}"))?,
+                    );
+                }
+            }
+            Ok(rows)
+        }
+    }
+
+    /// One abandoned input row whose run failed, built by hand in the two
+    /// shapes a store can hold after the failure's commit. Settled: the
+    /// row's completion is finalized with the failed run's receipt.
+    /// Pending: the completion is still pending, so the row is a pending
+    /// terminal owner. The completion carrier is a valid one of a failed
+    /// run (the candidate `pending_terminal_completion_batch_fixture`
+    /// uses); no run wrote these rows.
+    fn abandoned_row_of_a_failed_run(
+        reason: InputAbandonReason,
+        pending: bool,
+    ) -> StoredInputState {
+        let input_id = InputId::new();
+        let error = meerkat_core::TurnErrorMetadata::runtime_apply_failure(
+            "the resumed run failed ahead of the session service",
+        );
+        let candidate = InteractionTerminalCandidate::MachineTerminalFailure {
+            error: error.clone(),
+        };
+        let input_ids = vec![input_id.clone()];
+        let (outcome, phase) = if pending {
+            (None, InputTerminalCompletionPhase::Pending)
+        } else {
+            let outcome = crate::completion::CompletionOutcome::AbandonedWithError {
+                reason: "the resumed run failed".to_string(),
+                error,
+            };
+            let finalization = InputTerminalCompletionFinalizationVerdict::Failed;
+            let receipt_digest =
+                interaction_terminal_payload_digest(&(&outcome, &finalization)).unwrap();
+            (
+                Some(outcome),
+                InputTerminalCompletionPhase::Finalized {
+                    receipt_digest,
+                    finalization,
+                },
+            )
+        };
+        let mut row = StoredInputState::new_accepted(input_id.clone());
+        row.seed.phase = InputLifecycleState::Abandoned;
+        row.seed.terminal_outcome = Some(InputTerminalOutcome::Abandoned { reason });
+        row.state.terminal_completion = Some(InputTerminalCompletion {
+            input_id: input_id.clone(),
+            batch_ordinal: 0,
+            batch_key: InputTerminalCompletionBatchKey::Run {
+                run_id: RunId::new(),
+            },
+            owner_input_id: input_id,
+            candidate_digest: interaction_terminal_payload_digest(&candidate).unwrap(),
+            completion_input_ids_digest: interaction_terminal_payload_digest(&input_ids).unwrap(),
+            requires_session_checkpoint: true,
+            candidate: Some(candidate),
+            completion_input_ids: Some(input_ids),
+            outcome,
+            phase,
+        });
+        row
+    }
+
+    /// What the released 0.9.19 decode does with a stored input row that
+    /// ended `ResumedRunFailed`, in the two shapes a store can hold: a
+    /// settled row, and a pending terminal owner row.
+    ///
+    /// What stands in for what. The rows are this build's own stored form,
+    /// built by hand (`abandoned_row_of_a_failed_run`) and serialized as a
+    /// store writes them. The reader is `released_v0_9_19_terminal_outcome`:
+    /// the 0.9.19 terminal-outcome enums, byte for byte (the fixture's
+    /// digest is asserted first), behind a stand-in
+    /// for the 0.9.19 row decoder that reads four of its members and no
+    /// other (see `StoredRow`). The same rows with a reason 0.9.19 knows
+    /// (`ResumeRefused`) are the control: the stand-in reads them, so the
+    /// refusal is the new reason's and not the shape's or the version
+    /// stamp's, which is the baseline one in every row here.
+    ///
+    /// What this shows: each shape is refused by the released enums with
+    /// `unknown variant`. What it does not show: what a published 0.9.19
+    /// binary does with a session that holds such a row. No 0.9.19 binary,
+    /// store or registration runs here, and the stand-in is not the
+    /// released decoder: a member it does not read is not judged.
+    ///
+    /// Nothing here was red before a change: the row judges copies of
+    /// released types. It turns red when the fixture's `InputAbandonReason`
+    /// is given a `ResumedRunFailed` variant (the digest assert fails; past
+    /// it both refusals would decode, as the row below then shows),
+    /// and when this build stops writing the reason as `resumed_run_failed`.
+    #[test]
+    fn a_released_v0_9_19_decode_refuses_a_settled_and_a_pending_resumed_run_failed_row() {
+        use released_v0_9_19_terminal_outcome as released;
+
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(include_bytes!(
+                    "../tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt"
+                ))
+            ),
+            "04599a626855352a51a461810a0f1fbe338af6d7b2db35eb83537eae29fe928b",
+            "the fixture is lines 47-122 of src/input_state.rs at v0.9.19, byte for byte"
+        );
+
+        let baseline_version =
+            meerkat_core::generated::session_persistence_version_authority::stored_input_state_version_for_row(false);
+        for (shape, pending) in [("settled", false), ("pending terminal owner", true)] {
+            let row = abandoned_row_of_a_failed_run(InputAbandonReason::ResumedRunFailed, pending);
+            assert_eq!(
+                row.state
+                    .terminal_completion
+                    .as_ref()
+                    .map(InputTerminalCompletion::validate_row),
+                Some(Ok(())),
+                "the {shape} row's completion carrier is valid"
+            );
+            assert!(
+                !crate::store::input_state_is_recovery_nonterminal(&row),
+                "the {shape} row is terminal"
+            );
+            assert_eq!(
+                crate::store::input_state_is_pending_terminal_owner(&row.state),
+                pending,
+                "only the pending row is a pending terminal owner"
+            );
+
+            let stored = serde_json::to_vec(&row).unwrap();
+            let reread: StoredInputState = serde_json::from_slice(&stored).unwrap();
+            assert_eq!(
+                reread.seed.terminal_outcome, row.seed.terminal_outcome,
+                "this build reads the {shape} row back"
+            );
+            let stored_value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+            assert_eq!(
+                (
+                    stored_value["current_state"].clone(),
+                    stored_value["terminal_outcome"].clone(),
+                    stored_value["stored_input_state_version"].clone(),
+                ),
+                (
+                    serde_json::json!("abandoned"),
+                    serde_json::json!({ "outcome_type": "abandoned", "reason": "resumed_run_failed" }),
+                    serde_json::json!(baseline_version),
+                ),
+                "the {shape} row's stored form"
+            );
+
+            let error = serde_json::from_slice::<released::StoredRow>(&stored)
+                .expect_err("0.9.19 does not know the resumed-run-failed reason");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unknown variant `resumed_run_failed`"),
+                "the {shape} row: {error}"
+            );
+
+            let known = abandoned_row_of_a_failed_run(InputAbandonReason::ResumeRefused, pending);
+            assert_eq!(
+                crate::store::input_state_is_pending_terminal_owner(&known.state),
+                pending
+            );
+            let read: released::StoredRow =
+                serde_json::from_slice(&serde_json::to_vec(&known).unwrap())
+                    .expect("0.9.19 reads the same shape with a reason it knows");
+            assert_eq!(
+                (
+                    read.input_id,
+                    read.current_state.as_str(),
+                    read.stored_input_state_version,
+                    read.terminal_outcome,
+                ),
+                (
+                    known.state.input_id.clone(),
+                    "abandoned",
+                    baseline_version,
+                    Some(released::InputTerminalOutcome::Abandoned {
+                        reason: released::InputAbandonReason::ResumeRefused,
+                    }),
+                ),
+                "the {shape} control row"
+            );
+        }
+    }
+
+    /// The third shape: a journal image of one runtime scope that holds a
+    /// `ResumedRunFailed` row beside a row 0.9.19 reads, as the host store
+    /// adapter keeps a session's input rows (one entry `is/<input id>` per
+    /// row). The 0.9.19 body import returns its error at the first input
+    /// entry it cannot decode; rows decoded before it are already placed,
+    /// and what the host store does after the error is not shown here.
+    ///
+    /// What stands in for what. The image is this build's: the two rows are
+    /// imported into this build's journaled in-memory store and the scope
+    /// is exported whole, and the exported input entries are the rows'
+    /// stored bytes. The reader is `import_body` of
+    /// `released_v0_9_19_terminal_outcome`: a stand-in for the released
+    /// import's loop over input entries, over the stand-in row decoder and
+    /// the byte-exact 0.9.19 enums. The control image holds two rows with
+    /// a reason 0.9.19 knows and imports.
+    ///
+    /// What this shows: the decode of such an image is refused with
+    /// `unknown variant`, for a settled row and for a pending terminal
+    /// owner row. What it does not show: what a published 0.9.19 binary
+    /// does with a realm that holds such an image. No 0.9.19 binary, host
+    /// store, realm open or body load runs here, and an entry or a member
+    /// the stand-ins do not read is not judged.
+    ///
+    /// Nothing here was red before a change. It turns red with the row
+    /// above: when the fixture's `InputAbandonReason` is given a
+    /// `ResumedRunFailed` variant, and when this build stops writing the
+    /// reason as `resumed_run_failed`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_released_v0_9_19_body_import_refuses_a_journal_image_that_holds_a_resumed_run_failed_row()
+     {
+        use crate::store::memory::journal::TouchScope;
+        use released_v0_9_19_terminal_outcome as released;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let entry = |row: &StoredInputState| {
+            (
+                format!("is/{}", row.state.input_id.0),
+                Arc::new(serde_json::to_vec(row).unwrap()),
+            )
+        };
+        let exported_image = |rows: [StoredInputState; 2]| async move {
+            let scope = TouchScope::Runtime("runtime-of-the-session".to_string());
+            let written: BTreeMap<String, Arc<Vec<u8>>> = rows.iter().map(entry).collect();
+            let store = crate::store::InMemoryRuntimeStore::new_journaled();
+            store.journal_import(&scope, &written).await.unwrap();
+            let image = store.journal_export_full(&scope).await.unwrap();
+            for (key, bytes) in &written {
+                assert_eq!(
+                    image.get(key),
+                    Some(bytes),
+                    "this build exports the row it imported under {key}, byte for byte"
+                );
+            }
+            image
+        };
+
+        for (shape, pending) in [("settled", false), ("pending terminal owner", true)] {
+            let image = exported_image([
+                abandoned_row_of_a_failed_run(InputAbandonReason::ResumeRefused, false),
+                abandoned_row_of_a_failed_run(InputAbandonReason::ResumedRunFailed, pending),
+            ])
+            .await;
+            let error = released::import_body(&image)
+                .expect_err("0.9.19 does not know the resumed-run-failed reason");
+            assert!(
+                error.starts_with("host store input state: ")
+                    && error.contains("unknown variant `resumed_run_failed`"),
+                "the image with a {shape} row: {error}"
+            );
+
+            let known = [
+                abandoned_row_of_a_failed_run(InputAbandonReason::ResumeRefused, false),
+                abandoned_row_of_a_failed_run(InputAbandonReason::ResumeRefused, pending),
+            ];
+            let mut known_ids: Vec<InputId> =
+                known.iter().map(|row| row.state.input_id.clone()).collect();
+            known_ids.sort_by_key(|input_id| input_id.0);
+            let mut read_ids: Vec<InputId> = released::import_body(&exported_image(known).await)
+                .expect("0.9.19 imports an image whose rows it knows")
+                .into_iter()
+                .map(|row| row.input_id)
+                .collect();
+            read_ids.sort_by_key(|input_id| input_id.0);
+            assert_eq!(read_ids, known_ids, "the {shape} control image");
+        }
+    }
+
     /// A row whose authority association bounds its resource domains by owner
     /// is written as stored input state v7. Stamped with an older version it
     /// is refused, wherever the bound sits: either ceiling, of the persisted

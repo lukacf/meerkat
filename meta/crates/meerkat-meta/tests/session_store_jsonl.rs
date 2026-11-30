@@ -16,6 +16,7 @@
     clippy::useless_vec
 )]
 use std::fs;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use meerkat_meta::{
@@ -37,6 +38,41 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Whether a signal-0 probe (`kill -0 <pid>`) says the process is alive: the
+/// question the store asks of an aged lock's owner, asked here by the row
+/// itself, so that a red row says whether its own premise or the store's
+/// answer failed.
+fn kill_says_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("start `kill -0`")
+        .success()
+}
+
+/// The id of a process that is not alive: a child of this test that has
+/// exited and been waited for.
+///
+/// A fixed number (the row once wrote 999999) is not such an owner: where
+/// process ids pass it, a live process can hold it, and the store then
+/// answers `LockHeld`, correctly. The id of a waited-for child names no
+/// process until the kernel hands it out again, which takes a whole turn of
+/// its id counter.
+fn exited_child_pid() -> u32 {
+    let mut child = Command::new("kill")
+        .arg("-l")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a child process (`kill -l`)");
+    let pid = child.id();
+    child.wait().expect("wait for the child's exit");
+    pid
+}
+
 #[test]
 fn phase5_json_store_recovers_stale_lock_and_persists_rows() {
     let temp = tempdir().expect("tempdir");
@@ -44,8 +80,14 @@ fn phase5_json_store_recovers_stale_lock_and_persists_rows() {
     let store = JsonFileSessionStore::new(&sessions_path)
         .with_stale_lock_threshold(Duration::from_millis(10));
 
+    // The store calls an aged lock stale only when its owner is not alive.
+    let dead_owner = exited_child_pid();
+    assert!(
+        !kill_says_alive(dead_owner),
+        "premise of the row: the lock's owner {dead_owner}, an exited child of this test, is not alive"
+    );
     let stale_record = JsonStoreLockRecord {
-        owner_pid: 999_999,
+        owner_pid: dead_owner,
         created_at_ms: now_ms().saturating_sub(10_000),
     };
     fs::write(

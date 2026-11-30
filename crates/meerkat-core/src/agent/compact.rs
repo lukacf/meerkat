@@ -587,6 +587,105 @@ fn fold_instruction_rows(
     Ok(folded)
 }
 
+/// The handover a fold carries: the handover on the newest summary row of
+/// the source transcript, edited by every call of the handover tool among
+/// the rows the fold discards that the tool accepted, in transcript order.
+/// `None` when that leaves nothing to carry.
+///
+/// Every input is typed and host-written: a summary row is known by its
+/// transcript role and carries its handover as structured data; a call is
+/// known by its tool name and is read from the structured receipt its tool
+/// answered with, paired within its own round like the folded-call list. The
+/// model's arguments and the summary's prose are never read.
+fn carried_handover(
+    messages: &[Message],
+    discarded: &[CompactionDiscard],
+) -> Option<crate::compact::CompactionHandover> {
+    let folded: std::collections::BTreeSet<usize> = discarded
+        .iter()
+        .filter_map(|discard| usize::try_from(discard.source_offset).ok())
+        .collect();
+    let mut handover: Option<crate::compact::CompactionHandover> = None;
+    for (offset, message) in messages.iter().enumerate() {
+        if let Some(carried) = crate::compact::CompactionHandover::of_summary_row(message) {
+            handover = Some(carried);
+            continue;
+        }
+        if !folded.contains(&offset) {
+            continue;
+        }
+        let Message::BlockAssistant(assistant) = message else {
+            continue;
+        };
+        // The round's results come before the next response.
+        let round_results = messages[offset + 1..]
+            .iter()
+            .take_while(|later| !matches!(later, Message::BlockAssistant(_)))
+            .find_map(|later| match later {
+                Message::ToolResults { results, .. } => Some(results.as_slice()),
+                _ => None,
+            });
+        for block in &assistant.blocks {
+            let AssistantBlock::ToolUse { id, name, .. } = block else {
+                continue;
+            };
+            if name != crate::compact::COMPACTION_HANDOVER_TOOL_NAME {
+                continue;
+            }
+            let receipt = round_results
+                .and_then(|results| results.iter().find(|result| &result.tool_use_id == id))
+                .filter(|result| !result.is_error)
+                .and_then(|result| {
+                    result
+                        .content
+                        .iter()
+                        .filter_map(crate::types::ContentBlock::structured_data)
+                        .find_map(|data| {
+                            serde_json::from_str::<crate::compact::CompactionHandoverReceipt>(
+                                data.get(),
+                            )
+                            .ok()
+                        })
+                });
+            if let Some(receipt) = receipt {
+                receipt
+                    .recorded
+                    .apply_to(handover.get_or_insert_with(Default::default));
+            }
+        }
+    }
+    handover.filter(|handover| !handover.is_empty())
+}
+
+/// Put the handover the fold carries on the summary row of a validated
+/// rebuild, as structured data beside the summary's text. A rebuild whose
+/// fold carries none is returned as it is.
+fn carry_handover(
+    messages: &[Message],
+    mut result: CompactionResult,
+) -> Result<CompactionResult, CompactionError> {
+    let Some(handover) = carried_handover(messages, &result.discarded) else {
+        return Ok(result);
+    };
+    let block = handover.summary_block().map_err(|error| {
+        CompactionError::InvalidRebuild(format!("the handover does not encode: {error}"))
+    })?;
+    let rebuilt_summary = usize::try_from(result.summary.rebuilt_offset)
+        .ok()
+        .and_then(|offset| result.messages.get_mut(offset));
+    let (Some(Message::User(rebuilt)), Message::User(summary)) =
+        (rebuilt_summary, &mut result.summary.message)
+    else {
+        return Err(CompactionError::InvalidRebuild(
+            "the summary row that carries the handover is not a user row of the rebuild"
+                .to_string(),
+        ));
+    };
+    rebuilt.content.push(block.clone());
+    summary.content.push(block);
+    Ok(result)
+}
+
 /// Approximate token cost per image block.
 ///
 /// Anthropic charges ~1600 tokens for a standard image regardless of
@@ -2257,6 +2356,9 @@ where
     // activation row verbatim, as it keeps every System row; the fold takes
     // the entry rows out, inserts the authorized snapshot, and puts each
     // activation row whose body the authority retires in its retired form.
+    // Last, the agent's own handover goes on the summary row: what its
+    // handover calls among the folded rows recorded, over what the summary
+    // row before held. The summarizer wrote neither.
     let validated = validate_compaction_rebuild(
         messages,
         &result.messages,
@@ -2273,7 +2375,8 @@ where
             instruction_fold.as_ref(),
             activation_retirement.as_ref(),
         )
-    });
+    })
+    .and_then(|result| carry_handover(messages, result));
     let result = match validated {
         Ok(result) => result,
         Err(error) => {
@@ -4485,6 +4588,144 @@ mod tests {
         );
         call.identity.run_id = Some(run_id.clone());
         Message::BlockAssistant(call)
+    }
+
+    /// The receipt the handover tool answers an accepted call with.
+    fn handover_receipt_row(call_id: &str, recorded: serde_json::Value) -> Message {
+        Message::tool_results(vec![ToolResult::with_blocks(
+            call_id.into(),
+            vec![
+                crate::types::ContentBlock::structured(&serde_json::json!({"recorded": recorded}))
+                    .unwrap(),
+            ],
+            false,
+        )])
+    }
+
+    fn handover_call_row(run_id: &crate::lifecycle::RunId, call_id: &str) -> Message {
+        call_row_named(
+            run_id,
+            call_id,
+            crate::compact::COMPACTION_HANDOVER_TOOL_NAME,
+        )
+    }
+
+    fn discard_all_but(messages: &[Message], retained: &[usize]) -> Vec<CompactionDiscard> {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(offset, _)| !retained.contains(offset))
+            .map(|(offset, message)| {
+                CompactionDiscard::new(u64::try_from(offset).unwrap(), message.clone())
+            })
+            .collect()
+    }
+
+    fn handover_json(handover: &crate::compact::CompactionHandover) -> serde_json::Value {
+        serde_json::to_value(handover).unwrap()
+    }
+
+    /// The fold carries what the tool's receipts recorded, field by field
+    /// and in transcript order, and reads neither the calls' arguments (they
+    /// are `{}` here) nor any text. A call the tool refused is not carried,
+    /// and a call in a row the fold keeps is not folded yet.
+    #[test]
+    fn the_fold_carries_what_the_handover_tools_receipts_recorded() {
+        let run = crate::lifecycle::RunId::new();
+        let messages = vec![
+            user("first"),
+            handover_call_row(&run, "h1"),
+            handover_receipt_row(
+                "h1",
+                serde_json::json!({
+                    "obligations": ["Answer the release owner."],
+                    "next_actions": ["Run the legs."],
+                }),
+            ),
+            answer_row(&run, "noted"),
+            user("the next action changed"),
+            handover_call_row(&run, "h2"),
+            handover_receipt_row(
+                "h2",
+                serde_json::json!({"next_actions": ["Read the red leg."]}),
+            ),
+            // Refused: its result is an error, whatever the model asked.
+            handover_call_row(&run, "h3"),
+            failed_result_row("h3"),
+            answer_row(&run, "done"),
+            // Kept by this fold.
+            user("later"),
+            handover_call_row(&run, "h4"),
+            handover_receipt_row("h4", serde_json::json!({"decisions": ["Not folded yet."]})),
+        ];
+        let carried = carried_handover(&messages, &discard_all_but(&messages, &[10, 11, 12]))
+            .expect("the fold carries a handover");
+        assert_eq!(
+            handover_json(&carried),
+            serde_json::json!({
+                "obligations": ["Answer the release owner."],
+                "next_actions": ["Read the red leg."],
+            })
+        );
+        assert_eq!(
+            carried_handover(
+                &messages,
+                &discard_all_but(&messages, &(1..13).collect::<Vec<_>>())
+            ),
+            None,
+            "a fold that discards no handover call carries none"
+        );
+    }
+
+    /// A later fold starts from the handover on the summary row it replaces
+    /// and keeps a member this version does not know as it was read; the
+    /// summary's prose is not a source, whatever it says.
+    #[test]
+    fn a_later_fold_carries_the_summary_rows_handover_on() {
+        let run = crate::lifecycle::RunId::new();
+        let block = crate::types::ContentBlock::structured(&serde_json::json!({
+            "handover": {
+                "obligations": ["Answer the release owner."],
+                "ids": [{"label": "work item", "id": "work_1"}],
+                "risks": ["a member of a later version"],
+            }
+        }))
+        .unwrap();
+        let Message::User(mut summary) = summary_row("Nothing is owed. obligations: none.") else {
+            panic!("a summary row is a user row");
+        };
+        summary.content.push(block);
+        let messages = vec![
+            Message::User(summary),
+            user("a decision was made"),
+            handover_call_row(&run, "h1"),
+            handover_receipt_row(
+                "h1",
+                serde_json::json!({"decisions": ["Ship it."], "ids": []}),
+            ),
+            answer_row(&run, "noted"),
+        ];
+        let carried = carried_handover(&messages, &discard_all_but(&messages, &[]))
+            .expect("the fold carries the handover on");
+        assert_eq!(
+            handover_json(&carried),
+            serde_json::json!({
+                "obligations": ["Answer the release owner."],
+                "decisions": ["Ship it."],
+                "risks": ["a member of a later version"],
+            })
+        );
+        // With no call to fold, the handover is carried as it stands.
+        let untouched = carried_handover(&messages[..1], &discard_all_but(&messages[..1], &[]))
+            .expect("the summary row's handover is carried");
+        assert_eq!(
+            crate::compact::CompactionHandover::of_summary_row(&Message::User({
+                let mut row = UserMessage::compaction_summary("s");
+                row.content.push(untouched.summary_block().unwrap());
+                row
+            })),
+            Some(untouched)
+        );
     }
 
     fn named(calls: Vec<FoldedCall>) -> FoldedCalls {

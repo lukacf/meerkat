@@ -126,6 +126,7 @@ the CLI defaults to `--tools safe`).
 | Web search | provider-native search or the Meerkat-owned `web_search` fallback | `override_web_search` (or a surface convenience flag) |
 | Shell | `shell`, `shell_jobs`, `shell_job_status`, `shell_job_cancel` and, where the session has a durable job store, `monitor_start` | `enable_shell` plus tool policy |
 | Memory | `memory_search` | `enable_memory` |
+| Memory | `memory_handover` | every session that can be compacted (`session-compaction`) |
 | Scheduler | `meerkat_schedule_*` | `enable_schedule` |
 | WorkGraph | `workgraph_*` | `enable_workgraph` |
 | Comms | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers` | `enable_comms` |

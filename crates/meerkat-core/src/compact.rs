@@ -796,6 +796,240 @@ pub trait CompactionCurator: Send + Sync {
     ) -> Result<CuratedCompactionSummary, CompactionCuratorError>;
 }
 
+/// Name of the tool an agent writes its handover with.
+pub const COMPACTION_HANDOVER_TOOL_NAME: &str = "memory_handover";
+
+/// Most entries one field of a handover holds.
+pub const MAX_HANDOVER_FIELD_ENTRIES: usize = 32;
+/// Most bytes the entries of one field of a handover hold together.
+pub const MAX_HANDOVER_FIELD_BYTES: usize = 4 * 1024;
+
+/// What an agent hands over to its own next context: what it owes, what was
+/// decided, the ids it will need, and what it does next.
+///
+/// The agent is the only author. It writes the handover through its tool
+/// ([`COMPACTION_HANDOVER_TOOL_NAME`]); a compaction that folds those calls
+/// carries the handover on the summary row it inserts, as structured data
+/// beside the summary's text, and a later compaction carries it on from that
+/// row. No summarizer writes it and nothing reads it out of prose.
+///
+/// Reading is tolerant and carrying is exact: a member this version does not
+/// know is kept as it was read, so a handover a newer version wrote is
+/// carried whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionHandover {
+    /// What the agent owes, to whom, and until when.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obligations: Vec<String>,
+    /// What was decided, and by whom.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    /// The ids the agent will need: work items, schedules, records, files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<HandoverId>,
+    /// What the agent does next, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_actions: Vec<String>,
+    /// Members this version does not know, kept as they were read.
+    #[serde(flatten)]
+    pub other: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl CompactionHandover {
+    /// Whether the handover holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.obligations.is_empty()
+            && self.decisions.is_empty()
+            && self.ids.is_empty()
+            && self.next_actions.is_empty()
+            && self.other.is_empty()
+    }
+
+    /// The structured block a compaction's summary row carries this handover
+    /// in: `{"handover": {...}}`, beside the summary's text.
+    pub fn summary_block(&self) -> Result<crate::types::ContentBlock, serde_json::Error> {
+        crate::types::ContentBlock::structured(&CompactionHandoverBlock {
+            handover: self.clone(),
+        })
+    }
+
+    /// The handover `message` carries, when it is a compaction's summary row
+    /// that carries one. Read from the row's typed role and its structured
+    /// block; the summary's text is not consulted.
+    pub fn of_summary_row(message: &Message) -> Option<Self> {
+        let Message::User(user) = message else {
+            return None;
+        };
+        if !user.transcript_role.is_compaction_summary() {
+            return None;
+        }
+        user.content
+            .iter()
+            .filter_map(crate::types::ContentBlock::structured_data)
+            .find_map(|data| serde_json::from_str::<CompactionHandoverBlock>(data.get()).ok())
+            .map(|block| block.handover)
+    }
+}
+
+/// The structured block a summary row carries a handover in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CompactionHandoverBlock {
+    handover: CompactionHandover,
+}
+
+/// One id an agent hands over, with what it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoverId {
+    /// What the id names ("work item", "schedule").
+    pub label: String,
+    /// The id, exactly as the system that issued it wrote it.
+    pub id: String,
+}
+
+/// One call of the handover tool: the fields the agent names. A field it
+/// names replaces that field of its handover (an empty list clears it); a
+/// field it does not name stays as it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionHandoverEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obligations: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<HandoverId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actions: Option<Vec<String>>,
+}
+
+/// What the handover tool answers an accepted call with, as structured data:
+/// the fields it recorded, as it validated them. The compaction that folds
+/// the call reads this answer of the tool, never the model's arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionHandoverReceipt {
+    /// The fields the call named, as the tool took them.
+    pub recorded: CompactionHandoverEdit,
+}
+
+/// Why a handover call is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CompactionHandoverEditError {
+    /// The call names no field.
+    #[error(
+        "a handover call names at least one of `obligations`, `decisions`, `ids`, `next_actions`"
+    )]
+    NoField,
+    /// A field holds more entries than a handover carries.
+    #[error("`{field}` holds {entries} entries; a handover carries at most {max} per field")]
+    TooManyEntries {
+        field: &'static str,
+        entries: usize,
+        max: usize,
+    },
+    /// A field's entries are larger together than a handover carries.
+    #[error("`{field}` holds {bytes} bytes; a handover carries at most {max} per field")]
+    TooLarge {
+        field: &'static str,
+        bytes: usize,
+        max: usize,
+    },
+    /// An entry is empty.
+    #[error("`{field}` holds an empty entry")]
+    EmptyEntry { field: &'static str },
+}
+
+impl CompactionHandoverEdit {
+    /// The names of the fields the call names, in the handover's order.
+    pub fn named_fields(&self) -> Vec<&'static str> {
+        [
+            ("obligations", self.obligations.is_some()),
+            ("decisions", self.decisions.is_some()),
+            ("ids", self.ids.is_some()),
+            ("next_actions", self.next_actions.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(field, named)| named.then_some(field))
+        .collect()
+    }
+
+    /// Whether the call is one a handover takes: it names a field, and every
+    /// field it names is within what a handover carries. Each field is
+    /// replaced whole, so these bounds bound the whole handover.
+    pub fn validate(&self) -> Result<(), CompactionHandoverEditError> {
+        if self.named_fields().is_empty() {
+            return Err(CompactionHandoverEditError::NoField);
+        }
+        let texts = [
+            ("obligations", self.obligations.as_deref()),
+            ("decisions", self.decisions.as_deref()),
+            ("next_actions", self.next_actions.as_deref()),
+        ];
+        for (field, entries) in texts {
+            let Some(entries) = entries else { continue };
+            Self::within_bounds(
+                field,
+                entries.len(),
+                entries.iter().map(String::len).sum(),
+                entries.iter().any(|entry| entry.trim().is_empty()),
+            )?;
+        }
+        if let Some(ids) = self.ids.as_deref() {
+            Self::within_bounds(
+                "ids",
+                ids.len(),
+                ids.iter().map(|id| id.label.len() + id.id.len()).sum(),
+                ids.iter()
+                    .any(|id| id.label.trim().is_empty() || id.id.trim().is_empty()),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn within_bounds(
+        field: &'static str,
+        entries: usize,
+        bytes: usize,
+        holds_an_empty_entry: bool,
+    ) -> Result<(), CompactionHandoverEditError> {
+        if entries > MAX_HANDOVER_FIELD_ENTRIES {
+            return Err(CompactionHandoverEditError::TooManyEntries {
+                field,
+                entries,
+                max: MAX_HANDOVER_FIELD_ENTRIES,
+            });
+        }
+        if bytes > MAX_HANDOVER_FIELD_BYTES {
+            return Err(CompactionHandoverEditError::TooLarge {
+                field,
+                bytes,
+                max: MAX_HANDOVER_FIELD_BYTES,
+            });
+        }
+        if holds_an_empty_entry {
+            return Err(CompactionHandoverEditError::EmptyEntry { field });
+        }
+        Ok(())
+    }
+
+    /// Replace each field of `handover` the call names; keep the others.
+    pub fn apply_to(self, handover: &mut CompactionHandover) {
+        if let Some(obligations) = self.obligations {
+            handover.obligations = obligations;
+        }
+        if let Some(decisions) = self.decisions {
+            handover.decisions = decisions;
+        }
+        if let Some(ids) = self.ids {
+            handover.ids = ids;
+        }
+        if let Some(next_actions) = self.next_actions {
+            handover.next_actions = next_actions;
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

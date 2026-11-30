@@ -263,6 +263,11 @@ export interface ConversationWorkGraphItemRow {
   evidence?: string[];
   createdAt?: string | null;
   updatedAt?: string | null;
+  // The row's text (description, labels, evidence) was not read at this
+  // revision: a short list row or a write's receipt moved the row here, and
+  // neither carries that text. The row shows only what it can vouch for, and
+  // the whole item is read before its detail is shown as the item's.
+  detailOwed?: boolean;
 }
 
 export interface ConversationWorkGraphAttentionRow {

@@ -297,6 +297,172 @@ describe("a work card folds a mutation's receipt", () => {
       description: "The whole item carries its description.",
       revision: 1,
     });
+    expect(row.detailOwed).toBeUndefined();
+  });
+});
+
+// A receipt names what its own write changed. The card keeps the text a read
+// of the item left (description, labels, evidence lines) only across a step
+// it followed: a receipt exactly one revision past the row. Past revisions it
+// did not follow, somebody else wrote, and the text may be another: the row
+// drops it and owes a read of the whole item.
+
+function readAt(revision: number, more: Record<string, unknown> = {}): Call {
+  return {
+    name: "workgraph_get",
+    args: { id: ITEM },
+    result: {
+      item: {
+        id: ITEM,
+        title: "Review the rollout",
+        description: "The description a read of the item carried.",
+        status: "open",
+        priority: "high",
+        due_at: DUE,
+        labels: ["release", "notes"],
+        revision,
+        created_at: "2026-11-30T09:00:00Z",
+        updated_at: "2026-11-30T09:00:00Z",
+        evidence_refs: [{ kind: "note", id: "n1", summary: "an earlier note" }],
+        ...more,
+      },
+    },
+  };
+}
+
+function write(name: string, revision: number, status: string, changed: Record<string, unknown>, owner?: Record<string, unknown>): Call {
+  return { name, args: { id: ITEM, expected_revision: revision - 1 }, result: receipt(revision, status, changed, owner) };
+}
+
+describe("a work card shows no text it cannot vouch for", () => {
+  test("a receipt one revision past a read keeps the read's text, and the row owes no read", () => {
+    const row = rowAfter([readAt(1), write("workgraph_claim", 2, "in_progress", { kind: "claimed" }, OWNER)]);
+    expect(row).toMatchObject({
+      status: "in_progress",
+      ownerLabel: "Review worker",
+      revision: 2,
+      priority: "high",
+      dueAt: DUE,
+      description: "The description a read of the item carried.",
+    });
+    expect(row.labels).toEqual(["release", "notes"]);
+    expect(row.evidence).toEqual(["note: an earlier note"]);
+    expect(row.detailOwed).toBeUndefined();
+  });
+
+  test("a receipt past revisions the card did not follow drops the text and owes a whole read", () => {
+    const row = rowAfter([readAt(1), write("workgraph_claim", 5, "in_progress", { kind: "claimed" }, OWNER)]);
+    expect(row).toMatchObject({
+      title: "Review the rollout",
+      status: "in_progress",
+      ownerLabel: "Review worker",
+      revision: 5,
+      description: null,
+      // The priority and the due time are the row's at revision 1, and the
+      // receipt names neither: they are not shown as revision 5's.
+      priority: null,
+      dueAt: null,
+      detailOwed: true,
+    });
+    expect(row.labels).toBeUndefined();
+    expect(row.evidence).toBeUndefined();
+  });
+
+  test("a read of the whole item settles a row that owed one", () => {
+    const row = rowAfter([
+      readAt(1),
+      write("workgraph_claim", 5, "in_progress", { kind: "claimed" }, OWNER),
+      readAt(5, { description: "The description at revision five.", status: "in_progress", labels: ["later"] }),
+    ]);
+    expect(row).toMatchObject({ revision: 5, description: "The description at revision five.", priority: "high", dueAt: DUE });
+    expect(row.labels).toEqual(["later"]);
+    expect(row.evidence).toEqual(["note: an earlier note"]);
+    expect(row.detailOwed).toBeUndefined();
+  });
+
+  test("a receipt for an item the card never read makes a row by its id that owes a whole read", () => {
+    const row = rowAfter([CLAIM]);
+    expect(row).toMatchObject({
+      itemId: ITEM,
+      title: ITEM,
+      status: "in_progress",
+      ownerLabel: "Review worker",
+      revision: 2,
+      detailOwed: true,
+    });
+  });
+
+  test("a create's receipt owes the read of the description and the labels it does not carry", () => {
+    expect(rowAfter([CREATE]).detailOwed).toBe(true);
+    // Receipts that follow one another keep the short facts and still owe it.
+    const row = rowAfter(WRITES);
+    expect(row).toMatchObject({ title: "Review the staged rollout", priority: "low", dueAt: DUE, revision: 6, detailOwed: true });
+  });
+
+  test("an update that names the labels drops the labels a read knew and owes the read", () => {
+    const row = rowAfter([readAt(1), write("workgraph_update", 2, "open", { kind: "updated", fields: ["labels"] })]);
+    expect(row.labels).toBeUndefined();
+    expect(row.description).toBe("The description a read of the item carried.");
+    expect(row.evidence).toEqual(["note: an earlier note"]);
+    expect(row.detailOwed).toBe(true);
+  });
+
+  test("an update that clears the due time clears it on the row", () => {
+    const row = rowAfter([readAt(1), write("workgraph_update", 2, "open", { kind: "updated", fields: ["due_at"] })]);
+    expect(row.dueAt).toBeNull();
+    expect(row.detailOwed).toBeUndefined();
+  });
+
+  test("a release's receipt takes the owner away and keeps the rest", () => {
+    const row = rowAfter([
+      readAt(1),
+      write("workgraph_claim", 2, "in_progress", { kind: "claimed" }, OWNER),
+      write("workgraph_release", 3, "open", { kind: "released" }),
+    ]);
+    expect(row).toMatchObject({ status: "open", ownerLabel: null, revision: 3, priority: "high", dueAt: DUE });
+    expect(row.description).toBe("The description a read of the item carried.");
+    expect(row.detailOwed).toBeUndefined();
+  });
+
+  test("an evidence receipt whose count is not the lines held and its own drops the lines", () => {
+    const added = (count: number) => write(
+      "workgraph_add_evidence",
+      2,
+      "open",
+      { kind: "evidence_added", evidence_id: "e2", evidence_kind: "finding", evidence_count: count },
+    );
+    const followed = rowAfter([readAt(1), added(2)]);
+    expect(followed.evidence).toEqual(["note: an earlier note", "finding e2"]);
+    expect(followed.detailOwed).toBeUndefined();
+    // The item holds five references and the row knows two of them.
+    const short = rowAfter([readAt(1), added(5)]);
+    expect(short.evidence).toBeUndefined();
+    expect(short.detailOwed).toBe(true);
+  });
+
+  test("a written title of the length a receipt cuts at may be a head: the row owes the whole read", () => {
+    const head = "t".repeat(120);
+    const row = rowAfter([
+      readAt(1),
+      write("workgraph_update", 2, "open", { kind: "updated", fields: ["title"], title: head }),
+    ]);
+    expect(row.title).toBe(head);
+    expect(row.detailOwed).toBe(true);
+    const short = rowAfter([
+      readAt(1),
+      write("workgraph_update", 2, "open", { kind: "updated", fields: ["title"], title: "A short title" }),
+    ]);
+    expect(short.detailOwed).toBeUndefined();
+  });
+
+  test("a receipt without a ledger position folds as one with it", () => {
+    const withSeq = rowAfter([CREATE, CLAIM]);
+    const strip = (call: Call): Call => {
+      const { seq: _seq, ...rest } = call.result.receipt as Record<string, unknown>;
+      return { ...call, result: { receipt: rest } };
+    };
+    const withoutSeq = rowAfter([strip(CREATE), strip(CLAIM)]);
+    expect(withoutSeq).toEqual(withSeq);
   });
 });
 
@@ -363,38 +529,75 @@ describe("a work card folds a list's summary rows", () => {
     expect(row.labels).toEqual(["release"]);
   });
 
-  test("a row keeps the description and the evidence a read of the item knew", () => {
-    const read: Call = {
-      name: "workgraph_get",
-      args: { id: ITEM },
-      result: {
-        item: {
-          id: ITEM,
-          title: "Review the rollout",
-          description: "The description a read of the item carried.",
-          status: "open",
-          priority: "high",
-          labels: ["release", "notes", "a third label"],
-          revision: 1,
-          created_at: "2026-11-30T09:00:00Z",
-          updated_at: "2026-11-30T09:00:00Z",
-          evidence_refs: [{ kind: "note", id: "n1", summary: "an earlier note" }],
-        },
-      },
-    };
+  test("a row past the revision a read left drops the description and the cut labels, and owes a whole read", () => {
+    const read = readAt(1, { labels: ["release", "notes", "a third label"] });
     const row = rowAfter([
       read,
-      // The row says the item has more labels than it carries.
+      // The row says the item has more labels than it carries, and as many
+      // references as the read knew.
       listed([summaryRow(3, { status: "blocked", labels: ["release"], labels_total: 3, evidence_count: 1 })]),
     ]);
     expect(row).toMatchObject({
       status: "blocked",
       blocked: true,
       revision: 3,
-      description: "The description a read of the item carried.",
+      // Somebody wrote twice since the read: its description is not shown as
+      // revision 3's, and neither is its label list, of which the row carries
+      // only a part.
+      description: null,
+      detailOwed: true,
     });
+    expect(row.labels).toBeUndefined();
+    // References are only ever added: as many as the read knew are the same.
     expect(row.evidence).toEqual(["note: an earlier note"]);
-    expect(row.labels).toEqual(["release", "notes", "a third label"]);
+  });
+
+  test("a row whose evidence count is not the lines the card holds drops the lines", () => {
+    const row = rowAfter([readAt(1), listed([summaryRow(3, { evidence_count: 2 })])]);
+    expect(row.evidence).toBeUndefined();
+    expect(row.detailOwed).toBe(true);
+  });
+
+  test("a later row that carries its labels whole shows them", () => {
+    const row = rowAfter([readAt(1), listed([summaryRow(3, { labels: ["later"], evidence_count: 1 })])]);
+    expect(row.labels).toEqual(["later"]);
+    expect(row.description).toBeNull();
+    expect(row.detailOwed).toBe(true);
+  });
+
+  test("a row of the revision a receipt left fills a title that is only the id and a missing due time", () => {
+    // The card never read the item: the claim's receipt left a row by its id.
+    const row = rowAfter([
+      CLAIM,
+      listed([summaryRow(2, { status: "in_progress", owner: OWNER, due_at: DUE })]),
+    ]);
+    expect(row).toMatchObject({
+      title: "Review the rollout",
+      dueAt: DUE,
+      priority: "high",
+      status: "in_progress",
+      ownerLabel: "Review worker",
+      revision: 2,
+      detailOwed: true,
+    });
+  });
+
+  test("a row without an owner and without labels shows neither", () => {
+    const row = rowAfter([CREATE, CLAIM, listed([summaryRow(5)])]);
+    expect(row).toMatchObject({ status: "open", ownerLabel: null, revision: 5, dueAt: null });
+    expect(row.labels).toBeUndefined();
+  });
+
+  test("cut labels never stand in for a list the card does not hold", () => {
+    const row = rowAfter([CREATE, listed([summaryRow(1, { labels: ["release"], labels_total: 9 })])]);
+    expect(row.labels).toBeUndefined();
+    expect(row.detailOwed).toBe(true);
+  });
+
+  test("a row alone makes a row that owes the whole read", () => {
+    const row = rowAfter([listed([summaryRow(2, { labels: ["release"] })])]);
+    expect(row).toMatchObject({ title: "Review the rollout", revision: 2, description: null, detailOwed: true });
+    expect(row.labels).toEqual(["release"]);
   });
 
   test("a row of an earlier revision never rolls a later receipt back", () => {

@@ -1536,6 +1536,11 @@ interface WorkGraphItemDraft {
   createdAt?: string;
   updatedAt?: string;
   lastEventAt?: string;
+  // The draft's text (description, labels, evidence lines) is not the whole
+  // item's at this revision: a receipt or a summary row moved the draft
+  // here. A draft never holds text it cannot vouch for; this says the text
+  // it holds is not all of it. A read of the whole item clears it.
+  detailOwed?: boolean;
 }
 
 interface WorkGraphBindingDraft {
@@ -1676,14 +1681,28 @@ function foldWorkGraphItem(
   return itemId;
 }
 
+// A receipt and a summary row repeat a title cut at this many characters,
+// and say nowhere that they cut it: a title of this length may be a head.
+const WORKGRAPH_HEAD_CHARS = 120;
+
+function workGraphMayBeHead(value: unknown): boolean {
+  return typeof value === "string" && [...value].length >= WORKGRAPH_HEAD_CHARS;
+}
+
 // A mutation tool answers a receipt of its write and not the item: the
 // item's id, its revision, status and owner after the write, when it was
 // written, and per kind of change the short new values a row shows (a
 // create's or an update's title, priority and due time; the reference an
-// add_evidence added). The fold moves the row from that alone. What the
-// receipt does not speak of stays as the last read of the item left it; a
-// value the receipt says changed without carrying it (the description, the
-// labels) is dropped, since the draft's copy is no longer the item's.
+// add_evidence added). The fold moves the row from that alone.
+//
+// A receipt speaks of one write. What it does not name is as the draft
+// holds it only when the receipt is the very next revision after the
+// draft's: then no other write lies between. Past revisions the draft did
+// not follow, somebody else wrote, so what the receipt does not carry is
+// dropped (the priority, the due time, the description, the labels, the
+// evidence lines), and the row owes a read of the whole item. The title
+// stays as the row's name. A value the receipt says changed without
+// carrying it (the description, the labels) is dropped as well.
 function foldWorkGraphReceipt(
   state: WorkGraphFoldState,
   value: unknown,
@@ -1718,34 +1737,57 @@ function foldWorkGraphReceipt(
     : [];
   // A create sets every field; an update names the ones it set.
   const wrote = (field: string): boolean => kind === "created" || fields.includes(field);
+  // The draft this receipt's write was made on: the one a single revision
+  // before it.
+  const followed = existing !== undefined
+    && existing.revision !== undefined
+    && revision === existing.revision + 1
+    ? existing
+    : undefined;
   // The receipt's owner is who holds the item after the write, by key id and
   // display name; no owner means nobody holds it now.
   const owner = record.owner && typeof record.owner === "object"
     ? record.owner as Record<string, unknown>
     : null;
   const writtenAt = workGraphString(record.updated_at);
-  let evidence = existing?.evidence;
+  let detailOwed = !followed
+    || followed.detailOwed === true
+    || wrote("description")
+    || wrote("labels")
+    || (wrote("title") && workGraphMayBeHead(changed.title));
+  let evidence = followed?.evidence;
   if (kind === "evidence_added") {
     // The line a whole item's reference without a label reads as.
     const line = [workGraphString(changed.evidence_kind), workGraphString(changed.evidence_id)]
       .filter(Boolean)
       .join(" ");
-    if (line) evidence = [...(existing?.evidence ?? []), line];
+    const lines = line ? [...(evidence ?? []), line] : evidence ?? [];
+    // The receipt says how many references the item holds after the write.
+    // The lines are shown only when they are that many: references are only
+    // ever added, so as many as the item holds are all of them.
+    const count = typeof changed.evidence_count === "number" ? changed.evidence_count : undefined;
+    if (count === undefined ? followed !== undefined : lines.length === count) {
+      evidence = lines.length > 0 ? lines : undefined;
+    } else {
+      evidence = undefined;
+      detailOwed = true;
+    }
   }
   state.items.set(itemId, {
     itemId,
     title: (wrote("title") ? workGraphString(changed.title) : undefined) || existing?.title || itemId,
     status: workGraphString(record.status) || existing?.status || "open",
-    priority: (wrote("priority") ? workGraphString(changed.priority) : undefined) ?? existing?.priority,
+    priority: (wrote("priority") ? workGraphString(changed.priority) : undefined) ?? followed?.priority,
     ownerLabel: owner ? workGraphString(owner.display_name) || workGraphString(owner.id) : undefined,
     revision,
-    dueAt: wrote("due_at") ? workGraphString(changed.due_at) : existing?.dueAt,
-    description: wrote("description") ? undefined : existing?.description,
-    labels: wrote("labels") ? undefined : existing?.labels,
+    dueAt: wrote("due_at") ? workGraphString(changed.due_at) : followed?.dueAt,
+    description: wrote("description") ? undefined : followed?.description,
+    labels: wrote("labels") ? undefined : followed?.labels,
     evidence,
     createdAt: existing?.createdAt ?? (kind === "created" ? writtenAt : undefined),
     updatedAt: writtenAt ?? existing?.updatedAt,
     lastEventAt: frameIso || existing?.lastEventAt,
+    ...(detailOwed ? { detailOwed: true } : {}),
   });
   return itemId;
 }
@@ -1754,11 +1796,16 @@ function foldWorkGraphReceipt(
 // item's id, title, status, priority, owner, revision, due time, labels (the
 // first eight, with `labels_total` when more exist), evidence count and its
 // two times. A row is the item's short facts at its revision and nothing of
-// its text. At a later revision than the draft's it moves those facts and
-// keeps the description and the evidence lines a read of the item left; at
-// the draft's own revision it only fills what the draft lacks (a draft made
-// from a receipt has no labels and no creation time); an earlier row changes
-// nothing.
+// its description.
+//
+// At a later revision than the draft's it replaces the short facts, and the
+// row then shows only the text the row itself vouches for: its labels when
+// it carries them whole, and the evidence lines the draft held when the row
+// counts exactly that many (references are only ever added). The
+// description is dropped, and the row owes a read of the whole item. At the
+// draft's own revision it only fills what the draft lacks (a draft made
+// from a receipt may have an id for a title, and no priority, due time,
+// labels or creation time); an earlier row changes nothing.
 function foldWorkGraphSummaryRow(
   state: WorkGraphFoldState,
   value: unknown,
@@ -1776,8 +1823,8 @@ function foldWorkGraphSummaryRow(
   const rowLabels = Array.isArray(record.labels)
     ? record.labels.filter((label): label is string => typeof label === "string")
     : [];
-  // A row that says more labels exist than it carries does not replace a
-  // complete list a read left.
+  // A row that says more labels exist than it carries holds a part of the
+  // list: a part is never shown as the item's labels.
   const labelsCut = typeof record.labels_total === "number";
   const row = {
     title: workGraphString(record.title),
@@ -1785,7 +1832,7 @@ function foldWorkGraphSummaryRow(
     priority: workGraphString(record.priority),
     ownerLabel: owner ? workGraphString(owner.display_name) || workGraphString(owner.id) : undefined,
     dueAt: workGraphString(record.due_at),
-    labels: rowLabels.length > 0 ? rowLabels : undefined,
+    labels: !labelsCut && rowLabels.length > 0 ? rowLabels : undefined,
     createdAt: workGraphString(record.created_at),
     updatedAt: workGraphString(record.updated_at),
   };
@@ -1795,7 +1842,9 @@ function foldWorkGraphSummaryRow(
       return itemId;
     }
     if (existing.revision === revision) {
+      if (existing.title === existing.itemId && row.title) existing.title = row.title;
       existing.priority = existing.priority ?? row.priority;
+      existing.dueAt = existing.dueAt ?? row.dueAt;
       existing.labels = existing.labels ?? row.labels;
       existing.createdAt = existing.createdAt ?? row.createdAt;
       existing.updatedAt = existing.updatedAt ?? row.updatedAt;
@@ -1803,20 +1852,22 @@ function foldWorkGraphSummaryRow(
       return itemId;
     }
   }
+  const evidenceCount = typeof record.evidence_count === "number" ? record.evidence_count : undefined;
+  const heldEvidence = existing?.evidence;
   state.items.set(itemId, {
     itemId,
     title: row.title || existing?.title || itemId,
     status: row.status || existing?.status || "open",
-    priority: row.priority ?? existing?.priority,
+    priority: row.priority,
     ownerLabel: row.ownerLabel,
     revision,
     dueAt: row.dueAt,
-    description: existing?.description,
-    labels: labelsCut ? existing?.labels ?? row.labels : row.labels,
-    evidence: existing?.evidence,
+    labels: row.labels,
+    evidence: heldEvidence && heldEvidence.length === evidenceCount ? heldEvidence : undefined,
     createdAt: row.createdAt ?? existing?.createdAt,
     updatedAt: row.updatedAt ?? existing?.updatedAt,
     lastEventAt: frameIso || existing?.lastEventAt,
+    detailOwed: true,
   });
   return itemId;
 }
@@ -2167,6 +2218,7 @@ function workGraphItemRows(
         ...(draft.evidence && draft.evidence.length > 0 ? { evidence: draft.evidence } : {}),
         createdAt: draft.createdAt ?? null,
         updatedAt: draft.updatedAt ?? null,
+        ...(draft.detailOwed ? { detailOwed: true } : {}),
       });
       childDepth = depth + 1;
     }

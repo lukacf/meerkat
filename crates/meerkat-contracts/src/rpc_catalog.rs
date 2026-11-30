@@ -1133,7 +1133,7 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             ),
             RpcMethodDescriptor::typed(
                 "mob/standing",
-                "Where a mob stands: busy, idle, finished, closed, stopped or unknown with its causes, or why it is not served; reads without loading the mob",
+                "Where a mob stands: busy, idle, finished, closed, stopped or unknown with its causes, or why it is not served; for a mob whose members own mobs on the same host the answer can be composed over those mobs and then carries `composed`; reads without loading a mob",
                 "MobIdParams",
                 "MobStandingResult",
             ),

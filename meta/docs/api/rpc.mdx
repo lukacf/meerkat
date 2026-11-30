@@ -3529,7 +3529,22 @@ of what the caller may see may follow.
 
 ### Notices on the stdio gateway
 
-The gateway tells the stdio host of each open decision with a
+**Meta 0.9.19:** call `meta/decisions/list` to receive notices on the stdio
+connection. Before the list answers, the gateway writes a
+`meta/decisions/notice` for each open decision of the page: `held` for a
+decision this connection has not noticed yet, or `presented`, with the
+rendering, for a decision that waits for a person and that the stdio operator
+may decide, if this connection has not presented it yet. A host that never
+lists receives no notices. A later list on the same connection writes no
+second `held` notice. A decision that was noticed `held` while it waited for
+its review can still get one `presented` notice at a later list, and a
+presentation that was written but could not be recorded is presented again
+by the next list on that connection. Register the notice handler before the
+first list on a connection: with the released SDKs a `held` notice that
+arrives while no handler is set is not sent again on that connection; a list
+on a new connection notices the decision again.
+
+**Development version:** the gateway also tells the stdio host of an open decision with a
 `meta/decisions/notice` notification, without being asked: when a decision
 its own runtime opens is held (after the hold is stored), and, once the
 connection serves, for each decision that was open when the gateway read
@@ -3549,7 +3564,7 @@ operator at a later list.) A
 host that reads the pipe itself receives these notifications whether or not
 it lists decisions; a notification needs no answer.
 
-What these notices do not cover. The gateway learns of no write another
+**Development version:** What these notices do not cover. The gateway learns of no write another
 process makes to the same store. An unsolicited notice of a decision
 another process opens after the gateway's reading at its start (the moments
 between that reading and the answer to `meta/init` included) is not
@@ -3558,7 +3573,7 @@ supported: a host that needs such decisions asks with
 behind its own runtime's openings it lists the open decisions of the store
 again, and that list holds what another process opened too.
 
-The reading at the start is an ordinary connection to the store: on a store
+**Development version:** The reading at the start is an ordinary connection to the store: on a store
 file that exists it opens the file for writing and settles its journal
 mode and schema, and it opens nothing when the file does not exist. After
 that reading a gateway reads the store for a notice once for each decision,
@@ -3567,7 +3582,7 @@ fell behind. Each of those reads is such a connection too: a moment at
 which another process that writes to the store can be answered that the
 store is held.
 
-A decision that is no longer open when its notice is due (decided, withdrawn
+**Development version:** A decision that is no longer open when its notice is due (decided, withdrawn
 or past its deadline since the gateway read or opened it) is not noticed,
 and neither is one whose read the store still refuses after a few tries;
 the host's list shows both as they are. The read before a notice records

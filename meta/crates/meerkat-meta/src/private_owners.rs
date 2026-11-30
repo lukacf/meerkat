@@ -3117,27 +3117,27 @@ impl PrivateOwners {
         Ok(())
     }
 
-    /// Read every mob the agent mob tools host: its event log first (so the
-    /// owners of the members that created mobs are known), then who created
-    /// it (its durable creation record).
+    /// Read every mob the agent mob tools manage now: its event log first
+    /// (so the owners of the members that created mobs are known), then who
+    /// created it (its durable creation record). It loads no mob: the mobs
+    /// are taken from the set's snapshot of its handles, never from the
+    /// set's lookup of one mob, which loads a mob that is stored and not
+    /// loaded (a mob put to sleep between a list and that lookup would be
+    /// loaded again, for a read nobody asked of it). A mob that is not
+    /// loaded when the seed reads, or whose idle unload is admitted, is read
+    /// when the set loads it again ([`Self::read_loaded_mobs_until_read`]);
+    /// a destroyed one has no member that spawns and needs no owner.
     async fn read_child_mobs(&self, state: &meerkat_mob_mcp::MobMcpState) -> Result<(), String> {
-        // Before the mobs are listed: a mob created under an id from here
-        // on is not the mob this pass holds.
+        // Before the mobs are read: a mob created under an id from here on
+        // is not the mob this pass holds.
         let admitted_before = self.creates_admitted();
         self.read_creations_of_mobs_not_loaded(state).await?;
-        let mobs = state.mob_list().await.map_err(|error| error.to_string())?;
+        let handles = state
+            .mob_handles_snapshot()
+            .await
+            .map_err(|error| error.to_string())?;
         #[cfg(test)]
         self.inner.seed_standstill_in_tests.stand().await;
-        let mut handles = Vec::with_capacity(mobs.len());
-        for (mob_id, _) in mobs {
-            match state.handle_for(&mob_id).await {
-                Ok(handle) => handles.push((mob_id, handle)),
-                // A mob destroyed or held while the seed reads: no member of
-                // it spawns, so it needs no owner now.
-                Err(MobError::MobNotFound(_)) => {}
-                Err(error) => return Err(error.to_string()),
-            }
-        }
         self.read_mobs(handles, &admitted_before).await
     }
 

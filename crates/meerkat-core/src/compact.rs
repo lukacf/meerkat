@@ -1150,7 +1150,7 @@ mod tests {
             ToolProcessRecovery,
         }
 
-        #[derive(Debug, serde::Deserialize)]
+        #[derive(Debug, PartialEq, serde::Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
         pub(super) enum Block {
             Comms(serde_json::Value),
@@ -1192,9 +1192,11 @@ mod tests {
 
         // What the model is sent: the sentence, which names the tool, and
         // neither the payload nor the category.
-        let Message::SystemNotice(row) = &message else {
-            panic!("the notice is a system notice row: {message:?}");
-        };
+        let row = match &message {
+            Message::SystemNotice(row) => Some(row),
+            _ => None,
+        }
+        .unwrap();
         let sent = row.model_projection_text();
         assert!(sent.contains("`memory_handover`"), "{sent}");
         for stored_only in [
@@ -1231,22 +1233,16 @@ mod tests {
             serde_json::from_value::<released_notice_reader::Row>(stored).unwrap();
         assert_eq!(read.kind, released_notice_reader::Kind::Generic);
         assert_eq!(read.body, row.body);
-        match read.blocks.as_slice() {
-            [
-                released_notice_reader::Block::RuntimeNotice {
-                    category,
-                    detail,
-                    payload: read_payload,
-                    content,
-                },
-            ] => {
-                assert_eq!(category, "compaction_near");
-                assert_eq!(detail, &None);
-                assert_eq!(read_payload, &Some(payload));
-                assert!(content.is_empty());
-            }
-            other => panic!("one runtime-notice block: {other:?}"),
-        }
+        assert_eq!(
+            read.blocks,
+            vec![released_notice_reader::Block::RuntimeNotice {
+                category: "compaction_near".to_string(),
+                detail: None,
+                payload: Some(payload),
+                content: Vec::new(),
+            }],
+            "one runtime-notice block"
+        );
     }
 
     #[test]

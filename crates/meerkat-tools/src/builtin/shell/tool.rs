@@ -48,6 +48,10 @@ impl std::fmt::Debug for ForegroundProcessGroupTestConfig {
 
 const DETACHED_SUBMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most text one call can give a command on its standard input. More is
+/// refused before anything runs; a longer text belongs in a file.
+const MAX_STDIN_BYTES: usize = 1024 * 1024;
+
 /// Shell tool for executing shell commands
 ///
 /// This tool executes commands using a configured shell (default: Nushell).
@@ -193,6 +197,18 @@ impl ShellTool {
         Ok(timeout_secs)
     }
 
+    /// The text a call gave for the command's standard input, within the cap.
+    fn validated_stdin(input: &ShellInput) -> Result<Option<&str>, String> {
+        match input.stdin.as_deref() {
+            Some(text) if text.len() > MAX_STDIN_BYTES => Err(format!(
+                "stdin holds {} bytes; a call can give at most {MAX_STDIN_BYTES}. \
+                 Write the text to a file and have the command read that file.",
+                text.len()
+            )),
+            text => Ok(text),
+        }
+    }
+
     /// Find the shell executable path.
     ///
     /// Tries the following in order:
@@ -240,7 +256,7 @@ impl ShellTool {
         working_dir: Option<&Path>,
         timeout_secs: u64,
     ) -> Result<ShellOutput, ShellError> {
-        self.execute_command_for_call(command, working_dir, timeout_secs, None, None, None)
+        self.execute_command_for_call(command, working_dir, timeout_secs, None, None, None, None)
             .await
     }
 
@@ -249,6 +265,11 @@ impl ShellTool {
     /// When durable process custody is bound, the process is spawned behind a
     /// spawn gate that is released only after its identity is durably
     /// recorded, and the record is settled only after group exit is observed.
+    ///
+    /// `stdin` is the text the call gave for the command's standard input:
+    /// the command reads it and then end of input. Without it the command
+    /// reads end of input at once.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_command_for_call(
         &self,
         command: &str,
@@ -256,6 +277,7 @@ impl ShellTool {
         timeout_secs: u64,
         tool_call_id: Option<&str>,
         run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<ShellOutput, ShellError> {
         // Enforce concurrency limit via job manager
@@ -296,12 +318,10 @@ impl ShellTool {
             confinement,
             super::custody_spawn::ShellLaunch {
                 program: shell_path.as_os_str(),
-                args: &[
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from(command),
-                ],
+                args: &super::custody_spawn::shell_arguments(&shell_path, command, stdin.is_some()),
                 directory: &effective_dir,
                 environment: &environment,
+                stdin: stdin.map(str::as_bytes),
             },
             entry,
             |child| self.foreground_process_group(child),
@@ -312,6 +332,7 @@ impl ShellTool {
             mut child,
             mut process_group,
             hold: custody,
+            stdin_feed,
         } = spawned;
 
         let stdout = child.take_stdout();
@@ -338,6 +359,9 @@ impl ShellTool {
 
         let wait_result = timeout(timeout_duration, child.wait()).await;
         let duration_secs = start.elapsed().as_secs_f64();
+        // The wait is over: nothing reads the call's standard-input text any
+        // more, so a write still under way stops here.
+        drop(stdin_feed);
 
         let mut wait_error: Option<std::io::Error> = None;
         let (exit_code, timed_out, containment_result) = match wait_result {
@@ -426,12 +450,27 @@ impl ShellTool {
         let timeout_secs = self
             .validated_timeout_secs(&input)
             .map_err(BuiltinToolError::invalid_args)?;
+        let stdin = Self::validated_stdin(&input).map_err(BuiltinToolError::invalid_args)?;
+        if stdin.is_some() {
+            // The text is passed on only by the shell programs shown to do
+            // so; any other program refuses it and runs nothing.
+            let shell_path = self
+                .resolved_shell_path()
+                .await
+                .map_err(BuiltinToolError::from)?;
+            if !super::custody_spawn::takes_stdin(&shell_path) {
+                return Err(BuiltinToolError::invalid_args(
+                    super::custody_spawn::stdin_not_taken(&shell_path),
+                ));
+            }
+        }
 
         info!(
             tool_call_id = tool_call_id.unwrap_or_default(),
             background = input.background,
             timeout_secs,
             has_working_dir = input.working_dir.is_some(),
+            has_stdin = stdin.is_some(),
             "Executing shell command"
         );
         let _invocation = self
@@ -458,26 +497,29 @@ impl ShellTool {
                     "background shell execution requires canonical session, operation, and durable storage binding",
                 ));
             }
-            let job_id = match tool_call_id {
-                Some(tool_call_id) => {
-                    self.job_manager
-                        .spawn_job_for_call_in_run_entering(
-                            &input.command,
-                            working_dir.as_deref(),
-                            timeout_secs,
-                            tool_call_id,
-                            run_id,
-                            entry,
-                        )
-                        .await
-                }
+            // A direct caller without a provider call id gets a key of its
+            // own, as `JobManager::spawn_job` gives one.
+            let own_call_key;
+            let call_key = match tool_call_id {
+                Some(tool_call_id) => tool_call_id,
                 None => {
-                    self.job_manager
-                        .spawn_job(&input.command, working_dir.as_deref(), timeout_secs)
-                        .await
+                    own_call_key = meerkat_core::time_compat::new_uuid_v7().to_string();
+                    own_call_key.as_str()
                 }
-            }
-            .map_err(BuiltinToolError::from)?;
+            };
+            let job_id = self
+                .job_manager
+                .spawn_job_for_call_in_run_entering(
+                    &input.command,
+                    working_dir.as_deref(),
+                    timeout_secs,
+                    call_key,
+                    if tool_call_id.is_some() { run_id } else { None },
+                    stdin,
+                    if tool_call_id.is_some() { entry } else { None },
+                )
+                .await
+                .map_err(BuiltinToolError::from)?;
 
             return Ok(ToolOutput::Json(serde_json::json!({
                 "job_id": job_id.to_string(),
@@ -495,6 +537,7 @@ impl ShellTool {
                 timeout_secs,
                 tool_call_id,
                 run_id,
+                stdin,
                 entry,
             )
             .await
@@ -582,8 +625,15 @@ struct ShellInput {
     /// The command to execute
     #[schemars(description = "The command to execute (POSIX-style parsing for policy checks)")]
     command: String,
+    /// Text for the command's standard input (optional)
+    #[schemars(
+        description = "Text written to the command's standard input, which is then closed: a script for `sh -s` or `python3 -`, or data for a filter. Without it the command reads end of input at once. At most 1 MiB. Under Nushell the text is also the command's `$in`."
+    )]
+    stdin: Option<String>,
     /// Working directory (optional)
-    #[schemars(description = "Working directory (relative to project root)")]
+    #[schemars(
+        description = "Working directory, relative to the project root. A relative path in the command is resolved from it. Without it the command runs in the project root, where a relative path names the same file as for the file tools."
+    )]
     working_dir: Option<String>,
     /// Timeout in seconds (optional, uses config default)
     #[schemars(
@@ -769,19 +819,107 @@ mod tests {
         }
     }
 
+    /// What a row that needs Nushell does on this host.
+    #[derive(Debug, PartialEq, Eq)]
+    enum NushellPrerequisite {
+        /// `nu` was found: the row runs.
+        Run,
+        /// `nu` is absent and the run did not ask for Nushell: the row says
+        /// that it skips, and passes.
+        Skip,
+        /// `nu` is absent and the run asked for Nushell: the row fails.
+        Fail,
+    }
+
+    /// A run that asked for the Nushell rows sets this variable to `1`
+    /// (`scripts/ci-nightly-nushell-rows.sh` does, for the pinned release it
+    /// fetches). A row that then finds no `nu` fails instead of skipping.
+    const REQUIRE_NUSHELL: &str = "MEERKAT_REQUIRE_NUSHELL";
+
+    /// Whether the variable's value asks for Nushell: `1` does; unset, empty
+    /// and `0` do not. Any other value is an error, so that a misspelt
+    /// request is never read as no request.
+    fn nushell_required(value: Option<&str>) -> Result<bool, String> {
+        match value {
+            None | Some("" | "0") => Ok(false),
+            Some("1") => Ok(true),
+            Some(other) => Err(format!("{REQUIRE_NUSHELL} must be 1 or 0, not {other:?}")),
+        }
+    }
+
+    fn nushell_prerequisite(found: bool, required: bool) -> NushellPrerequisite {
+        match (found, required) {
+            (true, _) => NushellPrerequisite::Run,
+            (false, false) => NushellPrerequisite::Skip,
+            (false, true) => NushellPrerequisite::Fail,
+        }
+    }
+
     #[cfg(feature = "integration-real-tests")]
     fn nu_available() -> bool {
         which::which("nu").is_ok()
     }
 
+    /// The decision for this process: `nu` by name on PATH, as the shell
+    /// tool itself finds it, and the variable as the run set it.
+    #[cfg(feature = "integration-real-tests")]
+    fn nushell_prerequisite_here() -> NushellPrerequisite {
+        let value =
+            std::env::var_os(REQUIRE_NUSHELL).map(|value| value.to_string_lossy().into_owned());
+        let required = nushell_required(value.as_deref()).expect("a request for Nushell is 1 or 0");
+        let decision = nushell_prerequisite(nu_available(), required);
+        assert_ne!(
+            decision,
+            NushellPrerequisite::Fail,
+            "{REQUIRE_NUSHELL}=1 asks for the Nushell rows and no `nu` is on PATH; \
+             the rows script named where {REQUIRE_NUSHELL} is defined fetches the pinned \
+             release and runs them"
+        );
+        decision
+    }
+
     #[cfg(feature = "integration-real-tests")]
     fn skip_if_no_nu() -> bool {
-        if nu_available() {
+        if nushell_prerequisite_here() == NushellPrerequisite::Run {
             return false;
         }
 
         eprintln!("Skipping: Nushell not installed (install `nu` to run this test)");
         true
+    }
+
+    // ==================== Nushell prerequisite ====================
+
+    #[test]
+    fn a_run_that_asked_for_nushell_fails_where_it_is_absent() {
+        assert_eq!(
+            nushell_prerequisite(false, true),
+            NushellPrerequisite::Fail,
+            "absent and asked for: the row must fail, not skip"
+        );
+        assert_eq!(
+            nushell_prerequisite(false, false),
+            NushellPrerequisite::Skip,
+            "absent and not asked for: a developer's host keeps the printed skip"
+        );
+        assert_eq!(nushell_prerequisite(true, true), NushellPrerequisite::Run);
+        assert_eq!(nushell_prerequisite(true, false), NushellPrerequisite::Run);
+    }
+
+    #[test]
+    fn a_request_for_nushell_is_one_or_zero_and_nothing_else() {
+        assert_eq!(nushell_required(None), Ok(false));
+        assert_eq!(nushell_required(Some("")), Ok(false));
+        assert_eq!(nushell_required(Some("0")), Ok(false));
+        assert_eq!(nushell_required(Some("1")), Ok(true));
+        for misspelt in ["true", "yes", "TRUE", " 1", "1 ", "01", "2"] {
+            let refused =
+                nushell_required(Some(misspelt)).expect_err("a misspelt request is refused");
+            assert!(
+                refused.contains(REQUIRE_NUSHELL) && refused.contains(misspelt),
+                "{refused}"
+            );
+        }
     }
 
     // ==================== ShellTool Struct Tests ====================
@@ -1752,20 +1890,62 @@ mod tests {
         assert!(matches!(result, Err(BuiltinToolError::InvalidArgs(_))));
     }
 
+    /// A delivery projection that accepts every job: the background row below
+    /// needs a durable job runtime, not a session to deliver into.
+    #[cfg(feature = "integration-real-tests")]
+    struct AcceptingDeliveryProjection;
+
+    #[cfg(feature = "integration-real-tests")]
+    #[async_trait::async_trait]
+    impl crate::builtin::shell::ShellJobDeliveryProjector for AcceptingDeliveryProjection {
+        async fn project_job(&self, _job_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     #[cfg(feature = "integration-real-tests")]
     #[ignore = "integration-real: executes shell commands"]
     async fn integration_real_shell_tool_call_background_success() {
+        use crate::builtin::shell::types::JobStatus;
+        use crate::builtin::shell::{DurableShellJobRuntime, JobId, JobManager};
+
+        // The default shell is Nushell, and the tool falls back to another
+        // shell where `nu` is absent. Without a request for Nushell this row
+        // runs on whichever shell is found, as before; a run that asked for
+        // Nushell must not pass on the fallback, so it fails here.
+        let _ = nushell_prerequisite_here();
+
+        // A background launch needs a canonical session, an operation
+        // registry and durable stores; without the stores the tool refuses
+        // it (`operation_binding_without_durable_storage_rejects_background_shell`).
         let temp_dir = TempDir::new().unwrap();
-        let config = ShellConfig::with_project_root(temp_dir.path().to_path_buf());
+        let work = temp_dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let config = ShellConfig::with_project_root(work.canonicalize().unwrap());
+        let session_id = meerkat_core::types::SessionId::new();
+        let job_store: Arc<dyn meerkat_jobs::DetachedJobStore> = Arc::new(
+            meerkat_jobs::SqliteDetachedJobStore::open(temp_dir.path().join("jobs.db")).unwrap(),
+        );
+        let blob_store: Arc<dyn meerkat_core::BlobStore> = Arc::new(
+            meerkat_store::FsBlobStore::new(temp_dir.path().join("blobs")),
+        );
+        let durable = DurableShellJobRuntime::new(
+            "test-realm",
+            session_id.clone(),
+            job_store,
+            blob_store,
+            Arc::new(AcceptingDeliveryProjection),
+        )
+        .unwrap();
         let registry: Arc<dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry> =
             Arc::new(meerkat_runtime::RuntimeOpsLifecycleRegistry::new());
         let manager = Arc::new(
-            crate::builtin::shell::job_manager::JobManager::new(config.clone())
-                .with_owner_bridge_session_id(meerkat_core::types::SessionId::new())
-                .with_ops_registry(Arc::clone(&registry)),
+            JobManager::new(config.clone())
+                .bind_canonical_async_ops(session_id, registry)
+                .with_durable_job_runtime(durable),
         );
-        let tool = ShellTool::with_job_manager(config, manager);
+        let tool = ShellTool::with_job_manager(config, Arc::clone(&manager));
 
         // Try background execution
         let result = tool
@@ -1778,7 +1958,32 @@ mod tests {
         assert!(result.is_ok());
         let val = result.unwrap().into_json().unwrap();
         assert!(val["job_id"].is_string());
-        assert_eq!(val["status"], "running");
+        // A durable submission answers before a worker claims the job.
+        assert_eq!(val["status"], "queued");
+
+        // The job then runs to its end on the shell the tool resolved: Nushell
+        // where it is found (a run that asked for it has it, by the guard
+        // above), the fallback shell otherwise.
+        let job_id = JobId(val["job_id"].as_str().unwrap().to_string());
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let job = manager.get_status(&job_id).await.unwrap().unwrap();
+                match job.status {
+                    JobStatus::Queued | JobStatus::Running { .. } => {}
+                    terminal => break terminal,
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the background job reaches a terminal status");
+        assert!(
+            matches!(
+                &finished,
+                JobStatus::Completed { exit_code: Some(0), stdout, .. } if stdout.trim() == "test"
+            ),
+            "the job ran `echo test` to its end on the shell the tool resolved: {finished:?}"
+        );
     }
 
     #[tokio::test]

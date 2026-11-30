@@ -642,9 +642,29 @@ class TestConnectorDispatchInput:
     @pytest.mark.parametrize(
         "keys", [{"correlation_id": "source-thread-7"}, {"idempotency_key": "source-event-42"}]
     )
-    def test_rejects_half_pair(self, keys):
-        with pytest.raises(ValueError, match="correlation_id.*idempotency_key"):
-            DispatchInput.connector("event from connector", **keys)
+    def test_builds_one_key_as_given(self, keys):
+        # The helper builds what it is given and checks nothing, as the
+        # released 0.9.19 helper built a correlation id alone. The gateway
+        # judges the pair when the input is dispatched.
+        dispatch = DispatchInput.connector("event from connector", **keys)
+
+        assert dispatch.to_dict() == {
+            "content": "event from connector",
+            "origin": "connector",
+            **keys,
+        }
+
+    def test_one_key_completed_afterwards_is_the_whole_pair(self):
+        # The released 0.9.19 helper had no keyword for the idempotency key,
+        # so a caller could set it on the input it had built.
+        dispatch = DispatchInput.connector("event from connector", correlation_id="source-thread-7")
+        dispatch.idempotency_key = "source-event-42"
+
+        assert dispatch == DispatchInput.connector(
+            "event from connector",
+            correlation_id="source-thread-7",
+            idempotency_key="source-event-42",
+        )
 
     def test_shared_correlation_preserves_distinct_delivery_keys(self):
         first = DispatchInput.connector(
@@ -662,8 +682,8 @@ class TestConnectorDispatchInput:
         "keys", [{"correlation_id": "source-thread-7"}, {"idempotency_key": "source-event-42"}]
     )
     def test_full_constructor_still_builds_half_pair(self, keys):
-        # Only the helper refuses a half pair where the input is built. The
-        # constructor builds one as before; the gateway refuses it at dispatch.
+        # Neither the constructor nor the helper refuses a half pair where
+        # the input is built; the gateway refuses it at dispatch.
         dispatch = DispatchInput(content="event from connector", origin="connector", **keys)
 
         assert dispatch.to_dict() == {

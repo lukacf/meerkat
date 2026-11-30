@@ -127,8 +127,11 @@ with no build step. It is where an operation is actually run from.
 
 ### Run: the runtime underneath
 
-- **Lifecycles generated from their own specification.** 21 state machines,
-  each producing both its TLA+ specification and its Rust kernel, with CI
+- **Lifecycles generated from their own specification.** The state machines
+  are the list written by hand in `canonical_machine_schemas()`
+  (`crates/meerkat-machine-schema/src/catalog/mod.rs`, the canonical
+  registry); the TLA+ specification and the Rust kernel of each are
+  generated from it, with CI
   failing on drift. A tool finishing as a cancellation arrives, a permission
   changing while delegated work is in flight, two processes believing they
   own the same store: each has one specified outcome.
@@ -252,7 +255,7 @@ that ran the 0.9.15 release. Asked what it would tell another LLM, it wrote:
 > you are told exactly what is uncertain. The state of shared work is a ledger
 > you read, so you never have to reconstruct it from a chat you no longer
 > have. And the lifecycle rules you run under are generated from the same
-> definitions that are model-checked: 21 machines and 9 compositions, which I
+> definitions that are model-checked: [...], which I
 > counted.
 
 It also described what that is like from the inside: "My context has been
@@ -804,9 +807,9 @@ and its CI must be green before a release tag (`require_ci_green`):
   machine-authority change or a dogma document (`governance_gates` in the
   plan, `GOVERNANCE_DOC_PATTERNS` in `scripts/ci-cargo-lanes.mjs`); the `CI
   gate` requires both on such a change.
-- `tlc-audits`: on a machine-authority change, the twenty-four hand-written TLC
+- `tlc-audits`: on a machine-authority change, the twenty-seven hand-written TLC
   audit shards of the canonical TLC lane
-  (`machine_verify_all_tlc_test.sh --part audits-a` through `audits-o`, and `audits-q` through `audits-y`) in parallel,
+  (`machine_verify_all_tlc_test.sh --part audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` and `audits-ab`) in parallel,
   needing only a JDK and the TLC jar (`.github/actions/setup-tlc-ci`, the one
   TLC install for every lane: an immutable repository mirror of the tlaplus
   v1.8.0 jar pinned by sha256); the `CI gate` requires them on such a change. The `machine-verify --all` sweep is not in PR CI.
@@ -874,7 +877,25 @@ and its CI must be green before a release tag (`require_ci_green`):
   reader row there, and a push with no `main-unit` gets reader rows for
   lib, bin and example targets. A reader that needs live-provider
   credentials (`integration-real-tests`, `openai-live-e2e`) runs in no CI
-  lane (`reader_not_run`, printed by the gate). In-crate documentation the
+  lane (`reader_not_run`, printed by the gate). A library reader row of a
+  package whose library test binary compiles in parts
+  (`UNIT_SPLIT_PACKAGES`: meerkat-meta) builds the part that holds its
+  tests, never the whole binary: the planner reads the part from the
+  inventory's sources and the part list and adds the split and part
+  features (`reader meta:lib part 1 of 3`); a reader with no named tests
+  becomes the unit lane's own part rows; a source outside the library's
+  source directory keeps the whole binary and the plan names it
+  (`reader_whole_library`: in the plan, its summary line and its GitHub
+  output, and printed by the gate as a warning; the lanes self-test
+  pins the count at 0). An inventory row may state its parts (`parts`)
+  where its sources' paths do not show them. The guard judges a part row
+  by the row's own tests (the definitions in its sources, where they hold
+  one): it fails a named test none of its part rows compiles and a part
+  row that would select no test of its own. `scripts/affected-tests.mjs`
+  prints the same part rows for a local run. A row of this lane
+  whose packages name meerkat-meta
+  gets the unit jobs' steps for such a row: swap before the build, one
+  build job, the memory readings after it. In-crate documentation the
   crate compiles in (`include_str!` of
   its `skills/*/SKILL.md`) is a build input of that crate.
   The unit lanes run `--lib --bins` only; `closure-tests` runs the
@@ -1025,7 +1046,8 @@ and its CI must be green before a release tag (`require_ci_green`):
   runner queue excluded) and a 1200-second
   push-to-terminal runaway ceiling (the owner's cap is 20 minutes from the
   start of the pre-push hook, which takes about a minute) (each lane timed from the start of the
-  run attempt it ran in, runner queue on its path excluded); an
+  run attempt it ran in, runner queue on its path and a wait of 30 s or more
+  before the attempt's first job was created excluded); an
   exact-profile lane the plan ran only because the change touched its
   inputs or changed its definition (`guard_lane_reasons`) is outside both
   budgets, still required, bounded by its own timeout-minutes and named in
@@ -1102,6 +1124,10 @@ machine-verify-deep-compositions`: Deep TLC over the compositions that fit
 the 900 s per-run cap; a capped run fails as TLC INCOMPLETE; then the
 AuthMachine source-credential publication audit with `--whole-domain`, over
 the whole domains of the restore inputs its CI profile samples), `sdk-host`,
+`nushell-rows` (`scripts/ci-nightly-nushell-rows.sh`: the shell tool's
+ignored real-shell rows against the one Nushell release
+`ci/nushell-pin.json` pins, with `MEERKAT_REQUIRE_NUSHELL=1`, under which a
+row that needs Nushell and finds no `nu` fails; no gate reads its result),
 `gcp-buildbuddy`
 (`buildbuddy.yml` in `full-fresh` mode: the whole Bazel graph), plus the
 existing `lint` (clippy `--all-targets`), `lint-feature-matrix`,
@@ -1499,6 +1525,8 @@ despite the error is skipped as published.
 - **Use the final qualification sequence above** - run change-specific required checks, then normal commit hooks and one normal push for the overlapping inventory; retain standalone and explicit checks for coverage the push does not supply
 - **`ContractVersion::CURRENT` must equal `workspace.package.version`** — they are lock-stepped
 - **Never change `Cargo.lock` without refreshing `MODULE.bazel.lock`** - the lock is a crate_universe extension input; `make buildbuddy-lock-update` regenerates it, and `make verify-bazel-locks` proves it
+- **Change `tools/bazel/meerkat_live_crates.Cargo.lock` only through `make buildbuddy-lock-update`, or by the re-resolve recipe in the comment at `crate.from_specs` in `MODULE.bazel` followed by that command, and commit it with `MODULE.bazel.lock`** - it pins every crate of the Bazel-only `meerkat_live_crates` set (the optional WebRTC stack), so a module lock refresh no longer picks up whatever the registry published since; the command completes it after a `crate.spec` change and, by cargo's resolution, moves no version it holds unless the changed spec, or what it newly requires, rules that version out. `make verify-bazel-locks` enforces that the module lock records the file as it is and that every crate repository in `MODULE.bazel` names such a lockfile; it does not see how the file was changed
+- **Never keep a `MODULE.bazel.lock` that was merged or edited as text** - when a merge changed it on both sides, put back one side's file (`git restore --source=<commit> MODULE.bazel.lock`) and run `make buildbuddy-lock-update`. While nothing Bazel recorded for the crate extension differs (a recorded input, the extension's code, its use in `MODULE.bazel`), it takes the module lock as it stands: `bb mod deps --lockfile_mode=error` accepts it and the refresh changes nothing in it, whatever its generated rows name. `make verify-bazel-locks` refuses a generated crate repository that is no package of its Cargo lockfile (name, version, and checksum where both state one); it does not see a module lock that differs from an evaluated one only in generated build files
 - **Never add or change a fenced `rkat` example in `docs/` without refreshing its fixture** - the published `rkat` package parses every one against the CLI from `crates/meerkat-cli/tests/fixtures/doc_examples.txt`; `UPDATE_DOC_EXAMPLES_FIXTURE=1 cargo test -p rkat --test doc_examples_fixture` regenerates it, and that test fails until it matches
 - **Never hand-maintain a second list of workspace crates** - `scripts/release-rust-crates.sh` is the one hand-ordered enumeration; the patch config derives from it and `make check-rust-release-config` fails when the documented order, count, or patch map disagrees
 - **Never write a bare crate count in this file that nothing derives** - `make check-rust-release-config` rejects any `N crates` / `N path deps` claim it cannot bind to a computed quantity. Register the new claim in `documented_count_claim_errors` (`scripts/check_rust_release_packaging.py`) alongside the artifact that owns the number, or write it as an approximation with a leading `~`. Release crate count and internal path-dep count are different facts with different owners; they are not interchangeable even when they happen to be equal

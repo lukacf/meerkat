@@ -440,6 +440,42 @@ pub fn spawn_comms_drain(
                                 if let Err(err) =
                                     handle.response_terminal(corr_id, disposition, responder)
                                 {
+                                    // No pending request holds the id. It may
+                                    // be a plain message of this session that
+                                    // ended at its addressee before a run
+                                    // finished with it. Such an answer is a
+                                    // failed terminal whose result names a
+                                    // typed outcome; a frame that names none
+                                    // is not one and is rejected below. The
+                                    // machine admits the answer only from the
+                                    // peer the message was sent to, and
+                                    // removes the record. The model is then
+                                    // told by its own runtime, in the words
+                                    // of that outcome; the frame itself is
+                                    // never session input.
+                                    if disposition
+                                        == meerkat_core::handles::PeerTerminalDisposition::Failed
+                                        && let Some(outcome) =
+                                            peer_input_end_answer_outcome(&candidate)
+                                        && handle
+                                            .message_end_answer_arrived(corr_id, responder)
+                                            .is_ok()
+                                    {
+                                        admit_peer_message_end_notice(
+                                            &adapter,
+                                            &session_id,
+                                            &candidate,
+                                            responder,
+                                            corr_id,
+                                            outcome,
+                                        )
+                                        .await;
+                                        commit_non_runtime_claim(
+                                            claim,
+                                            "peer message end answer admitted",
+                                        );
+                                        continue;
+                                    }
                                     tracing::warn!(
                                         error = %err,
                                         corr_id = %corr_id,
@@ -534,6 +570,7 @@ pub fn spawn_comms_drain(
                                             interaction_id,
                                             subscriber,
                                             handle,
+                                            None,
                                         );
                                     } else if !dsl_installed {
                                         comms_runtime.mark_interaction_complete(&interaction_id);
@@ -681,21 +718,40 @@ pub fn spawn_comms_drain(
                             candidate_class,
                             PeerInputClass::SilentRequest | PeerInputClass::ActionableRequest
                         );
-                        // An outstanding inbound request's id is that
-                        // interaction's identity: only its recorded requester
-                        // may send under it again (a redelivery, which runtime
-                        // admission deduplicates). Another peer's candidate
-                        // under the id, request or not, is refused before
-                        // admission, and the outstanding request keeps its
-                        // interaction.
+                        // An interaction id that is held on this side is
+                        // its holder's: an outstanding inbound request's
+                        // (only its recorded requester may send under it
+                        // again, a redelivery that runtime admission
+                        // deduplicates), a queued plain message's sender
+                        // record's, or an owed answer's (only that peer's
+                        // own plain message may). The machine holds all
+                        // three records and classifies the candidate once;
+                        // the drain obeys. Any other candidate under a held
+                        // id, request or not, is refused before admission,
+                        // and the holder keeps its interaction.
                         let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction_id.0);
                         let request_authority =
                             comms_runtime.peer_request_response_authority_handle();
-                        let id_claim = request_authority
+                        let id_claim = match request_authority
                             .as_ref()
-                            .map_or(meerkat_core::InboundIdClaim::Unclaimed, |handle| {
-                                handle.inbound_id_claim(&candidate)
-                            });
+                            .map(|handle| handle.resolve_inbound_id_claim(&candidate))
+                        {
+                            None => meerkat_core::InboundIdClaim::Unclaimed,
+                            Some(Ok(id_claim)) => id_claim,
+                            Some(Err(error)) => {
+                                // The machine could not judge (its authority
+                                // is closed or not ready). Nothing is decided
+                                // here: the delivery is kept for a later
+                                // attempt, like every other mechanism failure.
+                                tracing::warn!(
+                                    %error,
+                                    corr_id = %corr_id,
+                                    "comms_drain: the holder of an interaction id could not be classified; the delivery is kept"
+                                );
+                                notify_claim_mechanism_failure(&adapter, &session_id).await;
+                                return;
+                            }
+                        };
                         if !matches!(
                             id_claim,
                             meerkat_core::InboundIdClaim::Unclaimed
@@ -705,18 +761,18 @@ pub fn spawn_comms_drain(
                                 corr_id = %corr_id,
                                 class = ?candidate_class,
                                 sender = ?candidate.from_peer_id(),
-                                "comms_drain: refused a candidate under another requester's outstanding request id"
+                                "comms_drain: refused a candidate under an interaction id that another outstanding interaction holds"
                             );
                             if let Err(error) = refuse_peer_ingress_before_admission(
                                 &adapter,
                                 claim,
                                 format!(
-                                    "interaction id {corr_id} is another requester's outstanding request"
+                                    "interaction id {corr_id} is held by another outstanding interaction"
                                 ),
                             ) {
                                 tracing::warn!(
                                     %error,
-                                    "comms_drain: failed to refuse a candidate under an outstanding request id"
+                                    "comms_drain: failed to refuse a candidate under a held interaction id"
                                 );
                                 notify_claim_mechanism_failure(&adapter, &session_id).await;
                                 return;
@@ -798,6 +854,40 @@ pub fn spawn_comms_drain(
                             &claim,
                             raw_item_id,
                         );
+                        // A plain message's verified sender is recorded with
+                        // the machine before the message is handed to the
+                        // runtime, as a request's requester is above: if the
+                        // message's input then ends before a run finished
+                        // with it, that peer is owed one answer. A redelivery
+                        // finds the record made, and a runtime without machine
+                        // authority or a sender-less message records nothing
+                        // and is admitted as before.
+                        let recorded_message_sender = (candidate_class
+                            == PeerInputClass::ActionableMessage
+                            && id_claim == meerkat_core::InboundIdClaim::Unclaimed)
+                            .then(|| {
+                                comms_runtime
+                                    .peer_interaction_handle()
+                                    .zip(candidate.from_peer_id())
+                            })
+                            .flatten()
+                            .and_then(|(handle, sender)| {
+                                handle
+                                    .message_received(corr_id, sender)
+                                    .is_ok()
+                                    .then_some(sender)
+                            });
+                        // What the end of a request's or a message's input
+                        // owes is sent by the completion bridge below. A
+                        // message's sender record is ended by the machine
+                        // when its input ends with nothing owed, or below
+                        // where nothing was admitted with a completion to
+                        // wait for.
+                        let peer_input_end = (is_inbound_peer_request
+                            || candidate_class == PeerInputClass::ActionableMessage)
+                            .then_some(PeerInputEnd {
+                                settles_message_from: recorded_message_sender,
+                            });
                         match accept_routed_peer_ingress(
                             &adapter,
                             claim,
@@ -815,9 +905,18 @@ pub fn spawn_comms_drain(
                                         interaction_id,
                                         subscriber,
                                         handle,
+                                        peer_input_end,
                                     );
                                 } else {
                                     comms_runtime.mark_interaction_complete(&interaction_id);
+                                    // Nothing was admitted with a completion
+                                    // to wait for, so no input can end
+                                    // unfinished: a sender record made above
+                                    // ends here.
+                                    if let Some(end) = peer_input_end {
+                                        settle_peer_input_end(&comms_runtime, interaction_id, end)
+                                            .await;
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -825,6 +924,13 @@ pub fn spawn_comms_drain(
                                     error = %err,
                                     "comms_drain: failed to accept peer input"
                                 );
+                                // The delivery is kept for a later attempt,
+                                // which records the message's sender again.
+                                if let Some(sender) = recorded_message_sender
+                                    && let Some(handle) = comms_runtime.peer_interaction_handle()
+                                {
+                                    let _ = handle.message_input_settled(corr_id, sender);
+                                }
                                 notify_claim_mechanism_failure(&adapter, &session_id).await;
                                 return;
                             }
@@ -3374,18 +3480,30 @@ fn record_bridge_inbound_peer_request(
         return false;
     };
     let corr_id = meerkat_core::PeerCorrelationId::from_uuid(candidate.interaction.id.0);
-    // Only the outstanding request's own requester may send its id again.
-    // Another peer's bridge request under the id is dropped before decode or
-    // dispatch, and the outstanding request's interaction stays open.
-    match handle.inbound_id_claim(candidate) {
-        meerkat_core::InboundIdClaim::Unclaimed => {}
-        meerkat_core::InboundIdClaim::ClaimedBySender => return true,
-        _ => {
+    // Only an outstanding request's own requester may send its id again.
+    // Any other bridge request under an id that is held on this side is
+    // dropped before decode or dispatch, and the holder's interaction stays
+    // open. A classification the machine could not make holds nothing
+    // open: the request is rejected and its interaction completed, as the
+    // record step's refusal below does.
+    match handle.resolve_inbound_id_claim(candidate) {
+        Ok(meerkat_core::InboundIdClaim::Unclaimed) => {}
+        Ok(meerkat_core::InboundIdClaim::ClaimedBySender) => return true,
+        Ok(_) => {
             tracing::warn!(
                 corr_id = %corr_id,
                 sender = ?candidate.from_peer_id(),
-                "comms_drain: dropped a supervisor bridge request under another requester's outstanding id"
+                "comms_drain: dropped a supervisor bridge request under an interaction id that another outstanding interaction holds"
             );
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                corr_id = %corr_id,
+                "comms_drain: the holder of a supervisor bridge request's interaction id could not be classified; the request is rejected"
+            );
+            comms_runtime.mark_interaction_complete(&candidate.interaction.id);
             return false;
         }
     }
@@ -8540,6 +8658,7 @@ mod tests {
     use uuid::Uuid;
 
     mod governed_peer_ingress;
+    mod peer_input_ended_unrun;
 
     fn durable_direct_member_test_machine() -> Arc<MeerkatMachine> {
         Arc::new(
@@ -10458,6 +10577,7 @@ mod tests {
             InteractionId(Uuid::new_v4()),
             None,
             Some(pending_completion.take_handle()),
+            None,
         );
 
         drop(runtime);
@@ -19532,14 +19652,156 @@ mod tests {
     }
 }
 
+/// What the drain owes the peer that sent an accepted request or plain
+/// message when that input ends.
+#[derive(Debug, Clone, Copy)]
+struct PeerInputEnd {
+    /// This delivery recorded the message's sender with the machine. When
+    /// nothing was admitted with a completion to wait for, no input can end
+    /// and the drain ends that record itself. The record of an admitted
+    /// input ends with the input: the driver reports the end and the
+    /// machine ends the record, so a completion bridge never does.
+    settles_message_from: Option<meerkat_core::comms::PeerId>,
+}
+
+/// The end of an accepted peer request's or plain message's input.
+///
+/// When the runtime abandoned the input, its driver reported the end and the
+/// machine decided whether the peer that sent it is owed an answer and for
+/// which of the two ends (never taken up; taken up and unfinished): the one
+/// answer is sent now, through [`CommsRuntime::send_peer_input_end_answer`],
+/// which claims the entry before any transport. A send the transport refuses
+/// (the wire to that peer is gone) is not repeated and nothing is sent later.
+/// Returns whether an answer was owed.
+///
+/// A completion bridge calls this when its waiter resolves, and nothing
+/// else: a waiter also resolves when its run failed and the input went back
+/// to its lane, or when a store fence gap suspended its run, and then the
+/// input has not ended, nothing is owed yet and the peer's record must
+/// stand for the input's real end.
+async fn answer_owed_peer_input_end(
+    comms_runtime: &Arc<dyn CommsRuntime>,
+    interaction_id: meerkat_core::interaction::InteractionId,
+) -> bool {
+    let Some(handle) = comms_runtime.peer_interaction_handle() else {
+        return false;
+    };
+    let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction_id.0);
+    if let Some(owed) = handle.end_answer_owed(corr_id) {
+        match comms_runtime
+            .send_peer_input_end_answer(interaction_id)
+            .await
+        {
+            Ok(_) => tracing::debug!(
+                %interaction_id,
+                outcome = ?owed.outcome,
+                "comms_drain: answered the sender of a peer input that ended unfinished"
+            ),
+            Err(error) => tracing::info!(
+                %interaction_id,
+                outcome = ?owed.outcome,
+                error = %error,
+                "comms_drain: the answer for a peer input that ended unfinished was not sent; nothing is sent later"
+            ),
+        }
+        return true;
+    }
+    false
+}
+
+/// The end of a delivery that was admitted with no completion to wait for:
+/// what is owed is sent ([`answer_owed_peer_input_end`]), and otherwise the
+/// sender record this delivery made ends here, since no input is left to
+/// end it.
+async fn settle_peer_input_end(
+    comms_runtime: &Arc<dyn CommsRuntime>,
+    interaction_id: meerkat_core::interaction::InteractionId,
+    end: PeerInputEnd,
+) {
+    if answer_owed_peer_input_end(comms_runtime, interaction_id).await {
+        return;
+    }
+    let Some(handle) = comms_runtime.peer_interaction_handle() else {
+        return;
+    };
+    let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction_id.0);
+    if let Some(sender) = end.settles_message_from
+        && let Err(error) = handle.message_input_settled(corr_id, sender)
+    {
+        tracing::debug!(
+            %interaction_id,
+            error = %error,
+            "comms_drain: a peer message's sender record was not settled"
+        );
+    }
+}
+
+/// The typed outcome a terminal response's `result` names, if the frame is
+/// the answer of a runtime at which a peer input ended unfinished
+/// ([`meerkat_core::PeerInputEndOutcome::from_answer_result`]).
+fn peer_input_end_answer_outcome(
+    candidate: &PeerInputCandidate,
+) -> Option<meerkat_core::PeerInputEndOutcome> {
+    match &candidate.interaction.content {
+        meerkat_core::interaction::InteractionContent::Response { result, .. } => {
+            meerkat_core::PeerInputEndOutcome::from_answer_result(result)
+        }
+        _ => None,
+    }
+}
+
+/// Notify the session that one of its plain peer messages ended at its
+/// addressee as `outcome`, before a run finished with it. The machine has
+/// already admitted the answer from `responder`, the peer the message was
+/// sent to, and removed its record. The notice names that peer as ingress
+/// labelled it (by its peer id where ingress holds no label) and no
+/// interaction id, in the words of the outcome.
+///
+/// The record is removed before the notice is admitted. A notice whose
+/// admission fails is therefore only logged: the model is not told, and a
+/// redelivered answer finds no record and is refused.
+async fn admit_peer_message_end_notice(
+    adapter: &MeerkatMachine,
+    session_id: &SessionId,
+    candidate: &PeerInputCandidate,
+    responder: meerkat_core::comms::PeerId,
+    corr_id: meerkat_core::PeerCorrelationId,
+    outcome: meerkat_core::PeerInputEndOutcome,
+) {
+    let addressee = candidate
+        .ingress
+        .route
+        .as_ref()
+        .map(meerkat_core::PeerRoute::label)
+        .or_else(|| candidate.ingress.display_label())
+        .unwrap_or_else(|| responder.to_string());
+    let input = crate::Input::Prompt(crate::input::PromptInput::peer_message_ended(
+        format!("peer-message-ended:{responder}:{corr_id}"),
+        &addressee,
+        outcome,
+    ));
+    if let Err(error) = adapter
+        .accept_input_with_completion(session_id, input)
+        .await
+    {
+        tracing::warn!(
+            %session_id,
+            error = %error,
+            "comms_drain: the notice of a peer message that ended at its addressee was not admitted"
+        );
+    }
+}
+
 /// Bridge between a completion handle and the comms interaction lifecycle.
 fn spawn_completion_bridge(
     comms_runtime: Option<Arc<dyn CommsRuntime>>,
     interaction_id: meerkat_core::interaction::InteractionId,
     subscriber: Option<mpsc::Sender<AgentEvent>>,
     handle: Option<crate::completion::CompletionHandle>,
+    peer_input_end: Option<PeerInputEnd>,
 ) {
     let comms_runtime = comms_runtime.map(|runtime| Arc::downgrade(&runtime));
+    let had_completion = handle.is_some();
     crate::tokio::spawn(async move {
         let delivered_terminal = if let Some(handle) = handle {
             match handle.try_wait().await {
@@ -19593,9 +19855,26 @@ fn spawn_completion_bridge(
             false
         };
 
-        if !delivered_terminal
-            && let Some(runtime) = comms_runtime.and_then(|runtime| runtime.upgrade())
-        {
+        let runtime = comms_runtime.and_then(|runtime| runtime.upgrade());
+        // The waiter resolved: answer the input's sender if the machine
+        // holds an answer as owed for it. Whatever the waiter was answered,
+        // the machine's own record decides, and the bridge ends no record:
+        // a waiter also resolves when its run failed and the input went
+        // back to its lane, or when a store fence gap suspended its run,
+        // so the input may not have ended.
+        //
+        // A bridge started with no completion to wait for (a stream
+        // subscriber alone) has no input whose end the machine would see:
+        // the sender record its delivery made ends here, as it does where
+        // the drain starts no bridge.
+        if let (Some(end), Some(runtime)) = (peer_input_end, runtime.as_ref()) {
+            if had_completion {
+                answer_owed_peer_input_end(runtime, interaction_id).await;
+            } else {
+                settle_peer_input_end(runtime, interaction_id, end).await;
+            }
+        }
+        if !delivered_terminal && let Some(runtime) = runtime {
             runtime.abandon_interaction_stream(
                 &interaction_id,
                 meerkat_core::InteractionStreamAbandonReason::TerminalDeliveryFailed,

@@ -2649,5 +2649,6 @@ impl MobEntry {
 pub(super) mod lazy_start_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "mob_creator_store_read_tests.rs"]
 mod creator_store_read_tests;

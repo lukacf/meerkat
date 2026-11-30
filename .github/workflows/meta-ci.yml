@@ -2014,7 +2014,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.console == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # A build with compiler-cache misses took 52 to 59 minutes; packing and retaining the archive come after it.
+    timeout-minutes: 90
     permissions:
       contents: read
       id-token: write

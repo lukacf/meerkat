@@ -123,6 +123,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   decision that was approved and carried out is such a change. The RPC
   reference states these limits under "Requests, operations and retries".
 
+- `JsonFileSessionStore` no longer evicts an aged write lock whose owner
+  is alive under another user. Stale lock recovery asked `kill -0 <owner>`
+  and read every failure of it as "the owner is gone", so "operation not
+  permitted", the answer for a live process the caller may not signal,
+  counted as a dead owner and the lock was removed. On Linux and macOS the
+  store now asks the kernel itself and counts an owner as gone only on "no
+  such process": a process it may not signal, and any other failure of the
+  probe, counts as alive, and the writer is answered `LockHeld`. For a
+  deployment in which processes of different users share one sessions
+  file, such a lock now stays until its owner exits; a lock whose owner
+  has exited is recovered as before. On those systems the probe no longer
+  starts the `kill` program. Other systems keep the `kill` probe as it
+  was.
+
 - The stdio gateway (`rpc_gateway`) answers Meerkat's question about the
   form a build records a named auth binding in. A build records a binding
   stamped with the realm that declares it, so a member whose realm inherits

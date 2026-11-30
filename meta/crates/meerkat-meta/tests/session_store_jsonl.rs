@@ -189,6 +189,61 @@ async fn phase5_json_store_does_not_evict_aged_lock_with_live_owner() {
     );
 }
 
+/// An aged lock whose owner is alive stays held when the store may not
+/// signal that owner.
+///
+/// Process 1 is alive wherever these rows run, and a row that does not run as
+/// its user may not signal it: a signal-0 probe of it fails with "operation
+/// not permitted", which is not "no such process". Where the row does run as
+/// that user (a container that runs its tests as root) the probe succeeds and
+/// the row still holds, without exercising that answer; it prints which of
+/// the two it ran. The store reads the answer on Linux and macOS only.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn phase5_json_store_does_not_evict_aged_lock_whose_live_owner_it_may_not_signal() {
+    let temp = tempdir().expect("tempdir");
+    let sessions_path = temp.path().join("sessions.json");
+    let store = JsonFileSessionStore::new(&sessions_path)
+        .with_stale_lock_threshold(Duration::from_millis(10));
+
+    let owner = 1;
+    if kill_says_alive(owner) {
+        eprintln!("this row may signal process 1: the probe succeeds outright here");
+    } else {
+        eprintln!("this row may not signal process 1: the probe is refused, not unanswered");
+    }
+    let aged_record = JsonStoreLockRecord {
+        owner_pid: owner,
+        created_at_ms: now_ms().saturating_sub(10_000),
+    };
+    fs::write(
+        store.lock_path(),
+        serde_json::to_vec(&aged_record).expect("serialize aged lock record"),
+    )
+    .expect("write aged lock file");
+
+    let err = store
+        .append_rows(&[SessionPersistenceRow {
+            session_id: "s2-other-user".to_string(),
+            updated_at_ms: 260,
+            deleted: false,
+            payload: json!({"step":"create"}),
+            ..Default::default()
+        }])
+        .expect_err("an aged lock whose live owner may not be signalled must block the writer");
+
+    assert_eq!(
+        err,
+        JsonFileSessionStoreError::LockHeld {
+            lock_path: store.lock_path().display().to_string(),
+        }
+    );
+    assert!(
+        store.lock_path().exists(),
+        "the lock of a live owner must not be evicted"
+    );
+}
+
 #[tokio::test]
 async fn phase5_bigquery_adapter_process_path_and_dedup_tombstone_semantics() {
     let writes = vec![

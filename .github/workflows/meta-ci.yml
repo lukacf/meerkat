@@ -301,7 +301,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-24.04
-    # A gateway build with compiler-cache misses took 57 minutes; the suite runs after it.
+    # One gateway build took 57 minutes; the suite runs after it.
     timeout-minutes: 90
     permissions:
       contents: read

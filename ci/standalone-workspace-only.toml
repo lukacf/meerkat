@@ -162,6 +162,7 @@ tests = [
     "agent::state::tests::a_long_run_folds_its_completed_rounds_and_keeps_its_newest_round",
     "agent::state::tests::a_monitor_start_call_under_a_gate_on_shell_is_adjudicated_as_a_use_of_shell",
     "agent::state::tests::a_peer_triggered_runs_notice_stays_verbatim_after_a_fold",
+    "agent::state::tests::a_recorded_job_end_gets_no_refresh_notice_and_still_counts_as_delivered",
     "agent::state::tests::a_reloaded_cadence_drops_stale_transcript_facts_and_the_next_answer_anchors_again",
     "agent::state::tests::a_request_the_fallback_bounds_is_announced_recorded_and_anchors_nothing",
     "agent::state::tests::a_resumed_runs_second_compaction_commits_with_the_carried_intent",

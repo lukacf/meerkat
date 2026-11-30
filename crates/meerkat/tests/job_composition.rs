@@ -4629,7 +4629,8 @@ mod job_end_wakes_starter_rows {
     /// Every assertion reads a typed fact (the requests as the agent made
     /// them, the stored transcript, the session's events, the file the call
     /// wrote), never the model's prose. One entry per provider of the live
-    /// lane, each skipped without that provider's key.
+    /// lane. An entry that is selected fails without that provider's key:
+    /// it never passes unrun.
     #[cfg(any(feature = "openai", feature = "gemini", feature = "anthropic"))]
     mod live_row {
         use super::*;
@@ -4953,10 +4954,8 @@ mod job_end_wakes_starter_rows {
         #[tokio::test]
         #[ignore = "lane:e2e-live"]
         async fn e2e_openai_background_job_end_wakes_the_model_into_a_turn_that_uses_the_result() {
-            let Some(api_key) = first_env(&["RKAT_OPENAI_API_KEY", "OPENAI_API_KEY"]) else {
-                eprintln!("Skipping: missing OPENAI_API_KEY (or RKAT_OPENAI_API_KEY)");
-                return;
-            };
+            let api_key = first_env(&["RKAT_OPENAI_API_KEY", "OPENAI_API_KEY"])
+                .expect("this live row needs OPENAI_API_KEY (or RKAT_OPENAI_API_KEY)");
             job_end_wakes_the_live_model(
                 "R1-live-openai",
                 "gpt-5.4",
@@ -4969,14 +4968,10 @@ mod job_end_wakes_starter_rows {
         #[tokio::test]
         #[ignore = "lane:e2e-live"]
         async fn e2e_gemini_background_job_end_wakes_the_model_into_a_turn_that_uses_the_result() {
-            let Some(api_key) =
-                first_env(&["RKAT_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"])
-            else {
-                eprintln!(
-                    "Skipping: missing GOOGLE_API_KEY (or GEMINI_API_KEY/RKAT_GEMINI_API_KEY)"
+            let api_key = first_env(&["RKAT_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"])
+                .expect(
+                    "this live row needs GOOGLE_API_KEY (or GEMINI_API_KEY/RKAT_GEMINI_API_KEY)",
                 );
-                return;
-            };
             job_end_wakes_the_live_model(
                 "R1-live-gemini",
                 "gemini-3.5-flash",
@@ -4990,10 +4985,8 @@ mod job_end_wakes_starter_rows {
         #[ignore = "lane:e2e-live"]
         async fn e2e_anthropic_background_job_end_wakes_the_model_into_a_turn_that_uses_the_result()
         {
-            let Some(api_key) = first_env(&["RKAT_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"]) else {
-                eprintln!("Skipping: missing ANTHROPIC_API_KEY (or RKAT_ANTHROPIC_API_KEY)");
-                return;
-            };
+            let api_key = first_env(&["RKAT_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"])
+                .expect("this live row needs ANTHROPIC_API_KEY (or RKAT_ANTHROPIC_API_KEY)");
             job_end_wakes_the_live_model(
                 "R1-live-anthropic",
                 "claude-opus-4-8",

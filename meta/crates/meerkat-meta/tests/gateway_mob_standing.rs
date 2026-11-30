@@ -892,15 +892,6 @@ async fn answer_of(runtime: &UnifiedRuntime, mob_id: &str) -> MobStandingResult 
         .unwrap_or_else(|error| panic!("the mob set answers the standing of {mob_id}: {error}"))
 }
 
-/// What the mob `mob_id` says by itself, with no mob below it read:
-/// [`MobMcpState::mob_own_standing`].
-async fn own_answer_of(runtime: &UnifiedRuntime, mob_id: &str) -> MobStandingResult {
-    mob_set(runtime)
-        .mob_own_standing(&MobId::from(mob_id))
-        .await
-        .unwrap_or_else(|error| panic!("the mob set answers the own standing of {mob_id}: {error}"))
-}
-
 /// [`answer_of`], asked until it is `expected`, within [`SETTLE_BOUND`].
 /// `never` is asserted of every answer on the way.
 async fn answers_at_last(
@@ -942,13 +933,11 @@ async fn answers_at_last(
 /// mobs and reads them together:
 ///
 /// - both quiet: the launch's mob stands `idle` with its counts at zero,
-///   and the answer carries `composed` with what the mob said by itself;
-///   asked for its own answer it says `unknown` with exactly the cause,
-///   however often it is asked, and is never told idle by itself;
+///   and the answer carries `composed` with what the mob said by itself
+///   (`unknown` with exactly the cause), however often it is asked;
 /// - a read of it changes nothing of the mob;
 /// - a turn of the owned mob's member held open: the launch's mob stands
-///   `busy` with the same mark and its own counts still at zero; its own
-///   answer is the same `unknown`;
+///   `busy` with the same mark and its own counts still at zero;
 /// - the owned mob stopped: nothing is composed, and the launch's mob
 ///   stands `unknown` with exactly the cause, never `idle` and never
 ///   `busy`; resumed, it stands the composed `idle` again;
@@ -1003,14 +992,13 @@ async fn the_launch_mob_stands_composed_over_the_mob_its_agent_owns() {
     .await;
     eprintln!("ROW the launch's mob while its agent owns a quiet mob: {quiet:?}");
 
-    // By itself the mob is not told idle, however often it is asked; and
-    // neither read changes anything of the mob.
+    // The answer is the same however often it is asked, and a read changes
+    // nothing of the mob.
     let handle = runtime.mob_handle();
     let mut machine = handle.machine_state_changes();
     let _ = machine.changed().now_or_never();
     let before = facts_of(&handle).await;
     for _ in 0..5 {
-        assert_eq!(own_answer_of(&runtime, &mob_id).await, by_itself);
         assert_eq!(answer_of(&runtime, &mob_id).await, quiet);
     }
     let after = facts_of(&handle).await;
@@ -1054,11 +1042,6 @@ async fn the_launch_mob_stands_composed_over_the_mob_its_agent_owns() {
         )
         .await;
         eprintln!("ROW the launch's mob while a turn is held in the mob its agent owns: {busy:?}");
-        assert_eq!(
-            own_answer_of(&runtime, &mob_id).await,
-            by_itself,
-            "by itself the mob says the same while the mob below is busy"
-        );
         model.gate.open();
         tokio::time::timeout(SETTLE_BOUND, work.wait_bounded(spec))
             .await

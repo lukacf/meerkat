@@ -634,7 +634,7 @@ pub(crate) struct HostMemberEvent {
     /// The member the event is about.
     pub(crate) runtime_id: AgentRuntimeId,
     pub(crate) event_type: &'static str,
-    pub(crate) payload: Value,
+    pub(crate) payload: serde_json::Value,
 }
 
 /// Where the host hands its own member events to the forwarder.

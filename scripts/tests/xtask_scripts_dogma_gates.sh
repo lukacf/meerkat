@@ -1469,45 +1469,228 @@ else
   show_tail witness "$witness_out"
 fi
 
-# The lane runs as parts (Bazel runs each as its own target): every hand
-# audit runs in exactly one audit shard, each shard runs at least one, the
-# machine-verify part runs none, and the shards together run exactly the
-# audits of the whole lane (the member audits and the MobMachine arm
-# coverage gate included). Every part runs and keeps its output whatever the
-# others do: a failed part fails this check by name, and no later check
-# reads an output its failure left unset (one such read ended in "a_out:
-# unbound variable").
+# The lane runs as parts (Bazel runs each as its own target). Every part
+# runs here over the stand-in tlc and keeps its output whatever the others
+# do: a failed part fails this check by name, and no later check reads an
+# output its failure left unset (one such read ended in "a_out: unbound
+# variable").
 lane_part_output() {
   PATH="$tlc_env_tmp:$PATH" \
     TLC_JAVA_OPTIONS_CAPTURE="$capture" \
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_lines() {
-  grep -E '^running (bounded .* TLC audit|member [a-z]+ TLC audit|MobMachine arm coverage gate)$' | sort
-}
 audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
-idle_shards=""
 all_out="$(lane_part_output)" || failed_parts+=" all"
 for shard in $audit_shards; do
   lane_part_output --part "$shard" > "$shard_outputs/$shard" || failed_parts+=" $shard"
-  [ -n "$(audit_lines < "$shard_outputs/$shard")" ] || idle_shards+=" $shard"
 done
 mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-verify"
-# A shard without an audit is reported above, so its empty grep must not end
-# the script here.
-shard_audits="$(for shard in $audit_shards; do audit_lines < "$shard_outputs/$shard" || true; done | sort)"
-if [ -z "$failed_parts" ] && [ -z "$idle_shards" ] \
-  && [ -z "$(printf '%s\n' "$mv_out" | audit_lines)" ] \
+
+# The census of the lane: what a part runs is learned by running it, not by
+# reading the lines it prints (a pattern over those lines once left an audit
+# uncounted). The lane, unchanged, runs every part against a stand-in
+# workspace, reached through the runfiles variables the lane already
+# resolves its workspace from, in which each shell file under specs/ is a
+# stand-in that records its own path and arguments. One hand audit is one
+# execution of a file with its arguments (a runner split over shards is one
+# per argument list). The census holds:
+#   - every hand audit runs once, in one audit shard;
+#   - every audit shard runs at least one;
+#   - the machine-verify part runs none;
+#   - the shards together run exactly the hand audits the whole lane runs;
+#   - a part prints a "running " line directly before each hand audit it
+#     runs and no such line that no hand audit follows (hosted logs are
+#     timed between those lines); the machine-verify part and the whole
+#     lane print one more, for the adaptive witness, which the xtask
+#     stand-in leaves without a run;
+#   - the lane refuses as unknown every name of a shard's form that
+#     audit_shards above lacks (audits-<letter>, audits-a<letter>): a name
+#     it runs to its end is a shard this list lacks, and a name it neither
+#     refuses nor completes stops the probe with the lane's last line.
+# What the census does not see:
+#   - a shell file under specs/ that no part runs: nothing here compares
+#     the lane with the tree, so a runner that arrives in the tree and is
+#     run by no shard leaves the census as it was;
+#   - what the xtask binary runs: the stand-in for it is `true`, so the
+#     adaptive witness and `machine-verify --all` of the machine-verify part
+#     are outside it;
+#   - an audit that is not a shell file under specs/ (a tlc call written in
+#     the lane itself, a script elsewhere in the tree);
+#   - one of a runner's several runs dropped from every part while its file
+#     still runs under other arguments (the whole lane is the same gates as
+#     its parts): the exactly-once rows below hold that, one row for every
+#     runner the shards run more than once;
+#   - a change in the arguments of a runner that runs once (its --mutants
+#     dropped, say);
+#   - a shard the lane accepts under a name of another form;
+#   - whether any CI job or Bazel target runs a shard: the lists of
+#     .github/workflows/ci.yml and crates/xtask/BUILD.bazel are pinned by
+#     crates/xtask/tests/ci_gate_requires_rmat.rs and
+#     crates/xtask/tests/buildbuddy_static_lanes.rs, each against a list
+#     of its own, and nothing compares audit_shards with them.
+
+# shard_form_names: every name of a shard's form, one per line, in the
+# order the probe takes them.
+shard_form_names() {
+  local letter
+  for letter in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
+    printf '%s\n' "audits-$letter" "audits-a$letter"
+  done
+}
+# lane_arm_shard_names <lane script>: the audit shards the lane names in the
+# one arm of its audit_shard function (a line of names joined by "|" that
+# ends ") return 0 ;;", at any indent), one per line, in the arm's order.
+lane_arm_shard_names() {
+  sed -n 's/^[[:space:]]*\(audits-[^)]*\)) return 0 ;;$/\1/p' "$1" | tr '|' '\n'
+}
+# lane_census_run <work dir> <lane script> <tree files>: run every part of
+# <lane script> against a stand-in workspace holding the shell files
+# <tree files> lists; a part's record is <work dir>/rec/<part>, its output
+# <work dir>/out/<part> (a stand-in also prints "census-ran: <record>" there,
+# so that the output shows where each run stands among the lane's lines),
+# the parts that failed are in <work dir>/failed, the shard names the lane
+# accepts beyond audit_shards in <work dir>/unlisted-parts, and a probed
+# name the lane neither refused nor completed in <work dir>/probe-stopped.
+lane_census_run() {
+  local work="$1" lane="$2" tree_files="$3"
+  local shadow="$work/src/tree" rel part rc
+  local -a part_args
+  mkdir -p "$shadow/specs/compositions/adaptive_mob_bundle" "$work/rec" "$work/out"
+  : > "$shadow/specs/compositions/adaptive_mob_bundle/model.tla"
+  : > "$shadow/specs/compositions/adaptive_mob_bundle/witness-layer_terminal_feedback.cfg"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'line="${0#"${LANE_CENSUS_ROOT}/"}"' \
+    'for arg in "$@"; do line="${line} ${arg}"; done' \
+    'printf "%s\n" "${line}" >> "${LANE_CENSUS_RECORD}"' \
+    'printf "census-ran: %s\n" "${line}"' \
+    > "$work/stand-in"
+  chmod +x "$work/stand-in"
+  while IFS= read -r rel; do
+    mkdir -p "$shadow/$(dirname "$rel")"
+    cp "$work/stand-in" "$shadow/$rel"
+  done < "$tree_files"
+  : > "$work/failed"
+  for part in all machine-verify $audit_shards; do
+    part_args=()
+    [ "$part" = all ] || part_args=(--part "$part")
+    : > "$work/rec/$part"
+    PATH="$tlc_env_tmp:$PATH" \
+      TEST_SRCDIR="$work/src" TEST_WORKSPACE=tree \
+      LANE_CENSUS_ROOT="$shadow" LANE_CENSUS_RECORD="$work/rec/$part" \
+      bash "$lane" "$true_bin" ${part_args[@]+"${part_args[@]}"} > "$work/out/$part" 2>&1 \
+      || echo "$part" >> "$work/failed"
+  done
+  # A name of a shard's form that audit_shards lacks: the lane must refuse
+  # it as an unknown part (exit 2, in its own words). A name it runs to
+  # its end (exit 0 and its closing line) is a part the lane has. Anything
+  # else says nothing about the name (a lane that fails first would fail
+  # so for every name): the probe stops there and says how it ended.
+  : > "$work/unlisted-parts"
+  : > "$work/probe-stopped"
+  for part in $(shard_form_names); do
+    case " $audit_shards " in *" $part "*) continue ;; esac
+    [ ! -s "$work/probe-stopped" ] || continue
+    rc=0
+    PATH="$tlc_env_tmp:$PATH" \
+      TEST_SRCDIR="$work/src" TEST_WORKSPACE=tree \
+      LANE_CENSUS_ROOT="$shadow" LANE_CENSUS_RECORD="$work/rec-unlisted" \
+      bash "$lane" "$true_bin" --part "$part" > "$work/out-unlisted" 2>&1 || rc=$?
+    if [ "$rc" = 2 ] && grep -Fq "unknown lane part '$part'" "$work/out-unlisted"; then
+      continue
+    elif [ "$rc" = 0 ] && grep -Fxq "machine-verify lane part $part passed" "$work/out-unlisted"; then
+      echo "$part" >> "$work/unlisted-parts"
+    else
+      echo "$part (rc $rc: $(tail -n 1 "$work/out-unlisted"))" > "$work/probe-stopped"
+    fi
+  done
+}
+# lane_census_findings <work dir>: judge the records of lane_census_run.
+# One line per finding in <work dir>/findings (empty when the census
+# holds); the counts in <work dir>/counts.
+lane_census_findings() {
+  local work="$1"
+  local part shard run runs stopped pairing unannounced unfollowed allowed
+  local -a shards
+  # shellcheck disable=SC2206
+  shards=($audit_shards)
+  for shard in $audit_shards; do
+    sed "s|^|$shard |" "$work/rec/$shard"
+  done > "$work/by-shard"
+  cut -d' ' -f2- "$work/by-shard" | LC_ALL=C sort > "$work/shard-runs"
+  LC_ALL=C uniq -d "$work/shard-runs" > "$work/repeated"
+  LC_ALL=C sort -u "$work/shard-runs" > "$work/shard-set"
+  LC_ALL=C sort -u "$work/rec/all" > "$work/all-set"
+  LC_ALL=C comm -13 "$work/shard-set" "$work/all-set" > "$work/only-all"
+  LC_ALL=C comm -23 "$work/shard-set" "$work/all-set" > "$work/only-shards"
+  cut -d' ' -f1 "$work/shard-runs" | LC_ALL=C sort -u > "$work/run-files"
+  {
+    while IFS= read -r part; do
+      echo "part $part failed: $(tail -n 1 "$work/out/$part")"
+    done < "$work/failed"
+    while IFS= read -r part; do
+      echo "the lane accepts part $part, which this script's list of shards lacks"
+    done < "$work/unlisted-parts"
+    while IFS= read -r stopped; do
+      echo "the lane neither refuses as unknown nor completes part $stopped; the names after it were not probed"
+    done < "$work/probe-stopped"
+    while IFS= read -r run; do
+      echo "the machine-verify part runs $run"
+    done < "$work/rec/machine-verify"
+    for shard in $audit_shards; do
+      [ -s "$work/rec/$shard" ] || echo "shard $shard runs no hand audit"
+    done
+    while IFS= read -r run; do
+      runs="$(grep -cFx "$run" "$work/shard-runs" || true)"
+      echo "$run runs $runs times (in$(awk -v run="$run" '{ shard = $1; sub(/^[^ ]+ /, ""); if ($0 == run) printf " %s", shard }' "$work/by-shard"))"
+    done < "$work/repeated"
+    while IFS= read -r run; do
+      echo "$run is run by the whole lane and by no shard"
+    done < "$work/only-all"
+    while IFS= read -r run; do
+      echo "$run is run by a shard and not by the whole lane"
+    done < "$work/only-shards"
+    # Each run stands directly after a "running " line of its own: a run
+    # with no such line since the run before it is unannounced, a line
+    # with no run before the next line (or the end) is unfollowed.
+    for part in all machine-verify $audit_shards; do
+      pairing="$(awk '
+        /^running / { if (pending) unfollowed++; pending = 1; next }
+        /^census-ran: / { if (pending) pending = 0; else unannounced++; next }
+        END { if (pending) unfollowed++; print unannounced + 0, unfollowed + 0 }
+      ' "$work/out/$part")"
+      unannounced="${pairing% *}"
+      unfollowed="${pairing#* }"
+      allowed=0
+      case "$part" in all | machine-verify) allowed=1 ;; esac
+      if [ "$unannounced" != 0 ]; then
+        echo "part $part: hand audits run without a \"running \" line of their own before them: $unannounced"
+      fi
+      if [ "$unfollowed" != "$allowed" ]; then
+        echo "part $part: \"running \" lines that no hand audit follows: $unfollowed (expected $allowed)"
+      fi
+    done
+  } > "$work/findings"
+  echo "$(grep -c . "$work/shard-runs" || true) hand audits of $(grep -c . "$work/run-files" || true) files over ${#shards[@]} shards" > "$work/counts"
+}
+lane_script=crates/xtask/tests/machine_verify_all_tlc_test.sh
+census_tmp="$(mktemp -d)"
+find specs -type f -name '*.sh' | LC_ALL=C sort > "$census_tmp/tree-files"
+lane_census_run "$census_tmp/main" "$lane_script" "$census_tmp/tree-files"
+lane_census_findings "$census_tmp/main"
+# The shard runs of the lane itself, kept for the exactly-once rows below
+# (the census cases judge other records).
+cp "$census_tmp/main/shard-runs" "$census_tmp/lane-shard-runs"
+if [ -z "$failed_parts" ] && [ ! -s "$census_tmp/main/findings" ] \
   && printf '%s\n' "$mv_out" | grep -Fq 'running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness' \
-  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | grep -Fq 'running bounded adaptive_mob_bundle' \
-  && [ -z "$(printf '%s\n' "$shard_audits" | uniq -d)" ] \
-  && [ "$shard_audits" = "$(printf '%s\n' "$all_out" | audit_lines)" ]; then
-  ok "TLC lane parts: each hand audit runs in exactly one shard, every shard runs one, machine-verify runs none, and the shards cover the whole lane"
+  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | grep -Fq 'running bounded adaptive_mob_bundle'; then
+  ok "TLC lane parts: each hand audit runs in exactly one shard, every shard runs one, machine-verify runs none, and the shards cover the whole lane ($(cat "$census_tmp/main/counts"))"
 else
-  bad "TLC lane parts drop, duplicate, or misplace a hand audit, leave a shard without one, or the machine-verify part runs one${failed_parts:+ (failed parts:${failed_parts})}${idle_shards:+ (shards without an audit:${idle_shards})}"
+  bad "TLC lane parts drop, duplicate, or misplace a hand audit, leave a shard without one, or the machine-verify part runs one${failed_parts:+ (failed parts over the stand-in tlc:${failed_parts})}"
+  sed 's/^/    census| /' "$census_tmp/main/findings"
   for part in $failed_parts; do
     case "$part" in
       all) show_tail all "$all_out" ;;
@@ -1515,31 +1698,139 @@ else
       *) show_tail "$part" "$(cat "$shard_outputs/$part")" ;;
     esac
   done
+  while IFS= read -r part; do
+    show_tail "census-$part" "$(cat "$census_tmp/main/out/$part")"
+  done < "$census_tmp/main/failed"
 fi
 
-# The created identity runner's runs reach the shards by the --part lists
-# the lane names, under one "running bounded" line per shard, so a run
-# dropped from every list would leave the lines above unchanged: by the
-# runner's own per-run lines, the shards together must run each run the
-# runner checks whole (no --part) exactly once.
-created_identity_runs() {
-  grep -E '^created identity audit [a-z]+ run: [0-9]+ distinct states' \
-    | sed -E 's/^created identity audit ([a-z]+) run: .*/\1/' | sort
+# The census refuses each case it exists for, by its own finding. A lane
+# case runs a copy of the lane with one gate changed (the superseded-ack
+# retention audit's, unless the case says otherwise); the tree case runs
+# the lane against a stand-in workspace with one file fewer.
+# census_case <name> <expected findings> <work dir>: the records in
+# <work dir>, judged, must hold every line of <expected findings> (one
+# finding per line). A case whose lane copy has two edits expects one
+# finding that only each of them can cause. A case whose own change
+# changed nothing (its copy is the lane, its tree is the tree) is not set
+# up: it would judge the lane's own state, and is listed apart.
+census_case_failures=""
+census_cases_not_set_up=""
+# A case that computes a shard name and could read none is not set up
+# either, and says so in its own words.
+census_cases_no_name=""
+census_case() {
+  local name="$1" expected="$2" work="$3"
+  local finding missing=""
+  lane_census_findings "$work"
+  while IFS= read -r finding; do
+    grep -qFx "$finding" "$work/findings" || missing=yes
+  done <<< "$expected"
+  if [ -n "$missing" ]; then
+    census_case_failures+=" $name"
+    sed "s/^/    census-case-$name| /" "$work/findings"
+  fi
 }
-created_whole_rc=0
-created_whole_out="$(PATH="$tlc_env_tmp:$PATH" \
-  TLC_JAVA_OPTIONS_CAPTURE="$capture" \
-  TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
-  TLC_WORKERS=1 bash specs/machines/mob_machine/created_identity_audit.sh 2>&1)" || created_whole_rc=$?
-created_whole_runs="$(printf '%s\n' "$created_whole_out" | created_identity_runs || true)"
-created_shard_runs="$(for shard in $audit_shards; do created_identity_runs < "$shard_outputs/$shard" || true; done | sort)"
-if [ "$created_whole_rc" = 0 ] && [ -n "$created_whole_runs" ] \
-  && [ -z "$(printf '%s\n' "$created_shard_runs" | uniq -d)" ] \
-  && [ "$created_shard_runs" = "$created_whole_runs" ]; then
-  ok "TLC lane parts: the audit shards run each run of the created identity runner exactly once"
+# census_lane_case <name> <expected finding> <sed script>: the census of a
+# copy of the lane under <sed script>, which must change the lane.
+census_lane_case() {
+  local name="$1" expected="$2" script="$3"
+  mkdir -p "$census_tmp/lanes"
+  sed -e "$script" "$lane_script" > "$census_tmp/lanes/$name.sh"
+  if cmp -s "$census_tmp/lanes/$name.sh" "$lane_script"; then
+    census_cases_not_set_up+=" $name"
+    return 0
+  fi
+  lane_census_run "$census_tmp/$name" "$census_tmp/lanes/$name.sh" "$census_tmp/tree-files"
+  census_case "$name" "$expected" "$census_tmp/$name"
+}
+# ack_gate <gate line>: the sed script that replaces the gate of the
+# superseded-ack retention audit's block.
+ack_gate() {
+  printf '%s' "/^superseded_ack_retention_audit=/,/^if run_part audits-h; then\$/ s/^if run_part audits-h; then\$/$1/"
+}
+ack_runner=specs/machines/schedule_lifecycle/superseded_ack_retention_audit.sh
+# Its run as the lane records it (the lane reads its step bound from the
+# environment, so the bound is not written here).
+ack_run="$(grep -F -- "$ack_runner " "$census_tmp/lane-shard-runs" || true)"
+census_lane_case run-in-two-shards \
+  "$ack_run runs 2 times (in audits-h audits-q)" \
+  "$(ack_gate 'if run_part audits-h || run_part audits-q; then')"
+census_lane_case run-by-machine-verify \
+  "the machine-verify part runs $ack_run" \
+  "$(ack_gate 'if run_part audits-h || run_part machine-verify; then')"
+census_lane_case run-by-the-whole-lane-only \
+  "$ack_run is run by the whole lane and by no shard" \
+  "$(ack_gate 'if [[ "${lane_part}" == "all" ]]; then')"
+# audits-g's one audit runs in audits-i instead.
+census_lane_case shard-without-an-audit \
+  "shard audits-g runs no hand audit" \
+  's/^if run_part audits-g; then$/if run_part audits-i; then/'
+# The lane accepts a shard this script's list lacks and runs the audit
+# there. The name is read from the lane, not written here: the first name
+# of a shard's form that neither the lane nor this script's list has, put
+# into the lane's own arm of shard names after its last one, whatever
+# shards the arm has (one name or many). The first finding is the accepted
+# name's, which only the edit of the lane's arm can cause; the second is
+# the audit's, which only the gate's edit can cause.
+lane_last_shard="$(lane_arm_shard_names "$lane_script" | tail -n 1)"
+lane_free_shard=""
+while IFS= read -r shard_name; do
+  case " $audit_shards $(lane_arm_shard_names "$lane_script" | tr '\n' ' ')" in *" $shard_name "*) continue ;; esac
+  lane_free_shard="$shard_name"
+  break
+done < <(shard_form_names)
+if [ -z "$lane_last_shard" ] || [ -z "$lane_free_shard" ]; then
+  census_cases_no_name+=" shard-missing-from-the-list"
 else
-  bad "TLC lane parts drop or repeat a created identity run (whole runner rc=$created_whole_rc; its runs:$(printf ' %s' $created_whole_runs); the shards':$(printf ' %s' $created_shard_runs))"
-  [ "$created_whole_rc" = 0 ] || show_tail created-identity-whole "$created_whole_out"
+  census_lane_case shard-missing-from-the-list \
+    "the lane accepts part $lane_free_shard, which this script's list of shards lacks
+$ack_run is run by the whole lane and by no shard" \
+    "s/$lane_last_shard) return 0 ;;\$/$lane_last_shard|$lane_free_shard) return 0 ;;/;$(ack_gate "if run_part $lane_free_shard; then")"
+fi
+# The audit runs under no "running " line.
+census_lane_case run-without-its-line \
+  'part audits-h: hand audits run without a "running " line of their own before them: 1' \
+  '/^  echo "running bounded superseded-ack retention TLC audit"$/d'
+# The audit runs under no "running " line and another audit of the same
+# shard prints its line twice: the shard's lines and runs are equal in
+# number. The first finding is the deleted line's, the second the
+# repeated line's.
+census_lane_case lines-and-runs-equal-in-number-only \
+  'part audits-h: hand audits run without a "running " line of their own before them: 1
+part audits-h: "running " lines that no hand audit follows: 1 (expected 0)' \
+  '/^  echo "running bounded superseded-ack retention TLC audit"$/d;/^  echo "running bounded instruction boundary TLC audit"$/p'
+# The lane fails before it reads its part: no name is refused as unknown
+# and none completes. The probe must say so of the first name and stop,
+# not report every name as a part the lane accepts. The first name the
+# probe takes is the first of a shard's form that this script's list lacks.
+first_probed_shard=""
+while IFS= read -r shard_name; do
+  case " $audit_shards " in *" $shard_name "*) continue ;; esac
+  first_probed_shard="$shard_name"
+  break
+done < <(shard_form_names)
+if [ -z "$first_probed_shard" ]; then
+  census_cases_no_name+=" lane-fails-before-its-part"
+else
+  census_lane_case lane-fails-before-its-part \
+    "the lane neither refuses as unknown nor completes part $first_probed_shard (rc 1: error: this copy of the lane fails first); the names after it were not probed" \
+    '2s/^set -euo pipefail$/set -euo pipefail; echo "error: this copy of the lane fails first" >\&2; exit 1/'
+fi
+# A runner the lane names is gone from the tree: every part fails, and the
+# finding carries the lane's own last line, which names the missing runner.
+grep -vFx "$ack_runner" "$census_tmp/tree-files" > "$census_tmp/tree-files-gone"
+if cmp -s "$census_tmp/tree-files-gone" "$census_tmp/tree-files"; then
+  census_cases_not_set_up+=" runner-gone-from-the-tree"
+else
+  lane_census_run "$census_tmp/runner-gone-from-the-tree" "$lane_script" "$census_tmp/tree-files-gone"
+  census_case runner-gone-from-the-tree \
+    "part audits-a failed: error: superseded-ack retention audit runner is missing from workspace runfiles: $census_tmp/runner-gone-from-the-tree/src/tree/$ack_runner" \
+    "$census_tmp/runner-gone-from-the-tree"
+fi
+if [ -z "$census_case_failures" ] && [ -z "$census_cases_not_set_up" ] && [ -z "$census_cases_no_name" ]; then
+  ok "TLC lane census refuses, each by its own finding: an audit run in two shards, by the machine-verify part or by the whole lane only, a shard without an audit, a shard missing from this script's list, an audit run without its line, lines and runs equal in number only, a lane that fails before its part and a runner gone from the tree"
+else
+  bad "TLC lane census: a refusal case did not get its own finding${census_case_failures:+ (not refused, or refused by another finding:${census_case_failures})}${census_cases_not_set_up:+ (not set up, its own change changed nothing on this lane:${census_cases_not_set_up})}${census_cases_no_name:+ (not set up, no shard name could be read for it:${census_cases_no_name})}"
 fi
 
 # The durable decision runner's runs reach three shards by its --part names,
@@ -1588,6 +1879,305 @@ else
   bad "TLC lane parts drop or repeat a durable decision run, or the runner accepts an unknown part (whole runner rc=$decision_whole_rc, unknown part rc=$decision_unknown_part_rc; runs only the whole runner has:$(comm -23 <(printf '%s\n' "$decision_whole_runs") <(printf '%s\n' "$decision_shard_runs") | tr '\n' ';'); runs only the shards have or repeat:$(comm -13 <(printf '%s\n' "$decision_whole_runs" | sort -u) <(printf '%s\n' "$decision_shard_runs") | tr '\n' ';'))"
   [ "$decision_whole_rc" = 0 ] || show_tail durable-decision-whole "$decision_whole_out"
 fi
+
+# The exactly-once rows. Where the shards run one runner more than once
+# (under --part, or in two modes), each of the runner's runs is run exactly
+# once across them, and the census above cannot see it: a run dropped from
+# every part leaves the runner's file run under its other arguments. The
+# durable decision runner has its row above, which reads the shards' own
+# outputs; this block passes that runner over only while that row has run
+# in this script. The created identity, identity entry and member residency
+# runners (split by --part) and the durable in-turn steer runner (its main
+# runs in one shard, its recovery scene in another) have theirs here; a
+# runner the census sees more than once, or with --part, and without a row
+# fails, and so does a row whose runner the shards run once under its
+# reference arguments (the row would compare the runner with itself).
+#
+# No row here reads the lane run's output. What a shard gives a runner is
+# taken from the census's record, and the row runs the runner itself over
+# the stand-in tlc: under its reference arguments, and once per recorded
+# argument list. The per-run lines of the recorded lists together must be
+# exactly those of the reference, none dropped and none repeated:
+# whole-space runs, witnesses and seeded defects, and the reference must
+# print at least one line of each kind the row names (the counts in the
+# row's line are printed, not asserted: they change with every audit). The
+# lines are read from the runner's own output, so another audit in the same
+# shard cannot blur them.
+#
+# The reference is not the same thing for every row:
+#   - a runner split by --part runs whole without it, so its row compares
+#     the parts with an independent run of the whole runner;
+#   - the steer runner has no form that runs both of its modes, so its
+#     reference is the two modes this row names, under the bound the lane
+#     gives it. When the shards run exactly those two argument lists the row
+#     compares each output with itself: what it holds is that the shards
+#     run those two modes, each once, under one bound.
+# What the rows do not see:
+#   - a run that prints no line of a form its row reads under the stand-in
+#     tlc: it is in neither side;
+#   - the member residency runner's seeded defects, as a class: the lane
+#     gives that runner no --mutants, so neither side runs them;
+#   - for the steer runner, a third mode of the runner, or a run it drops
+#     in both modes;
+#   - an argument given to every part of a runner alike: a row's reference
+#     is derived from the argument lists it judges (the parts' common other
+#     arguments; for the steer runner the recorded bound), so it moves with
+#     them. A row sees such a change only when a whole kind of line goes
+#     with it (--mutants dropped from every part leaves the reference
+#     without a seeded defect line). The durable decision row above pins
+#     its reference.
+created_identity_runner=specs/machines/mob_machine/created_identity_audit.sh
+identity_entry_runner=specs/machines/mob_machine/identity_entry_audit.sh
+member_residency_runner=specs/machines/mob_machine/member_residency_audit.sh
+durable_steer_runner=specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh
+created_identity_run_lines() {
+  sed -nE \
+    -e 's/^created identity audit ([A-Za-z0-9_-]+) run: [0-9]+ distinct states .*$/space \1/p' \
+    -e 's/^(witness [A-Za-z0-9_-]+) reached in [0-9]+ states$/\1/p' \
+    -e 's/^(mutant [A-Za-z0-9_-]+) refused( by|:) .*$/\1/p'
+}
+identity_entry_run_lines() {
+  sed -nE \
+    -e 's/^identity entry audit ([A-Za-z0-9_-]+) run: [0-9]+ distinct states .*$/space \1/p' \
+    -e 's/^(witness [A-Za-z0-9_-]+) reached in [0-9]+ states$/\1/p' \
+    -e 's/^(mutant [A-Za-z0-9_-]+) refused by .*$/\1/p'
+}
+member_residency_run_lines() {
+  sed -nE \
+    -e 's/^([A-Za-z0-9_-]+) distinct states: [0-9]+ \(floor [0-9]+\)$/space \1/p' \
+    -e 's/^(witness [A-Za-z0-9_-]+) reached in [0-9]+ states$/\1/p' \
+    -e 's/^(mutant [A-Za-z0-9_-]+) refused by .*$/\1/p'
+}
+# The steer runner prefixes every line of a TLC run with the run's name.
+durable_steer_run_lines() {
+  sed -nE 's/^\[([A-Za-z0-9_-]+)\] .*$/run \1/p' | LC_ALL=C sort -u
+}
+# A reference function reads a runner's recorded argument lists and prints
+# the argument lists that run every run of the runner, or one line
+# "error: <what is wrong with the recorded lists>".
+# The runners split by --part run whole without it.
+part_reference_arguments() {
+  local wholes
+  wholes="$(sed -E 's/(^| )--part [^ ]+//; s/^ //' | LC_ALL=C sort -u)"
+  if [ "$(printf '%s\n' "$wholes" | grep -c '')" != 1 ]; then
+    echo "error: its parts differ in their other arguments ($(printf '%s\n' "$wholes" | sed 's/^$/(none)/' | tr '\n' ';'))"
+  else
+    printf '%s\n' "$wholes"
+  fi
+}
+# The steer runner (usage: <max-steps> [--recovery-scene [--mutants]]): its
+# main runs, and its recovery scene with the scene's seeded defects, under
+# the lane's step bound.
+durable_steer_reference_arguments() {
+  local steps
+  steps="$(cut -d' ' -f1 | LC_ALL=C sort -u)"
+  if [ "$(printf '%s\n' "$steps" | grep -c '')" != 1 ]; then
+    echo "error: its modes run under different step bounds ($(printf '%s\n' "$steps" | tr '\n' ';'))"
+  else
+    printf '%s\n' "$steps" "$steps --recovery-scene --mutants"
+  fi
+}
+split_tmp="$(mktemp -d)"
+# split_runner_output <runner> <arguments>: the runner's output over the
+# stand-in tlc under <arguments> (run once, then kept), in the file named
+# on stdout; its exit status beside it in <file>.rc.
+split_runner_output() {
+  local runner="$1" arguments="$2"
+  local file rc=0
+  file="$split_tmp/$(basename "$runner" .sh)/$(printf '%s' "${arguments:-whole}" | tr -c 'A-Za-z0-9,_-' '_')"
+  if [ ! -e "$file.rc" ]; then
+    mkdir -p "$(dirname "$file")"
+    # shellcheck disable=SC2086
+    PATH="$tlc_env_tmp:$PATH" \
+      TLC_JAVA_OPTIONS_CAPTURE="$capture" \
+      TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
+      TLC_WORKERS=1 bash "$runner" $arguments > "$file" 2>&1 || rc=$?
+    echo "$rc" > "$file.rc"
+  fi
+  printf '%s\n' "$file"
+}
+# split_runner_findings <runner> <run lines function> <reference function>
+# <kinds> <shard runs>: one line per finding on stdout (none when each run
+# of <runner> is run exactly once by the argument lists <shard runs>
+# records for it). <kinds> are the first words of the run lines the
+# reference must print at least once each.
+split_runner_findings() {
+  local runner="$1" run_lines="$2" reference="$3" kinds="$4" shard_runs="$5"
+  local name work arguments file kind
+  name="$(basename "$runner" .sh)"
+  work="$split_tmp/$name-judged"
+  mkdir -p "$work"
+  awk -v runner="$runner" '$1 == runner { sub(/^[^ ]+ ?/, ""); print }' "$shard_runs" > "$work/lists"
+  "$reference" < "$work/lists" > "$work/reference"
+  if grep -q '^error: ' "$work/reference"; then
+    sed "s|^error: |$runner: |" "$work/reference"
+    return 0
+  fi
+  if [ "$(grep -c '' "$work/lists")" = 1 ] && cmp -s "$work/reference" "$work/lists"; then
+    echo "$runner has an exactly-once row and the shards run it once, under its reference arguments"
+    return 0
+  fi
+  : > "$work/reference-runs.unsorted"
+  while IFS= read -r arguments; do
+    file="$(split_runner_output "$runner" "$arguments")"
+    [ "$(cat "$file.rc")" = 0 ] || echo "$runner ${arguments:-(no arguments)} failed over the stand-in tlc (rc=$(cat "$file.rc"))"
+    "$run_lines" < "$file" >> "$work/reference-runs.unsorted"
+  done < "$work/reference"
+  LC_ALL=C sort "$work/reference-runs.unsorted" > "$work/reference-runs"
+  for kind in $kinds; do
+    grep -q "^$kind " "$work/reference-runs" || echo "$runner: its reference prints no $kind line"
+  done
+  : > "$work/shard-runs.unsorted"
+  while IFS= read -r arguments; do
+    file="$(split_runner_output "$runner" "$arguments")"
+    [ "$(cat "$file.rc")" = 0 ] || echo "$runner ${arguments:-(no arguments)} failed over the stand-in tlc (rc=$(cat "$file.rc"))"
+    "$run_lines" < "$file" >> "$work/shard-runs.unsorted"
+  done < "$work/lists"
+  LC_ALL=C sort "$work/shard-runs.unsorted" > "$work/shard-runs"
+  LC_ALL=C comm -23 "$work/reference-runs" "$work/shard-runs" > "$work/dropped"
+  LC_ALL=C comm -13 "$work/reference-runs" "$work/shard-runs" > "$work/repeated"
+  [ ! -s "$work/dropped" ] || echo "$runner: runs no shard runs: $(tr '\n' ';' < "$work/dropped")"
+  [ ! -s "$work/repeated" ] || echo "$runner: runs the shards repeat or add: $(tr '\n' ';' < "$work/repeated")"
+  echo "$(grep -c '' "$work/reference-runs") runs under $(grep -c '' "$work/lists") argument lists" > "$work/counts"
+}
+# lane_split_findings <shard runs>: every runner <shard runs> records more
+# than once or with --part, judged by its row or refused for having none.
+lane_split_findings() {
+  local shard_runs="$1" runner
+  {
+    cut -d' ' -f1 "$shard_runs" | LC_ALL=C sort | LC_ALL=C uniq -d
+    grep -F -- ' --part ' "$shard_runs" | cut -d' ' -f1 || true
+  } | LC_ALL=C sort -u > "$split_tmp/split-runners"
+  while IFS= read -r runner; do
+    case "$runner" in
+      # Held by the durable decision row above, not by this block: the arm
+      # stands only while that row has run in this script (it sets
+      # decision_shard_runs).
+      specs/machines/durable_decision/durable_decision_audit.sh)
+        [ -n "${decision_shard_runs+set}" ] \
+          || echo "$runner is run more than once by the shards, or with --part, and the durable decision row that holds it has not run in this script"
+        ;;
+      "$created_identity_runner" | "$identity_entry_runner" | "$member_residency_runner" | "$durable_steer_runner") ;;
+      *) echo "$runner is run more than once by the shards, or with --part, and has no exactly-once row" ;;
+    esac
+  done < "$split_tmp/split-runners"
+  split_runner_findings "$created_identity_runner" created_identity_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
+  split_runner_findings "$identity_entry_runner" identity_entry_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
+  split_runner_findings "$member_residency_runner" member_residency_run_lines part_reference_arguments "space witness" "$shard_runs"
+  split_runner_findings "$durable_steer_runner" durable_steer_run_lines durable_steer_reference_arguments "run" "$shard_runs"
+}
+split_findings="$(lane_split_findings "$census_tmp/lane-shard-runs")"
+if [ -z "$split_findings" ]; then
+  ok "TLC lane parts: the audit shards run exactly once each run of the created identity runner ($(cat "$split_tmp/created_identity_audit-judged/counts")), of the identity entry runner ($(cat "$split_tmp/identity_entry_audit-judged/counts")), of the member residency runner ($(cat "$split_tmp/member_residency_audit-judged/counts")) and of the durable in-turn steer runner ($(cat "$split_tmp/durable_in_turn_steer_audit-judged/counts")), and every runner the shards run more than once has such a row"
+else
+  bad "TLC lane parts drop or repeat a run of a runner the shards run more than once, run such a runner that has no exactly-once row, or keep a row for a runner run once"
+  printf '%s\n' "$split_findings" | cut -c1-600 | sed 's/^/    split| /'
+fi
+# The rows refuse what they exist for, each by its own finding with the run
+# it is about: a part dropped (the created identity runner's cycle run, the
+# identity entry runner's legacy-end, the member residency runner's
+# witnesses), a mode dropped (the steer runner's recovery scene) or run
+# without its seeded defects, a run repeated through a second part (the
+# held run beside the hosted part that holds it), parts that differ in
+# their other arguments, a runner run twice without a row, a row whose
+# runner the shards run once and whole, a row that reads no line of one of
+# its kinds, and the durable decision runner passed over without its row.
+#
+# A case judges the lane's own shard runs with its change: some of the
+# lane's lines taken out, some put in. It is set up only when the lane's
+# runs hold each line it takes out and lack each line it puts in; otherwise
+# it would judge the lane's own state, not its change, and it is listed
+# apart as not set up. The lines are the lane's own, read from its record
+# (the lane reads the steer runner's step bound from the environment).
+split_case_failures=""
+split_cases_not_set_up=""
+# changed_shard_runs <file> <lines to take out> <lines to put in>: the
+# lane's own shard runs with that change, in <file>; fails when the lane's
+# runs lack a line to take out or hold a line to put in. One line per line.
+changed_shard_runs() {
+  local file="$1" take_out="$2" put_in="$3" line
+  cp "$census_tmp/lane-shard-runs" "$file"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    grep -qFx -- "$line" "$file" || return 1
+    grep -vFx -- "$line" "$file" > "$file.next" || true
+    mv "$file.next" "$file"
+  done <<< "$take_out"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    ! grep -qFx -- "$line" "$file" || return 1
+    printf '%s\n' "$line" >> "$file"
+  done <<< "$put_in"
+}
+# split_case <name> <expected finding's start> <expected run in it>
+# <lines to take out> <lines to put in>: one finding must start with
+# <expected finding's start> and name <expected run in it> (empty: the
+# start alone).
+split_case() {
+  local name="$1" expected="$2" run="$3" take_out="$4" put_in="$5" found
+  if ! changed_shard_runs "$split_tmp/runs-$name" "$take_out" "$put_in"; then
+    split_cases_not_set_up+=" $name"
+    return 0
+  fi
+  found="$(lane_split_findings "$split_tmp/runs-$name")"
+  if ! printf '%s\n' "$found" | grep -F -- "$expected" | grep -qF -- "$run"; then
+    split_case_failures+=" $name"
+    printf '%s\n' "$found" | cut -c1-600 | sed "s/^/    split-case-$name| /"
+  fi
+}
+# The steer runner's two runs as the lane records them.
+steer_main_run="$(awk -v runner="$durable_steer_runner" '$1 == runner && NF == 2' "$census_tmp/lane-shard-runs")"
+steer_scene_run="$steer_main_run --recovery-scene --mutants"
+split_case created-identity-part-dropped \
+  "$created_identity_runner: runs no shard runs: " "space cycle;" \
+  "$created_identity_runner --mutants --part cycle" ""
+split_case identity-entry-part-dropped \
+  "$identity_entry_runner: runs no shard runs: " "witness AdoptedThenUnlisted;" \
+  "$identity_entry_runner --mutants --part legacy-end" ""
+split_case identity-entry-run-repeated \
+  "$identity_entry_runner: runs the shards repeat or add: " "space held;" \
+  "" "$identity_entry_runner --mutants --part held"
+split_case member-residency-part-dropped \
+  "$member_residency_runner: runs no shard runs: " "witness SealedDormant;" \
+  "$member_residency_runner --part witnesses" ""
+split_case steer-recovery-scene-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run recovery-governed;" \
+  "$steer_scene_run" ""
+split_case steer-recovery-defects-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run mutant-recovery_ignores_run;" \
+  "$steer_scene_run" "$steer_main_run --recovery-scene"
+split_case parts-differ-in-other-arguments \
+  "$member_residency_runner: its parts differ in their other arguments ((none);--mutants;)" "" \
+  "$member_residency_runner --part witnesses" "$member_residency_runner --mutants --part witnesses"
+split_case runner-run-twice-without-a-row \
+  "specs/machines/mob_machine/arrived_audit.sh is run more than once by the shards, or with --part, and has no exactly-once row" "" \
+  "" "specs/machines/mob_machine/arrived_audit.sh 4
+specs/machines/mob_machine/arrived_audit.sh 4 --scene"
+split_case row-of-a-runner-run-once-and-whole \
+  "$member_residency_runner has an exactly-once row and the shards run it once, under its reference arguments" "" \
+  "$member_residency_runner --part spaces
+$member_residency_runner --part witnesses" "$member_residency_runner"
+# A row that reads no line of one of its kinds: the member residency
+# runner's row with a function that reads its whole-space runs only.
+spaces_only_run_lines() {
+  member_residency_run_lines | grep '^space ' || true
+}
+kind_unread_findings="$(split_runner_findings "$member_residency_runner" spaces_only_run_lines part_reference_arguments "space witness" "$census_tmp/lane-shard-runs")"
+if ! grep -qFx "$member_residency_runner: its reference prints no witness line" <<< "$kind_unread_findings"; then
+  split_case_failures+=" a-kind-of-run-line-unread"
+fi
+# The durable decision runner's arm without its row: the block judged where
+# that row has not run (its variable unset).
+row_gone_findings="$(unset decision_shard_runs; lane_split_findings "$census_tmp/lane-shard-runs")"
+if ! grep -qFx "specs/machines/durable_decision/durable_decision_audit.sh is run more than once by the shards, or with --part, and the durable decision row that holds it has not run in this script" <<< "$row_gone_findings"; then
+  split_case_failures+=" durable-decision-row-gone"
+fi
+if [ -z "$split_case_failures" ] && [ -z "$split_cases_not_set_up" ]; then
+  ok "TLC lane parts: the exactly-once rows refuse, each by its own finding: a part dropped, a mode dropped or run without its seeded defects, a run repeated through a second part, parts that differ in their other arguments, a runner run twice without a row, a row whose runner the shards run once and whole, a row that reads no line of one of its kinds, and the durable decision runner passed over without its row"
+else
+  bad "TLC lane parts: an exactly-once case did not get its own finding${split_case_failures:+ (not refused, or refused by another finding:${split_case_failures})}${split_cases_not_set_up:+ (not set up, the runs of the lane already differ where the case changes them:${split_cases_not_set_up})}"
+fi
+rm -rf "$split_tmp" "$census_tmp"
 
 # The member residency runner counts an arm printed with TLC's location
 # suffix (the fake above prints one so; the lane parts run it), and still
@@ -1771,13 +2361,219 @@ if noxtask_a="$(PATH="$tlc_env_tmp:$PATH" \
       TLC_JAVA_OPTIONS_CAPTURE="$capture" \
       TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
       bash crates/xtask/tests/machine_verify_all_tlc_test.sh --part audits-a 2>&1)" \
-  && [ "$(printf '%s\n' "$noxtask_a" | audit_lines)" = "$(audit_lines < "$shard_outputs/audits-a")" ] \
+  && [ -n "$(printf '%s\n' "$noxtask_a" | grep '^running ')" ] \
+  && [ "$(printf '%s\n' "$noxtask_a" | grep '^running ')" = "$(grep '^running ' "$shard_outputs/audits-a")" ] \
   && ! PATH="$tlc_env_tmp:$PATH" bash crates/xtask/tests/machine_verify_all_tlc_test.sh --part machine-verify >/dev/null 2>&1; then
   ok "TLC lane: audit shards run without an xtask argument; machine-verify still requires one"
 else
   bad "TLC lane: an audit shard needs an xtask argument, or machine-verify runs without one"
 fi
 rm -rf "$shard_outputs"
+
+# Three places list the audit shards in prose: the Makefile's comment at the
+# machine-verify target, the tlc-audits row of docs/reference/build-and-ci.mdx
+# and the tlc-audits entry of CLAUDE.md. This check reads the lane file
+# (crates/xtask/tests/machine_verify_all_tlc_test.sh) for every line of the
+# form "<names joined by |>) return 0 ;;" whose names each begin with
+# "audits-", at any indentation: today that is the one arm of audit_shard().
+# The read is not tied to that function, so a second line of that form would
+# add its names to the list. A name is whatever that line writes between two
+# "|", whatever its characters. In a place, a name is what stands from
+# "audits-" to the place's next separator (a blank, a backtick, a quote, a
+# comma, a semicolon, a parenthesis or ".."), without a full stop or colon
+# at its end. The check requires of each place that the set of names in it
+# is exactly the set of the two ends of every run of consecutive shard
+# names, and of the docs row and the CLAUDE.md entry also the fixed phrase
+# "the <count in words> hand-written TLC".
+#
+# What it catches: a place whose named run ends are not the lane's and, in
+# the docs row and CLAUDE.md, a count that is not the lane's. What it does
+# not: it reads no word between two names ("through", ".."), so it cannot
+# tell a run from its two ends given as single shards; and a change of the
+# lane that leaves every run end where it was (the middle name of a run of
+# exactly three taken away, or the one name between two single shards added)
+# changes only the count, which the docs row and CLAUDE.md then fail and the
+# Makefile comment, which gives no count, does not. A lane name that itself
+# holds one of a place's separators, or ends in a full stop or colon, cannot
+# be read back from a place and fails as a name the place lacks.
+#
+# A shard name follows another when the two differ only in the last
+# character, both are lower-case letters and the second is one step on
+# (audits-o, then audits-q, starts a new run). A name that ends in anything
+# else (a digit, say) follows nothing and nothing follows it, so it is a run
+# of one, and each place must name it like any other run end.
+lane_shard_names() {
+  sed -nE 's/^[[:space:]]*((audits-[^|)[:space:]]+\|)*audits-[^|)[:space:]]+)\) return 0 ;;$/\1/p' "$1" | tr '|' '\n' || true
+}
+lane_shard_run_ends() {
+  awk '
+    function follows(before, name) {
+      return length(before) == length(name) && substr(before, 1, length(before) - 1) == substr(name, 1, length(name) - 1) && index(letters, substr(before, length(before))) > 0 && index(letters, substr(name, length(name))) == index(letters, substr(before, length(before))) + 1
+    }
+    BEGIN { letters = "abcdefghijklmnopqrstuvwxyz" }
+    NR == 1 { first = $0 }
+    NR > 1 && !follows(before, $0) { print first; if (before != first) print before; first = $0 }
+    { before = $0 }
+    END { if (NR > 0) { print first; if (before != first) print before } }'
+}
+place_shard_names() {
+  awk '{
+    line = $0
+    gsub(/\.\./, " ", line)
+    gsub(/[`,;()"\047]/, " ", line)
+    words = split(line, word, /[ \t]+/)
+    for (i = 1; i <= words; i++) {
+      at = index(word[i], "audits-")
+      if (at == 0) continue
+      name = substr(word[i], at)
+      sub(/[.:]+$/, "", name)
+      if (name != "audits-") print name
+    }
+  }' | sort -u
+}
+count_in_words() {
+  local tens ones
+  case "$1" in
+    2[0-9]) tens=twenty ;;
+    3[0-9]) tens=thirty ;;
+    4[0-9]) tens=forty ;;
+    *) echo none; return ;;
+  esac
+  case "${1#?}" in
+    0) ones="" ;;
+    1) ones=-one ;;
+    2) ones=-two ;;
+    3) ones=-three ;;
+    4) ones=-four ;;
+    5) ones=-five ;;
+    6) ones=-six ;;
+    7) ones=-seven ;;
+    8) ones=-eight ;;
+    9) ones=-nine ;;
+  esac
+  echo "${tens}${ones}"
+}
+# on_one_line: the lines of its input, joined by one blank.
+on_one_line() { paste -sd ' ' -; }
+# shard_list_disagreement <place> <its text> <counted: yes|no> <run ends>
+# <count in words> <count>: what the place says that the lane's list does
+# not; nothing when they agree.
+shard_list_disagreement() {
+  local place="$1" text="$2" counted="$3" ends="$4" word="$5" count="$6" named
+  named="$(printf '%s\n' "$text" | place_shard_names)"
+  if [ "$named" != "$(printf '%s\n' "$ends" | sort -u)" ]; then
+    echo "${place} names the shards $(printf '%s\n' "${named:-none}" | on_one_line), the lane's runs end at $(printf '%s\n' "$ends" | on_one_line);"
+  fi
+  if [ "$counted" = yes ] && ! printf '%s\n' "$text" | grep -Fq "the ${word} hand-written TLC"; then
+    echo "${place} does not say \"the ${word} hand-written TLC\" audit shards, the lane has ${count};"
+  fi
+}
+# shard_lists_refusal <lane file> <Makefile> <build-and-ci page> <CLAUDE.md>:
+# why the lane's list or one of the three places is refused, on one line;
+# nothing when all agree.
+shard_lists_refusal() {
+  local lane_file="$1" makefile="$2" docs_page="$3" claude_file="$4" shards count word ends
+  shards="$(lane_shard_names "$lane_file")"
+  count="$(printf '%s\n' "$shards" | grep -c 'audits-' || true)"
+  if [ "$count" -eq 0 ]; then
+    echo "no line of shard names was read from ${lane_file} (names that begin with audits-, joined by |, on one line that ends in ') return 0 ;;')"
+    return
+  fi
+  word="$(count_in_words "$count")"
+  if [ "$word" = none ]; then
+    echo "the lane has ${count} audit shards, a number this check has no word for (it knows twenty to forty-nine)"
+    return
+  fi
+  ends="$(printf '%s\n' "$shards" | lane_shard_run_ends)"
+  {
+    shard_list_disagreement "the Makefile comment at machine-verify" \
+      "$(awk '/MACHINE_VERIFY_PART runs one part of/ { on = 1 } /^machine-verify:/ { on = 0 } on' "$makefile" || true)" no "$ends" "$word" "$count"
+    shard_list_disagreement "the tlc-audits row of docs/reference/build-and-ci.mdx" \
+      "$(grep -E '^\| `tlc-audits`:' "$docs_page" || true)" yes "$ends" "$word" "$count"
+    shard_list_disagreement "the tlc-audits entry of CLAUDE.md" \
+      "$(awk '/^- `tlc-audits`:/ { on = 1; print; next } on && /^- `/ { on = 0 } on' "$claude_file" || true)" yes "$ends" "$word" "$count"
+  } | tr '\n' ' '
+}
+tlc_lane_file=crates/xtask/tests/machine_verify_all_tlc_test.sh
+shard_lists_refused="$(shard_lists_refusal "$tlc_lane_file" Makefile docs/reference/build-and-ci.mdx CLAUDE.md)"
+if [ -z "$shard_lists_refused" ]; then
+  lane_shard_count="$(lane_shard_names "$tlc_lane_file" | grep -c 'audits-' || true)"
+  ok "TLC lane shard lists: the Makefile comment, the build-and-ci table row and CLAUDE.md name the lane's ${lane_shard_count} audit shards (in words $(count_in_words "$lane_shard_count"); runs end at $(lane_shard_names "$tlc_lane_file" | lane_shard_run_ends | on_one_line))"
+else
+  bad "TLC lane shard lists: ${shard_lists_refused}"
+fi
+
+# A name with a digit, or with any other character the lane writes, is
+# compared like any other. On a made-up lane and made-up places
+# (twenty-three names: audits-a to audits-s, then audits-s2, audits-sa and
+# audits-sb, where audits-sa must not be taken to follow audits-s2, and
+# audits-z_Z-9): places that carry every run end pass, and each place in
+# turn without audits-s2 fails with the ordinary line that names that place
+# and no other. A step of this setup that fails leaves made-up files missing
+# or empty: the rows below then fail, and the script still reaches its
+# summary.
+made_up="$tlc_env_tmp/shard-lists-made-up"
+write_made_up_shard_lists() {
+  mkdir "$made_up" \
+    && printf '%s\n' \
+      'audit_shard() {' \
+      '  case "$1" in' \
+      '    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-p|audits-q|audits-r|audits-s|audits-s2|audits-sa|audits-sb|audits-z_Z-9) return 0 ;;' \
+      '    *) return 1 ;;' \
+      '  esac' \
+      '}' \
+      > "$made_up/lane.sh" \
+    && printf '%s\n' \
+      '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
+      '# (audits-a..audits-s, audits-s2, audits-sa, audits-sb, audits-z_Z-9).' \
+      'machine-verify: xtask-build' \
+      > "$made_up/Makefile" \
+    && printf '%s\n' \
+      '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
+      '# (audits-a..audits-s, audits-sa, audits-sb, audits-z_Z-9).' \
+      'machine-verify: xtask-build' \
+      > "$made_up/Makefile-without" \
+    && printf '%s\n' \
+      '| `tlc-audits`: the twenty-three hand-written TLC audit shards (`audits-a` through `audits-s`, `audits-s2`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) | yes |' \
+      > "$made_up/build-and-ci.mdx" \
+    && printf '%s\n' \
+      '| `tlc-audits`: the twenty-three hand-written TLC audit shards (`audits-a` through `audits-s`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) | yes |' \
+      > "$made_up/build-and-ci-without.mdx" \
+    && printf '%s\n' \
+      '- `tlc-audits`: the twenty-three hand-written TLC' \
+      '  audit shards (`--part audits-a` through `audits-s`, `audits-s2`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) in parallel' \
+      '- `clippy`: one lane per shard' \
+      > "$made_up/CLAUDE.md" \
+    && printf '%s\n' \
+      '- `tlc-audits`: the twenty-three hand-written TLC' \
+      '  audit shards (`--part audits-a` through `audits-s`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) in parallel' \
+      '- `clippy`: one lane per shard' \
+      > "$made_up/CLAUDE-without.md"
+}
+write_made_up_shard_lists || true
+made_up_carried="$(shard_lists_refusal "$made_up/lane.sh" "$made_up/Makefile" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE.md")"
+if [ -z "$made_up_carried" ]; then
+  ok "TLC lane shard lists: shard names with a digit and with other characters that the three places carry pass"
+else
+  bad "TLC lane shard lists: shard names with a digit and with other characters that the three places carry were refused (answer: ${made_up_carried})"
+fi
+# made_up_lacking_row <what lacks the name> <Makefile> <page> <CLAUDE.md>
+# <the place as its finding names it>
+made_up_lacking_row() {
+  local answer
+  answer="$(shard_lists_refusal "$made_up/lane.sh" "$2" "$3" "$4")"
+  if [ "$answer" = "$5 names the shards audits-a audits-s audits-sa audits-sb audits-z_Z-9, the lane's runs end at audits-a audits-s audits-s2 audits-sa audits-sb audits-z_Z-9; " ]; then
+    ok "TLC lane shard lists: a shard name with a digit that $1 lacks fails with the line that names that place alone"
+  else
+    bad "TLC lane shard lists: $1 without the lane's name with a digit did not fail with its own line alone (answer: ${answer:-none})"
+  fi
+}
+made_up_lacking_row "the Makefile comment" "$made_up/Makefile-without" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE.md" \
+  "the Makefile comment at machine-verify"
+made_up_lacking_row "the build-and-ci table row" "$made_up/Makefile" "$made_up/build-and-ci-without.mdx" "$made_up/CLAUDE.md" \
+  "the tlc-audits row of docs/reference/build-and-ci.mdx"
+made_up_lacking_row "the CLAUDE.md entry" "$made_up/Makefile" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE-without.md" \
+  "the tlc-audits entry of CLAUDE.md"
 
 # setup-tlc-ci is the one TLC install: the repository's immutable mirror of
 # the tlaplus v1.8.0 build (tlaplus rebuilds that pre-release in place),

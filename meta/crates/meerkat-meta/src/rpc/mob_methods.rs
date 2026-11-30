@@ -4091,6 +4091,7 @@ pub(super) async fn handle_peer_pubkey(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod member_declaration_error_parity_tests {
     //! The PR claims these methods classify a failure the same way rkat-rpc does.
@@ -4216,6 +4217,7 @@ mod member_declaration_error_parity_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod durable_profile_refusal_tests {
     //! A profile that declares `durable = true` on a mob whose session
@@ -4313,6 +4315,7 @@ comms = true
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod durable_profile_composition_tests {
     //! Whether Meta's compositions admit a durable worker profile. The
@@ -4470,6 +4473,7 @@ realm_profile = "durable-worker"
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod member_declaration_delegation_tests {
     //! End-to-end through the REAL router with a REAL runtime.
@@ -4577,6 +4581,7 @@ mod member_declaration_delegation_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod member_declaration_surface_tests {
     //! The four-surface serve-or-omit split.
@@ -4675,6 +4680,7 @@ mod member_declaration_surface_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod member_declaration_alias_tests {
     //! The alias boundary, asserted in BOTH directions.
@@ -4815,6 +4821,7 @@ mod member_declaration_alias_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod member_declaration_wire_tests {
     //! Contract tests for the `mob/*` member-declaration surface.
@@ -5104,6 +5111,7 @@ mod member_declaration_wire_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

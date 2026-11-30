@@ -93,6 +93,153 @@ credentials are configured.
 The Make targets delegate through `scripts/run-build-backend-lane`; when
 BuildBuddy is enabled, that switch calls `scripts/buildbuddy-dev`.
 
+## Bazel Module Lock
+
+`MODULE.bazel.lock` records what Bazel's module extensions produced. For the
+crate extension that is two crate repositories and the files they were
+resolved from:
+
+| Repository | Declared by | Cargo lockfile |
+| --- | --- | --- |
+| `crates` | `crate.from_cargo` over the workspace manifests | `Cargo.lock` |
+| `meerkat_live_crates` (the optional WebRTC stack, which only the Bazel graph builds) | `crate.from_specs` over the `crate.spec` lines in `MODULE.bazel` | `tools/bazel/meerkat_live_crates.Cargo.lock` |
+
+Every BuildBuddy lane reads the module lock in error mode, so it has to be
+refreshed whenever a recorded input changes: `Cargo.lock`, a member manifest,
+`scripts/non-shipping-features.json`, or the second repository's lockfile.
+
+```bash
+make buildbuddy-lock-update   # refresh; needs the pinned bb CLI and the registry
+make verify-bazel-locks       # prove it (the pre-push hook runs the same gates)
+```
+
+The second repository has a Cargo lockfile of its own so that a refresh keeps
+its crates where they are. Without one, every evaluation of the extension
+resolved that repository's transitive crates from the registry as it stood,
+and a refresh made for an unrelated change carried whatever had been published
+since. With it, cargo keeps each version the file holds and adds only what a
+changed `crate.spec` newly needs; a held version moves only when the changed
+spec, or what it newly requires, rules it out. Change the file only through
+`make buildbuddy-lock-update`, or by the re-resolve procedure below followed
+by that command, and commit it together with `MODULE.bazel.lock`.
+
+`make buildbuddy-lock-update` runs `scripts/buildbuddy-module-lock-update`,
+which makes two passes of `bb mod deps --lockfile_mode=update` and then runs
+the offline gate on the result:
+
+- **Why two.** That lockfile is an input of the extension and also its
+  output. The extension records the file's digest when it starts, and the
+  file is written back at the end. The first evaluation that completes the
+  file therefore leaves a module lock that records the file as it was
+  before. The second pass evaluates again with the complete file, changes
+  nothing in it, and records its digest.
+- **What the second pass may not hide.** When the first pass did not rewrite
+  that lockfile, it was already complete and one pass has to be final: the
+  command fails unless the second pass left `MODULE.bazel.lock` and the
+  lockfile byte-equal to what the first left. When the first pass did
+  rewrite it, the command fails if the second pass rewrites it again. In
+  both cases a result that does not settle is refused, not committed.
+- **The gate at the end.** The command fails when the gate does not accept
+  the result, and its closing lines say only what is true of that outcome,
+  which the gate's exit status tells it (the statuses are listed below).
+  Status 4, the module lock does not record the workspace as it is: two
+  passes did not settle that, and since the gate's advice for it is this
+  refresh, the closing says that the refresh has just run and that this is
+  its result. Without
+  the gate such a result would be refused only at the next push, by a gate
+  whose advice is to run the command again. Status 3, generated rows that
+  the Cargo lockfiles do not account for while the workspace is recorded as
+  it is: the refresh did not put that right, and the gate's lines say how
+  to put back a module lock that an evaluation wrote. Any other status: the
+  gate did not accept the result, and nothing more is said.
+
+Two procedures change the versions that lockfile holds, both through the same
+command:
+
+- **Pin one crate.** Add a `crate.spec` for it with the exact version
+  (`version = "=1.2.3"`, `repositories = ["meerkat_live_crates"]`), run the
+  command, remove the spec, run the command again. Cargo keeps the version.
+- **Re-resolve: take the registry's current answer for the whole
+  repository.** Cut the file down to its three header lines and run the
+  command. This is the one edit of the file outside the command.
+
+The offline gate (`make verify-bazel-module-lock-inputs`,
+`scripts/check_bazel_module_lock_inputs.py`) refuses:
+
+- a module lock whose recorded digest of either Cargo lockfile no longer
+  matches the file, or that does not record the lockfile a crate repository
+  names;
+- a crate repository in `MODULE.bazel` that names no `cargo_lockfile` (a
+  commented-out attribute is none);
+- a crate repository call it cannot read. It reads a call only as this
+  repository writes it: `crate.from_cargo(` or `crate.from_specs(` at the
+  start of a line, one attribute per line, closed by `)` at the start of a
+  line. Every `from_cargo(` or `from_specs(` outside comment lines has to be
+  such a call, and every crate repository the module lock records has to be
+  one it read;
+- a generated crate repository that the Cargo lockfiles do not account for.
+  Each repository the module lock generates for one crate
+  (`<repository>__<crate>-<version>`) has to be a package of that
+  repository's lockfile, with the lockfile's checksum where both state one,
+  and has to be under a crate repository of its own scope;
+- what it cannot read: a module lock that is missing, is not JSON, writes a
+  key twice in one object, has another shape (as far as the gate reads it:
+  the attributes of another extension's repositories are not its business),
+  is nested deeper than the parser reads, holds a value the parser does not
+  convert
+  or records a path that cannot be one; `MODULE.bazel`, the root
+  `Cargo.toml`, a member directory, a recorded input or a Cargo lockfile
+  that cannot be read; and a `workspace.members` pattern with a wildcard
+  anywhere but in its last part, or with `**` (it reads `crates/*`, and
+  does not match a pattern in part). Each scope is read on its own and each
+  record of a file is held to the file, so the same name in a second scope,
+  or a second record of a file, does not stand in for the first.
+
+Each exit status of the gate has one meaning. Every caller treats a nonzero
+status as a refusal; only `make buildbuddy-lock-update` tells them apart.
+
+| Status | Meaning | The gate prints |
+| --- | --- | --- |
+| 0 | Accepted. | How many recorded inputs match their files, and how many generated crate repositories are rows of their Cargo lockfiles. |
+| 4 | Out of date: the module lock was judged not to record the workspace as it is, whatever else is refused with it. An input it records differs from its file, or names a file that does not exist; or it does not record the root `Cargo.toml` or `Cargo.lock`, a member's manifest, a crate repository's lockfile, or a crate repository that `MODULE.bazel` declares. | "is out of date:", each finding, and the refresh command, which is the advice for those findings. Rows the Cargo lockfiles do not account for are listed after them in one or two lists, each with a line that says what the refresh does for its rows. List A, rows in a `general` scope one of whose own recorded inputs does not match the tree: the refresh evaluates the extension of that scope and writes its rows anew. List B, every other row: that was not judged, because no input that the rows' own scope records was found to differ (an input that only another extension or another scope records says nothing of this one), or because the scope is one platform's. |
+| 3 | Foreign rows only: the workspace is recorded as it is, everything could be read, and generated rows are not accounted for by the Cargo lockfiles. | "generates rows that the Cargo lockfiles do not account for:", each row, and how to put back a module lock that an evaluation wrote. |
+| 1 | Any other refusal, with nothing judged out of date: something could not be read, so a part of the check was not made; or a crate repository names no lockfile, or its call cannot be read; or the module lock records a crate repository that the gate did not read in `MODULE.bazel` (a call in another form, or no declaration; which of the two is not judged); or the module lock records no workspace file. | A line of its own for each, with what it needs. Rows the Cargo lockfiles do not account for are listed too, without the advice of status 3: that every workspace file the lock records matches, and what would put the rows right, is said only where every part of the check was made. |
+| 2 | Usage. | The usage line. |
+
+The gate judges the generated rows because Bazel does not. Beside the
+generated rows Bazel records, for the extension, its inputs (the workspace
+files the gate reads, and entries for the environment and for repository
+mappings, which it does not read), a digest of the extension's own code and
+a digest of its use in `MODULE.bazel`. While none of these
+differs, `bb mod deps --lockfile_mode=error` accepts the
+module lock as it stands and `make buildbuddy-lock-update` changes nothing in
+it, whatever its generated rows name. A module lock changed as text, by hand
+or by a merge of two versions of it, can be in that state. So after a merge
+that changed `MODULE.bazel.lock` on both sides, do not keep the merged file:
+put back one side's (`git restore --source=<commit> MODULE.bazel.lock`; the
+commit can also be `origin/main`) and run `make buildbuddy-lock-update`.
+Where something Bazel recorded for the extension differs between that commit
+and the merged tree, the refresh evaluates the extension; where nothing
+does, that commit's file is already the right one.
+
+The row check has two limits. It runs in one direction: the module lock
+generates no repository for some of the packages `Cargo.lock` holds, so a
+lockfile package without a repository is not an error. And it compares name,
+version and checksum, not the generated build files, so a module lock that
+differs from an evaluated one only there is not refused. The procedure above
+is therefore for every such merge, not only for one the gate refuses.
+
+The gate reads text, not Starlark, and that is its known limit. A multi-line
+string can make a line look like the attribute within a call, or like a
+comment line (a line of the string that begins with `#` is skipped), and a
+call with no `from_cargo(` or `from_specs(` token at all is caught only by the
+module lock's record, so only once the module lock was refreshed with it.
+Each of these takes intent.
+
+It does not see how a lockfile was changed, only that the module lock records
+it as it is. `scripts/test-bazel-module-lock-gate.sh` holds the gate and the
+refresh command to these cases.
+
 ## Test Lanes
 
 | Lane | Scope |
@@ -365,8 +512,14 @@ it enforces two limits:
   complete, so a lane created after the `stagger` job completed waited for
   it). Each lane is timed from the
   start of the run attempt it ran in: a re-run lane gets a fresh clock, and a
-  carried-over lane keeps its attempt's clock. Past the ceiling a run's jobs
-  are stuck. Waiting for runners alone never fails it.
+  carried-over lane keeps its attempt's clock. The wait before the attempt's
+  first job was created is left out too, when it is 30 s or more: an
+  attempt's clock starts when the run is requested, and until the Actions
+  service creates its first job nothing of it runs or waits for a runner. An
+  ordinary run's first job is created a second or two after the attempt
+  starts; under 30 s the wait is not read and the run is measured as before.
+  Past the ceiling a run's jobs
+  are stuck. Waiting for runners, or for the run to be let in, never fails it.
 
 Both limits hold every lane a pull request plans for ordinary reasons. An
 exact-profile lane (`governed-jsonl`, `mcp-confinement-positive`) that the
@@ -384,6 +537,9 @@ Runner queue wait is reported, not budgeted: at 300 s or more on the critical
 path (`CI_QUEUE_WARN_SECONDS`) the gate emits a `CI runner queue wait`
 warning. The account runs at most 40 hosted jobs at once, shared by every
 pull request, `main` push and nightly, and a busy hour fills that cap. The
+wait before an attempt's first job is reported with it (a `CI run held before
+its first job` warning at the same threshold, a line under the lane table,
+and the `held_seconds` output). The
 gate writes a typed verdict (`within_budget`, `queue_delayed`,
 `exec_over_budget`, `runaway`) with the execution path, terminal and queue
 seconds to its step outputs and summary, and prints the lane table on every

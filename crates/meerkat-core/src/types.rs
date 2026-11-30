@@ -2816,6 +2816,19 @@ pub enum SystemNoticeBlock {
         detail: Option<String>,
     },
     RuntimeNotice {
+        // Which runtime fact the notice carries. It is a string to every
+        // reader, so a category a build does not know is still read. Among
+        // the categories this crate writes: `runtime_notice`,
+        // `model_fallback`, `operation_refused`, `operation_review_required`,
+        // `operation_authorization_unavailable`, `consent_attempt`,
+        // `background_hook_completion`, `background_hook_not_scheduled`,
+        // `foreground_hook_launch_refused`,
+        // `mandatory_hook_prerequisite_failed`, and `compaction_near`
+        // (`crate::compact::COMPACTION_NEAR_NOTICE_CATEGORY`: the context is
+        // close to a compaction; its payload is a
+        // `crate::compact::CompactionNearNotice`). Other crates write their
+        // own (`flow_step`, `workgraph_attention`,
+        // `live_transcript_row_unrecorded`).
         category: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,

@@ -933,6 +933,34 @@ pub struct CompactionNearNotice {
 }
 
 impl CompactionNearNotice {
+    /// The system notice that tells the model: a `Generic` notice whose body
+    /// is the sentence the model reads, holding one runtime-notice block of
+    /// category [`COMPACTION_NEAR_NOTICE_CATEGORY`] whose payload is this
+    /// value. The payload is stored with the notice and is never sent to
+    /// the model.
+    pub fn into_notice(self) -> Result<Message, serde_json::Error> {
+        let payload = serde_json::to_value(&self)?;
+        let body = format!(
+            "Your context is close to being compacted: older turns will be replaced by a \
+             summary written for you. What your next context must not lose, write down now \
+             with `{}` (obligations, decisions, ids, next actions); it is carried over exactly \
+             as you write it.",
+            self.handover_tool
+        );
+        Ok(Message::SystemNotice(
+            crate::types::SystemNoticeMessage::with_block(
+                crate::types::SystemNoticeKind::Generic,
+                Some(body),
+                crate::types::SystemNoticeBlock::RuntimeNotice {
+                    category: COMPACTION_NEAR_NOTICE_CATEGORY.into(),
+                    detail: None,
+                    payload: Some(payload),
+                    content: Vec::new(),
+                },
+            ),
+        ))
+    }
+
     /// The notice `message` is, when it is one.
     pub fn of_notice(message: &Message) -> Option<Self> {
         let Message::SystemNotice(notice) = message else {
@@ -1082,6 +1110,144 @@ impl CompactionHandoverEdit {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The types a released reader reads a system notice row with, copied
+    /// from the last release (`MessageWire`, `SystemNoticeMessage`,
+    /// `SystemNoticeKind` and the block reader `SystemNoticeBlockKnown` of
+    /// `types.rs`): the same tags, the same closed set of notice kinds, and
+    /// a runtime notice whose category is a string. The payload of the block
+    /// kinds the near-compaction notice never holds is not modelled.
+    #[allow(dead_code)]
+    mod released_notice_reader {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "role", rename_all = "snake_case")]
+        pub(super) enum Row {
+            SystemNotice(Notice),
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(super) struct Notice {
+            pub(super) kind: Kind,
+            #[serde(default)]
+            pub(super) body: Option<String>,
+            #[serde(default)]
+            pub(super) blocks: Vec<Block>,
+        }
+
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(super) enum Kind {
+            Generic,
+            Comms,
+            ExternalEvent,
+            McpPending,
+            Mcp,
+            BackgroundJob,
+            ToolScope,
+            ToolScopeWarning,
+            AuthReauthRequired,
+            ToolProcessRecovery,
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub(super) enum Block {
+            Comms(serde_json::Value),
+            ExternalEvent(serde_json::Value),
+            ToolConfig(serde_json::Value),
+            Mcp(serde_json::Value),
+            BackgroundJob(serde_json::Value),
+            Auth(serde_json::Value),
+            RuntimeNotice {
+                category: String,
+                #[serde(default)]
+                detail: Option<String>,
+                #[serde(default)]
+                payload: Option<serde_json::Value>,
+                #[serde(default)]
+                content: Vec<serde_json::Value>,
+            },
+            ToolProcessInterrupted(serde_json::Value),
+            Unknown(serde_json::Value),
+        }
+    }
+
+    /// The notice of a near compaction is stored as a generic notice with
+    /// one runtime-notice block, which a released reader's types take: the
+    /// kind is one it knows and the category is a string to it. The model
+    /// is sent the sentence and nothing of what the block stores.
+    #[test]
+    fn a_released_reader_reads_the_near_compaction_notice_as_a_runtime_notice() {
+        let notice = CompactionNearNotice {
+            handover_tool: COMPACTION_HANDOVER_TOOL_NAME.to_string(),
+            session_boundary_index: 7,
+        };
+        let message = notice.clone().into_notice().unwrap();
+        assert_eq!(
+            CompactionNearNotice::of_notice(&message),
+            Some(notice),
+            "this build reads back the notice it wrote"
+        );
+
+        // What the model is sent: the sentence, which names the tool, and
+        // neither the payload nor the category.
+        let Message::SystemNotice(row) = &message else {
+            panic!("the notice is a system notice row: {message:?}");
+        };
+        let sent = row.model_projection_text();
+        assert!(sent.contains("`memory_handover`"), "{sent}");
+        for stored_only in [
+            "session_boundary_index",
+            "handover_tool",
+            COMPACTION_NEAR_NOTICE_CATEGORY,
+        ] {
+            assert!(
+                !sent.contains(stored_only),
+                "`{stored_only}` is stored, not sent: {sent}"
+            );
+        }
+        assert_eq!(row.model_projection_lead_text(), sent);
+
+        // The stored form, member for member.
+        let payload = serde_json::json!({
+            "handover_tool": "memory_handover",
+            "session_boundary_index": 7,
+        });
+        let stored = serde_json::to_value(&message).unwrap();
+        assert_eq!(stored["role"], "system_notice");
+        assert_eq!(stored["kind"], "generic");
+        assert_eq!(
+            stored["blocks"],
+            serde_json::json!([{
+                "type": "runtime_notice",
+                "category": "compaction_near",
+                "payload": payload,
+            }])
+        );
+
+        // The released reader's types take it, as a runtime notice.
+        let released_notice_reader::Row::SystemNotice(read) =
+            serde_json::from_value::<released_notice_reader::Row>(stored).unwrap();
+        assert_eq!(read.kind, released_notice_reader::Kind::Generic);
+        assert_eq!(read.body, row.body);
+        match read.blocks.as_slice() {
+            [
+                released_notice_reader::Block::RuntimeNotice {
+                    category,
+                    detail,
+                    payload: read_payload,
+                    content,
+                },
+            ] => {
+                assert_eq!(category, "compaction_near");
+                assert_eq!(detail, &None);
+                assert_eq!(read_payload, &Some(payload));
+                assert!(content.is_empty());
+            }
+            other => panic!("one runtime-notice block: {other:?}"),
+        }
+    }
 
     #[test]
     fn curated_compaction_summary_rejects_empty_text() {

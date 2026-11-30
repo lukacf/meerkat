@@ -4934,24 +4934,10 @@ where
             handover_tool: handover_tool.to_string(),
             session_boundary_index,
         };
-        let Ok(payload) = serde_json::to_value(&notice) else {
-            return;
-        };
-        self.session.push(synthetic_notice_block_message(
-            SystemNoticeKind::Generic,
-            format!(
-                "Your context is close to being compacted: older turns will be replaced by a \
-                 summary written for you. What your next context must not lose, write down now \
-                 with `{handover_tool}` (obligations, decisions, ids, next actions); it is \
-                 carried over exactly as you write it."
-            ),
-            crate::SystemNoticeBlock::RuntimeNotice {
-                category: crate::compact::COMPACTION_NEAR_NOTICE_CATEGORY.into(),
-                detail: None,
-                payload: Some(payload),
-                content: Vec::new(),
-            },
-        ));
+        // A notice that does not encode tells nothing; the check goes on.
+        if let Ok(message) = notice.into_notice() {
+            self.session.push(message);
+        }
     }
 
     /// [`Self::execute_turn_effects_unboxed`], built and boxed in its own

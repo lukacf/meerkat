@@ -490,6 +490,27 @@ mod tests {
             .collect()
     }
 
+    /// What the model is sent of each near-compaction notice `messages` hold.
+    fn near_notice_texts(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice)
+                    if notice.blocks.iter().any(|block| {
+                        matches!(
+                            block,
+                            SystemNoticeBlock::RuntimeNotice { category, .. }
+                                if category == "compaction_near"
+                        )
+                    }) =>
+                {
+                    Some(notice.model_projection_text())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The boundary each of `notices` was given at.
     fn boundaries(notices: &[serde_json::Value]) -> Vec<u64> {
         notices
@@ -538,6 +559,22 @@ mod tests {
             || told.is_empty()
         {
             unmet.push(format!("no notice names the handover tool: {told:?}"));
+        }
+        // What the model is sent of the notice is its sentence, which names
+        // the tool; the payload and the category are stored, not sent.
+        for sent in near_notice_texts(&client.newest_context()) {
+            if !sent.contains(HANDOVER_TOOL) {
+                unmet.push(format!(
+                    "the notice the model is sent does not name the tool: {sent}"
+                ));
+            }
+            for stored_only in ["session_boundary_index", "handover_tool", "compaction_near"] {
+                if sent.contains(stored_only) {
+                    unmet.push(format!(
+                        "the model is sent `{stored_only}`, which is stored only: {sent}"
+                    ));
+                }
+            }
         }
         let first_boundary = boundaries(&told).into_iter().max();
 

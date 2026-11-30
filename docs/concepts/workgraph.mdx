@@ -244,7 +244,11 @@ its own. No write marks the record of a binding whose target is the writer
 itself, whatever the binding's mode: a writer owes itself no weighing of
 its own write. That record is left exactly as it is stored, so it is not
 moved forward either: it then stands behind the item, as it does after a
-write that carries no writer.
+write that carries no writer. A turn start asked for that binding answers
+by the record's place, as for any record behind its item: the store makes
+no mark there and derives nothing, and a host that counts such a binding
+moves its record itself, with the weighing of a writer's own write, which
+takes a binding of any mode.
 
 A mark records that another wrote, and nothing more. It gives no binding
 a right to act, and it is no proof that a pursuer is still entitled when
@@ -269,6 +273,35 @@ mark that could not be made, until the head reads again. The caller
 refuses its operation and may ask again later. The methods that carry no
 writer are no way around it: a write made through them is committed
 without the mark it owes.
+
+A second one comes from a damaged row. A stored binding with no weighing
+record whose stored body does not decode, and does not say which item it
+belongs to, is told by the two columns its row is written with. If its
+status column says it ended, or its target key column names a target
+other than the write's writer, it is none of the write's and refuses
+nothing. If its target key column names the writer, or does not read
+either, whether that writer pursues the item through the row is not
+known, and nothing is guessed: the write is refused as a mark that could
+not be made, naming the binding. No mark is made for another pursuer on a
+guess, and none that is owed is dropped.
+
+- What is refused: every write that carries that one writer, on any item
+  of the row's realm and namespace (the row does not say its item),
+  through a store that holds a witness, each time it is asked and for as
+  long as the row stands so. A writer already found to pursue the written
+  item through a binding that has a record is not asked about the row.
+  When the row's target key column does not read either, every such write
+  that carries any writer is refused.
+- What is not: a write that carries no writer, a write of another writer,
+  of another realm or namespace, or of another store. The methods that
+  carry no writer are no way around the refusal.
+- What ends it: the row reading again. No act on the binding reaches a
+  row that does not read: pausing, resuming and reassigning read the
+  binding first, and the prune of ended bindings does not take it. The
+  SQLite store's `rebuild_projection_from_events` writes the items, edges
+  and bindings again from the store's event log; after it the row reads,
+  and the write is made by the ordinary rule. Only a damaged stored row
+  reads so: a store takes no such row as input.
 
 One limit follows from how the first two cases are told apart: the ledger
 reads the count of stage attempts and nothing else. A turn the runtime

@@ -181,9 +181,22 @@ them.
   a handle that holds a witness answers `MarkNotMade`: the caller refuses
   its operation and may ask again later; the methods without the suffix are
   no way around it, since they commit the write without the mark it owes.
-  A stored binding that is not known to be the
-  item's never fails the write: one of another item is not read, and one
-  with no weighing record whose item cannot be told is passed over. A mark
+  A stored binding that is shown to be none of the write's never fails it:
+  one of another item, one the store calls ended, and one with no weighing
+  record whose item cannot be told while the row's target key column names
+  a target other than the writer. One with no weighing record whose item
+  cannot be told and whose target key column names the writer, or does not
+  read either, answers `MarkNotMade` naming it: whether the writer pursues
+  the item through that row is not known and nothing is guessed. That
+  refuses every write carrying a mark that names that writer on any item of
+  the row's realm and namespace (any writer, when the column does not
+  read), each time, while the row stands so; a writer already found to
+  pursue the written item through a binding with a record is not asked.
+  Writes with no mark or no named writer, other writers, other namespaces
+  and other stores are not refused. No act on the binding reaches a row
+  that does not read; the SQLite store's `rebuild_projection_from_events`
+  writes the bindings again from the event log, after which the write is
+  made. Only a damaged stored row reads so. A mark
   the ledger's rules leave on purpose is no error: the write is made. A
   write whose named writer itself pursues the item marks no record of the
   item. It pursues when it holds a Pursue binding of the item that is
@@ -191,7 +204,10 @@ them.
   binding's target; a holder of bindings of other modes only is another
   writer, and its write is marked for every record of the item but its own.
   No write marks the record of a binding whose target is the writer itself,
-  whatever the binding's mode; that record is left as it is stored. A mark
+  whatever the binding's mode; that record is left as it is stored and so
+  stands behind the item: a turn start asked for that binding answers by
+  the record's place, and a host that counts such a binding moves its
+  record with the weighing of a writer's own write. A mark
   records that another wrote: it
   gives no binding a right to act and proves nothing about who is entitled
   when a turn is later asked for. The claim and the readiness observation

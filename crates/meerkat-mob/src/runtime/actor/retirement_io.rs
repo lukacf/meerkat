@@ -1111,7 +1111,7 @@ impl MobActor {
                 // until its session's registration has ended.
                 self.idle_marks.note_aborted_task(
                     &slot.spawn.agent_identity,
-                    Some(&slot.spawn.admitted_bridge_session_id),
+                    &slot.spawn.admitted_bridge_session_id,
                 );
                 task.abort();
             }

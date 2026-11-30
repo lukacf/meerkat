@@ -162,8 +162,16 @@ struct Marks {
         BTreeMap<SessionId, meerkat_runtime::RuntimeSessionRegistrationWitness>,
     /// Sessions whose live attachment an explicit resume retired with its
     /// queued inputs requeued for a rebuild (`inputs_owed_to_no_
-    /// registration`). A mark stands until the session reads registered
-    /// again or its store shows the work it holds.
+    /// registration`). THE RULE OF THIS MARK, stated here once (the scan
+    /// and its rows point at it). For a session a member read of the
+    /// attempt covered: the mark ends when that read finds the session
+    /// registered again, or the store shows the work the session holds
+    /// (which is then accounted as durable work). For a session no member
+    /// read covered (its member left the roster, or was not read): the
+    /// mark ends when the runtime, asked without waiting, holds no
+    /// registration of the session, at the second attempt of one
+    /// observation that reads so; where the runtime cannot be asked, the
+    /// mark stands.
     inputs_requeued: BTreeSet<SessionId>,
     /// How often a session mark of the three kinds above was raised. The
     /// scan settles those marks only while this is still the count its
@@ -240,30 +248,19 @@ impl IdleScanMarks {
 
     /// The actor aborted a task it had spawned for `identity` while the mob
     /// keeps running; `session_id` is the session that task was building or
-    /// driving, when the abort site knows it.
-    pub(crate) fn note_aborted_task(
-        &self,
-        identity: &AgentIdentity,
-        session_id: Option<&SessionId>,
-    ) {
+    /// driving. Every abort site names one: a task whose session nothing
+    /// names is a flow run's, and goes through
+    /// [`Self::note_aborted_flow_task`].
+    pub(crate) fn note_aborted_task(&self, identity: &AgentIdentity, session_id: &SessionId) {
         tracing::debug!(
             agent_identity = %identity,
-            session_id = ?session_id,
+            session_id = %session_id,
             "the mob's actor aborted a task it had spawned: what the task started is not \
              accounted for until that session's registration has ended"
         );
-        if let Some(session_id) = session_id {
-            let mut marks = self.marks();
-            marks.aborted_task_sessions.insert(session_id.clone());
-            marks.session_mark_raised(SessionMarkKind::AbortedTask, session_id);
-        }
-    }
-
-    /// The actor aborted a task whose members nothing names: every member
-    /// hosted here is concerned. The fallback of
-    /// [`Self::note_aborted_flow_task`] for a run with no record.
-    pub(crate) fn note_aborted_task_of_unnamed_members(&self) {
-        self.marks().aborted_task_concerns_every_member = true;
+        let mut marks = self.marks();
+        marks.aborted_task_sessions.insert(session_id.clone());
+        marks.session_mark_raised(SessionMarkKind::AbortedTask, session_id);
     }
 
     /// The actor took the flow run `run_id` into its tables: its record
@@ -510,27 +507,21 @@ impl IdleScanMarks {
         }
     }
 
-    /// The scan found these marks no longer standing.
-    pub(crate) fn clear(
-        &self,
-        bound_sessions: &[SessionId],
-        aborted_task_sessions: &[SessionId],
-        previous_attachment_cleanup: &[SessionId],
-        inputs_requeued: &[SessionId],
-    ) {
+    /// The scan took these bound sessions into its own state: they leave
+    /// the marks. (The session marks are cleared by
+    /// [`Self::settle_session_marks`] alone.)
+    pub(crate) fn clear_bound_sessions(&self, bound_sessions: &[SessionId]) {
         let mut marks = self.marks();
         for session_id in bound_sessions {
             marks.bound_sessions.remove(session_id);
         }
-        for session_id in aborted_task_sessions {
-            marks.aborted_task_sessions.remove(session_id);
-        }
-        for session_id in previous_attachment_cleanup {
-            marks.previous_attachment_cleanup.remove(session_id);
-        }
-        for session_id in inputs_requeued {
-            marks.inputs_requeued.remove(session_id);
-        }
+    }
+
+    /// A row lifts one `previous_attachment_cleanup` mark itself and
+    /// touches nothing else of the marks.
+    #[cfg(test)]
+    pub(crate) fn lift_previous_attachment_cleanup(&self, session_id: &SessionId) {
+        self.marks().previous_attachment_cleanup.remove(session_id);
     }
 
     /// One attempt of the scan settled the session marks it took at the

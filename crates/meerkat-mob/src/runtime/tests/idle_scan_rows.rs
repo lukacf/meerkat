@@ -2074,7 +2074,7 @@ async fn the_marks_of_a_session_no_member_read_covers_end_by_the_runtimes_answer
     let current = read.registration.clone();
 
     let stranger = SessionId::new();
-    marks.note_aborted_task(&AgentIdentity::from("scan-probe-stranger"), Some(&stranger));
+    marks.note_aborted_task(&AgentIdentity::from("scan-probe-stranger"), &stranger);
     marks.note_previous_attachment_cleanup(&stranger, current.clone());
     marks.note_inputs_requeued(&stranger);
     let asked = scene.handle.observe_idle().await.expect("observe");
@@ -2132,10 +2132,9 @@ async fn a_mark_stands_where_the_runtime_cannot_be_asked_about_its_session() {
     let _serial = lock_real_comms_tests();
     let (handle, _service) = mob_with_no_member().await;
     let stranger = SessionId::new();
-    handle.idle_marks.note_aborted_task(
-        &AgentIdentity::from("scan-unasked-stranger"),
-        Some(&stranger),
-    );
+    handle
+        .idle_marks
+        .note_aborted_task(&AgentIdentity::from("scan-unasked-stranger"), &stranger);
     handle.idle_marks.note_inputs_requeued(&stranger);
     for ask in ["first", "second"] {
         let stands = handle.observe_idle().await.expect("observe");
@@ -2602,10 +2601,7 @@ async fn the_first_ending_answer_ends_no_session_mark() {
     };
 
     let stranger = SessionId::new();
-    marks.note_aborted_task(
-        &AgentIdentity::from("scan-ending-stranger"),
-        Some(&stranger),
-    );
+    marks.note_aborted_task(&AgentIdentity::from("scan-ending-stranger"), &stranger);
     marks.note_previous_attachment_cleanup(&stranger, read.registration);
     marks.note_inputs_requeued(&stranger);
 
@@ -2784,7 +2780,7 @@ async fn a_first_ending_read_is_forgotten_when_the_next_observation_begins() {
 
     // The row lifts its own obstacle: nothing else changes between the two
     // observations.
-    marks.clear(&[], &[], std::slice::from_ref(&scene.first_session), &[]);
+    marks.lift_previous_attachment_cleanup(&scene.first_session);
 
     let (second, idle) = observed_counting_marks(&scene, &stranger).await;
     eprintln!(

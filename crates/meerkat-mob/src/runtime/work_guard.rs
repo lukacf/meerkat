@@ -17,7 +17,12 @@
 //!   around the task's whole body). A guard of this kind that is dropped
 //!   unsettled (the task panicked, was aborted, or its runtime went away)
 //!   lowers the open count and raises `lost`, which never falls: work of the
-//!   mob ended without anyone seeing how.
+//!   mob ended without anyone seeing how. The idle scan reads a `lost` that
+//!   is not zero as the cause `detached_work_lost`, so ONE lost guard keeps
+//!   that cause on every later observation of this actor, for the rest of
+//!   its life. That is intended: nothing the observation reads later can
+//!   show that what the lost work had started is done. The counter is the
+//!   actor's: a mob built anew counts from zero.
 //! - A future answered to a CALLER holds a [`CallerHeldWorkGuard`]. The
 //!   caller going away is a proper end of it: dropping the guard settles it
 //!   as cancelled by the caller and raises nothing.

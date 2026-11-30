@@ -111,12 +111,50 @@
 //! observation that made it: before its first attempt every observation
 //! forgets the ones the last observation remembered.
 //!
-//! NO STEP WAITS WITHOUT A BOUND, and one step reads a store, under a bound:
-//! the quiescence read never waits; the store read of step 5 runs under what
-//! is left of [`UNREGISTERED_MEMBER_WORK_READ_BOUND`], one deadline for the
-//! whole observation, repeats included. The other awaits are the roster
-//! read, the lookup of each member's comms runtime (once per observation)
-//! and the inbox snapshot.
+//! WHAT THE SCAN WAITS ON. One step reads a store, under a bound: the store
+//! read of step 5 runs under what is left of
+//! [`UNREGISTERED_MEMBER_WORK_READ_BOUND`], one deadline for the whole
+//! observation, repeats included. The quiescence read never waits, and the
+//! operations adapter's bindings are tried, never waited for. Three awaits
+//! have NO bound in this file: the roster read (the roster's lock), the
+//! lookup of each member's comms runtime (once per observation) and the
+//! inbox snapshot of a member and of a marked object (the comms runtime's
+//! own read, which can wait on a lock of that object). Each waits for as
+//! long as its holder holds it, and the actor waits with it, being inside
+//! the observation. They are left so on purpose: a bound here would put a
+//! timer beside every member read of every pass and make the answer depend
+//! on it, and a caller that needs its answer within a time bounds the
+//! whole observation instead (the hosted surface does, by
+//! `MOB_STANDING_ANSWER_BOUND` in `meerkat-mob-mcp`, and then answers that
+//! the observation timed out, never idle).
+//!
+//! CAUSES THAT DO NOT PASS BY THEMSELVES. Most causes end when what they
+//! name ends. These stand longer, by the code as it is:
+//!
+//! - `detached_work_lost` is read from the work guard's `lost`, which
+//!   never falls (`work_guard`): one lost guard keeps the cause on every
+//!   later observation for the rest of this actor's life. That is
+//!   intended: the work ended with nobody seeing how, and no later read
+//!   can show that what it had started is done. A mob built anew counts
+//!   from zero.
+//! - `owned_mob_members_unread` stands for the whole life of a member of
+//!   another mob that a session of this mob holds seated (THE MEMBERS'
+//!   OPERATIONS, above): a mob whose members seat members in other mobs
+//!   does not read idle while one of those is seated.
+//! - `aborted_task_left_work` stands until the runtime holds no
+//!   registration of the marked session: for a member that stays, as long
+//!   as it stays registered. An aborted flow run of which the marks hold
+//!   no record (`idle_marks`) marks EVERY roster member that has a
+//!   session, and each of those marks stands until that member's
+//!   registration has ended.
+//! - A session mark (`aborted_task_left_work`, `previous_attachment_
+//!   cleanup`, `inputs_owed_to_no_registration`) of a session no member
+//!   read covers ends only on the runtime's own answer, and the runtime is
+//!   asked through the comms runtime of a member hosted here: with no
+//!   runtime adapter, or with no member hosted here, it cannot be asked
+//!   and the mark never ends. A hand-over mark of such a session is asked
+//!   through its own marked object first, so it is held the same way only
+//!   once that object is gone.
 //!
 //! REMOVED SESSION ACTORS. A session actor that was removed may still be
 //! exiting; that is work until it has exited. The service-wide read is asked
@@ -600,7 +638,7 @@ impl MobActor {
             .bound_sessions
             .extend(noted.bound_sessions.iter().cloned());
         let taken: Vec<SessionId> = noted.bound_sessions.iter().cloned().collect();
-        marks.clear(&taken, &[], &[], &[]);
+        marks.clear_bound_sessions(&taken);
         if noted.aborted_task_concerns_every_member {
             // An aborted task whose members nothing names: every roster
             // member that has a session is concerned, however it is asked
@@ -1291,12 +1329,9 @@ fn idle_scan_marks(
         }
     }
 
-    // `inputs_owed_to_no_registration`: a mark stands until the session
-    // reads registered again, or the store shows the work it holds (which
-    // is then accounted as durable work). A session no member read of this
-    // attempt covered is asked of the runtime by the same probe and its
-    // mark ends only when the runtime holds no registration of it: where
-    // the runtime cannot be asked without waiting, the mark stands.
+    // `inputs_owed_to_no_registration`: by the rule written at the marks'
+    // `inputs_requeued` field (`idle_marks`). The first arm is its covered
+    // case, the second, by the same probe, its uncovered case.
     let mut ended_requeue = Vec::new();
     for session_id in &noted.inputs_requeued {
         let (ending, by_the_runtime_alone) = match registrations.get(session_id) {
@@ -1871,11 +1906,13 @@ mod tests {
 
     /// The recorded marks against one attempt's reads: `aborted_task_left_
     /// work` stands while its session has a registration and clears once it
-    /// has none; `inputs_owed_to_no_registration` stands while its session
-    /// reads unregistered with no durable work shown, and clears once the
-    /// store shows the work or the member has left the roster; `remote_
-    /// turn_intents_unread` follows the loop's last scan. A mark that
-    /// cleared does not stand at the next reading.
+    /// has none; `inputs_owed_to_no_registration` goes by the rule written
+    /// at the marks' `inputs_requeued` field: here a covered session stands
+    /// while it reads unregistered with no durable work shown and clears
+    /// once the store shows the work, and a session off the roster stands,
+    /// the runtime not being there to ask; `remote_turn_intents_unread`
+    /// follows the loop's last scan. A mark that cleared does not stand at
+    /// the next reading.
     #[test]
     fn the_recorded_marks_stand_and_clear_by_what_the_scan_reads() {
         let aborted = SessionId::new();
@@ -1883,7 +1920,7 @@ mod tests {
         let left = SessionId::new();
         let members = [roster_member(&aborted), roster_member(&requeued)];
         let marks = IdleScanMarks::default();
-        marks.note_aborted_task(&AgentIdentity::from("marks-aborted"), Some(&aborted));
+        marks.note_aborted_task(&AgentIdentity::from("marks-aborted"), &aborted);
         marks.note_inputs_requeued(&requeued);
         marks.note_inputs_requeued(&left);
         marks.set_remote_turn_scan_failed(true);

@@ -1088,7 +1088,7 @@ function assertArchivedLanes(plan, label) {
       [".github/workflows/ci.yml", "    # Native dependency changes must retain", "    # Native dependency changes keep", []],
       [".github/workflows/ci.yml", "          # No --nocapture: libtest captures", "          # Without --nocapture libtest captures", []],
       [".github/workflows/ci.yml", "    # step before the tests prints the restriction", "\n    # step before the tests prints its restriction", []],
-      ["Makefile", "CONFINEMENT_SHELL_POSITIVE_COUNT := 4\n", "CONFINEMENT_SHELL_POSITIVE_COUNT := 3\n", ["mcp_confinement_positive"]],
+      ["Makefile", "CONFINEMENT_SHELL_POSITIVE_COUNT := 5\n", "CONFINEMENT_SHELL_POSITIVE_COUNT := 4\n", ["mcp_confinement_positive"]],
       ["Makefile", "--no-tests=fail --no-fail-fast -E", "--no-tests=fail -E", ["mcp_confinement_positive"]],
       ["Makefile", "test-mob-dense-topology:\n", "test-mob-dense-topology: build\n", []],
       [".config/nextest.toml", "[profile.default]\n", "[profile.default]\ndefault-filter = 'not test(/confinement/)'\n", ["mcp_confinement_positive"]],
@@ -3345,6 +3345,76 @@ for (const path of [
   const noneLines = Object.fromEntries(noneGithub.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
   assert.equal(noneLines.integration_count, "0");
   assert.deepEqual(JSON.parse(noneLines.integration_matrix).include, [{ name: "none", packages: "" }]);
+}
+
+// A reader row can build meerkat-meta's whole library test. A push that
+// changes only a file Meta's library tests read (the Console's Vite
+// configuration) plans no Rust lane: the integration job runs "reader
+// meta:lib" and no main-unit row builds that library. Main push 46356936382
+// was such a push, and the row's runner was lost 82 minutes into the job's
+// test step, without a log. So the integration job gives a row whose
+// packages name meerkat-meta what the unit jobs give one: swap before the
+// build, one build job, and the memory readings after it, selected by the
+// same condition, which the planner's row meets. (A row that builds Meta's
+// library only as a dependency of another package is not selected, here or
+// in the unit jobs.)
+{
+  const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  const github = run(["--format", "github", "--event", "push", "--", "meta/console/vite.config.ts"]);
+  assert.equal(github.status, 0, github.stderr);
+  const lines = Object.fromEntries(github.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+  const readers = JSON.parse(lines.integration_matrix).include.filter((row) => row.name === "reader meta:lib");
+  // The row runs the tests that read the file, but it builds the whole
+  // library test binary for them.
+  assert.deepEqual(
+    readers.map((row) => [row.packages, row.tests.split(" ")[0]]),
+    [["-p meerkat-meta", "--lib"]],
+    "a push that changes only the Console's Vite configuration runs Meta's library target as a reader row of the integration job",
+  );
+  assert.equal(lines.main_unit_shard_count, "0", "and plans no main-unit row that builds that library");
+  // A pull request plans no such row: its readers that compile meerkat-mob
+  // are left to the push, so the job's shorter pull-request limit never
+  // meets the one build job.
+  const pullRequest = run(["--format", "github", "--event", "pull_request", "--", "meta/console/vite.config.ts"]);
+  assert.equal(pullRequest.status, 0, pullRequest.stderr);
+  const pullRequestLines = Object.fromEntries(pullRequest.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+  assert.equal(pullRequestLines.integration_count, "0", "a pull request with the same change runs no integration row");
+  assert.match(pullRequestLines.deferred_to_push, /reader rows [^;]*\bmeta:lib\b/, "and names the reader row it left to the push");
+  const selects = "contains(matrix.packages, '-p meerkat-meta')";
+  assert.ok(readers[0].packages.includes("-p meerkat-meta"), "the reader row meets the Meta rows' condition");
+  const stepOf = (job, name) => {
+    const lines = jobLines(ciWorkflow, job);
+    const start = lines.indexOf(`      - name: ${name}`);
+    assert.ok(start >= 0, `${job} has the step "${name}"`);
+    let end = start + 1;
+    while (end < lines.length && !lines[end].startsWith("      - name: ")) end += 1;
+    return lines.slice(start + 1, end);
+  };
+  const swap = "Show the runner's size and add swap (meerkat-meta rows)";
+  assert.deepEqual(stepOf("integration", swap), stepOf("unit", swap), "the integration job adds swap for a row whose packages name meerkat-meta with the unit job's step");
+  assert.ok(stepOf("integration", swap).includes(`        if: \${{ ${selects} }}`), "selected by the Meta rows' condition");
+  assert.deepEqual(
+    stepOf("integration", "Show memory after the tests (meerkat-meta rows)"),
+    stepOf("unit", "Show memory after the unit tests (meerkat-meta rows)"),
+    "the integration job shows memory after such a row with the unit job's step",
+  );
+  const tests = stepOf("integration", "Integration tests (tests/*.rs binaries of the suite package, its named targets, or a reader row's targets)");
+  assert.ok(tests.includes(`          META_ROW: \${{ ${selects} }}`), "the integration job's test step knows a row whose packages name meerkat-meta");
+  const oneJob = tests.indexOf('          if [[ "${META_ROW}" == "true" ]]; then');
+  assert.ok(oneJob >= 0 && tests[oneJob + 1] === "            export CARGO_BUILD_JOBS=1" && tests[oneJob + 2] === "          fi", "and builds it with one build job");
+  assert.ok(oneJob < tests.findIndex((line) => line.includes("./scripts/repo-cargo nextest run ")), "before the build starts");
+  // The steps sit around the test step in the unit job's order.
+  const names = jobLines(ciWorkflow, "integration").filter((line) => line.startsWith("      - name: ")).map((line) => line.slice("      - name: ".length));
+  assert.deepEqual(
+    names.slice(names.indexOf(swap)),
+    [
+      swap,
+      "Integration tests (tests/*.rs binaries of the suite package, its named targets, or a reader row's targets)",
+      "Show memory after the tests (meerkat-meta rows)",
+      "Upload sccache server log",
+    ],
+    "swap, the tests, the memory readings, then the diagnostics upload",
+  );
 }
 
 // Bazel graph check selection: Bazel-relevant paths, any Cargo manifest, and

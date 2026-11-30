@@ -72,8 +72,14 @@ const MAX_TURN_RENDERS_PER_TOKEN = arg("max-turn-renders-per-token", null) === n
 // Element rect reads per streamed token. Each read forces layout; holding a
 // submitted turn used to read every mounted row's rect on every token.
 const MAX_RECT_READS_PER_TOKEN = arg("max-rect-reads-per-token", null) === null ? null : Number(arg("max-rect-reads-per-token"));
-// Layouts forced by script (geometry read while layout was dirty) per
-// streamed token (needs --trace). Geometry belongs in resize observer
+// Layouts that ran inside script, per streamed token (needs --trace). What is
+// counted over one scenario: the Layout slices the trace shows nested in a
+// script slice, between the scenario's first and its last keystroke, divided
+// by the tokens streamed in it. A layout inside script is one that script
+// forced before the frame's own: by a read that needs layout, or by any other
+// call that does, made while layout was dirty. The script need not be a
+// token's own commit: a typed key's handler just after a token changed the
+// page counts too. Geometry belongs in resize observer
 // callbacks, which run after the frame's layout. A one-off commit, such as a
 // send mounting its row, may still force one.
 const MAX_FORCED_LAYOUTS_PER_TOKEN = arg("max-forced-layouts-per-token", null) === null ? null : Number(arg("max-forced-layouts-per-token"));
@@ -581,6 +587,13 @@ function fmt2(n) {
   return Number.isFinite(n) ? n.toFixed(2) : "-";
 }
 
+// Four places: a quotient that is compared with a limit of two places is
+// printed finer than the limit, so the printed value never reads as equal to
+// a limit it exceeded.
+function fmt4(n) {
+  return Number.isFinite(n) ? n.toFixed(4) : "-";
+}
+
 function fmt(n) {
   return Number.isFinite(n) ? n.toFixed(1) : "-";
 }
@@ -1047,7 +1060,7 @@ async function main() {
             `p50=${fmt(m.latency.p50)} p95=${fmt(m.latency.p95)} max=${fmt(m.latency.max)} ms ` +
             `event-timing>=16ms ${m.eventTimingOver16}/${KEYS} longtasks=${m.longtasks.n} (max ${fmt(m.longtasks.max)} ms)` +
             (m.breakdown ? ` layout-objects<=${m.breakdown.maxLayoutObjects}` : "") +
-            (m.work.tokens ? ` tokens=${m.work.tokens} full-derivations/token=${m.work.fullDerivationsPerToken === null ? "n/a" : fmt2(m.work.fullDerivationsPerToken)} presented-entries/token=${m.work.presentedEntriesPerToken === null ? "n/a" : fmt2(m.work.presentedEntriesPerToken)} turn-renders/token=${fmt2(m.work.turnRendersPerToken)} row-renders/token=${fmt2(m.work.rowRendersPerToken)} rect-reads/token=${fmt2(m.work.rectReadsPerToken)} markdown-chars/token=${fmt2(m.work.markdownCharsPerToken)} day-label-formats/token=${fmt2(m.work.dayLabelFormatsPerToken)} active-run-frames/token=${fmt2(m.work.activeRunFramesPerToken)} commits/s=${fmt2(m.work.commitsPerSecond)}${m.breakdown ? ` forced-layouts/token=${fmt2(m.work.forcedLayoutsPerToken)}` : ""}` : ` transcript-renders/key=${fmt2(m.work.transcriptRendersPerKeystroke)}`) +
+            (m.work.tokens ? ` tokens=${m.work.tokens} full-derivations/token=${m.work.fullDerivationsPerToken === null ? "n/a" : fmt2(m.work.fullDerivationsPerToken)} presented-entries/token=${m.work.presentedEntriesPerToken === null ? "n/a" : fmt2(m.work.presentedEntriesPerToken)} turn-renders/token=${fmt2(m.work.turnRendersPerToken)} row-renders/token=${fmt2(m.work.rowRendersPerToken)} rect-reads/token=${fmt2(m.work.rectReadsPerToken)} markdown-chars/token=${fmt2(m.work.markdownCharsPerToken)} day-label-formats/token=${fmt2(m.work.dayLabelFormatsPerToken)} active-run-frames/token=${fmt2(m.work.activeRunFramesPerToken)} commits/s=${fmt2(m.work.commitsPerSecond)}${m.breakdown ? ` layouts-inside-script=${m.breakdown.forcedLayouts} (${fmt4(m.work.forcedLayoutsPerToken)}/token)` : ""}` : ` transcript-renders/key=${fmt2(m.work.transcriptRendersPerKeystroke)}`) +
             (b ? ` | per key: script ${fmt(b.scripting)} style ${fmt(b.style)} layout ${fmt(b.layout)} paint ${fmt(b.paint)} composite ${fmt(b.composite)} other ${fmt(b.other)} ms` : "") +
             "\n",
         );
@@ -1061,7 +1074,7 @@ async function main() {
         }
         if (m.breakdown) {
           for (const t of m.breakdown.top) process.stdout.write(`    ${t.name.padEnd(52)} ${fmt(t.msPerKey)} ms/key\n`);
-          for (const [source, count] of m.breakdown.forcedSources ?? []) process.stdout.write(`    forced layout x${count}: ${source}\n`);
+          for (const [source, count] of m.breakdown.forcedSources ?? []) process.stdout.write(`    layout inside script x${count}: ${source}\n`);
         }
       }
       if (result.errors.length) process.stdout.write(`  page errors: ${result.errors.slice(0, 3).join(" | ")}\n`);
@@ -1099,7 +1112,7 @@ async function main() {
       if (streamingScenario && MAX_FORCED_LAYOUTS_PER_TOKEN !== null) {
         if (!m.breakdown) failures.push(`turns=${r.turns} ${scenario}: --max-forced-layouts-per-token needs --trace`);
         else if (m.work.forcedLayoutsPerToken > MAX_FORCED_LAYOUTS_PER_TOKEN) {
-          failures.push(`turns=${r.turns} ${scenario}: ${fmt2(m.work.forcedLayoutsPerToken)} script-forced layouts per token > ${MAX_FORCED_LAYOUTS_PER_TOKEN}; a streamed token reads geometry with layout dirty (rerun with --trace-invalidations for the source)`);
+          failures.push(`turns=${r.turns} ${scenario}: ${m.breakdown.forcedLayouts} layouts inside script in ${m.work.tokens} streamed tokens = ${fmt4(m.work.forcedLayoutsPerToken)} per token > ${MAX_FORCED_LAYOUTS_PER_TOKEN} (rerun with --trace-invalidations for the script of each)`);
         }
       }
       if (streamingScenario && MAX_RECT_READS_PER_TOKEN !== null) {

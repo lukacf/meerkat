@@ -241,6 +241,11 @@ struct ShellRunnerSpecification {
     working_dir: String,
     placement: ExecutionPlacement,
     timeout_secs: u64,
+    /// Text the call gave for the command's standard input. It is part of
+    /// what the job runs, so a replayed call that gives other text is a
+    /// different specification, as a changed command is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stdin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     monitor: Option<MonitorRunnerSpecification>,
 }
@@ -788,12 +793,13 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
     ) -> Result<JobId, ShellError> {
-        self.spawn_job_for_call_in_run(command, working_dir, timeout_secs, tool_call_id, None)
+        self.spawn_job_for_call_in_run(command, working_dir, timeout_secs, tool_call_id, None, None)
             .await
     }
 
     /// Like [`Self::spawn_job_for_call`], recording the run the call belongs
-    /// to in the job's process custody.
+    /// to in the job's process custody. `stdin` is the text the call gave
+    /// for the command's standard input, if any.
     ///
     /// This is the route of every caller that is not the session's own tool
     /// call (the host, a call without a tool call identity): the job's end is
@@ -805,6 +811,7 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
     ) -> Result<JobId, ShellError> {
         self.spawn_runner_for_call(
             command,
@@ -812,6 +819,7 @@ impl JobManager {
             timeout_secs,
             tool_call_id,
             run_id,
+            stdin,
             None,
             None,
             Some(BackgroundJobStarter::Host),
@@ -824,9 +832,10 @@ impl JobManager {
 
     /// The session's own `shell` tool call starts a background job, running
     /// the call's single native entry step immediately before the durable job
-    /// handoff. A refusal publishes no job and spawns nothing. This is the
-    /// only start whose job, when it ends, gives the session's idle agent a
-    /// turn of its own with the result.
+    /// handoff. A refusal publishes no job and spawns nothing. `stdin` is the
+    /// text the call gave for the command's standard input, if any. This is
+    /// the only start whose job, when it ends, gives the session's idle agent
+    /// a turn of its own with the result.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_job_for_call_in_run_entering(
         &self,
@@ -835,6 +844,7 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
         entry: super::custody_spawn::EntryHook<'_>,
         starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
     ) -> Result<JobId, ShellError> {
@@ -844,6 +854,7 @@ impl JobManager {
             timeout_secs,
             tool_call_id,
             run_id,
+            stdin,
             None,
             None,
             Some(BackgroundJobStarter::SessionTool),
@@ -941,6 +952,8 @@ impl JobManager {
             timeout_secs,
             tool_call_id,
             run_id,
+            // A monitor is given no standard-input text.
+            None,
             Some(MonitorRunnerSpecification {
                 protocol: options.protocol,
                 limits: options.limits,
@@ -963,6 +976,7 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
         monitor: Option<MonitorRunnerSpecification>,
         monitor_starter: Option<MonitorStarter>,
         job_starter: Option<BackgroundJobStarter>,
@@ -989,14 +1003,24 @@ impl JobManager {
             .execution_placement_for_working_dir_async(&resolved_dir)
             .await?;
         let shell_path = self.resolved_shell_path().await?;
+        // Judged here on the program this manager launches: the calling tool
+        // judges its own resolved program, and a tool can be paired with a
+        // manager of another configuration. Refused before the specification
+        // is stored.
+        if stdin.is_some() && !super::custody_spawn::takes_stdin(&shell_path) {
+            return Err(shell_io(super::custody_spawn::stdin_not_taken(&shell_path)));
+        }
         let redactions = configured_redactions(&self.config);
-        if redactions
-            .iter()
-            .any(|resolved_value| command.contains(resolved_value))
-        {
+        // The command and the standard-input text are both written into the
+        // durable specification.
+        if redactions.iter().any(|resolved_value| {
+            command.contains(resolved_value)
+                || stdin.is_some_and(|text| text.contains(resolved_value))
+        }) {
             return Err(shell_io(
-                "detached command contains a resolved environment value; reference the \
-                 environment variable instead of persisting credential material",
+                "detached command or its standard-input text contains a resolved environment \
+                 value; reference the environment variable instead of persisting credential \
+                 material",
             ));
         }
         let submitted_at_unix = unix_time_secs();
@@ -1005,6 +1029,7 @@ impl JobManager {
             working_dir: resolved_dir.display().to_string(),
             placement: placement.clone(),
             timeout_secs,
+            stdin: stdin.map(str::to_owned),
             monitor: monitor.clone(),
         };
         let encoded_spec = encode_shell_artifact(&runner_spec).map_err(|error| {
@@ -1231,12 +1256,10 @@ impl JobManager {
             &self.confinement,
             super::custody_spawn::ShellLaunch {
                 program: shell_path.as_os_str(),
-                args: &[
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from(command),
-                ],
+                args: &super::custody_spawn::shell_arguments(&shell_path, command, stdin.is_some()),
                 directory: &resolved_dir,
                 environment: &environment,
+                stdin: stdin.map(str::as_bytes),
             },
             None,
             OwnedProcessGroup::new,
@@ -1246,6 +1269,7 @@ impl JobManager {
             child,
             process_group,
             hold: custody,
+            stdin_feed,
         } = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1346,6 +1370,7 @@ impl JobManager {
             resume_progress_cursor: 0,
             output_caps: OutputCaps::from_max_output_chars(self.config.max_output_chars),
             custody,
+            stdin_feed,
         };
         let task = match monitor {
             Some(monitor) => spawn_monitor_attempt_task(attempt, monitor),
@@ -1425,12 +1450,14 @@ impl JobManager {
             &self.confinement,
             super::custody_spawn::ShellLaunch {
                 program: shell_path.as_os_str(),
-                args: &[
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from(&runner_spec.command),
-                ],
+                args: &super::custody_spawn::shell_arguments(
+                    &shell_path,
+                    &runner_spec.command,
+                    runner_spec.stdin.is_some(),
+                ),
                 directory: &resolved_dir,
                 environment: &environment,
+                stdin: runner_spec.stdin.as_deref().map(str::as_bytes),
             },
             None,
             OwnedProcessGroup::new,
@@ -1440,6 +1467,7 @@ impl JobManager {
             child,
             process_group,
             hold: custody,
+            stdin_feed,
         } = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1492,6 +1520,7 @@ impl JobManager {
                 resume_progress_cursor,
                 output_caps: OutputCaps::from_max_output_chars(self.config.max_output_chars),
                 custody,
+                stdin_feed,
             },
             monitor,
         );
@@ -1791,6 +1820,9 @@ struct AttemptTask {
     /// Durable custody of the attempt's process group; settled once
     /// group exit is observed.
     custody: super::custody_spawn::CustodyHold,
+    /// The write of the call's standard-input text, kept while the attempt
+    /// waits for its process.
+    stdin_feed: super::custody_spawn::StdinFeed,
 }
 
 enum MonitorStreamItem {
@@ -1821,6 +1853,7 @@ fn spawn_monitor_attempt_task(
             resume_progress_cursor,
             output_caps: _,
             custody,
+            stdin_feed,
         } = task;
         let started = Instant::now();
         let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel(64);
@@ -2177,6 +2210,7 @@ fn spawn_monitor_attempt_task(
         // before containment so a producer cannot remain pipe-blocked behind
         // post-completion output while the process group is asked to exit.
         drop(stdout_rx);
+        drop(stdin_feed);
         // Containment is the first await after the control loop. No store or
         // delivery work may delay revoking the process group's ability to
         // execute.
@@ -2728,6 +2762,7 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
             resume_progress_cursor: _,
             output_caps,
             custody,
+            stdin_feed,
         } = task;
         let started = Instant::now();
         let stdout = child.take_stdout();
@@ -2808,6 +2843,9 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
                 }
             }
         };
+        // The wait is over: nothing reads the call's standard-input text any
+        // more, so a write still under way stops here.
+        drop(stdin_feed);
         let settled_at_ms = unix_time_ms();
         let mut containment_failures = 0usize;
         loop {
@@ -4147,6 +4185,7 @@ mod durable_tests {
             working_dir: resolved_dir.display().to_string(),
             placement,
             timeout_secs: 5,
+            stdin: None,
             monitor: None,
         }
     }
@@ -4707,6 +4746,7 @@ mod durable_tests {
             )
             .expect("placement"),
             timeout_secs: 5,
+            stdin: None,
             monitor: Some(MonitorRunnerSpecification {
                 protocol: MonitorOutputProtocol::FramedJsonl,
                 limits: MonitorProtocolLimits::default(),
@@ -5163,7 +5203,7 @@ mod durable_tests {
         let command = format!("sleep 60; : {marker}");
 
         let job_id = owner
-            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id))
+            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id), None)
             .await
             .expect("the run starts the job");
         #[cfg(target_os = "linux")]
@@ -5191,7 +5231,7 @@ mod durable_tests {
             .bind_process_custody(reopened)
             .expect("bind custody");
         let redispatched = resumed
-            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id))
+            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id), None)
             .await
             .expect("the re-dispatch joins the job");
 
@@ -5297,6 +5337,7 @@ mod durable_tests {
                 5,
                 "refused-shell",
                 None,
+                None,
                 Some(refuse),
                 None,
             )
@@ -5342,6 +5383,7 @@ mod durable_tests {
                 None,
                 5,
                 "allowed-shell",
+                None,
                 None,
                 Some(allow),
                 None,
@@ -5516,7 +5558,16 @@ mod durable_tests {
 
         // The session tool's own start, ended by its live attempt.
         let own = manager
-            .spawn_job_for_call_in_run_entering("printf own", None, 5, "own-call", None, None, None)
+            .spawn_job_for_call_in_run_entering(
+                "printf own",
+                None,
+                5,
+                "own-call",
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("the session tool's own start");
         let own_end = ended(&registry, &own).await;
@@ -5727,6 +5778,87 @@ mod durable_tests {
             "the recovery pass registered the agent's own ended job without the starter fact"
         );
         assert_eq!(starter(&replaced_registry, &lost_id), None);
+    }
+
+    /// The shell tool chooses the start by the call it is given. A call with
+    /// a provider call id is the session tool's own start and declares the
+    /// starter job; a direct call without one takes the host's route under a
+    /// key of its own and declares none. Both run the text given on `stdin`.
+    #[tokio::test]
+    async fn a_direct_shell_call_without_a_call_id_runs_its_text_as_the_hosts_start() {
+        use meerkat_core::ops_lifecycle::OperationStarterJob;
+
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, _job_store, config) = durable_fixture(&temp, session_id.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let manager = Arc::new(
+            JobManager::new(config.clone())
+                .bind_canonical_async_ops(session_id, registry.clone())
+                .with_durable_job_runtime(runtime),
+        );
+        let tool = crate::builtin::shell::ShellTool::with_job_manager(config, manager.clone());
+        let background =
+            |text: &str| serde_json::json!({ "command": "cat", "stdin": text, "background": true });
+        let job_of = |output: crate::builtin::ToolOutput| {
+            let receipt = output.into_json().expect("a background call answers JSON");
+            JobId::from_string(
+                receipt["job_id"]
+                    .as_str()
+                    .expect("the receipt names the job"),
+            )
+        };
+
+        let direct = job_of(
+            tool.call_with_tool_call_id(background("direct text\n"), None, None)
+                .await
+                .expect("a direct call without a call id starts its job"),
+        );
+        let own = job_of(
+            tool.call_with_tool_call_id(background("own text\n"), Some("own-call"), None)
+                .await
+                .expect("the session tool's own call starts its job"),
+        );
+
+        for (job_id, text) in [(&direct, "direct text\n"), (&own, "own text\n")] {
+            let completed = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let status = manager
+                        .get_status(job_id)
+                        .await
+                        .expect("status")
+                        .expect("job");
+                    if matches!(status.status, JobStatus::Completed { .. }) {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the job completes");
+            let JobStatus::Completed { stdout, .. } = &completed.status else {
+                panic!("the job must complete: {completed:?}");
+            };
+            assert_eq!(stdout, text, "the job ran the text its call gave");
+        }
+
+        let starter = |job_id: &JobId| {
+            registry
+                .classify_operation_starter_continuation(&operation_id_for_job(job_id))
+                .expect("classify")
+        };
+        assert_eq!(
+            starter(&direct),
+            None,
+            "a direct call without a call id is the host's start: its job's end wakes nobody"
+        );
+        assert_eq!(
+            starter(&own),
+            Some(OperationStarterJob {
+                job_id: own.to_string(),
+            }),
+            "the call with a provider call id is the session tool's own start"
+        );
     }
 
     #[tokio::test]
@@ -6486,6 +6618,7 @@ mod durable_tests {
             working_dir: resolved_dir.display().to_string(),
             placement,
             timeout_secs: 5,
+            stdin: None,
             monitor: Some(MonitorRunnerSpecification {
                 protocol: MonitorOutputProtocol::FramedJsonl,
                 limits: MonitorProtocolLimits::default(),
@@ -7073,6 +7206,7 @@ mod durable_tests {
             working_dir: resolved_dir.display().to_string(),
             placement,
             timeout_secs: 30,
+            stdin: None,
             monitor: Some(MonitorRunnerSpecification {
                 protocol: MonitorOutputProtocol::FramedJsonl,
                 limits: MonitorProtocolLimits::default(),

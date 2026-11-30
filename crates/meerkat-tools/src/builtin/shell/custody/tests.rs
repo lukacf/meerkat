@@ -1069,6 +1069,33 @@ async fn custody_bound_shell_call_records_then_settles() {
     .expect("observed group exit must release custody");
 }
 
+/// A custody-gated call gets the text of its `stdin` whole: the gate's
+/// prologue reads its own descriptor and takes nothing of the text.
+#[tokio::test]
+async fn custody_bound_shell_call_reads_the_text_given_on_stdin() {
+    let root = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let (custody, _) = ProcessCustody::recover_and_open(root.path(), scope())
+        .await
+        .unwrap();
+    let tool = ShellTool::new(sh_config(project.path()));
+    tool.job_manager.bind_process_custody(custody).unwrap();
+
+    let output = tool
+        .call_with_tool_call_id(
+            json!({"command": "sh -s", "stdin": "echo first\necho second\n"}),
+            Some("call-with-stdin"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let crate::builtin::ToolOutput::JsonRenderedAsText { value, .. } = output else {
+        panic!("unexpected shell output shape");
+    };
+    assert_eq!(value["stdout"], "first\nsecond\n");
+}
+
 /// The gated foreground entry runs after custody recorded the spawned leader
 /// and before the gate release. A refusal there (here: authority revoked by
 /// the time the entry runs) keeps the gate closed, so the command never runs

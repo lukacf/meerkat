@@ -183,9 +183,11 @@ them.
   item's never fails the write: one of another item is not read, and one
   with no weighing record whose item cannot be told is passed over. A mark
   the ledger's rules leave on purpose is no error: the write is made. A
-  write whose named writer itself pursues the item, a member or the host's
-  operator that is the target of a binding of it that is active or paused,
-  marks no record of the item. Each
+  write whose named writer itself pursues the item marks no record of the
+  item. It pursues when it holds a Pursue binding of the item that is
+  active or paused, as a member or as the host's operator that is the
+  binding's target; a holder of bindings of other modes only is another
+  writer, and its write is marked. Each
   method has a default that drops the mark and calls the method it is named
   after, so an existing implementation compiles unchanged; a store that
   wraps a store with a ledger forwards them. `AttentionItemWriteMark` has

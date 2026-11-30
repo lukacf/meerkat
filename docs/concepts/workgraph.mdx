@@ -233,10 +233,13 @@ write made. A path that writes first and marks in a commit of its own can
 lose the mark to a kill between the two. A store whose host did not opt in
 holds no continuity witness and marks nothing this way, and a write that
 carries no writer marks nothing either. Nor does a write by a writer that
-itself pursues the item: a member, or the host's operator, that is the
-target of a binding of the item that is active or paused. Such a write
-marks no record of the item, neither its own nor another pursuer's, so
-two pursuers of one item do not keep each other turning.
+itself pursues the item, which here means that it holds a Pursue binding
+of the item that is active or paused: a member, or the host's operator,
+that is that binding's target. Such a write marks no record of the item,
+neither its own nor another pursuer's, so two pursuers of one item do not
+keep each other turning. A writer whose bindings of the item are all of
+another mode (it coordinates, reviews, falsifies, judges or observes) is
+another writer, and its write is marked for every record of the item.
 
 The answer of such a write keeps four things apart. The write was made:
 every record of the item took the mark, or was left on purpose by the

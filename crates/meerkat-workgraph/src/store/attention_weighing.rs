@@ -4070,10 +4070,12 @@ pub(super) fn initialize_in_creating_transaction(
 /// of the item, neither its own nor another pursuer's: two pursuers of one
 /// item must not keep each other turning. The writer (a member, or the
 /// host's operator) pursues the item when it is the target of a binding of
-/// the item that is not terminal, paused ones included and whatever the
-/// binding's mode, as the bindings read in this transaction, after the
-/// write's own binding updates. The ledger's rows alone do not say it (a
-/// row holds neither the binding's phase nor a binding that has no record
+/// the item in the Pursue mode that is not terminal, paused ones included
+/// (`writer_pursues_through`), as the bindings read in this transaction,
+/// after the write's own binding updates. A writer that holds only
+/// bindings of other modes on the item is another writer. The ledger's
+/// rows alone do not say it (a row holds neither the binding's phase nor
+/// its mode, nor a binding that has no record
 /// yet), so the stored bindings of the item are read: those the rows
 /// name, and those with no record (`bindings_of_item_without_a_record`).
 /// What such a write owes its pursuers is the pursuer-write weighing, a
@@ -4179,12 +4181,19 @@ pub(super) fn mark_in_item_write_transaction(
 }
 
 /// Whether `writer` pursues `item` through `binding`: the binding is the
-/// item's, is not terminal (a paused one counts), and its target is the
-/// writer. The same comparison of the target as a mark's own, with one
-/// difference: a target whose key cannot be read is a mark that cannot be
-/// made. Taking it as the writer would make every named writer a pursuer
-/// and mark nothing for any of them; taking it as another could mark a
-/// pursuer's own write.
+/// item's, is of the Pursue mode, is not terminal (a paused one counts),
+/// and its target is the writer. This is the one place that says what
+/// "the writer itself pursues the item" means for the mark of an item
+/// write; both stores ask it. A writer whose bindings of the item are all
+/// of other modes (it coordinates, reviews, falsifies, judges or observes)
+/// does not pursue it: its write is another's, and every record of the
+/// item is offered the mark.
+///
+/// The comparison of the target is a mark's own, with one difference: a
+/// target whose key cannot be read is a mark that cannot be made. Taking
+/// it as the writer would make every named writer a pursuer and mark
+/// nothing for any of them; taking it as another could mark a pursuer's
+/// own write.
 fn writer_pursues_through(
     binding: &WorkAttentionBinding,
     item: &WorkItem,
@@ -4193,6 +4202,7 @@ fn writer_pursues_through(
     if binding.work_ref.realm_id != item.realm_id
         || binding.work_ref.namespace != item.namespace
         || binding.work_ref.item_id != item.id
+        || binding.mode != WorkAttentionMode::Pursue
         || binding.status.is_terminal()
     {
         return Ok(false);
@@ -18865,6 +18875,107 @@ pub(super) mod tests {
         }
     }
 
+    /// ONLY A PURSUE BINDING MAKES ITS HOLDER A PURSUER. A named writer that
+    /// holds a binding of the item in another mode, Review or Judge,
+    /// is another writer: its write is made and marks the pursuer's
+    /// record, in the write's own transaction. A writer that holds a
+    /// Pursue binding and a Review binding of the item marks none, and the
+    /// Pursue binding counts while it is paused.
+    #[tokio::test]
+    async fn attention_item_write_by_a_holder_of_another_mode_marks_the_pursuers() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        fn member(binding: &WorkAttentionBinding) -> AttentionWriter {
+            AttentionWriter::Member(binding.target.owner_key().expect("target key"))
+        }
+        async fn bind_as(
+            scene: &Durable,
+            item: &WorkItem,
+            target: GoalAttentionTarget,
+            mode: WorkAttentionMode,
+        ) -> WorkAttentionBinding {
+            let current = scene.item(item).await;
+            scene
+                .service
+                .bind_goal_attention(GoalBindExistingRequest {
+                    item_id: current.id.clone(),
+                    expected_item_revision: current.revision,
+                    realm_id: None,
+                    namespace: None,
+                    target,
+                    mode,
+                    delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
+                    projection_policy: AttentionProjectionPolicy::default(),
+                })
+                .await
+                .expect("bind")
+                .attention
+        }
+        let gate = Utc::now() + Duration::hours(1);
+
+        for mode in [WorkAttentionMode::Review, WorkAttentionMode::Judge] {
+            let scene = Durable::new(true);
+            let (item, pursuer) = scene.goal("pursued by one, attended by another").await;
+            let other = bind_as(&scene, &item, session_target(), mode).await;
+            assert_eq!(other.mode, mode);
+            let item = scene.item(&item).await;
+            assert_eq!(
+                scene.row(&pursuer).expect("row").weighing,
+                baselined_at(item.revision)
+            );
+            let written = write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                gate,
+                written_by(member(&other)),
+            )
+            .await
+            .expect("the write");
+            assert_eq!(written.revision, item.revision + 1);
+            assert_eq!(
+                scene.row(&pursuer).expect("row").weighing.record,
+                Record::NeverWeighed,
+                "{mode:?}: the write of a holder of that mode is another's for the pursuer"
+            );
+            // Every record of the item is offered the mark, the holder's
+            // own included: it stood at a revision and is taken back too.
+            assert_eq!(
+                scene.row(&other).expect("row").weighing.record,
+                Record::NeverWeighed,
+                "{mode:?}: the holder's own record"
+            );
+        }
+
+        // One writer holds a Pursue binding, paused, and a Review binding of
+        // the item: it pursues, and its write marks none.
+        let scene = Durable::new(true);
+        let (item, _) = scene.goal("pursued and reviewed by one member").await;
+        let target = session_target();
+        let pursuing = bind_as(&scene, &item, target.clone(), WorkAttentionMode::Pursue).await;
+        let paused = pause(&scene, &pursuing).await;
+        assert!(!paused.status.is_terminal());
+        let reviewing = bind_as(&scene, &item, target, WorkAttentionMode::Review).await;
+        assert_eq!(reviewing.mode, WorkAttentionMode::Review);
+        let item = scene.item(&item).await;
+        let rows = scene.ledger_rows();
+        let written = write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &item,
+            gate,
+            written_by(member(&reviewing)),
+        )
+        .await
+        .expect("the write");
+        assert_eq!(written.revision, item.revision + 1);
+        assert_eq!(
+            scene.ledger_rows(),
+            rows,
+            "a paused Pursue binding still makes its holder a pursuer"
+        );
+    }
+
     /// THE MEMORY STORE MARKS AN ITEM WRITE UNDER THE LOCK THE WRITE HOLDS.
     /// The same rules as the durable store's, over the same machine: at
     /// every site the operator's write is marked at its revision beside
@@ -19062,6 +19173,83 @@ pub(super) mod tests {
             records(scene.store.clone()).await,
             before,
             "the write of a member with a paused binding marks none"
+        );
+
+        // Only a Pursue binding makes its holder a pursuer, in this store
+        // too: the write of a holder of a Review binding only, and of a Judge
+        // binding only, marks the pursuer's record; a
+        // holder of a paused Pursue binding and a Review binding marks none.
+        async fn bind_in_memory(
+            scene: &Scene,
+            target: GoalAttentionTarget,
+            mode: WorkAttentionMode,
+        ) -> WorkAttentionBinding {
+            scene
+                .service
+                .bind_goal_attention(GoalBindExistingRequest {
+                    item_id: scene.item.id.clone(),
+                    expected_item_revision: scene.item.revision,
+                    realm_id: None,
+                    namespace: None,
+                    target,
+                    mode,
+                    delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
+                    projection_policy: AttentionProjectionPolicy::default(),
+                })
+                .await
+                .expect("bind")
+                .attention
+        }
+        for mode in [WorkAttentionMode::Review, WorkAttentionMode::Judge] {
+            let scene = Scene::new("attended in another mode").await;
+            let other = bind_in_memory(&scene, session_target(), mode).await;
+            assert_eq!(stored_row(&scene).await.weighing.record, Record::Baselined);
+            let holder = AttentionWriter::Member(other.target.owner_key().expect("target key"));
+            write_item_through(
+                scene.store.as_ref(),
+                ItemWriteSite::Update,
+                &scene.item,
+                gate,
+                written_by(holder),
+            )
+            .await
+            .expect("the write");
+            assert_eq!(
+                stored_row(&scene).await.weighing.record,
+                Record::NeverWeighed,
+                "{mode:?}: the write of a holder of that mode is another's for the pursuer"
+            );
+        }
+        let scene = Scene::new("pursued and reviewed by one member").await;
+        let target = session_target();
+        let pursuing = bind_in_memory(&scene, target.clone(), WorkAttentionMode::Pursue).await;
+        scene
+            .service
+            .pause_attention(AttentionPauseRequest {
+                binding_id: pursuing.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: pursuing.machine_state.revision,
+                until: None,
+            })
+            .await
+            .expect("pause");
+        let reviewing = bind_in_memory(&scene, target, WorkAttentionMode::Review).await;
+        let before = stored_row(&scene).await;
+        let holder = AttentionWriter::Member(reviewing.target.owner_key().expect("target key"));
+        write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &scene.item,
+            gate,
+            written_by(holder),
+        )
+        .await
+        .expect("the write");
+        assert_eq!(
+            stored_row(&scene).await,
+            before,
+            "a paused Pursue binding still makes its holder a pursuer"
         );
 
         // A store that holds no witness: its ledger is closed, and no item

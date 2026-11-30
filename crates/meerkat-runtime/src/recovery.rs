@@ -2058,6 +2058,20 @@ pub struct OpenRunContinuation {
 /// from it again, as a restart's registration seeds a new actor: the dropped
 /// attempt's uncommitted content is gone, and the run continues from its last
 /// round commit.
+///
+/// One thing differs from a registration's reading, because this is read in
+/// the process that still runs the run. The store never holds an ephemeral
+/// input as bound to its run (its stored row stays an unfinished row outside
+/// the bound phases until its terminal row), so the store cannot say whether
+/// such an input of the cursor is bound. A registration reads that as not
+/// bound, rightly: its recovery discards the input. Here the live driver
+/// still holds it, so when the stored rows alone do not make the tail
+/// continuable, a cursor input whose stored row is such an unfinished
+/// ephemeral row is taken as bound to the cursor's run, and the tail is
+/// judged again. Every other input of the cursor is still judged from its
+/// stored row. The live driver's word decides either way: the resumed
+/// dispatch carries the inputs the driver holds bound to the run, and the
+/// agent refuses a resumed run whose dispatched inputs are not the cursor's.
 pub async fn observe_open_run_continuation(
     store: &dyn RuntimeStore,
     session_id: &SessionId,
@@ -2069,9 +2083,36 @@ pub async fn observe_open_run_continuation(
     else {
         return Ok(None);
     };
-    if candidate.class != DurableTailRecoveryClass::ContinuableCandidate {
-        return Ok(None);
-    }
+    let candidate = if candidate.class == DurableTailRecoveryClass::ContinuableCandidate {
+        candidate
+    } else {
+        let mut bound_input_runs = load_bound_input_runs(store, &runtime_id).await?;
+        let live_only =
+            load_unfinished_ephemeral_input_ids_outside_a_run(store, &runtime_id).await?;
+        if live_only.is_empty() {
+            return Ok(None);
+        }
+        for input_id in live_only {
+            bound_input_runs
+                .entry(input_id)
+                .or_insert_with(|| candidate.candidate_run_id.clone());
+        }
+        let RecoveryCandidatePreparation::Prepared(candidate) = load_recovery_preparation_with(
+            store,
+            &runtime_id,
+            session_id,
+            PreparationMode::Recovery,
+            &bound_input_runs,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if candidate.class != DurableTailRecoveryClass::ContinuableCandidate {
+            return Ok(None);
+        }
+        candidate
+    };
     let Some(continuation) = candidate.continuation else {
         return Ok(None);
     };
@@ -2597,6 +2638,51 @@ async fn load_bound_input_runs(
         .collect())
 }
 
+/// The unfinished inputs whose stored row is outside the bound phases and is
+/// one cold recovery discards: the ephemeral inputs, which the store never
+/// holds as bound to a run. The process that runs such an input holds its
+/// real phase and run; the store cannot say them. A store that cannot list
+/// its input rows names none.
+async fn load_unfinished_ephemeral_input_ids_outside_a_run(
+    store: &dyn RuntimeStore,
+    runtime_id: &LogicalRuntimeId,
+) -> Result<Vec<InputId>, DurableTailRecoveryError> {
+    let snapshot = match store.load_input_states_with_versions(runtime_id).await {
+        Ok(snapshot) => snapshot,
+        Err(RuntimeStoreError::Unsupported(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if snapshot.runtime_id() != runtime_id {
+        return Err(DurableTailRecoveryError::Authority(format!(
+            "store returned an input snapshot for {}, not {runtime_id}",
+            snapshot.runtime_id()
+        )));
+    }
+    let (rows, _revision, _token) = snapshot.into_parts();
+    let mut input_ids = Vec::new();
+    for (bundle, _digest) in rows {
+        let bound_phase = matches!(
+            bundle.seed.phase,
+            InputLifecycleState::Staged
+                | InputLifecycleState::Applied
+                | InputLifecycleState::AppliedPendingConsumption
+        );
+        if bound_phase || bundle.seed.terminal_outcome.is_some() {
+            continue;
+        }
+        let disposition =
+            crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+                &bundle.state,
+                false,
+            )
+            .map_err(|error| DurableTailRecoveryError::Authority(error.to_string()))?;
+        if disposition == mm_dsl::RecoveredInputRecoveryDisposition::Discard {
+            input_ids.push(bundle.state.input_id);
+        }
+    }
+    Ok(input_ids)
+}
+
 async fn load_recovery_preparation(
     store: &dyn RuntimeStore,
     runtime_id: &LogicalRuntimeId,
@@ -2604,6 +2690,17 @@ async fn load_recovery_preparation(
     mode: PreparationMode,
 ) -> Result<RecoveryCandidatePreparation, DurableTailRecoveryError> {
     let bound_input_runs = load_bound_input_runs(store, runtime_id).await?;
+    load_recovery_preparation_with(store, runtime_id, session_id, mode, &bound_input_runs).await
+}
+
+/// [`load_recovery_preparation`] with the inputs' bindings the caller read.
+async fn load_recovery_preparation_with(
+    store: &dyn RuntimeStore,
+    runtime_id: &LogicalRuntimeId,
+    session_id: &SessionId,
+    mode: PreparationMode,
+    bound_input_runs: &HashMap<InputId, RunId>,
+) -> Result<RecoveryCandidatePreparation, DurableTailRecoveryError> {
     match store.session_persistence_profile() {
         RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
             let source = match store.load_durable_tail_recovery_source(runtime_id).await {
@@ -2622,7 +2719,7 @@ async fn load_recovery_preparation(
                     source.runtime_authority().session_id()
                 )));
             }
-            prepare_head_canonical_recovery_candidate_in(&source, &bound_input_runs, mode)
+            prepare_head_canonical_recovery_candidate_in(&source, bound_input_runs, mode)
         }
         RuntimeSessionPersistenceProfile::WholeBlobV1 => {
             let committed = store
@@ -2640,12 +2737,7 @@ async fn load_recovery_preparation(
                 )));
             }
             let provisional = store.load_whole_blob_provisional_tail(runtime_id).await?;
-            prepare_whole_blob_recovery_candidate_in(
-                committed,
-                provisional,
-                &bound_input_runs,
-                mode,
-            )
+            prepare_whole_blob_recovery_candidate_in(committed, provisional, bound_input_runs, mode)
         }
     }
 }

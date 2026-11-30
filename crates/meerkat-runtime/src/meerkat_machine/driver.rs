@@ -7307,6 +7307,14 @@ pub(crate) enum FailedRunContributorDisposition {
     /// a variant of its own only to keep that class's error line out of the
     /// log for a refused request.
     Refused,
+    /// The run was dispatched as a resumed run and failed in a way an
+    /// ordinary run's failure replays. A call of its committed rounds may
+    /// already have run, so none of its contributors returns to a lane: the
+    /// machine ends them with the run, in the commit of the run's terminal,
+    /// and the loop then closes the run's provisional tail in the process.
+    /// It is realized exactly as [`Self::Terminalized`]; it is a variant of
+    /// its own only so the log says what happened.
+    EndedWithResumedRun,
 }
 
 impl FailedRunContributorDisposition {
@@ -7314,7 +7322,10 @@ impl FailedRunContributorDisposition {
     /// terminal outbox. The machine-terminal path staged one before this point;
     /// the others did not.
     pub(crate) fn owes_terminal_outboxes(self) -> bool {
-        matches!(self, Self::Replayed | Self::Terminalized | Self::Refused)
+        matches!(
+            self,
+            Self::Replayed | Self::Terminalized | Self::Refused | Self::EndedWithResumedRun
+        )
     }
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -7323,6 +7334,7 @@ impl FailedRunContributorDisposition {
             Self::Replayed => "Replayed",
             Self::Terminalized => "Terminalized",
             Self::Refused => "Refused",
+            Self::EndedWithResumedRun => "EndedWithResumedRun",
         }
     }
 }

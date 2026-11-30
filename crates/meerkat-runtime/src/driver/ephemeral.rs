@@ -7755,6 +7755,29 @@ impl EphemeralRuntimeDriver {
                 // already applied did execute, and ends consumed.
                 self.consume_applied_contributors_of_run(run_id, contributing_input_ids)
             }
+            FailedRunContributorDisposition::EndedWithResumedRun => {
+                // A resumed run continues from its provisional tail, so a
+                // call of its committed rounds may already have run: none of
+                // its contributors returns to a lane, where it would be
+                // dispatched again as a new run over that tail. They end
+                // here, inside this realization and so in the commit of the
+                // run's terminal, as the two classes above end theirs: a
+                // staged one with the stored reason `NeverExecuted` (this
+                // dispatch did not carry it out), one a committed round
+                // already applied as consumed. The loop closes the run's
+                // tail after this commit.
+                tracing::warn!(
+                    run_id = ?run_id,
+                    contributors = contributing_input_ids.len(),
+                    "runtime ended the contributors of a failed resumed run with the run; they \
+                     are not queued for another attempt"
+                );
+                self.abandon_staged_inputs(
+                    contributing_input_ids,
+                    InputAbandonReason::NeverExecuted,
+                )?;
+                self.consume_applied_contributors_of_run(run_id, contributing_input_ids)
+            }
             FailedRunContributorDisposition::Replayed => {
                 tracing::debug!(
                     run_id = ?run_id,

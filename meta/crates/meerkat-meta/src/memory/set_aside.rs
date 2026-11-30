@@ -166,6 +166,12 @@ impl HostedMobLogs {
     /// member its creation record names, and by its id each persisted mob
     /// that does not run (held before its activation, or not restored). A
     /// composition without agent mob tools hosts none.
+    ///
+    /// No mob is loaded for the read. A mob the inventory listed as running
+    /// that was put to sleep before its log was taken (its idle unload was
+    /// admitted or done since) is named among the mobs that do not run, as
+    /// a held one is: the step runs once, and a mob left out without a word
+    /// would never be read.
     pub(crate) async fn of(
         tools: Option<&meerkat_mob_mcp::MobMcpState>,
         own: &str,
@@ -173,25 +179,64 @@ impl HostedMobLogs {
         let Some(tools) = tools else {
             return Ok(Self::default());
         };
+        let inventory = tools
+            .mob_inventory()
+            .await
+            .map_err(|error| JournalReadError::Unavailable(error.to_string()))?;
+        Self::of_listed(tools, own, inventory).await
+    }
+
+    /// [`Self::of`], from the inventory the mob set answered: the logs of
+    /// the mobs `inventory` lists as running that the set still hands out,
+    /// and the names of the ones that do not run. It loads no mob.
+    pub(crate) async fn of_listed(
+        tools: &meerkat_mob_mcp::MobMcpState,
+        own: &str,
+        inventory: meerkat_mob_mcp::MobInventory,
+    ) -> Result<Self, JournalReadError> {
         let unavailable =
             |error: meerkat_mob::MobError| JournalReadError::Unavailable(error.to_string());
-        let inventory = tools.mob_inventory().await.map_err(unavailable)?;
         let mut logs = Vec::new();
+        // A mob the inventory listed as running whose handle the set no
+        // longer hands out: its idle unload was admitted or done since.
+        let mut asleep_since_listed = Vec::new();
         for (mob_id, _) in inventory.managed {
             if mob_id.as_str() == own {
                 continue;
             }
-            let handle = match tools.handle_for(&mob_id).await {
-                Ok(handle) => handle,
-                // A mob destroyed since it was listed: its event log is gone.
-                Err(meerkat_mob::MobError::MobNotFound(_)) => continue,
-                Err(error) => return Err(unavailable(error)),
+            // The read that loads nothing: the step never loads a mob to
+            // read its log. The set's lookup of one mob would load a mob
+            // that was put to sleep since the inventory was read.
+            let Some(handle) = tools
+                .handle_if_managed(&mob_id)
+                .await
+                .map_err(unavailable)?
+            else {
+                asleep_since_listed.push(mob_id.to_string());
+                continue;
             };
+            // A mob destroyed since it was listed: its event log is gone.
+            if handle.status_observation_snapshot() == meerkat_mob::MobState::Destroyed {
+                continue;
+            }
             let provenance = handle.provenance().await.map_err(unavailable)?;
             logs.push((
                 handle.observer(),
                 crate::private_owners::named_creator(&provenance),
             ));
+        }
+        // Of the mobs no longer handed out, the ones the set still knows
+        // are named: a mob destroyed since it was listed is no mob of the
+        // set any more, and its event log is gone.
+        if !asleep_since_listed.is_empty() {
+            let now = tools.mob_inventory().await.map_err(unavailable)?;
+            let known: BTreeSet<String> = now
+                .managed
+                .iter()
+                .map(|(mob_id, _)| mob_id.to_string())
+                .chain(now.dormant.iter().map(ToString::to_string))
+                .collect();
+            asleep_since_listed.retain(|mob| known.contains(mob));
         }
         let not_restored = inventory
             .held
@@ -203,6 +248,7 @@ impl HostedMobLogs {
                     .into_iter()
                     .map(|mob| mob.mob_id.to_string()),
             )
+            .chain(asleep_since_listed)
             .filter(|mob| mob != own)
             .collect();
         Ok(Self { logs, not_restored })

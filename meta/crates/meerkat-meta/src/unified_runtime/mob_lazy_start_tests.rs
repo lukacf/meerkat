@@ -681,6 +681,93 @@ async fn the_seed_of_a_private_owner_record_loads_no_mob_put_to_sleep_while_it_r
     shut_down(&host, &[]).await;
 }
 
+/// The first-start step's read of the mobs a composition hosts loads none.
+/// The row takes the set's inventory while a second mob runs, puts that mob
+/// to sleep, and hands the step's read the inventory it took: the mob is
+/// named among the mobs that do not run, no log of it is taken, and it is
+/// still known and not loaded. A read that asked the set's lookup of one
+/// mob for each listed mob would load it again.
+#[tokio::test]
+async fn the_first_start_steps_read_of_the_hosted_mobs_loads_no_mob_put_to_sleep_since_the_list() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    let default_id = host.mob_handle().mob_id().clone();
+    let second = second_mob(&host, definition("asleep-under-the-step")).await;
+    let set = set_of(&host);
+    let listed = set.mob_inventory().await.expect("the mob set's inventory");
+    assert!(
+        listed.managed.iter().any(|(mob_id, _)| mob_id == &second),
+        "the inventory lists the second mob as running"
+    );
+    asleep(&host, &[&second]).await;
+
+    let logs =
+        crate::memory::set_aside::HostedMobLogs::of_listed(&set, default_id.as_str(), listed)
+            .await
+            .expect("the step's read of the hosted mobs");
+    let mobs = logs.mobs();
+    assert!(
+        mobs.journals.is_empty(),
+        "no log is taken of a mob that does not run"
+    );
+    assert_eq!(
+        mobs.not_restored,
+        vec![second.to_string()],
+        "the mob put to sleep is named among the mobs that do not run"
+    );
+    let after = known(&host).await;
+    assert_eq!(
+        after.loaded,
+        BTreeSet::from([default_id]),
+        "the step's read loaded no mob"
+    );
+    assert!(after.not_loaded.contains(&second));
+    shut_down(&host, &[]).await;
+}
+
+/// A stand-down of the mobs a launch hosts builds no actor. The row takes
+/// the set's list while a second mob runs, puts that mob to sleep, and has
+/// the stand-down work through the list it took: the mob is not asked (it
+/// has no actor to stop), and it is still known and not loaded. A
+/// stand-down that asked the set's lookup of one mob for each listed mob
+/// would load the mob again in order to shut it down.
+#[tokio::test]
+async fn a_stand_down_loads_no_mob_put_to_sleep_since_its_list() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    let default_id = host.mob_handle().mob_id().clone();
+    let second = second_mob(&host, definition("asleep-under-the-stand-down")).await;
+    let listed: Vec<MobId> = set_of(&host)
+        .mob_list()
+        .await
+        .expect("the mob set's list")
+        .into_iter()
+        .map(|(mob_id, _)| mob_id)
+        .collect();
+    assert!(
+        listed.contains(&second),
+        "the list names the second mob: {listed:?}"
+    );
+    asleep(&host, &[&second]).await;
+
+    let asked = host
+        .mob_runtime()
+        .stand_down_listed_children_in_tests(listed, std::time::Instant::now() + SETTLES_WITHIN)
+        .await;
+    assert!(
+        matches!(asked, Ok(0)),
+        "the stand-down asked no child: the one it was told of has no actor"
+    );
+    let after = known(&host).await;
+    assert_eq!(
+        after.loaded,
+        BTreeSet::from([default_id]),
+        "the stand-down loaded no mob"
+    );
+    assert!(after.not_loaded.contains(&second));
+    shut_down(&host, &[]).await;
+}
+
 /// The question that loads nothing answers what a request is answered,
 /// also for a mob the set put to sleep before the table made its entry.
 /// The row holds the table's follower, so no pass runs between the create

@@ -14390,24 +14390,58 @@ impl MobRuntime {
         stood_down: &mut std::collections::BTreeSet<meerkat_mob::MobId>,
         child_mobs: &mut usize,
     ) -> Result<(), crate::child_mob_storage::ChildMobStandDownOutcome> {
+        use crate::child_mob_storage::ChildMobStandDownOutcome;
+        // Every managed child, a destroyed one still managed included (the
+        // retry anchor of a destroy whose native part is incomplete): its
+        // actor may still run. Handle snapshots withhold destroyed mobs, so
+        // the list names them and each handle is read by its id.
+        let children = state.mob_list().await.map_err(|error| {
+            ChildMobStandDownOutcome::EnumerationFailed {
+                detail: format!("child mobs could not be enumerated: {error}"),
+            }
+        })?;
+        self.stand_down_listed_children(
+            state,
+            children.into_iter().map(|(mob_id, _)| mob_id).collect(),
+            deadline,
+            stood_down,
+            child_mobs,
+        )
+        .await
+    }
+
+    /// [`Self::stand_down_new_children`], for the children the state
+    /// listed. It loads no mob: a child the list named that the state no
+    /// longer manages is left as it is.
+    async fn stand_down_listed_children(
+        &self,
+        state: &meerkat_mob_mcp::MobMcpState,
+        children: Vec<meerkat_mob::MobId>,
+        deadline: std::time::Instant,
+        stood_down: &mut std::collections::BTreeSet<meerkat_mob::MobId>,
+        child_mobs: &mut usize,
+    ) -> Result<(), crate::child_mob_storage::ChildMobStandDownOutcome> {
         use crate::child_mob_storage::{ChildIncarnation, ChildMobStandDownOutcome, ChildShutdown};
         let root_mob_id = self.mob.handle.definition().id.clone();
         let enumeration_failed = |error: MobError| ChildMobStandDownOutcome::EnumerationFailed {
             detail: format!("child mobs could not be enumerated: {error}"),
         };
-        // Every managed child, a destroyed one still managed included (the
-        // retry anchor of a destroy whose native part is incomplete): its
-        // actor may still run. Handle snapshots withhold destroyed mobs, so
-        // the list names them and each handle is looked up.
-        let children = state.mob_list().await.map_err(enumeration_failed)?;
-        for (mob_id, _) in children {
+        for mob_id in children {
             if mob_id == root_mob_id || !stood_down.insert(mob_id.clone()) {
                 continue;
             }
-            let handle = match state.handle_for(&mob_id).await {
-                Ok(handle) => handle,
-                // Removed since the list: its destroy completed.
-                Err(MobError::MobNotFound(_)) => continue,
+            // The read that loads nothing: a stand-down stops actors and
+            // builds none. The set's lookup of one mob would load a child
+            // that was put to sleep since the list.
+            let handle = match state.handle_if_managed(&mob_id).await {
+                Ok(Some(handle)) => handle,
+                // No longer managed since the list. Its destroy completed,
+                // or its idle unload is done: no actor of it is left. Or
+                // its idle unload is admitted and not answered: its actor
+                // closes on its own, and the state's stand-down, which
+                // closes the admission of every actor the state runs, waits
+                // for it. Nothing is built to be stopped here.
+                Ok(None) => continue,
                 Err(error) => return Err(enumeration_failed(error)),
             };
             *child_mobs += 1;
@@ -14451,6 +14485,32 @@ impl MobRuntime {
                 .record(mob_id.as_ref(), incarnation, outcome);
         }
         Ok(())
+    }
+
+    /// Test builds only: the stand-down of `children`, as a stand-down that
+    /// was answered that list makes it, and how many of them it asked. For
+    /// a row that changes what the state manages between the list and the
+    /// stand-down's read of each child.
+    #[cfg(test)]
+    pub(crate) async fn stand_down_listed_children_in_tests(
+        &self,
+        children: Vec<meerkat_mob::MobId>,
+        deadline: std::time::Instant,
+    ) -> Result<usize, crate::child_mob_storage::ChildMobStandDownOutcome> {
+        let Some(state) = self.process.agent_mob_mcp_state.as_ref() else {
+            return Ok(0);
+        };
+        let mut stood_down = std::collections::BTreeSet::new();
+        let mut child_mobs = 0_usize;
+        self.stand_down_listed_children(
+            state,
+            children,
+            deadline,
+            &mut stood_down,
+            &mut child_mobs,
+        )
+        .await?;
+        Ok(child_mobs)
     }
 
     /// Stop the native delivery owner now, even while clones of this runtime

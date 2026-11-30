@@ -79,6 +79,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A gateway that loads its mobs on demand no longer loads a mob again
+  that was just put to sleep, with no request naming it. Three reads
+  listed the mobs the mob set manages and then asked the set's lookup of
+  one mob for each, and that lookup loads a mob that is stored and not
+  loaded: the background read of who the members of the host's mobs are
+  private to (it starts with the gateway and is tried again until it
+  lands), the one-time step that sets notes aside at a composition's
+  first start, and the stand-down of the mobs a launch hosts. A mob that
+  went to sleep between the list and the lookup was loaded again. They
+  now take a handle only for a mob the set manages at that moment and
+  load nothing. A mob that is not loaded then is read when the set next
+  loads it (the private-member read), is named among the mobs the step
+  did not read, or is left as it is (the stand-down: it has no actor to
+  stop).
+
 - A change of an agent that waits for a person's decision answers that
   decision when the same request is sent again under its `request_id`,
   also after the launch's identity policy, the mob's definition or the

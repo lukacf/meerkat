@@ -1182,6 +1182,108 @@ impl LookupFor {
     }
 }
 
+/// What one read of a dormant store says of the work a load would do for it
+/// ([`MobMcpState::dormant_store_duty`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+enum DormantStoreDuty {
+    /// A load has a duty to do for the store: it is empty, it holds another
+    /// mob than its file names, its history leaves a destroy to recover, or
+    /// it is a child the restore gate tears down or holds.
+    Owes,
+    /// A load would do nothing but resume the mob: the store stays dormant.
+    Clear,
+    /// A read of the store failed: what a load owes it is not known. It is
+    /// asked again, and is no reason to load the mob by itself.
+    NotKnown {
+        /// The read that failed.
+        read: DormantStoreRead,
+        /// What it failed with.
+        error: String,
+    },
+}
+
+/// The reads the judgement of a dormant store makes, in their order: which
+/// of them left the judgement not known.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DormantStoreRead {
+    /// The open of the store.
+    Open,
+    /// Whether the store's event log is empty.
+    EventLog,
+    /// The definition the store's mob was created with.
+    Definition,
+    /// Whether the store's history leaves a destroy to recover.
+    DestroyRecovery,
+    /// What the restore gate says of a child mob's owner.
+    ChildGate,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for DormantStoreRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Open => "open",
+            Self::EventLog => "event_log",
+            Self::Definition => "definition",
+            Self::DestroyRecovery => "destroy_recovery",
+            Self::ChildGate => "child_gate",
+        })
+    }
+}
+
+/// Why the sweep over the dormant mobs loaded a store.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DormantSweepLoad {
+    /// Its judgement said a load owes it work.
+    Owes,
+    /// Its judgement stayed not known for every ask the sweep makes: the
+    /// store is loaded once, because quarantining a store that cannot be
+    /// read is a duty only a load does.
+    StayedNotKnown {
+        /// The read that failed at the last ask.
+        read: DormantStoreRead,
+        /// How many times the store was asked.
+        asks: u8,
+    },
+}
+
+/// What one sweep over the dormant mobs did
+/// ([`MobMcpState::sweep_dormant_stores`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+struct DormantSweep {
+    /// The mobs it tore down.
+    torn_down: Vec<MobId>,
+    /// Each store it loaded, with the reason.
+    loaded: Vec<(MobId, DormantSweepLoad)>,
+}
+
+/// How many times the sweep over the dormant mobs asks one store what a
+/// load owes it before it loads a store whose answer stays not known: the
+/// first ask and four more, after waits of one, two, four and eight units
+/// ([`DORMANT_STORE_REASK_UNIT`], a second: fifteen seconds in all). A
+/// read that fails because the host is busy at its start (a busy database,
+/// a descriptor or watch limit, a maintenance fence) is given that long to
+/// answer; a store that cannot be read at all is still quarantined by its
+/// load within the first minute of the process, and each ask opens the
+/// store, so the asking itself stays bounded.
+#[cfg(not(target_arch = "wasm32"))]
+const DORMANT_STORE_ASKS: u8 = 5;
+
+/// The unit of the waits between two asks of one dormant store.
+#[cfg(not(target_arch = "wasm32"))]
+const DORMANT_STORE_REASK_UNIT: Duration = Duration::from_secs(1);
+
+/// The wait before the ask after `asked` asks of one dormant store, in
+/// units of `unit`: one, two, four, eight.
+#[cfg(not(target_arch = "wasm32"))]
+fn dormant_store_reask_wait(unit: Duration, asked: u8) -> Duration {
+    unit * (1_u32 << u32::from(asked.saturating_sub(1).min(3)))
+}
+
 /// What one open of a dormant store read of its mob
 /// ([`MobMcpState::note_what_an_open_read`]).
 #[cfg(not(target_arch = "wasm32"))]
@@ -3158,6 +3260,10 @@ pub struct MobMcpState {
     /// parks right after it listed them.
     #[cfg(test)]
     sweep_hold: std::sync::Mutex<Option<Arc<InsertHold>>>,
+    /// Test seam: how many of the next judgements of a dormant store
+    /// answer "not known" before any read of the store is made.
+    #[cfg(test)]
+    dormant_duty_faults: std::sync::atomic::AtomicU8,
     /// Test seam: when set, a store restore re-attempt parks after the store
     /// restored (the mob is in its next set) and before its quarantine record
     /// is resolved.
@@ -3413,6 +3519,8 @@ impl MobMcpState {
             idle_observation_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             sweep_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            dormant_duty_faults: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             retry_release_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -6403,7 +6511,7 @@ impl MobMcpState {
     /// The sweep over the dormant mobs that runs after an on-demand set is
     /// ready: the duties the eager restore does for every store, done one
     /// store at a time for the stores that owe them. A dormant store is
-    /// read without resuming its mob ([`Self::dormant_store_owes_work`]);
+    /// read without resuming its mob ([`Self::dormant_store_duty`]);
     /// only a store that owes work is loaded, through the same per-store
     /// attempt as every load, which tears down a child whose owner was
     /// archived while the process was down, holds one whose owner is
@@ -6413,10 +6521,45 @@ impl MobMcpState {
     /// scavenged, as the eager restore does. The mobs it tore down.
     #[cfg(not(target_arch = "wasm32"))]
     async fn sweep_dormant_mobs(&self) -> Vec<MobId> {
-        let Ok(_admission) = self.admit("dormant mob sweep") else {
-            return Vec::new();
+        let sweep = self.sweep_dormant_stores(DORMANT_STORE_REASK_UNIT).await;
+        for (mob_id, cause) in &sweep.loaded {
+            match cause {
+                DormantSweepLoad::Owes => tracing::debug!(
+                    %mob_id,
+                    "the sweep over the dormant mobs loaded a store a load owes work"
+                ),
+                DormantSweepLoad::StayedNotKnown { read, asks } => tracing::debug!(
+                    %mob_id,
+                    %read,
+                    asks,
+                    "the sweep over the dormant mobs loaded a store whose judgement stayed not \
+                     known"
+                ),
+            }
+        }
+        sweep.torn_down
+    }
+
+    /// [`Self::sweep_dormant_mobs`], with the unit of the waits between two
+    /// asks of one store: the mobs it tore down, and each store it loaded
+    /// with the reason.
+    ///
+    /// A store whose judgement is not known (a read of it failed) is not
+    /// loaded for that: it is asked again, after every other store was
+    /// asked once, up to [`DORMANT_STORE_ASKS`] times with a growing wait.
+    /// The sweep holds no admission while it waits. A store that answers in
+    /// that time is treated by its answer. One that stays not known is
+    /// loaded once, as every store whose read failed was before: a store
+    /// that cannot be read is quarantined by its load and by nothing else,
+    /// and that duty is not dropped. That load and its cause (which read
+    /// stayed not known, after how many asks) are logged and answered.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn sweep_dormant_stores(&self, reask_unit: Duration) -> DormantSweep {
+        let mut sweep = DormantSweep::default();
+        let Ok(admission) = self.admit("dormant mob sweep") else {
+            return sweep;
         };
-        let mut torn_down = Vec::new();
+        let mut admission = Some(admission);
         let dormant = self.hosted.stores_a_pass_may_load().await;
         #[cfg(test)]
         {
@@ -6431,37 +6574,117 @@ impl MobMcpState {
                 hold.release.notified().await;
             }
         }
-        for (mob_id, path) in dormant {
-            // The list is a snapshot. A store that was loaded since, and
-            // perhaps destroyed, is not read: the read opens its file, and
-            // that open creates a file that is missing.
-            if !self.hosted.read().await.is_dormant_at(&path) {
-                continue;
+        // The stores to ask, each with the read that last left its
+        // judgement not known (none before its first ask).
+        let mut to_ask: Vec<(MobId, PathBuf, Option<DormantStoreRead>)> = dormant
+            .into_iter()
+            .map(|(mob_id, path)| (mob_id, path, None))
+            .collect();
+        let mut asks = 0_u8;
+        while !to_ask.is_empty() {
+            asks += 1;
+            let mut not_known = Vec::new();
+            for (mob_id, path, _) in to_ask {
+                // The list is a snapshot. A store that was loaded since, and
+                // perhaps destroyed, is not read: the read opens its file,
+                // and that open creates a file that is missing.
+                if !self.hosted.read().await.is_dormant_at(&path) {
+                    continue;
+                }
+                let duty = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.dormant_store_duty(&path)
+                })
+                .await;
+                match duty {
+                    DormantStoreDuty::Clear => {}
+                    DormantStoreDuty::Owes => {
+                        self.sweep_load(&mut sweep, mob_id, &path, DormantSweepLoad::Owes)
+                            .await;
+                    }
+                    DormantStoreDuty::NotKnown { read, error } => {
+                        tracing::debug!(
+                            %mob_id,
+                            %read,
+                            %error,
+                            asks,
+                            "what a load owes a dormant mob store is not known: a read of it \
+                             failed; the store is asked again and is not loaded for it"
+                        );
+                        not_known.push((mob_id, path, Some(read)));
+                    }
+                }
+                // One store at a time, and every other task gets a turn
+                // between two of them: the sweep never holds the set for
+                // its length.
+                tokio::task::yield_now().await;
             }
-            if !meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                self.dormant_store_owes_work(&path)
-            })
-            .await
-            {
-                continue;
+            to_ask = not_known;
+            if to_ask.is_empty() {
+                break;
             }
-            let restored =
-                meerkat_runtime::stack_relief::box_in_own_frame(|| self.load_listed_store(&path))
+            if asks >= DORMANT_STORE_ASKS {
+                // Asked as often as the sweep asks: each is loaded once.
+                for (mob_id, path, read) in std::mem::take(&mut to_ask) {
+                    let Some(read) = read else {
+                        continue;
+                    };
+                    if !self.hosted.read().await.is_dormant_at(&path) {
+                        continue;
+                    }
+                    tracing::warn!(
+                        %mob_id,
+                        %read,
+                        asks,
+                        "a dormant mob store could not be read for the sweep after every ask; \
+                         it is loaded once, so that a store that cannot be read is quarantined"
+                    );
+                    self.sweep_load(
+                        &mut sweep,
+                        mob_id,
+                        &path,
+                        DormantSweepLoad::StayedNotKnown { read, asks },
+                    )
                     .await;
-            if matches!(restored, PassLoad::Ended(Ok(StoreRestored::Settled))) {
-                torn_down.push(mob_id);
+                    tokio::task::yield_now().await;
+                }
+                break;
             }
-            // One store at a time, and every other task gets a turn between
-            // two of them: the sweep never holds the set for its length.
-            tokio::task::yield_now().await;
+            // No admission is held across the wait: a stand-down that
+            // closes the state's admission meanwhile is not kept waiting,
+            // and the sweep then ends where it is.
+            drop(admission.take());
+            tokio::time::sleep(dormant_store_reask_wait(reask_unit, asks)).await;
+            match self.admit("dormant mob sweep") {
+                Ok(again) => admission = Some(again),
+                Err(_) => return sweep,
+            }
         }
-        torn_down.extend(
+        sweep.torn_down.extend(
             meerkat_runtime::stack_relief::box_in_own_frame(|| {
                 self.scavenge_orphaned_bridge_session_scoped_mobs_inner()
             })
             .await,
         );
-        torn_down
+        drop(admission);
+        sweep
+    }
+
+    /// Load the dormant store at `path` for the sweep, for the reason
+    /// `cause`, and note it in `sweep`.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn sweep_load(
+        &self,
+        sweep: &mut DormantSweep,
+        mob_id: MobId,
+        path: &Path,
+        cause: DormantSweepLoad,
+    ) {
+        let restored =
+            meerkat_runtime::stack_relief::box_in_own_frame(|| self.load_listed_store(path)).await;
+        if matches!(restored, PassLoad::Ended(Ok(StoreRestored::Settled))) {
+            sweep.torn_down.push(mob_id.clone());
+        }
+        sweep.loaded.push((mob_id, cause));
     }
 
     /// Start, once, the work that follows a ready on-demand set: the sweep
@@ -8100,27 +8323,53 @@ impl MobMcpState {
         )
     }
 
-    /// Whether the dormant store at `path` owes work a load would do, read
-    /// without resuming its mob: it is empty (a load sweeps it), it cannot
-    /// be read (a load quarantines it), it holds another mob than the one
-    /// its file is filed under (a load quarantines it,
-    /// [`Self::judge_store_name`]), its history leaves a destroy to
-    /// recover, or it is a child mob whose owner is archived (a load tears
-    /// it down) or unresolved (a load holds it). A store that owes none of
-    /// these stays dormant.
+    /// What a load would owe the dormant store at `path`, read without
+    /// resuming its mob. It owes work when the store is empty (a load
+    /// sweeps it), holds another mob than the one its file is filed under
+    /// (a load quarantines it, [`Self::judge_store_name`]), has a history
+    /// that leaves a destroy to recover, or is a child mob whose owner is
+    /// archived (a load tears it down) or unresolved (a load holds it). A
+    /// store that owes none of these is clear and stays dormant. A read
+    /// that fails says neither: the answer is not known, with the read that
+    /// failed, and the caller asks again
+    /// ([`Self::sweep_dormant_stores`]). A failed read is no reason to load
+    /// a mob by itself: a busy database, a descriptor limit or a fence at a
+    /// loaded start would otherwise load a mob nobody asked for.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn dormant_store_owes_work(&self, path: &Path) -> bool {
+    async fn dormant_store_duty(&self, path: &Path) -> DormantStoreDuty {
+        let not_known =
+            |read: DormantStoreRead, error: String| DormantStoreDuty::NotKnown { read, error };
+        #[cfg(test)]
+        {
+            if self
+                .dormant_duty_faults
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return not_known(
+                    DormantStoreRead::EventLog,
+                    "a failed read a test asked for".to_string(),
+                );
+            }
+        }
         let storage = match self.open_mob_store(path) {
             Ok(storage) => self.bind_realm_profile_store(storage),
-            Err(_) => return true,
+            Err(error) => return not_known(DormantStoreRead::Open, error.to_string()),
         };
-        if !matches!(storage.is_event_log_empty().await, Ok(false)) {
-            return true;
+        match storage.is_event_log_empty().await {
+            Ok(false) => {}
+            Ok(true) => return DormantStoreDuty::Owes,
+            Err(error) => return not_known(DormantStoreRead::EventLog, error.to_string()),
         }
         // The one read of the store's definition serves the judgement of
         // its name and the child gate below.
-        let Ok(definition) = storage.created_definition().await else {
-            return true;
+        let definition = match storage.created_definition().await {
+            Ok(definition) => definition,
+            Err(error) => return not_known(DormantStoreRead::Definition, error.to_string()),
         };
         // A store filed under another id than its mob's is its load's to
         // quarantine. Nothing of the other mob is noted beside its record:
@@ -8130,20 +8379,28 @@ impl MobMcpState {
             && !self.hosted.is_default_store(path)
             && Self::judge_store_name(path, &definition.id).await.is_err()
         {
-            return true;
+            return DormantStoreDuty::Owes;
         }
         // Who created the mob, the mob's own incarnation and whether the mob
         // is stopped, read in this one open and kept beside the store's
         // record: a listing of the dormant mobs names them from now on and
         // opens nothing for them.
         self.note_what_an_open_read(path, &storage).await;
-        if !matches!(storage.destroy_recovery_pending().await, Ok(false)) {
-            return true;
+        match storage.destroy_recovery_pending().await {
+            Ok(false) => {}
+            Ok(true) => return DormantStoreDuty::Owes,
+            Err(error) => {
+                return not_known(DormantStoreRead::DestroyRecovery, error.to_string());
+            }
         }
-        let gate = self
+        match self
             .child_mob_restore_gate_of(definition, &storage, path)
-            .await;
-        !matches!(gate, Ok(ChildMobRestoreGate::Resume))
+            .await
+        {
+            Ok(ChildMobRestoreGate::Resume) => DormantStoreDuty::Clear,
+            Ok(_) => DormantStoreDuty::Owes,
+            Err(error) => not_known(DormantStoreRead::ChildGate, error.to_string()),
+        }
     }
 
     /// Keep, beside the record of the dormant store at `path`, what one
@@ -15466,6 +15723,41 @@ impl MobMcpState {
     pub async fn handle_for(&self, mob_id: &MobId) -> Result<MobHandle, MobError> {
         self.ensure_restored().await?;
         self.managed_handle(mob_id).await
+    }
+
+    /// The console-bound handle of the mob `mob_id` when the hosted set
+    /// manages that mob now, and `None` otherwise. It never loads a mob:
+    /// it reads the set's record of the mob once, opens no store, waits for
+    /// no unload and re-attempts no restore. A caller that walks the mobs
+    /// the set listed asks here, not [`Self::handle_for`], when it must not
+    /// load a mob that was put to sleep since the list was read.
+    ///
+    /// `None` for a mob that is known and not loaded (or whose load is under
+    /// way), for one whose idle unload is admitted and not answered yet
+    /// (its handle is not handed out, as in [`Self::mob_handles_snapshot`]),
+    /// for a held or quarantined one, and for an id the set does not know.
+    /// A destroyed mob the set still manages, whose destroy is not complete
+    /// and whose actor may still run, is handed out, as [`Self::handle_for`]
+    /// hands it out: [`Self::mob_handles_snapshot`] is the read that
+    /// withholds it.
+    ///
+    /// Like every read of the set it takes the set's census first; that is
+    /// the set's own start and loads no mob for this call. A handle is valid
+    /// when it is handed out and is not held for its caller (see
+    /// [`Self::handle_for`]).
+    pub async fn handle_if_managed(&self, mob_id: &MobId) -> Result<Option<MobHandle>, MobError> {
+        self.ensure_restored().await?;
+        let hosted = self.hosted.read().await;
+        Ok(match hosted.hosted(mob_id) {
+            hosted_set::Hosted::Managed(store) => store.handle().map(|handle| {
+                handle
+                    .clone()
+                    .with_command_authority(CommandAuthority::principal(
+                        self.console_principal.clone(),
+                    ))
+            }),
+            _ => None,
+        })
     }
 
     /// [`Self::handle_for`] for a call a stopped mob refuses as work: a send
@@ -46281,6 +46573,115 @@ mod tests {
             assert_eq!(second.dormant_creation, host_created);
         }
 
+        /// A dormant store whose judgement is not known at the sweep's
+        /// first ask (a read of it failed) is not loaded for that: the
+        /// sweep asks it again, the second ask reads it as a store a load
+        /// owes nothing, and the mob stays not loaded.
+        #[tokio::test]
+        async fn a_dormant_store_the_sweep_could_not_read_once_is_asked_again_and_not_loaded() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["sweep-unread-once"]).await;
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+
+            lazy.dormant_duty_faults
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            let sweep = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
+
+            assert!(
+                sweep.loaded.is_empty(),
+                "a read that failed once loads no mob: {:?}",
+                sweep.loaded
+            );
+            assert!(sweep.torn_down.is_empty(), "{:?}", sweep.torn_down);
+            assert_eq!(
+                lazy.dormant_duty_faults
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the store was asked again after the failed read"
+            );
+            let after = inventory(&lazy).await;
+            assert_eq!(after.dormant, mobs, "the mob is still not loaded");
+            assert!(managed_ids(&after).is_empty(), "{:?}", managed_ids(&after));
+            assert_eq!(
+                after.dormant_creation,
+                BTreeMap::from([(mobs[0].clone(), meerkat_mob::MobProvenance::Host)]),
+                "the ask that answered read who created the mob, as the sweep's read does"
+            );
+        }
+
+        /// A dormant store whose judgement stays not known for every ask
+        /// the sweep makes is loaded once, after the last ask and not
+        /// before: a store that cannot be read is quarantined by its load
+        /// and by nothing else. The sweep says which read stayed not known
+        /// and how many times it asked.
+        #[tokio::test]
+        async fn a_dormant_store_the_sweep_could_never_read_is_loaded_once_after_its_last_ask() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["sweep-never-read"]).await;
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+
+            // One fewer failed read than the sweep asks: the last ask reads
+            // the store, and nothing was loaded on the way.
+            lazy.dormant_duty_faults
+                .store(DORMANT_STORE_ASKS - 1, std::sync::atomic::Ordering::SeqCst);
+            let sweep = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
+            assert!(
+                sweep.loaded.is_empty(),
+                "no ask before the last one loads the mob: {:?}",
+                sweep.loaded
+            );
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+
+            // Every ask fails: the store is loaded once, with its cause.
+            lazy.dormant_duty_faults
+                .store(DORMANT_STORE_ASKS, std::sync::atomic::Ordering::SeqCst);
+            let sweep = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
+            assert_eq!(
+                sweep.loaded,
+                vec![(
+                    mobs[0].clone(),
+                    DormantSweepLoad::StayedNotKnown {
+                        read: DormantStoreRead::EventLog,
+                        asks: DORMANT_STORE_ASKS,
+                    }
+                )],
+                "the store is loaded once, after the last ask, and the sweep says why"
+            );
+            assert_eq!(
+                lazy.dormant_duty_faults
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the store was asked as many times as the sweep asks, and no more"
+            );
+            let after = inventory(&lazy).await;
+            assert_eq!(
+                managed_ids(&after),
+                mobs,
+                "a store that can be read after all is served by its load"
+            );
+        }
+
+        /// The waits between two asks of one dormant store grow: one, two,
+        /// four and eight units, fifteen in all for the asks the sweep
+        /// makes.
+        #[test]
+        fn the_waits_between_two_asks_of_a_dormant_store_grow() {
+            let unit = Duration::from_secs(1);
+            let waits: Vec<Duration> = (1..DORMANT_STORE_ASKS)
+                .map(|asked| dormant_store_reask_wait(unit, asked))
+                .collect();
+            assert_eq!(
+                waits,
+                [1, 2, 4, 8].map(Duration::from_secs).to_vec(),
+                "the waits after the first, second, third and fourth ask"
+            );
+            assert_eq!(DORMANT_STORE_REASK_UNIT, unit);
+        }
+
         /// A mob this state loaded keeps who created it once it is unloaded
         /// again: the load's own open read it, no sweep ran, and no store
         /// is opened for the listing.
@@ -46851,6 +47252,98 @@ mod tests {
                 events_json(&polled),
                 "the page starts with what the mob answered while it was managed"
             );
+            assert_eq!(
+                pass.await.expect("the unload pass"),
+                vec![mob_id.clone()],
+                "the unload ends as it would have"
+            );
+            assert_eq!(inventory(&lazy).await.dormant, vec![mob_id]);
+        }
+
+        /// The handle of one mob is read without a load: the managed mob's
+        /// handle while the set manages it, and none once the mob was put to
+        /// sleep, with no store opened and the mob still not loaded. An id
+        /// the set does not know is answered none too.
+        #[tokio::test]
+        async fn the_handle_of_one_mob_is_read_only_while_the_set_manages_it_and_loads_nothing() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let lazy = lazy_state(&svc, root.path());
+            let mob_id = lazy
+                .mob_create_definition(explicit_definition("handle-if-managed"))
+                .await
+                .expect("create the mob");
+
+            let managed = lazy
+                .handle_if_managed(&mob_id)
+                .await
+                .expect("the read of a managed mob");
+            assert_eq!(
+                managed.as_ref().map(|handle| handle.mob_id().clone()),
+                Some(mob_id.clone()),
+                "a managed mob's handle is handed out"
+            );
+            drop(managed);
+
+            assert_eq!(
+                lazy.unload_idle_mobs().await,
+                vec![mob_id.clone()],
+                "the idle mob unloads"
+            );
+            let opens = lazy.store_opens_for_test();
+            let asleep = lazy
+                .handle_if_managed(&mob_id)
+                .await
+                .expect("the read of a mob that is not loaded");
+            assert!(asleep.is_none(), "no handle of a mob that is not loaded");
+            assert_eq!(
+                lazy.store_opens_for_test(),
+                opens,
+                "the read opened no store"
+            );
+            let after = inventory(&lazy).await;
+            assert_eq!(after.dormant, vec![mob_id], "the mob is still not loaded");
+            assert!(
+                managed_ids(&after).is_empty(),
+                "the read loaded no mob: {:?}",
+                managed_ids(&after)
+            );
+
+            let unknown = lazy
+                .handle_if_managed(&MobId::from("no-such-mob"))
+                .await
+                .expect("the read of an id the set does not know");
+            assert!(unknown.is_none(), "no handle for an id no mob has");
+        }
+
+        /// A mob whose idle unload is admitted and not answered is not
+        /// handed out by the read that loads nothing, and the read does not
+        /// wait for the unload: the unload ends as it would have, and the
+        /// mob is then not loaded.
+        #[tokio::test]
+        async fn the_handle_of_a_mob_whose_unload_is_in_flight_is_not_handed_out_or_waited_for() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let lazy = lazy_state(&svc, root.path());
+            let mob_id = lazy
+                .mob_create_definition(explicit_definition("handle-while-unloading"))
+                .await
+                .expect("create the mob");
+
+            let question = hold_at(&lazy, "unload question");
+            let pass = unload_pass(&lazy);
+            wait_until_reached(&question).await;
+            let unloading =
+                tokio::time::timeout(Duration::from_secs(10), lazy.handle_if_managed(&mob_id))
+                    .await
+                    .expect("the read does not wait for the unload")
+                    .expect("the read of a mob whose unload is in flight");
+            assert!(
+                unloading.is_none(),
+                "no handle of a mob whose idle unload is admitted"
+            );
+            question.release.notify_one();
+
             assert_eq!(
                 pass.await.expect("the unload pass"),
                 vec![mob_id.clone()],

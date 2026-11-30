@@ -19446,6 +19446,10 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod lineage_rows;
 
+    // The wake lifecycle of the WorkGraph Flow reconciler.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod workgraph_flow_reconciler_rows;
+
     /// Debug-stack budget for the console observation path.
     ///
     /// Hosts call `mob_handles_snapshot` deep inside request handlers on a
@@ -20028,7 +20032,12 @@ mod tests {
         notify: Arc<Notify>,
     }
 
-    struct MockInjector;
+    /// Answers every subscribed interaction with "ok", at once unless the
+    /// service that made it was given a delay
+    /// (`MockSessionSvc::set_interaction_answer_delay_ms`).
+    struct MockInjector {
+        answer_after: Duration,
+    }
 
     impl EventInjector for MockInjector {
         fn inject(
@@ -20066,7 +20075,11 @@ mod tests {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let interaction_id = InteractionId(uuid::Uuid::new_v4());
             let interaction_id_for_task = interaction_id;
+            let answer_after = self.answer_after;
             tokio::spawn(async move {
+                if !answer_after.is_zero() {
+                    sleep(answer_after).await;
+                }
                 let _ = tx
                     .send(AgentEvent::InteractionComplete {
                         interaction_id: interaction_id_for_task,
@@ -20454,6 +20467,9 @@ mod tests {
         last_start_turn: RwLock<Option<(SessionId, String)>>,
         counter: AtomicU64,
         start_turn_delay_ms: AtomicU64,
+        /// How long a subscribed interaction (a Flow step's turn) takes to
+        /// answer. Zero, the default, answers at once.
+        interaction_answer_delay_ms: AtomicU64,
         start_turn_calls: AtomicU64,
         /// Sessions created or revived through the actor-slot path, the one
         /// every member activation takes.
@@ -20577,6 +20593,7 @@ mod tests {
                 last_start_turn: RwLock::new(None),
                 counter: AtomicU64::new(0),
                 start_turn_delay_ms: AtomicU64::new(0),
+                interaction_answer_delay_ms: AtomicU64::new(0),
                 start_turn_calls: AtomicU64::new(0),
                 session_activations: AtomicU64::new(0),
                 persisted_full_loads: AtomicU64::new(0),
@@ -20713,6 +20730,9 @@ mod tests {
                 counter: AtomicU64::new(self.counter.load(Ordering::Relaxed)),
                 start_turn_delay_ms: AtomicU64::new(
                     self.start_turn_delay_ms.load(Ordering::Relaxed),
+                ),
+                interaction_answer_delay_ms: AtomicU64::new(
+                    self.interaction_answer_delay_ms.load(Ordering::Relaxed),
                 ),
                 start_turn_calls: AtomicU64::new(0),
                 session_activations: AtomicU64::new(0),
@@ -20949,6 +20969,21 @@ mod tests {
 
         fn set_turn_delay_ms(&self, delay_ms: u64) {
             self.start_turn_delay_ms.store(delay_ms, Ordering::Relaxed);
+        }
+
+        /// Make every subscribed interaction created from here on answer
+        /// after `delay_ms`: a Flow step's turn then takes that long.
+        fn set_interaction_answer_delay_ms(&self, delay_ms: u64) {
+            self.interaction_answer_delay_ms
+                .store(delay_ms, Ordering::Relaxed);
+        }
+
+        fn mock_injector(&self) -> MockInjector {
+            MockInjector {
+                answer_after: Duration::from_millis(
+                    self.interaction_answer_delay_ms.load(Ordering::Relaxed),
+                ),
+            }
         }
 
         fn session_activation_count(&self) -> u64 {
@@ -21229,7 +21264,7 @@ mod tests {
             if !self.sessions.read().await.contains_key(session_id) {
                 return None;
             }
-            Some(Arc::new(MockInjector))
+            Some(Arc::new(self.mock_injector()))
         }
 
         async fn interaction_event_injector(
@@ -21239,7 +21274,7 @@ mod tests {
             if !self.sessions.read().await.contains_key(session_id) {
                 return None;
             }
-            Some(Arc::new(MockInjector))
+            Some(Arc::new(self.mock_injector()))
         }
     }
 

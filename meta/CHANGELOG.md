@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Breaking
-
-- Meta Python SDK: `DispatchInput.connector(content, correlation_id=cid)` now raises `ValueError` when constructing the input. Previously the helper returned an input; dispatch with only a correlation ID was refused later. Code that handled only the dispatch refusal must now handle the error at construction. The gateway key-pair rule and wire format are unchanged.
-
 ### Added
 
 - Rust: `identity_creation::OwnedMobs` gains the provided method `read_ending_with_archive_of`, which the seam now asks. It answers an `OwnedMobsRead`: `ending_with_archive`, the session's mobs that end with its archive and are not quarantined; `quarantined`, the ones whose store is quarantined, each an `OwnedMobQuarantined { mob, class }`; and `not_known`, the mobs the launch knows whose owner it could not read, each an `OwnedMobNotKnown { mob, cause }` (`OwnedMobNotKnownCause`: `Quarantined { class }`, `ForeignSchema`, `ReadFailed`). As provided it calls `ending_with_archive_of` and answers no mob as quarantined or unread, so an existing implementation compiles and behaves as before.
@@ -19,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Meta Python SDK: `DispatchInput.connector` accepts `idempotency_key` beside `correlation_id`, so a keyed connector input can be built with the helper. The helper builds what it is given; a dispatch that carries one of the two keys without the other is refused by the gateway, as before.
 - Mob announcements, delivery handling: an item whose input was abandoned with the reason `resumed_run_failed` is held under `redeliver` and under `hold`, also when the run's failure receipt is present. The runtime stores that reason for an input bound by a run that resumed from its committed rounds after a restart, when the resumed run then fails in one of these ways (its dispatch refused before the session's turn started, an ordinary apply failure the executor answered, a request refused with nothing applied, or a turn the runtime could not prepare); the input's receipt is the failed run's own (`abandoned_with_error`, with the run's failure), and the public status of the input reads `abandoned` and carries neither the reason nor the failure. `handling.cause` is the receipt's completion type and does not name the reason; should the input have no receipt, it is `resumed_run_failed`. The reason does not say that the turn did not run: the run had committed at least one round with the input before it failed. Under `report` the item is recorded and counted only. A cancelled resumed run does not get this reason, nor does one whose failure the session service answers with a stop or whose failure requires the runtime's teardown (the last two read from the source, not run); what the runtime does here is stated from its own tests and source and has not been run end to end through a gateway. An input abandoned for a reason this Meta does not know, or ended with an outcome type it does not know, reads `unknown` whatever its receipt says of how the turn ended (completed or failed), and without a receipt: nothing of it is redelivered or held, and it never counts as handled. While its receipt waits on a callback, it reads `pending`. A receipt that says the outcome is unknown holds the item, whatever reason or outcome type stands beside it.
 - The decision verbs (`meta/decisions/list`, `get`, `rendering`, `present`,
   `decide` and `withdraw` on the stdio gateway, and the Console's
@@ -256,8 +253,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Upgrade notes
 
 - A host that speaks JSON-RPC to the stdio gateway itself, never calls `meta/decisions/list`, and treats a notification it does not expect as an error now receives a `meta/decisions/notice` for each durable decision the runtime opens and for each one already open when it connects: ignore the notification, or read it. The sentence "a host that never lists decisions receives no notices" no longer holds. Hosts on the SDKs see no change unless they registered a notice handler.
-
-- For a keyed connector input, use `DispatchInput.connector(content, correlation_id=cid, idempotency_key=key)`. For an unkeyed input, use `DispatchInput.connector(content)`. Supply both values or neither. The old helper had no `idempotency_key` parameter; passing only that new parameter raises `ValueError` in the updated helper. Existing paired inputs built with the full `DispatchInput` constructor need no change.
 
 ## [0.9.19] - 2026-11-26
 

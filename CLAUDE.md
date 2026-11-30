@@ -874,7 +874,20 @@ and its CI must be green before a release tag (`require_ci_green`):
   reader row there, and a push with no `main-unit` gets reader rows for
   lib, bin and example targets. A reader that needs live-provider
   credentials (`integration-real-tests`, `openai-live-e2e`) runs in no CI
-  lane (`reader_not_run`, printed by the gate). In-crate documentation the
+  lane (`reader_not_run`, printed by the gate). A library reader row of a
+  package whose library test binary compiles in parts
+  (`UNIT_SPLIT_PACKAGES`: meerkat-meta) builds the part that holds its
+  tests, never the whole binary: the planner reads the part from the
+  inventory's sources and the part list and adds the split and part
+  features (`reader meta:lib part 1 of 3`); a reader with no named tests
+  becomes the unit lane's own part rows; a source outside the library's
+  source directory keeps the whole binary and the plan names it
+  (`reader_whole_library`, also in the summary line; the lanes self-test
+  pins the count at 0). The guard fails a named test none of its part rows
+  compiles and a part row that would select no test. A row of this lane
+  whose packages name meerkat-meta
+  gets the unit jobs' steps for such a row: swap before the build, one
+  build job, the memory readings after it. In-crate documentation the
   crate compiles in (`include_str!` of
   its `skills/*/SKILL.md`) is a build input of that crate.
   The unit lanes run `--lib --bins` only; `closure-tests` runs the
@@ -1025,7 +1038,8 @@ and its CI must be green before a release tag (`require_ci_green`):
   runner queue excluded) and a 1200-second
   push-to-terminal runaway ceiling (the owner's cap is 20 minutes from the
   start of the pre-push hook, which takes about a minute) (each lane timed from the start of the
-  run attempt it ran in, runner queue on its path excluded); an
+  run attempt it ran in, runner queue on its path and a wait of 30 s or more
+  before the attempt's first job was created excluded); an
   exact-profile lane the plan ran only because the change touched its
   inputs or changed its definition (`guard_lane_reasons`) is outside both
   budgets, still required, bounded by its own timeout-minutes and named in

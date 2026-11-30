@@ -206,7 +206,7 @@ mod tests {
                 self.contexts
                     .lock()
                     .expect("contexts")
-                    .push(request.messages.to_vec());
+                    .push(request.messages.clone());
                 let prompt = opening_prompt(request);
                 let search_word = prompt
                     .as_deref()

@@ -6694,9 +6694,10 @@ plain announcement, it is `on_unhandled` in
 
 An input bound by a run that resumed from its committed rounds after a
 restart is stored abandoned with the reason `resumed_run_failed` when the
-resumed run then fails and the session keeps serving: its dispatch was
-refused before the session's turn started, the executor answered an
-ordinary apply failure, or the request was refused with nothing applied.
+resumed run then fails in one of these ways: its dispatch was refused
+before the session's turn started, the executor answered an ordinary apply
+failure, the request was refused with nothing applied, or the runtime could
+not prepare its turn.
 Its receipt is the failed run's own (`abandoned_with_error`, with the run's
 failure). The public status of such
 an input reads `abandoned` and carries neither the reason nor the failure.

@@ -456,9 +456,18 @@ bins in `main-unit`; a test target that needs other features (such as
 xtask's `machine-authority` contracts or the `gpt-live-replay` suite) gets
 a reader row with them, and a push with no `main-unit` (no Rust-relevant
 path, such as a docs-only push) gets reader rows for the lib, bin and
-example targets. Such a row can build meerkat-meta's whole library test
-binary for the tests that read a file (`reader meta:lib`, for a push that
-changes only the Console's Vite configuration); the `integration` job
+example targets. A library reader row of a package whose library test
+binary compiles in parts (meerkat-meta) builds a part, not the whole
+binary: it adds the split feature and the feature of the part that holds
+its tests, read from the inventory's sources and the part list
+(`reader meta:lib part 1 of 3`, for a push that changes only the Console's
+Vite configuration); readers of several parts are one row per part, and a
+reader with no named tests becomes the unit lane's own part rows. A source
+outside the library's source directory keeps the whole binary, and the plan
+names it (`reader_whole_library`, also in its summary line; none today).
+The guard fails a named test that none of its part rows compiles and a part
+row that compiles none of its tests, so no part row selects zero tests. The
+`integration` job
 gives a row whose packages name meerkat-meta the unit jobs' steps for it: 12 GiB of
 swap before the build, one build job, and the memory readings after it. A
 reader whose features need live-provider credentials

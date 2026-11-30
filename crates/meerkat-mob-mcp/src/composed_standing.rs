@@ -893,11 +893,24 @@ mod tests {
             json!(["owned_mob_members_unread"]),
             "{moved}"
         );
+        // Nothing was composed: the answer is the mob's own and has no mark.
+        assert!(moved.get("composed").is_none(), "{moved}");
 
         composed_idle(&state, &launch, "the read after it, nothing moving").await;
         let again = composed_words(&state, &launch).await;
         println!("ROW the read after it, nothing moving: {again}");
         assert_eq!(again["standing"], json!("idle"), "{again}");
+        // The composed idle says that it is composed, and keeps the mob's
+        // own answer beside its own counts.
+        assert_eq!(
+            again["composed"],
+            json!({
+                "own_standing": "unknown",
+                "own_causes": ["owned_mob_members_unread"],
+            }),
+            "{again}"
+        );
+        assert!(again["counts"].is_object(), "{again}");
 
         for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
             if state.mob_destroy(&mob_id).await.is_err() {
@@ -1331,6 +1344,81 @@ mod tests {
             compose(&differs)
         );
         assert_eq!(compose(&differs), None);
+    }
+
+    /// THE WORDS OF A COMPOSED ANSWER, on the wire and in the view a tool
+    /// result carries: the composed word, no cause and no reason, the mob's
+    /// own counts, and the mark with the mob's own answer in it. The view's
+    /// sentence says that the answer covers the mobs the members own. The
+    /// mob's own answers carry no mark and keep their own sentences.
+    #[tokio::test]
+    async fn the_words_of_a_composed_answer_carry_the_mark_and_the_mobs_own_counts() {
+        let quiet = &quiet().await;
+        let mob_id = MobId::from("planner");
+        let own = owned_unread(quiet, 1);
+        let own_wire = json!(MobStandingWords::of_observation(&own).into_wire(&mob_id));
+        println!("ROW the mob's own answer: {own_wire}");
+        assert_eq!(own_wire["standing"], json!("unknown"), "{own_wire}");
+        assert_eq!(
+            own_wire["causes"],
+            json!(["owned_mob_members_unread"]),
+            "{own_wire}"
+        );
+        assert!(own_wire.get("composed").is_none(), "{own_wire}");
+
+        for (composed, word, says) in [
+            (
+                ComposedStanding::Idle,
+                "idle",
+                "in this mob or in the mobs its members own on this host",
+            ),
+            (
+                ComposedStanding::Busy,
+                "busy",
+                "in a mob that a member of this mob owns on this host",
+            ),
+        ] {
+            let wire = json!(MobStandingWords::composed(&own, composed).into_wire(&mob_id));
+            println!("ROW composed {word}, on the wire: {wire}");
+            assert_eq!(
+                wire,
+                json!({
+                    "mob_id": "planner",
+                    "standing": word,
+                    "counts": own_wire["counts"],
+                    "composed": {
+                        "own_standing": "unknown",
+                        "own_causes": ["owned_mob_members_unread"],
+                    },
+                })
+            );
+            let view = json!(MobStandingWords::composed(&own, composed).into_view());
+            println!("ROW composed {word}, in the view: {view}");
+            assert_eq!(view["standing"], json!(word), "{view}");
+            assert_eq!(view["composed"], wire["composed"], "{view}");
+            assert_eq!(view["counts"], wire["counts"], "{view}");
+            assert!(view.get("causes").is_none(), "{view}");
+            assert!(view.get("reason").is_none(), "{view}");
+            assert!(
+                view["sentence"].as_str().is_some_and(
+                    |sentence| sentence.contains(says) && sentence.contains("own observation")
+                ),
+                "{view}"
+            );
+        }
+
+        // The mob's own idle and busy: no mark, and the sentence of the
+        // mob's own answer.
+        for own in [*quiet, busy(quiet)] {
+            let view = json!(MobStandingWords::of_observation(&own).into_view());
+            assert!(view.get("composed").is_none(), "{view}");
+            assert!(
+                view["sentence"]
+                    .as_str()
+                    .is_some_and(|sentence| !sentence.contains("members own")),
+                "{view}"
+            );
+        }
     }
 
     /// A MOB ENTERS A READ ONCE. The walk gives each mob that was found

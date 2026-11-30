@@ -626,7 +626,10 @@ pub const MOB_STANDING_ANSWER_BOUND: std::time::Duration = std::time::Duration::
 /// so that a tool result and a wire answer say the same. The words are the
 /// wire's ([`wire_mob_standing`]); the sentence is for a reader. `idle` is
 /// said only where the observation itself says idle: a quiet running mob
-/// whose evidence was not all read reads `unknown` with each cause.
+/// whose evidence was not all read reads `unknown` with each cause. The one
+/// answer that is not the mob's own observation carries `composed`: the
+/// surface that hosts the mob read it together with the mobs its members
+/// own ([`MobMcpState::mob_standing`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct MobStandingView {
@@ -648,6 +651,11 @@ pub struct MobStandingView {
     /// actor answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counts: Option<meerkat_contracts::WireMobStandingCounts>,
+    /// Present exactly when the surface composed `standing` (`idle` or
+    /// `busy`) over the mobs the mob's members own, with what the mob's own
+    /// observation said; absent when `standing` is the mob's own answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composed: Option<meerkat_contracts::WireMobStandingComposed>,
     /// The same answer as one sentence.
     pub sentence: String,
 }
@@ -658,6 +666,8 @@ struct MobStandingWords {
     reason: Option<meerkat_contracts::WireMobStandingReason>,
     causes: Vec<meerkat_contracts::WireMobUnknownCause>,
     counts: Option<meerkat_contracts::WireMobStandingCounts>,
+    /// The mark of a composed answer: see [`Self::composed`].
+    composed: Option<meerkat_contracts::WireMobStandingComposed>,
 }
 
 impl MobStandingWords {
@@ -667,6 +677,7 @@ impl MobStandingWords {
             reason: None,
             causes: Vec::new(),
             counts: None,
+            composed: None,
         }
     }
 
@@ -678,6 +689,7 @@ impl MobStandingWords {
             reason: None,
             causes: vec![cause],
             counts: None,
+            composed: None,
         }
     }
 
@@ -780,6 +792,7 @@ impl MobStandingWords {
                 parked_admission: count(observation.busy.parked_admission),
                 foreground_owners: count(observation.busy.foreground_owners),
             }),
+            composed: None,
         }
     }
 
@@ -787,12 +800,16 @@ impl MobStandingWords {
     /// members of the mobs its members own, once the surface that hosts
     /// those mobs read them too ([`MobMcpState::mob_standing`]): `idle` or
     /// `busy` in place of `unknown`, with no cause. The counts stay the
-    /// mob's own, as its actor counted them.
+    /// mob's own, as its actor counted them, and the answer carries the
+    /// mark of a composed answer with the mob's own words in it (its
+    /// standing and its causes), so the two answers are told apart and the
+    /// mob's own is not lost. No other answer carries the mark.
     fn composed(
         observation: &meerkat_mob::MobIdleObservation,
         composed: composed_standing::ComposedStanding,
     ) -> Self {
         use meerkat_contracts::WireMobStanding as Word;
+        let own = Self::of_observation(observation);
         Self {
             standing: match composed {
                 composed_standing::ComposedStanding::Idle => Word::Idle,
@@ -800,7 +817,11 @@ impl MobStandingWords {
             },
             reason: None,
             causes: Vec::new(),
-            ..Self::of_observation(observation)
+            counts: own.counts,
+            composed: Some(meerkat_contracts::WireMobStandingComposed {
+                own_standing: own.standing,
+                own_causes: own.causes,
+            }),
         }
     }
 
@@ -812,6 +833,20 @@ impl MobStandingWords {
             meerkat_contracts::WireMobStandingReason::as_str,
         );
         match &self.standing {
+            Word::Busy if self.composed.is_some() => {
+                "Work is in flight in a mob that a member of this mob owns on this host. \
+                 Nothing was counted in flight in this mob itself: by its own observation it \
+                 reads unknown, because it does not read the mobs its members own."
+                    .to_string()
+            }
+            Word::Idle if self.composed.is_some() => {
+                "Nothing is in flight in this mob or in the mobs its members own on this host: \
+                 the host read them together, everything it looked at was read and held still, \
+                 and they are idle now. By its own observation alone this mob reads unknown, \
+                 because it does not read the mobs its members own. It may be busy again when \
+                 you next act."
+                    .to_string()
+            }
             Word::Busy => "Work is in flight or owed in this mob.".to_string(),
             Word::Idle => "Nothing is in flight in this mob, and everything this read looks at \
                            was read and held still: the mob is idle now. It may be busy again \
@@ -878,6 +913,7 @@ impl MobStandingWords {
             reason: self.reason,
             causes: self.causes,
             counts: self.counts,
+            composed: self.composed,
         }
     }
 
@@ -888,6 +924,7 @@ impl MobStandingWords {
             reason: self.reason,
             causes: self.causes,
             counts: self.counts,
+            composed: self.composed,
         }
     }
 }

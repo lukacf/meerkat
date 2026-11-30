@@ -11,7 +11,9 @@
 //! `unknown` with the cause in every other case: an owned mob that stands
 //! stopped, closed, finished or unknown, or an operation no owned mob
 //! accounts for, also beside a busy one. The mob's own observation is not
-//! changed by it.
+//! changed by it, and an answer the surface composed says so: it carries
+//! `composed`, with the mob's own answer in it, beside the mob's own counts.
+//! An answer that is the mob's own carries no such member.
 //!
 //! Every row seats its members on the production persistent session service
 //! with a runtime adapter and prints each answer as the wire carries it.
@@ -103,7 +105,7 @@ impl Scene {
                 is_idle,
             )
             .await;
-        assert_eq!(at_rest["counts"], zero_counts(), "{at_rest}");
+        assert_own_idle(&at_rest, "before any mob is owned");
         scene
     }
 
@@ -386,7 +388,7 @@ impl Scene {
                 is_unknown_with_the_cause(answered)
             })
             .await;
-        assert_eq!(unknown["counts"], zero_counts(), "{when}: {unknown}");
+        assert_eq!(unknown, the_mobs_own_unknown(mob), "{when}");
         for _ in 0..5 {
             assert_eq!(self.standing(mob).await, unknown, "{when}: asked again");
         }
@@ -407,12 +409,57 @@ fn is_unknown_with_the_cause(answered: &Value) -> bool {
         && answered["causes"] == json!(["owned_mob_members_unread"])
 }
 
+/// The mark of an answer the surface composed: beside the composed word,
+/// what the mob's own observation said.
+fn the_mark() -> Value {
+    json!({
+        "own_standing": "unknown",
+        "own_causes": ["owned_mob_members_unread"],
+    })
+}
+
+/// The whole answer of a mob that reads `unknown` with exactly
+/// `owned_mob_members_unread` and that nothing composed: the mob's own
+/// words and counts, and no mark. Every case that composes nothing answers
+/// these bytes.
+fn the_mobs_own_unknown(mob: &MobId) -> Value {
+    json!({
+        "mob_id": mob.as_str(),
+        "standing": "unknown",
+        "causes": ["owned_mob_members_unread"],
+        "counts": zero_counts(),
+    })
+}
+
 /// An idle answer names no cause and no reason, and its counts are zero.
-fn assert_plain_idle(answered: &Value, when: &str) {
+fn assert_idle_words(answered: &Value, when: &str) {
     assert_eq!(answered["standing"], json!("idle"), "{when}: {answered}");
     assert!(answered.get("causes").is_none(), "{when}: {answered}");
     assert!(answered.get("reason").is_none(), "{when}: {answered}");
     assert_eq!(answered["counts"], zero_counts(), "{when}: {answered}");
+}
+
+/// The mob's own idle, as its actor observed it: no mark.
+fn assert_own_idle(answered: &Value, when: &str) {
+    assert_idle_words(answered, when);
+    assert!(answered.get("composed").is_none(), "{when}: {answered}");
+}
+
+/// An idle the surface composed: the mark, with the mob's own answer in it,
+/// and the mob's own counts.
+fn assert_composed_idle(answered: &Value, when: &str) {
+    assert_idle_words(answered, when);
+    assert_eq!(answered["composed"], the_mark(), "{when}: {answered}");
+}
+
+/// A busy the surface composed: no cause, no reason, the mark, and the
+/// mob's own counts, which are zero: the work is in a mob below.
+fn assert_composed_busy(answered: &Value, when: &str) {
+    assert_eq!(answered["standing"], json!("busy"), "{when}: {answered}");
+    assert!(answered.get("causes").is_none(), "{when}: {answered}");
+    assert!(answered.get("reason").is_none(), "{when}: {answered}");
+    assert_eq!(answered["counts"], zero_counts(), "{when}: {answered}");
+    assert_eq!(answered["composed"], the_mark(), "{when}: {answered}");
 }
 
 async fn call(
@@ -463,9 +510,9 @@ async fn a_mob_whose_member_owns_a_quiet_mob_stands_idle_through_the_surface() {
             is_idle,
         )
         .await;
-    assert_plain_idle(&composed, "the member owns a quiet mob");
+    assert_composed_idle(&composed, "the member owns a quiet mob");
     let helper_stands = scene.stands(&helper, "the quiet helper mob", is_idle).await;
-    assert_plain_idle(&helper_stands, "the quiet helper mob");
+    assert_own_idle(&helper_stands, "the quiet helper mob");
     // The composition is the surface's: the mob's own answer is as it was.
     scene
         .own_observation_names_the_owned_members(&launch, 1, "after the surface said idle")
@@ -479,7 +526,7 @@ async fn a_mob_whose_member_owns_a_quiet_mob_stands_idle_through_the_surface() {
             is_idle,
         )
         .await;
-    assert_plain_idle(&after, "after the destroy");
+    assert_own_idle(&after, "after the destroy");
     let own = scene.own_observation(&launch).await;
     assert_eq!(own.standing(), MobStanding::Idle, "{own:?}");
     scene.fixture.teardown().await;
@@ -507,6 +554,8 @@ async fn a_mob_whose_member_owns_a_busy_mob_stands_busy_through_the_surface() {
         .stands(&helper, "the helper mob, its member's turn held", is_busy)
         .await;
     assert_ne!(helper_held["counts"]["runs"], json!(0), "{helper_held}");
+    // The helper mob's busy is its own: no mark.
+    assert!(helper_held.get("composed").is_none(), "{helper_held}");
     let held = scene
         .stands(
             &launch,
@@ -517,8 +566,7 @@ async fn a_mob_whose_member_owns_a_busy_mob_stands_busy_through_the_surface() {
             },
         )
         .await;
-    assert!(held.get("causes").is_none(), "{held}");
-    assert!(held.get("reason").is_none(), "{held}");
+    assert_composed_busy(&held, "a turn held in the mob its member owns");
     scene
         .own_observation_names_the_owned_members(&launch, 1, "a turn held in the helper mob")
         .await;
@@ -531,7 +579,7 @@ async fn a_mob_whose_member_owns_a_busy_mob_stands_busy_through_the_surface() {
             is_idle,
         )
         .await;
-    assert_plain_idle(&after, "after the helper's turn ended");
+    assert_composed_idle(&after, "after the helper's turn ended");
     scene.fixture.teardown().await;
 }
 
@@ -573,7 +621,7 @@ async fn a_mob_whose_member_owns_a_mob_that_stands_unknown_stays_unknown_with_th
             is_idle,
         )
         .await;
-    assert_plain_idle(&after, "after the stray member ended");
+    assert_composed_idle(&after, "after the stray member ended");
     scene.fixture.teardown().await;
 }
 
@@ -609,7 +657,7 @@ async fn an_operation_no_owned_mob_accounts_for_keeps_the_mob_unknown_with_the_c
     let helper_stands = scene
         .stands(&helper, "the helper mob beside the stray member", is_idle)
         .await;
-    assert_plain_idle(&helper_stands, "the helper mob beside the stray member");
+    assert_own_idle(&helper_stands, "the helper mob beside the stray member");
 
     scene.ends_the_stray_member(&planner, &stray).await;
     let after = scene
@@ -619,7 +667,7 @@ async fn an_operation_no_owned_mob_accounts_for_keeps_the_mob_unknown_with_the_c
             is_idle,
         )
         .await;
-    assert_plain_idle(&after, "after the stray member ended");
+    assert_composed_idle(&after, "after the stray member ended");
     scene.fixture.teardown().await;
 }
 
@@ -651,7 +699,7 @@ async fn a_mob_owned_by_a_member_of_an_owned_mob_is_read_too() {
             is_idle,
         )
         .await;
-    assert_plain_idle(&helper_stands, "the helper mob owns a quiet mob");
+    assert_composed_idle(&helper_stands, "the helper mob owns a quiet mob");
     let composed = scene
         .stands(
             &launch,
@@ -659,17 +707,18 @@ async fn a_mob_owned_by_a_member_of_an_owned_mob_is_read_too() {
             is_idle,
         )
         .await;
-    assert_plain_idle(&composed, "two mobs deep, all quiet");
+    assert_composed_idle(&composed, "two mobs deep, all quiet");
 
     let (work, spec) = scene.holds_a_turn_of(&inner, "inner-one").await;
-    scene
+    let helper_busy = scene
         .stands(
             &helper,
             "the helper mob, a turn held in the innermost mob",
             is_busy,
         )
         .await;
-    scene
+    assert_composed_busy(&helper_busy, "the helper mob, the innermost turn held");
+    let launch_busy = scene
         .stands(
             &launch,
             "the launch's mob, a turn held in the innermost mob",
@@ -679,6 +728,7 @@ async fn a_mob_owned_by_a_member_of_an_owned_mob_is_read_too() {
             },
         )
         .await;
+    assert_composed_busy(&launch_busy, "the launch's mob, the innermost turn held");
 
     scene.ends_the_held_turn(work, spec).await;
     let after = scene
@@ -688,7 +738,7 @@ async fn a_mob_owned_by_a_member_of_an_owned_mob_is_read_too() {
             is_idle,
         )
         .await;
-    assert_plain_idle(&after, "after the innermost turn ended");
+    assert_composed_idle(&after, "after the innermost turn ended");
     scene.fixture.teardown().await;
 }
 
@@ -736,7 +786,7 @@ async fn a_mob_whose_member_owns_a_stopped_mob_stays_unknown_with_the_cause() {
             is_idle,
         )
         .await;
-    assert_plain_idle(&after, "after the helper mob resumed");
+    assert_composed_idle(&after, "after the helper mob resumed");
     scene.fixture.teardown().await;
 }
 
@@ -800,7 +850,7 @@ async fn a_mob_whose_member_owns_a_finished_mob_is_never_composed() {
         "ROW the launch's mob, the mob its member owns finished \
          ({answers_while_seated} answers while its member was still seated): {settled}"
     );
-    assert_plain_idle(&settled, "the finished mob's member gone");
+    assert_own_idle(&settled, "the finished mob's member gone");
     scene.fixture.teardown().await;
 }
 
@@ -879,10 +929,10 @@ async fn a_busy_owned_mob_beside_an_operation_nothing_accounts_for_keeps_the_mob
             },
         )
         .await;
-    assert_eq!(unknown["counts"], zero_counts(), "{unknown}");
+    assert_eq!(unknown, the_mobs_own_unknown(&launch));
 
     scene.ends_the_stray_member(&planner, &stray).await;
-    scene
+    let covered = scene
         .stands(
             &launch,
             "the launch's mob after the stray member ended, the turn still held",
@@ -892,6 +942,7 @@ async fn a_busy_owned_mob_beside_an_operation_nothing_accounts_for_keeps_the_mob
             },
         )
         .await;
+    assert_composed_busy(&covered, "the stray member ended, the turn still held");
 
     scene.ends_the_held_turn(work, spec).await;
     let after = scene
@@ -901,6 +952,6 @@ async fn a_busy_owned_mob_beside_an_operation_nothing_accounts_for_keeps_the_mob
             is_idle,
         )
         .await;
-    assert_plain_idle(&after, "after the helper's turn ended");
+    assert_composed_idle(&after, "after the helper's turn ended");
     scene.fixture.teardown().await;
 }

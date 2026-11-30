@@ -424,6 +424,21 @@ pub(crate) enum AgentMobLookupRefusal {
     Unshown(MobError),
 }
 
+/// Whether `error` is the store's own typed answer that it could not serve
+/// now ([`meerkat_mob::store::MobStoreError::Unavailable`]), as the store's
+/// failures are carried in a mob error (`MobError::from`). No other mob
+/// error is it, whatever its class or its text.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn is_store_unavailable(error: &MobError) -> bool {
+    matches!(
+        error,
+        MobError::StorageError(source) if matches!(
+            source.downcast_ref::<meerkat_mob::store::MobStoreError>(),
+            Some(meerkat_mob::store::MobStoreError::Unavailable(_))
+        )
+    )
+}
+
 /// Why one persisted mob store was quarantined: the class it gets, the mob
 /// id its store names (`None` when it could not be read), and the typed
 /// failure.
@@ -438,11 +453,19 @@ struct StoreQuarantine {
 impl StoreQuarantine {
     /// The store, or a record the restore reads before any resume, cannot
     /// be opened or read. A store whose records disagree among themselves is
-    /// refused typed instead.
+    /// refused typed instead. A store that answered that it could not serve
+    /// now (its typed `MobStoreError::Unavailable`: its database busy or
+    /// locked, its maintenance fence held by another holder) is not
+    /// unreadable: nothing is known to be wrong with it, so it is
+    /// `store_unavailable` and a later attempt may restore it. That holds
+    /// for the open as for every read before the resume.
     fn unreadable(error: MobError) -> Self {
         let class = match &error {
             MobError::IncarnationInconsistent { .. } | MobError::IncarnationDestroyed { .. } => {
                 meerkat_mob::MobQuarantineClass::ResumeRefused
+            }
+            error if is_store_unavailable(error) => {
+                meerkat_mob::MobQuarantineClass::StoreUnavailable
             }
             _ => meerkat_mob::MobQuarantineClass::StoreUnreadable,
         };
@@ -1256,17 +1279,10 @@ impl DormantStoreDuty {
 
     /// [`Self::of_failed_read`] for a failure answered as a mob error: the
     /// typed answer is a storage error that holds the store's
-    /// `Unavailable`, as the store's failures are carried
-    /// (`MobError::from`). No other mob error is it, whatever its class.
+    /// `Unavailable` ([`is_store_unavailable`]). No other mob error is it,
+    /// whatever its class.
     fn of_mob_error(read: DormantStoreRead, error: &MobError) -> Self {
-        let unavailable = matches!(
-            error,
-            MobError::StorageError(source) if matches!(
-                source.downcast_ref::<meerkat_mob::store::MobStoreError>(),
-                Some(meerkat_mob::store::MobStoreError::Unavailable(_))
-            )
-        );
-        Self::of_failed_read(read, unavailable, error.to_string())
+        Self::of_failed_read(read, is_store_unavailable(error), error.to_string())
     }
 }
 

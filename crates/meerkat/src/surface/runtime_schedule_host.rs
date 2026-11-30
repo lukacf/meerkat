@@ -1488,6 +1488,7 @@ mod tests {
             ),
             result: "scheduled exact actor B terminal".to_string(),
             structured_output: None,
+            no_action: None,
         };
         actor_a_publication
             .publish_interaction_terminals(std::slice::from_ref(&terminal))

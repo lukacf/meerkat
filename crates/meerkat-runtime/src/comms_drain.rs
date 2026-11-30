@@ -13238,6 +13238,7 @@ mod tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })),
         );
 
@@ -13246,6 +13247,7 @@ mod tests {
                 interaction_id: actual_id,
                 result,
                 structured_output,
+                no_action: _,
             } => {
                 assert_eq!(actual_id, interaction_id);
                 assert_eq!(result, "{\"answer\":42}");
@@ -13278,6 +13280,7 @@ mod tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })),
         );
 

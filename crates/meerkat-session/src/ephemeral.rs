@@ -1360,6 +1360,7 @@ mod session_event_stream_tests {
                                     interaction_id: meerkat_core::InteractionId::new(),
                                     result: "done".to_owned(),
                                     structured_output: None,
+                                    no_action: None,
                                 })
                                 .collect();
                             let (_, envelopes) = journal
@@ -9564,6 +9565,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
                     skill_diagnostics: None,
                     run_usage: None,
                     request_usage: Vec::new(),
+                    no_action: None,
                 },
                 actor_witness,
             ));
@@ -10488,6 +10490,7 @@ mod runtime_interaction_terminal_journal_tests {
             interaction_id: id,
             result: text.to_owned(),
             structured_output: None,
+            no_action: None,
         }
     }
 
@@ -13487,6 +13490,7 @@ mod runtime_turn_metadata_tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             }),
             machine_terminal_failure: Ok(Some(meerkat_core::TurnErrorMetadata::terminal(
                 meerkat_core::TurnTerminalCauseKind::ToolFailure,
@@ -13650,6 +13654,7 @@ mod runtime_turn_metadata_tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })
         }
 
@@ -13916,6 +13921,7 @@ mod runtime_turn_metadata_tests {
             interaction_id,
             result: "committed".to_owned(),
             structured_output: None,
+            no_action: None,
         };
         let first = service
             .publish_runtime_interaction_terminals_for_actor(
@@ -14077,6 +14083,7 @@ mod runtime_turn_metadata_tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })
         }
 
@@ -14568,6 +14575,7 @@ mod injected_context_turn_tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             }
         }
     }
@@ -15388,6 +15396,7 @@ mod admission_window_tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })
         }
 
@@ -16094,6 +16103,7 @@ mod archive_shutdown_drain_tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })
         }
 
@@ -17190,6 +17200,7 @@ mod inline_video_admission_tests {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })
         }
 

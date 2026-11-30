@@ -96,6 +96,7 @@ fn wire_run_result_required_fields() {
         extraction_error: None,
         schema_warnings: None,
         skill_diagnostics: None,
+        no_action: None,
     };
     let value = serde_json::to_value(&wire).unwrap();
 
@@ -127,6 +128,7 @@ fn wire_run_result_optional_omitted() {
         extraction_error: None,
         schema_warnings: None,
         skill_diagnostics: None,
+        no_action: None,
     };
     let value = serde_json::to_value(&wire).unwrap();
 
@@ -176,6 +178,7 @@ fn wire_run_result_roundtrip() {
         extraction_error: None,
         schema_warnings: None,
         skill_diagnostics: None,
+        no_action: None,
     };
 
     let json = serde_json::to_value(&wire).unwrap();
@@ -459,6 +462,7 @@ fn agent_event_all_variants_roundtrip() {
             .into(),
             terminal_cause_kind: None,
             assistant_message_id: None,
+            no_action: None,
         },
         AgentEvent::RunFailed {
             identity: Default::default(),
@@ -779,6 +783,7 @@ fn documented_event_catalog_covers_core_agent_event_discriminators() {
             usage: Usage::default().into(),
             terminal_cause_kind: None,
             assistant_message_id: None,
+            no_action: None,
         },
         AgentEvent::RunFailed {
             identity: Default::default(),
@@ -940,6 +945,7 @@ fn documented_event_catalog_covers_core_agent_event_discriminators() {
             .unwrap(),
             result: "ok".to_string(),
             structured_output: Some(serde_json::json!({"answer": 42})),
+            no_action: None,
         },
         AgentEvent::InteractionFailed {
             interaction_id: serde_json::from_value(serde_json::json!(
@@ -1197,6 +1203,7 @@ fn wire_run_result_from_run_result_conversion() {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
+        no_action: None,
     };
 
     let wire: WireRunResult = run.into();

@@ -144,6 +144,7 @@ impl CoreExecutor for CommittingExecutor {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             },
         )
         .with_session(Arc::new(self.session.clone()))

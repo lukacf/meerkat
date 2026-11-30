@@ -79,6 +79,7 @@ fn run_result(text: &str) -> RunResult {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
+        no_action: None,
     }
 }
 

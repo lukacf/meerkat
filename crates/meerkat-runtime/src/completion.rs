@@ -363,6 +363,9 @@ pub fn interaction_terminal_event(
             } else {
                 AgentEvent::InteractionComplete {
                     interaction_id,
+                    // What the agent declared stands beside the completion,
+                    // typed, for the party that sent the interaction.
+                    no_action: result.no_action,
                     result: result.text,
                     structured_output: result.structured_output,
                 }
@@ -372,6 +375,7 @@ pub fn interaction_terminal_event(
             interaction_id,
             result: String::new(),
             structured_output: None,
+            no_action: None,
         },
         CompletionOutcome::CallbackPending {
             tool_use_id,
@@ -2334,6 +2338,7 @@ mod tests {
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
+            no_action: None,
         }
     }
 

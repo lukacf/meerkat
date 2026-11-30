@@ -1142,6 +1142,7 @@ fn test_run_result_json_schema() {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
+        no_action: None,
     };
 
     let json = serde_json::to_value(&result).unwrap();
@@ -1501,6 +1502,7 @@ fn test_run_result_with_structured_output() {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
+        no_action: None,
     };
 
     let json = serde_json::to_value(&result).unwrap();
@@ -1529,6 +1531,7 @@ fn test_run_result_without_structured_output_skips_field() {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
+        no_action: None,
     };
 
     let json = serde_json::to_value(&result).unwrap();
@@ -3493,6 +3496,7 @@ fn run_result_null_structured_output_reads_back_as_present() {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
+        no_action: None,
     };
     let written = serde_json::to_vec(&result).unwrap();
     assert_eq!(

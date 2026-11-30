@@ -1371,6 +1371,11 @@ pub struct TurnStateSnapshot {
     pub llm_retry_attempt: u32,
     pub llm_retry_max_retries: u32,
     pub llm_retry_selected_delay_ms: u64,
+    /// The reason the agent declared for taking no action in this turn, as
+    /// the DSL recorded it. Set by `DeclareNoAction`, cleared on run start
+    /// and by every terminal other than a completed one. While it is set the
+    /// machine refuses to continue the turn past its next boundary.
+    pub no_action_reason: Option<crate::no_action::NoActionReason>,
 }
 
 /// The scalar facts of a [`TurnStateSnapshot`], read without its
@@ -1385,6 +1390,7 @@ pub struct TurnStateScalars {
     pub terminal_outcome: Option<TurnTerminalOutcome>,
     pub terminal_cause_kind: Option<TurnTerminalCauseKind>,
     pub extraction_attempts: u64,
+    pub no_action_reason: Option<crate::no_action::NoActionReason>,
 }
 
 impl TurnStateScalars {
@@ -1398,6 +1404,7 @@ impl TurnStateScalars {
             terminal_outcome: snapshot.terminal_outcome,
             terminal_cause_kind: snapshot.terminal_cause_kind,
             extraction_attempts: snapshot.extraction_attempts,
+            no_action_reason: snapshot.no_action_reason,
         }
     }
 }

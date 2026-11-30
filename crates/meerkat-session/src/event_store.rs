@@ -876,11 +876,13 @@ pub(crate) fn interaction_terminal_events_semantically_equal(
                 interaction_id: left_id,
                 result: left_result,
                 structured_output: left_structured,
+                no_action: None,
             },
             AgentEvent::InteractionComplete {
                 interaction_id: right_id,
                 result: right_result,
                 structured_output: right_structured,
+                no_action: None,
             },
         ) => {
             left_id == right_id
@@ -4959,6 +4961,7 @@ mod tests {
                 interaction_id,
                 result: result.to_string(),
                 structured_output: None,
+                no_action: None,
             },
         )
     }
@@ -6497,6 +6500,7 @@ mod tests {
                 interaction_id,
                 result: "done".to_string(),
                 structured_output: None,
+                no_action: None,
             },
         );
 
@@ -6525,6 +6529,7 @@ mod tests {
                 interaction_id: other_id,
                 result: "wrong identity".to_string(),
                 structured_output: None,
+                no_action: None,
             },
         );
 
@@ -6739,6 +6744,7 @@ mod tests {
                         interaction_id: duplicate_id,
                         result: "same".to_string(),
                         structured_output: None,
+                        no_action: None,
                     },
                 },
                 StoredEvent {
@@ -6752,6 +6758,7 @@ mod tests {
                         interaction_id: duplicate_id,
                         result: "same".to_string(),
                         structured_output: None,
+                        no_action: None,
                     },
                 },
             ],

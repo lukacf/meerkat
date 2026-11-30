@@ -3483,6 +3483,19 @@ where
         Ok(self.runtime_turn_authority()?.scalars().terminal_cause_kind)
     }
 
+    /// The declaration the turn's machine holds for the open or completed
+    /// turn: the reason the agent gave through the `no_action` tool. The
+    /// machine is its only owner; the loop never keeps a copy.
+    fn turn_no_action_declaration(
+        &self,
+    ) -> Result<Option<crate::no_action::NoActionDeclaration>, AgentError> {
+        Ok(self
+            .runtime_turn_authority()?
+            .scalars()
+            .no_action_reason
+            .map(crate::no_action::NoActionDeclaration::new))
+    }
+
     fn turn_extraction_attempts(&self) -> Result<u32, AgentError> {
         let scalars = self.runtime_turn_authority()?.scalars();
         u32::try_from(scalars.extraction_attempts).map_err(|_| {
@@ -6996,6 +7009,7 @@ where
             extraction_error: Some(extraction_error.clone()),
             schema_warnings: self.extraction_state.take_schema_warnings(),
             skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+            no_action: None,
         };
         self.save_session_best_effort(run_id).await?;
         self.emit_extraction_failed_event(&extraction_error, event_tx.as_ref())
@@ -7025,6 +7039,68 @@ where
             return Err(error);
         }
         Ok(())
+    }
+
+    /// End the turn whose tool batch declared no action, at the boundary the
+    /// batch reached, without another model request.
+    ///
+    /// The caller has resolved the batch and drained the boundary, and the
+    /// turn's machine holds `declaration`: it refuses `BoundaryContinue` from
+    /// here, so the only way forward is the completed boundary. The run ends
+    /// as an ordinary completion whose result carries the declaration; its
+    /// text is what the declaring assistant message said, empty when it said
+    /// nothing. `turns` counts the declaring model turn.
+    async fn complete_declared_no_action(
+        &mut self,
+        declaration: crate::no_action::NoActionDeclaration,
+        run_id: &RunId,
+        turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
+    ) -> Result<RunResult, AgentError> {
+        if self.turn_cancel_after_boundary()? {
+            // A cancel observed at this boundary wins: the machine ends the
+            // turn cancelled and drops the declaration with it.
+            let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
+                run_id: run_id.clone(),
+            })?;
+            self.execute_turn_effects(&t, turn_count, event_tx).await?;
+            self.save_session_best_effort(run_id).await?;
+            return self.build_result(turn_count + 1, tool_call_count).await;
+        }
+
+        let (text, assistant_message_id) = self
+            .session
+            .latest_assistant_message_text()
+            .unwrap_or_default();
+        self.run_result_assistant_message = assistant_message_id;
+        let mut result = RunResult {
+            text,
+            session_id: self.session.id().clone(),
+            usage: self.reported_session_usage(),
+            run_usage: self.run_usage_delta(),
+            request_usage: self.run_request_usage.clone(),
+            reasoning_effort: self.run_reasoning_effort.clone(),
+            turns: turn_count + 1,
+            tool_calls: tool_call_count,
+            terminal_cause_kind: None,
+            structured_output: None,
+            extraction_error: None,
+            schema_warnings: None,
+            skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+            no_action: Some(declaration),
+        };
+        self.run_completed_hooks_before_terminal(&mut result, run_id, turn_count, event_tx)
+            .await?;
+
+        let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
+            run_id: run_id.clone(),
+        })?;
+        self.execute_turn_effects(&t, turn_count, event_tx).await?;
+
+        self.commit_model_routing_handoff_and_save_session(run_id)
+            .await?;
+        Ok(result)
     }
 
     /// The session total as reported and as used for deltas: normalized so
@@ -7592,6 +7668,18 @@ where
                     // A cancel dispatched while the boundary hooks ran is
                     // observed before the machine decides the boundary.
                     self.observe_cancel_after_boundary_request(&run_id)?;
+                    if let Some(declaration) = self.turn_no_action_declaration()? {
+                        // The batch declared no action: the turn ends here.
+                        return self
+                            .complete_declared_no_action(
+                                declaration,
+                                &run_id,
+                                turn_count,
+                                tool_call_count,
+                                &event_tx,
+                            )
+                            .await;
+                    }
                     let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
                         run_id: run_id.clone(),
                     })?;
@@ -11156,12 +11244,29 @@ where
             .iter()
             .any(|r| r.wait_policy == crate::ops::WaitPolicy::Barrier);
 
+        // A declaration that the agent takes no action is not a session
+        // mutation: it goes to the turn's machine once the round's other
+        // effects are applied. The last declaration of a batch stands. A
+        // batch that suspends for an external callback carries none: the
+        // turn does not end there, and the agent can declare when it
+        // resumes.
+        let no_action_declared =
+            accumulated_session_effects
+                .iter()
+                .rev()
+                .find_map(|effect| match effect {
+                    crate::ops::SessionEffect::DeclareNoAction { reason } => Some(*reason),
+                    _ => None,
+                });
+
         // Apply state-mutating effects before ToolResults, but
         // defer transcript-producing assistant blocks until
         // after ToolResults so provider tool-call adjacency is
         // preserved.
-        let (post_tool_effects, pre_tool_effects): (Vec<_>, Vec<_>) =
-            accumulated_session_effects.into_iter().partition(|effect| {
+        let (post_tool_effects, pre_tool_effects): (Vec<_>, Vec<_>) = accumulated_session_effects
+            .into_iter()
+            .filter(|effect| !matches!(effect, crate::ops::SessionEffect::DeclareNoAction { .. }))
+            .partition(|effect| {
                 matches!(
                     effect,
                     crate::ops::SessionEffect::AppendAssistantBlocks { .. }
@@ -11242,6 +11347,15 @@ where
             // Pre-tool effects never append assistant messages (partitioned
             // above), so there are no images to publish from them.
             self.apply_session_effects(&pre_tool_effects, Some(ctx.run_id))?;
+        }
+        if !callback_batch_pending && let Some(reason) = no_action_declared {
+            // The turn's machine owns the declaration: it records the
+            // reason and from here on refuses to continue the turn past its
+            // next boundary.
+            self.apply_turn_input(TurnExecutionInput::DeclareNoAction {
+                run_id: ctx.run_id.clone(),
+                reason,
+            })?;
         }
         let tool_batch_produced_output = tool_results.iter().any(|result| !result.is_error)
             || post_tool_effects.iter().any(|effect| {
@@ -11389,6 +11503,20 @@ where
         // A cancel dispatched while the boundary hooks ran is observed before
         // the machine decides the boundary.
         self.observe_cancel_after_boundary_request(ctx.run_id)?;
+        if let Some(declaration) = self.turn_no_action_declaration()? {
+            // The batch declared no action: the turn ends here, without
+            // another model request.
+            return Ok(CallingLlmStep::Done(
+                self.complete_declared_no_action(
+                    declaration,
+                    ctx.run_id,
+                    ctx.turn_count,
+                    ctx.tool_call_count,
+                    ctx.event_tx,
+                )
+                .await,
+            ));
+        }
         let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
             run_id: ctx.run_id.clone(),
         })?;
@@ -11547,6 +11675,7 @@ where
                     extraction_error: Some(extraction_error.clone()),
                     schema_warnings: self.extraction_state.take_schema_warnings(),
                     skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+                    no_action: None,
                 };
                 self.save_session_best_effort(ctx.run_id).await?;
                 self.emit_extraction_failed_event(&extraction_error, ctx.event_tx.as_ref())
@@ -11601,6 +11730,7 @@ where
             extraction_error: None,
             schema_warnings,
             skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+            no_action: None,
         };
         // Validation passed - complete via authority
         let t = self.apply_turn_input(TurnExecutionInput::ExtractionValidationPassed {
@@ -11721,6 +11851,7 @@ where
                 extraction_error: None,
                 schema_warnings: None,
                 skill_diagnostics: None,
+                no_action: None,
             };
             self.run_completed_hooks_before_terminal(
                 &mut result,
@@ -11823,6 +11954,7 @@ where
             extraction_error: None,
             schema_warnings: None,
             skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+            no_action: None,
         };
         self.run_completed_hooks_before_terminal(
             &mut result,
@@ -11892,6 +12024,9 @@ where
                 extraction_error: None,
                 schema_warnings: None,
                 skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+                // The machine keeps a declared reason only beside a
+                // completed terminal; every other success here reads none.
+                no_action: self.turn_no_action_declaration()?,
             }),
             SurfaceResultClass::HardFailure => {
                 let cause_kind = match self.require_machine_terminal_failure_cause_kind(format!(

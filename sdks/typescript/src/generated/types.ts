@@ -1614,6 +1614,7 @@ export interface HelpRequest {
 
 export interface HelpResponse {
   extraction_error?: Record<string, unknown> | null;
+  no_action?: Record<string, unknown> | null;
   reasoning_effort?: Record<string, unknown> | null;
   request_usage?: Record<string, unknown>[];
   run_usage?: WireUsage | null;

@@ -702,6 +702,17 @@
                 "$ref": "#/$defs/TranscriptMessageIdentity",
                 "description": "Runtime-owned transcript lineage. Older events may omit it; an\nabsent run id never authorizes association with the current run."
               },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when it ended\nthe turn through the `no_action` tool; absent otherwise. The run\ncompleted either way."
+              },
               "result": {
                 "type": "string"
               },
@@ -1554,6 +1565,17 @@
             "properties": {
               "interaction_id": {
                 "$ref": "#/$defs/InteractionId"
+              },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when the\ninteraction's turn ended through the `no_action` tool; absent\notherwise. The interaction completed either way."
               },
               "result": {
                 "type": "string"
@@ -5142,6 +5164,49 @@
           "reason"
         ],
         "type": "object"
+      },
+      "NoActionDeclaration": {
+        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/NoActionReason",
+            "description": "The reason the agent declared."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "NoActionReason": {
+        "description": "Why an agent declared that it takes no action. A closed set.\n\nThe reason is what the agent declared, not a finding of the runtime: a\nturn that called other tools before it declared still carries the reason,\nand the run's tool-call count says what else ran.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "What woke the agent needs nothing done.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "What it asks for has been done already.",
+            "type": "string"
+          },
+          {
+            "const": "not_addressed_to_me",
+            "description": "It is not addressed to this agent.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_on_another",
+            "description": "It waits on someone or something else before this agent can act.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Something newer has replaced it.",
+            "type": "string"
+          }
+        ]
       },
       "ObjectiveId": {
         "description": "Durable correlation identity for one delegated objective.",
@@ -27811,6 +27876,17 @@
                 "$ref": "#/$defs/TranscriptMessageIdentity",
                 "description": "Runtime-owned transcript lineage. Older events may omit it; an\nabsent run id never authorizes association with the current run."
               },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when it ended\nthe turn through the `no_action` tool; absent otherwise. The run\ncompleted either way."
+              },
               "result": {
                 "type": "string"
               },
@@ -28663,6 +28739,17 @@
             "properties": {
               "interaction_id": {
                 "$ref": "#/$defs/InteractionId"
+              },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when the\ninteraction's turn ended through the `no_action` tool; absent\notherwise. The interaction completed either way."
               },
               "result": {
                 "type": "string"
@@ -32415,6 +32502,49 @@
           "reason"
         ],
         "type": "object"
+      },
+      "NoActionDeclaration": {
+        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/NoActionReason",
+            "description": "The reason the agent declared."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "NoActionReason": {
+        "description": "Why an agent declared that it takes no action. A closed set.\n\nThe reason is what the agent declared, not a finding of the runtime: a\nturn that called other tools before it declared still carries the reason,\nand the run's tool-call count says what else ran.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "What woke the agent needs nothing done.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "What it asks for has been done already.",
+            "type": "string"
+          },
+          {
+            "const": "not_addressed_to_me",
+            "description": "It is not addressed to this agent.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_on_another",
+            "description": "It waits on someone or something else before this agent can act.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Something newer has replaced it.",
+            "type": "string"
+          }
+        ]
       },
       "ObjectiveId": {
         "description": "Durable correlation identity for one delegated objective.",
@@ -43497,6 +43627,17 @@
                 "$ref": "#/$defs/TranscriptMessageIdentity",
                 "description": "Runtime-owned transcript lineage. Older events may omit it; an\nabsent run id never authorizes association with the current run."
               },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when it ended\nthe turn through the `no_action` tool; absent otherwise. The run\ncompleted either way."
+              },
               "result": {
                 "type": "string"
               },
@@ -44349,6 +44490,17 @@
             "properties": {
               "interaction_id": {
                 "$ref": "#/$defs/InteractionId"
+              },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when the\ninteraction's turn ended through the `no_action` tool; absent\notherwise. The interaction completed either way."
               },
               "result": {
                 "type": "string"
@@ -50582,6 +50734,49 @@
           "reason"
         ],
         "type": "object"
+      },
+      "NoActionDeclaration": {
+        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/NoActionReason",
+            "description": "The reason the agent declared."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "NoActionReason": {
+        "description": "Why an agent declared that it takes no action. A closed set.\n\nThe reason is what the agent declared, not a finding of the runtime: a\nturn that called other tools before it declared still carries the reason,\nand the run's tool-call count says what else ran.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "What woke the agent needs nothing done.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "What it asks for has been done already.",
+            "type": "string"
+          },
+          {
+            "const": "not_addressed_to_me",
+            "description": "It is not addressed to this agent.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_on_another",
+            "description": "It waits on someone or something else before this agent can act.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Something newer has replaced it.",
+            "type": "string"
+          }
+        ]
       },
       "ObjectiveId": {
         "description": "Durable correlation identity for one delegated objective.",
@@ -60750,6 +60945,17 @@
                 "$ref": "#/$defs/TranscriptMessageIdentity",
                 "description": "Runtime-owned transcript lineage. Older events may omit it; an\nabsent run id never authorizes association with the current run."
               },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when it ended\nthe turn through the `no_action` tool; absent otherwise. The run\ncompleted either way."
+              },
               "result": {
                 "type": "string"
               },
@@ -61602,6 +61808,17 @@
             "properties": {
               "interaction_id": {
                 "$ref": "#/$defs/InteractionId"
+              },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when the\ninteraction's turn ended through the `no_action` tool; absent\notherwise. The interaction completed either way."
               },
               "result": {
                 "type": "string"
@@ -71863,6 +72080,49 @@
           "empty_output"
         ],
         "type": "string"
+      },
+      "NoActionDeclaration": {
+        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/NoActionReason",
+            "description": "The reason the agent declared."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "NoActionReason": {
+        "description": "Why an agent declared that it takes no action. A closed set.\n\nThe reason is what the agent declared, not a finding of the runtime: a\nturn that called other tools before it declared still carries the reason,\nand the run's tool-call count says what else ran.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "What woke the agent needs nothing done.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "What it asks for has been done already.",
+            "type": "string"
+          },
+          {
+            "const": "not_addressed_to_me",
+            "description": "It is not addressed to this agent.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_on_another",
+            "description": "It waits on someone or something else before this agent can act.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Something newer has replaced it.",
+            "type": "string"
+          }
+        ]
       },
       "ObjectiveId": {
         "description": "Durable correlation identity for one delegated objective.",
@@ -86408,6 +86668,17 @@
                 "$ref": "#/$defs/TranscriptMessageIdentity",
                 "description": "Runtime-owned transcript lineage. Older events may omit it; an\nabsent run id never authorizes association with the current run."
               },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when it ended\nthe turn through the `no_action` tool; absent otherwise. The run\ncompleted either way."
+              },
               "result": {
                 "type": "string"
               },
@@ -87260,6 +87531,17 @@
             "properties": {
               "interaction_id": {
                 "$ref": "#/$defs/InteractionId"
+              },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when the\ninteraction's turn ended through the `no_action` tool; absent\notherwise. The interaction completed either way."
               },
               "result": {
                 "type": "string"
@@ -94393,6 +94675,49 @@
           "reason"
         ],
         "type": "object"
+      },
+      "NoActionDeclaration": {
+        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/NoActionReason",
+            "description": "The reason the agent declared."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "NoActionReason": {
+        "description": "Why an agent declared that it takes no action. A closed set.\n\nThe reason is what the agent declared, not a finding of the runtime: a\nturn that called other tools before it declared still carries the reason,\nand the run's tool-call count says what else ran.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "What woke the agent needs nothing done.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "What it asks for has been done already.",
+            "type": "string"
+          },
+          {
+            "const": "not_addressed_to_me",
+            "description": "It is not addressed to this agent.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_on_another",
+            "description": "It waits on someone or something else before this agent can act.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Something newer has replaced it.",
+            "type": "string"
+          }
+        ]
       },
       "ObjectiveId": {
         "description": "Durable correlation identity for one delegated objective.",
@@ -106170,6 +106495,17 @@
                 "$ref": "#/$defs/TranscriptMessageIdentity",
                 "description": "Runtime-owned transcript lineage. Older events may omit it; an\nabsent run id never authorizes association with the current run."
               },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when it ended\nthe turn through the `no_action` tool; absent otherwise. The run\ncompleted either way."
+              },
               "result": {
                 "type": "string"
               },
@@ -107022,6 +107358,17 @@
             "properties": {
               "interaction_id": {
                 "$ref": "#/$defs/InteractionId"
+              },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when the\ninteraction's turn ended through the `no_action` tool; absent\notherwise. The interaction completed either way."
               },
               "result": {
                 "type": "string"
@@ -110674,6 +111021,49 @@
           "reason"
         ],
         "type": "object"
+      },
+      "NoActionDeclaration": {
+        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/NoActionReason",
+            "description": "The reason the agent declared."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "NoActionReason": {
+        "description": "Why an agent declared that it takes no action. A closed set.\n\nThe reason is what the agent declared, not a finding of the runtime: a\nturn that called other tools before it declared still carries the reason,\nand the run's tool-call count says what else ran.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "What woke the agent needs nothing done.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "What it asks for has been done already.",
+            "type": "string"
+          },
+          {
+            "const": "not_addressed_to_me",
+            "description": "It is not addressed to this agent.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_on_another",
+            "description": "It waits on someone or something else before this agent can act.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Something newer has replaced it.",
+            "type": "string"
+          }
+        ]
       },
       "ObjectiveId": {
         "description": "Durable correlation identity for one delegated objective.",
@@ -119708,6 +120098,49 @@
           }
         ]
       },
+      "NoActionDeclaration": {
+        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/NoActionReason",
+            "description": "The reason the agent declared."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "NoActionReason": {
+        "description": "Why an agent declared that it takes no action. A closed set.\n\nThe reason is what the agent declared, not a finding of the runtime: a\nturn that called other tools before it declared still carries the reason,\nand the run's tool-call count says what else ran.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "What woke the agent needs nothing done.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "What it asks for has been done already.",
+            "type": "string"
+          },
+          {
+            "const": "not_addressed_to_me",
+            "description": "It is not addressed to this agent.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_on_another",
+            "description": "It waits on someone or something else before this agent can act.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Something newer has replaced it.",
+            "type": "string"
+          }
+        ]
+      },
       "PresentedTokenConvention": {
         "description": "Provider-native convention used to normalize tokens presented to a model.",
         "oneOf": [
@@ -120485,6 +120918,17 @@
             "type": "null"
           }
         ]
+      },
+      "no_action": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/NoActionDeclaration"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The agent's declaration that it takes no action, when it ended the\nturn through the `no_action` tool; absent otherwise. The run\ncompleted either way; see `RunResult::no_action`."
       },
       "reasoning_effort": {
         "anyOf": [
@@ -181139,6 +181583,17 @@
                 "$ref": "#/$defs/TranscriptMessageIdentity",
                 "description": "Runtime-owned transcript lineage. Older events may omit it; an\nabsent run id never authorizes association with the current run."
               },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when it ended\nthe turn through the `no_action` tool; absent otherwise. The run\ncompleted either way."
+              },
               "result": {
                 "type": "string"
               },
@@ -181991,6 +182446,17 @@
             "properties": {
               "interaction_id": {
                 "$ref": "#/$defs/InteractionId"
+              },
+              "no_action": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NoActionDeclaration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The agent's declaration that it takes no action, when the\ninteraction's turn ended through the `no_action` tool; absent\notherwise. The interaction completed either way."
               },
               "result": {
                 "type": "string"
@@ -185617,6 +186083,49 @@
           "reason"
         ],
         "type": "object"
+      },
+      "NoActionDeclaration": {
+        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/NoActionReason",
+            "description": "The reason the agent declared."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "NoActionReason": {
+        "description": "Why an agent declared that it takes no action. A closed set.\n\nThe reason is what the agent declared, not a finding of the runtime: a\nturn that called other tools before it declared still carries the reason,\nand the run's tool-call count says what else ran.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "What woke the agent needs nothing done.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "What it asks for has been done already.",
+            "type": "string"
+          },
+          {
+            "const": "not_addressed_to_me",
+            "description": "It is not addressed to this agent.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_on_another",
+            "description": "It waits on someone or something else before this agent can act.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Something newer has replaced it.",
+            "type": "string"
+          }
+        ]
       },
       "ObjectiveId": {
         "description": "Durable correlation identity for one delegated objective.",
@@ -210757,6 +211266,49 @@
           }
         ]
       },
+      "NoActionDeclaration": {
+        "description": "The declaration a completed run carries when its agent ended the turn by\ndeclaring no action.\n\nIt sits beside a completed terminal and never replaces it: a reader that\ndoes not know the member still reads a completion.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/NoActionReason",
+            "description": "The reason the agent declared."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "NoActionReason": {
+        "description": "Why an agent declared that it takes no action. A closed set.\n\nThe reason is what the agent declared, not a finding of the runtime: a\nturn that called other tools before it declared still carries the reason,\nand the run's tool-call count says what else ran.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "What woke the agent needs nothing done.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "What it asks for has been done already.",
+            "type": "string"
+          },
+          {
+            "const": "not_addressed_to_me",
+            "description": "It is not addressed to this agent.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_on_another",
+            "description": "It waits on someone or something else before this agent can act.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Something newer has replaced it.",
+            "type": "string"
+          }
+        ]
+      },
       "PresentedTokenConvention": {
         "description": "Provider-native convention used to normalize tokens presented to a model.",
         "oneOf": [
@@ -211534,6 +212086,17 @@
             "type": "null"
           }
         ]
+      },
+      "no_action": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/NoActionDeclaration"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The agent's declaration that it takes no action, when it ended the\nturn through the `no_action` tool; absent otherwise. The run\ncompleted either way; see `RunResult::no_action`."
       },
       "reasoning_effort": {
         "anyOf": [

@@ -1480,6 +1480,24 @@ class ModelFallbackSkippedTarget(TypedDict, total=False):
     reason: Required[ModelFallbackSkipReason]
 
 
+# Why an agent declared that it takes no action. A closed set.
+#
+# The reason is what the agent declared, not a finding of the runtime: a
+# turn that called other tools before it declared still carries the reason,
+# and the run's tool-call count says what else ran.
+NoActionReason = Literal['nothing_to_do', 'already_done', 'not_addressed_to_me', 'waiting_on_another', 'superseded']
+
+
+class NoActionDeclaration(TypedDict, total=False):
+    """The declaration a completed run carries when its agent ended the turn by
+    declaring no action.
+
+    It sits beside a completed terminal and never replaces it: a reader that
+    does not know the member still reads a completion.
+    """
+    reason: Required[NoActionReason]
+
+
 # Stage whose observation could not be retained after the real operation.
 # A diagnostic never changes the operation's returned result or permits retry.
 OperationObservationPhase = Literal['outcome']
@@ -2223,6 +2241,7 @@ class AgentEventRunCompleted(TypedDict, total=False):
     assistant_message_id: NotRequired[Optional[AssistantMessageId]]
     extraction_required: NotRequired[bool]
     identity: NotRequired[TranscriptMessageIdentity]
+    no_action: NotRequired[Optional[NoActionDeclaration]]
     result: Required[str]
     session_id: Required[SessionId]
     structured_output: NotRequired[Any]
@@ -2557,6 +2576,7 @@ class AgentEventInteractionComplete(TypedDict, total=False):
     """An interaction completed successfully (terminal event for tap subscribers).
     """
     interaction_id: Required[InteractionId]
+    no_action: NotRequired[Optional[NoActionDeclaration]]
     result: Required[str]
     structured_output: NotRequired[Any]
     type: Required[Literal['interaction_complete']]

@@ -29304,6 +29304,7 @@ default_model = "gemma"
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             }
         }
     }
@@ -31031,6 +31032,7 @@ default_model = "gemma"
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })
         }
 
@@ -31094,6 +31096,7 @@ default_model = "gemma"
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })
         }
 
@@ -31503,6 +31506,7 @@ default_model = "gemma"
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })
         }
 
@@ -31556,6 +31560,7 @@ default_model = "gemma"
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             })
         }
 
@@ -31972,6 +31977,7 @@ default_model = "gemma"
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
+            no_action: None,
         };
 
         let path = write_html_output_artifact(&scope, &result)
@@ -32003,6 +32009,7 @@ default_model = "gemma"
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
+            no_action: None,
         };
 
         let first = write_html_output_artifact(&scope, &result)
@@ -43434,6 +43441,7 @@ supports_reasoning = true
             }),
             run_usage: None,
             request_usage: Vec::new(),
+            no_action: None,
         };
         let json = serde_json::json!({
             "text": result.text,

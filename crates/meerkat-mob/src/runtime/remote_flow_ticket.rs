@@ -1672,6 +1672,7 @@ mod tests {
             usage: meerkat_core::Usage::default().into(),
             terminal_cause_kind: None,
             assistant_message_id: None,
+            no_action: None,
         }
     }
 
@@ -1758,6 +1759,7 @@ mod tests {
                 interaction_id: meerkat_core::interaction::InteractionId(interaction_uuid),
                 result: "done".to_string(),
                 structured_output: None,
+                no_action: None,
             },
         );
         let sidecar = BridgeTurnOutcomeRecord {
@@ -1806,6 +1808,7 @@ mod tests {
                 interaction_id: meerkat_core::interaction::InteractionId(event_interaction),
                 result: "done".to_string(),
                 structured_output: None,
+                no_action: None,
             },
         );
         let wrong_input = BridgeTurnOutcomeRecord {

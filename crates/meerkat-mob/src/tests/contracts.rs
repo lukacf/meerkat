@@ -1469,6 +1469,7 @@ fn run_result(session_id: SessionId, text: &str) -> RunResult {
         skill_diagnostics: None,
         run_usage: None,
         request_usage: Vec::new(),
+        no_action: None,
     }
 }
 

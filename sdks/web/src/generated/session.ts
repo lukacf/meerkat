@@ -20,6 +20,12 @@ export type InjectSystemContextResult = {
 
 export type ModelApi = "responses" | "chat_completions" | "messages" | "generate_content" | "realtime";
 
+export type NoActionDeclaration = {
+  reason: NoActionReason;
+};
+
+export type NoActionReason = "nothing_to_do" | "already_done" | "not_addressed_to_me" | "waiting_on_another" | "superseded";
+
 export type PresentedTokenConvention = "anthropic_disjoint_input_components" | "open_ai_input_includes_cached_subset" | "gemini_prompt_includes_cached_subset" | "open_ai_compatible_prompt_includes_cache_details" | "host_declared_inclusive_input_total";
 
 export type Provider = "anthropic" | "openai" | "gemini" | "self_hosted" | "other";
@@ -214,6 +220,7 @@ export type WireResolvedModelCapabilities = {
 
 export type WireRunResult = {
   extraction_error?: ExtractionError | null;
+  no_action?: NoActionDeclaration | null;
   reasoning_effort?: ReasoningEffortReport | null;
   request_usage?: WireTurnUsage[];
   run_usage?: WireUsage | null;

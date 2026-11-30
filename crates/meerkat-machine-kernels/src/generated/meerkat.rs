@@ -6355,6 +6355,68 @@ pub type ModelRoutingHandoffRecord =
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum NoActionReason {
+    #[default]
+    #[serde(rename = "NothingToDo")]
+    NothingToDo,
+    #[serde(rename = "AlreadyDone")]
+    AlreadyDone,
+    #[serde(rename = "NotAddressedToMe")]
+    NotAddressedToMe,
+    #[serde(rename = "WaitingOnAnother")]
+    WaitingOnAnother,
+    #[serde(rename = "Superseded")]
+    Superseded,
+}
+impl NoActionReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NothingToDo => "NothingToDo",
+            Self::AlreadyDone => "AlreadyDone",
+            Self::NotAddressedToMe => "NotAddressedToMe",
+            Self::WaitingOnAnother => "WaitingOnAnother",
+            Self::Superseded => "Superseded",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for NoActionReason {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NothingToDo" => Ok(Self::NothingToDo),
+            "AlreadyDone" => Ok(Self::AlreadyDone),
+            "NotAddressedToMe" => Ok(Self::NotAddressedToMe),
+            "WaitingOnAnother" => Ok(Self::WaitingOnAnother),
+            "Superseded" => Ok(Self::Superseded),
+            other => Err(format!("invalid NoActionReason value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for NoActionReason {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for NoActionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum OpLifecycleActionKind {
     #[default]
     #[serde(rename = "Start")]
@@ -14922,6 +14984,7 @@ pub struct State {
     pub compaction_requested: bool,
     pub staged_rollback_ended_run: Option<RunId>,
     pub staged_rollback_ended_inputs: std::collections::BTreeSet<String>,
+    pub turn_no_action_reason: Option<NoActionReason>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16526,6 +16589,7 @@ impl std::fmt::Debug for State {
                 "staged_rollback_ended_inputs",
                 &self.staged_rollback_ended_inputs,
             )
+            .field("turn_no_action_reason", &self.turn_no_action_reason)
             .finish()
     }
 }
@@ -19448,6 +19512,11 @@ pub mod inputs {
         pub input_id: String,
         pub reason: InputAbandonReason,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeclareNoAction {
+        pub run_id: RunId,
+        pub reason: NoActionReason,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19892,6 +19961,7 @@ pub enum Input {
     RequestCompaction(inputs::RequestCompaction),
     ConsumeCompactionRequest(inputs::ConsumeCompactionRequest),
     AbandonQueuedInput(inputs::AbandonQueuedInput),
+    DeclareNoAction(inputs::DeclareNoAction),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20502,6 +20572,7 @@ impl Input {
             Self::RequestCompaction(_) => InputKind::RequestCompaction,
             Self::ConsumeCompactionRequest(_) => InputKind::ConsumeCompactionRequest,
             Self::AbandonQueuedInput(_) => InputKind::AbandonQueuedInput,
+            Self::DeclareNoAction(_) => InputKind::DeclareNoAction,
         }
     }
 }
@@ -20935,6 +21006,7 @@ pub enum InputKind {
     RequestCompaction,
     ConsumeCompactionRequest,
     AbandonQueuedInput,
+    DeclareNoAction,
 }
 
 pub mod signals {
@@ -26661,6 +26733,7 @@ pub enum TransitionId {
     DeferInputBehindBacklogEndedByStagedRollbackRunning,
     DeferInputBehindBacklogEndedByStagedRollbackRetired,
     DeferInputBehindBacklogEndedByStagedRollbackStopped,
+    DeclareNoActionRecorded,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27220,5 +27293,6 @@ pub fn initial_state() -> State {
         compaction_requested: false,
         staged_rollback_ended_run: None,
         staged_rollback_ended_inputs: Default::default(),
+        turn_no_action_reason: None,
     }
 }

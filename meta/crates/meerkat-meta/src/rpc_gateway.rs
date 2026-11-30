@@ -7852,6 +7852,7 @@ comms = true
                     extraction_required: false,
                     usage: Default::default(),
                     terminal_cause_kind: None,
+                    no_action: None,
                 },
             ),
         );

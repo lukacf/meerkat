@@ -776,6 +776,7 @@ mod tests {
                 interaction_id: InteractionId(uuid::Uuid::new_v4()),
                 result: "{\"answer\":42}".to_string(),
                 structured_output: Some(serde_json::json!({"answer": 42})),
+                no_action: None,
             })
             .await
             .expect("send event");
@@ -810,6 +811,7 @@ mod tests {
                 usage: meerkat_core::Usage::default().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
+                no_action: None,
             })
             .await
             .expect("send event");
@@ -880,6 +882,7 @@ mod tests {
                 usage: meerkat_core::Usage::default().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
+                no_action: None,
             })
             .await
             .expect("send run completed event");
@@ -925,6 +928,7 @@ mod tests {
                 usage: meerkat_core::Usage::default().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
+                no_action: None,
             })
             .await
             .expect("send run completed event");

@@ -128,6 +128,7 @@ impl SessionAgent for MockAgent {
                 usage: usage.clone().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
+                no_action: None,
             })
             .await;
 
@@ -145,6 +146,7 @@ impl SessionAgent for MockAgent {
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
+            no_action: None,
         })
     }
 
@@ -242,6 +244,7 @@ impl SessionAgent for SnapshotAgent {
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
+            no_action: None,
         })
     }
 
@@ -493,6 +496,7 @@ impl SessionAgent for RecordingTurnAgent {
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
+            no_action: None,
         })
     }
 
@@ -522,6 +526,7 @@ impl SessionAgent for RecordingTurnAgent {
             skill_diagnostics: None,
             run_usage: None,
             request_usage: Vec::new(),
+            no_action: None,
         })
     }
 

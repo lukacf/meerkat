@@ -2177,6 +2177,20 @@ pub enum TurnCancellationReason {
     Observed,
 }
 
+/// The reason an agent declared for taking no action in its turn. Closed
+/// mirror of [`meerkat_core::no_action::NoActionReason`]. `DeclareNoAction`
+/// records it on the open turn; a completed terminal keeps it, every other
+/// terminal and every run start clears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum NoActionReason {
+    #[default]
+    NothingToDo,
+    AlreadyDone,
+    NotAddressedToMe,
+    WaitingOnAnother,
+    Superseded,
+}
+
 /// Typed recoverable LLM retry failure classifier. Closed mirror of
 /// [`meerkat_core::retry::LlmRetryFailureKind`] so retry authority records the
 /// retry cause as data, not as a parsed diagnostic string.
@@ -4901,6 +4915,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             // earlier batch can come.
             staged_rollback_ended_run: Option<RunId>,
             staged_rollback_ended_inputs: Set<String>,
+            // The reason the agent declared for taking no action in the
+            // open turn (`DeclareNoAction`). While it is set the turn
+            // cannot continue past its next boundary
+            // (`BoundaryContinueToCalling`, `EnterExtraction`), so the
+            // declaration ends the turn without another model request.
+            // `BoundaryCompleteCompleted` keeps it beside the completed
+            // terminal; every other terminal and every run start clears
+            // it. A fact of the turn in this process: a recovered
+            // completion reads the declaration from its stored result.
+            turn_no_action_reason: Option<Enum<NoActionReason>>,
         }
 
         init(Initializing) {
@@ -5400,6 +5424,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             compaction_requested = false,
             staged_rollback_ended_run = None,
             staged_rollback_ended_inputs = EmptySet,
+            turn_no_action_reason = None,
         }
 
         terminal [Destroyed]
@@ -7630,6 +7655,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             AbandonQueuedInput {
                 input_id: String,
                 reason: Enum<InputAbandonReason>,
+            },
+            // The agent of run `run_id` declared, through the `no_action`
+            // tool, that it takes no action, with `reason`. The machine
+            // records the reason on the open turn.
+            DeclareNoAction {
+                run_id: RunId,
+                reason: Enum<NoActionReason>,
             },
         }
 
@@ -17296,6 +17328,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.runtime_completion_result_resolved = false;
                 if terminal_outcome != None {
                     self.terminal_outcome = terminal_outcome;
+                    self.turn_no_action_reason = None;
                     self.terminal_cause_kind = terminal_cause_kind;
                 }
             }
@@ -23281,6 +23314,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23350,6 +23384,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23419,6 +23454,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23488,6 +23524,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23545,6 +23582,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23610,6 +23648,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23674,6 +23713,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.boundary_cancel_dispatch_pending = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = None;
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 // The stored cause is the cause of the run whose result is held
                 // open. While an earlier run's result is still unresolved the
@@ -23727,6 +23767,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnBoundaryApplied { run_id: self.current_run_id.get("value"), boundary_sequence: self.boundary_count }
@@ -23750,6 +23791,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnBoundaryApplied { run_id: self.current_run_id.get("value"), boundary_sequence: self.boundary_count }
@@ -23797,6 +23839,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
             }
             to Running
@@ -23879,6 +23922,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
             guard "turn_draining_boundary" { self.turn_phase == TurnPhase::DrainingBoundary }
             guard "cancel_after_boundary_not_requested" { self.cancel_after_boundary == false }
+            guard "no_action_not_declared" { self.turn_no_action_reason == None }
             update {
                 self.boundary_count = self.boundary_count + 1;
                 self.turn_phase = TurnPhase::CallingLlm;
@@ -23902,6 +23946,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnBoundaryApplied { run_id: self.current_run_id.get("value"), boundary_sequence: self.boundary_count }
@@ -23940,6 +23985,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnBoundaryApplied { run_id: self.current_run_id.get("value"), boundary_sequence: self.boundary_count }
@@ -23951,6 +23997,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard { self.lifecycle_phase == Phase::Running }
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
             guard "turn_draining_boundary" { self.turn_phase == TurnPhase::DrainingBoundary }
+            guard "no_action_not_declared" { self.turn_no_action_reason == None }
             update {
                 self.turn_phase = TurnPhase::Extracting;
                 self.max_extraction_retries = max_extraction_retries;
@@ -23981,6 +24028,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnRunCompleted { run_id: self.current_run_id.get("value"), outcome: TurnTerminalOutcome::Completed }
@@ -24012,6 +24060,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
             }
             to Running
@@ -24036,6 +24085,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Completed);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
             }
             to Running
@@ -24095,6 +24145,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(if terminal_failure_source == RunFailureSourceKind::TokenBudgetExceeded || terminal_failure_source == RunFailureSourceKind::ToolCallBudgetExceeded { TurnTerminalOutcome::BudgetExhausted } else { if terminal_failure_source == RunFailureSourceKind::TimeBudgetExceeded { TurnTerminalOutcome::TimeBudgetExceeded } else { if terminal_failure_source == RunFailureSourceKind::StructuredOutputValidationFailed || terminal_failure_source == RunFailureSourceKind::InvalidOutputSchema { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } });
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = Some(if terminal_failure_source == RunFailureSourceKind::HookDenied { TurnTerminalCauseKind::HookDenied } else { if terminal_failure_source == RunFailureSourceKind::HookTimeout || terminal_failure_source == RunFailureSourceKind::HookExecutionFailed || terminal_failure_source == RunFailureSourceKind::HookConfigInvalid { TurnTerminalCauseKind::HookFailure } else { if terminal_failure_source == RunFailureSourceKind::Llm { TurnTerminalCauseKind::LlmFailure } else { if terminal_failure_source == RunFailureSourceKind::ToolError || terminal_failure_source == RunFailureSourceKind::InvalidToolAccess { TurnTerminalCauseKind::ToolFailure } else { if terminal_failure_source == RunFailureSourceKind::StructuredOutputValidationFailed || terminal_failure_source == RunFailureSourceKind::InvalidOutputSchema { TurnTerminalCauseKind::StructuredOutputValidationFailed } else { if terminal_failure_source == RunFailureSourceKind::TokenBudgetExceeded || terminal_failure_source == RunFailureSourceKind::ToolCallBudgetExceeded { TurnTerminalCauseKind::BudgetExhausted } else { if terminal_failure_source == RunFailureSourceKind::TimeBudgetExceeded { TurnTerminalCauseKind::TimeBudgetExceeded } else { if terminal_failure_source == RunFailureSourceKind::LlmRetryExhausted { TurnTerminalCauseKind::RetryExhausted } else { if terminal_failure_source == RunFailureSourceKind::MaxTurnsReached { TurnTerminalCauseKind::TurnLimitReached } else { TurnTerminalCauseKind::FatalFailure } } } } } } } } });
             }
             to Running
@@ -24160,6 +24211,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
             emit TurnRunCancelled { run_id: self.current_run_id.get("value"), reason: TurnCancellationReason::Observed }
@@ -24189,6 +24241,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.cancel_after_boundary = false;
                 self.boundary_cancel_dispatch_pending = false;
                 self.terminal_outcome = Some(outcome);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = None;
                 self.extraction_attempts = 0;
                 self.extraction_active = false;
@@ -24212,6 +24265,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Failed);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = Some(TurnTerminalCauseKind::TurnLimitReached);
             }
             to Running
@@ -24232,6 +24286,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::BudgetExhausted);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = Some(TurnTerminalCauseKind::BudgetExhausted);
             }
             to Running
@@ -24252,6 +24307,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::TimeBudgetExceeded);
+                self.turn_no_action_reason = None;
                 self.terminal_cause_kind = Some(TurnTerminalCauseKind::TimeBudgetExceeded);
             }
             to Running
@@ -24272,6 +24328,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = None;
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
             }
             to Running
         }
@@ -24319,6 +24376,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "standalone_terminal_effect_matches" { self.turn_phase == terminal_phase }
             guard "standalone_turn_terminal" { self.turn_phase == TurnPhase::Completed || self.turn_phase == TurnPhase::Failed || self.turn_phase == TurnPhase::Cancelled }
             guard "standalone_completed_coherent" { self.turn_phase != TurnPhase::Completed || (self.terminal_outcome == Some(TurnTerminalOutcome::Completed) && self.terminal_cause_kind == None) }
+            guard "standalone_no_action_only_beside_completed" { self.turn_no_action_reason == None || self.turn_phase == TurnPhase::Completed }
             guard "standalone_cancelled_coherent" { self.turn_phase != TurnPhase::Cancelled || (self.terminal_outcome == Some(TurnTerminalOutcome::Cancelled) && self.terminal_cause_kind == None) }
             guard "standalone_failed_specific" { self.turn_phase != TurnPhase::Failed || (self.terminal_cause_kind != None && self.terminal_cause_kind != Some(TurnTerminalCauseKind::Unknown)) }
             guard "standalone_failed_coherent" { self.turn_phase != TurnPhase::Failed || self.terminal_outcome == Some(if self.terminal_cause_kind == Some(TurnTerminalCauseKind::BudgetExhausted) { TurnTerminalOutcome::BudgetExhausted } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::TimeBudgetExceeded) { TurnTerminalOutcome::TimeBudgetExceeded } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::StructuredOutputValidationFailed) { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } }) }
@@ -24345,6 +24403,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_binding" { self.current_run_id == Some(run_id) }
             guard "turn_completed_or_failed" { self.turn_phase == TurnPhase::Completed || self.turn_phase == TurnPhase::Failed }
             guard "completed_terminal_is_coherent" { self.turn_phase != TurnPhase::Completed || (self.terminal_outcome == Some(TurnTerminalOutcome::Completed) && self.terminal_cause_kind == None) }
+            guard "no_action_only_beside_completed" { self.turn_no_action_reason == None || self.turn_phase == TurnPhase::Completed }
             guard "failed_terminal_has_specific_cause" { self.turn_phase != TurnPhase::Failed || (self.terminal_cause_kind != None && self.terminal_cause_kind != Some(TurnTerminalCauseKind::Unknown)) }
             guard "failed_terminal_outcome_matches_cause" { self.turn_phase != TurnPhase::Failed || self.terminal_outcome == Some(if self.terminal_cause_kind == Some(TurnTerminalCauseKind::BudgetExhausted) { TurnTerminalOutcome::BudgetExhausted } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::TimeBudgetExceeded) { TurnTerminalOutcome::TimeBudgetExceeded } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::StructuredOutputValidationFailed) { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } }) }
             update {
@@ -24362,6 +24421,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_binding" { self.current_run_id == Some(run_id) }
             guard "turn_completed_or_failed" { self.turn_phase == TurnPhase::Completed || self.turn_phase == TurnPhase::Failed }
             guard "completed_terminal_is_coherent" { self.turn_phase != TurnPhase::Completed || (self.terminal_outcome == Some(TurnTerminalOutcome::Completed) && self.terminal_cause_kind == None) }
+            guard "no_action_only_beside_completed" { self.turn_no_action_reason == None || self.turn_phase == TurnPhase::Completed }
             guard "failed_terminal_has_specific_cause" { self.turn_phase != TurnPhase::Failed || (self.terminal_cause_kind != None && self.terminal_cause_kind != Some(TurnTerminalCauseKind::Unknown)) }
             guard "failed_terminal_outcome_matches_cause" { self.turn_phase != TurnPhase::Failed || self.terminal_outcome == Some(if self.terminal_cause_kind == Some(TurnTerminalCauseKind::BudgetExhausted) { TurnTerminalOutcome::BudgetExhausted } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::TimeBudgetExceeded) { TurnTerminalOutcome::TimeBudgetExceeded } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::StructuredOutputValidationFailed) { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } }) }
             update {
@@ -24379,6 +24439,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_binding" { self.current_run_id == Some(run_id) }
             guard "turn_completed_or_failed" { self.turn_phase == TurnPhase::Completed || self.turn_phase == TurnPhase::Failed }
             guard "completed_terminal_is_coherent" { self.turn_phase != TurnPhase::Completed || (self.terminal_outcome == Some(TurnTerminalOutcome::Completed) && self.terminal_cause_kind == None) }
+            guard "no_action_only_beside_completed" { self.turn_no_action_reason == None || self.turn_phase == TurnPhase::Completed }
             guard "failed_terminal_has_specific_cause" { self.turn_phase != TurnPhase::Failed || (self.terminal_cause_kind != None && self.terminal_cause_kind != Some(TurnTerminalCauseKind::Unknown)) }
             guard "failed_terminal_outcome_matches_cause" { self.turn_phase != TurnPhase::Failed || self.terminal_outcome == Some(if self.terminal_cause_kind == Some(TurnTerminalCauseKind::BudgetExhausted) { TurnTerminalOutcome::BudgetExhausted } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::TimeBudgetExceeded) { TurnTerminalOutcome::TimeBudgetExceeded } else { if self.terminal_cause_kind == Some(TurnTerminalCauseKind::StructuredOutputValidationFailed) { TurnTerminalOutcome::StructuredOutputValidationFailed } else { TurnTerminalOutcome::Failed } } }) }
             update {
@@ -24405,6 +24466,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 if self.terminal_outcome == None || self.terminal_outcome == Some(TurnTerminalOutcome::None) {
+                    self.turn_no_action_reason = None;
                     self.terminal_outcome = Some(
                         if terminal_failure_source == Some(RunFailureSourceKind::TokenBudgetExceeded)
                             || terminal_failure_source == Some(RunFailureSourceKind::ToolCallBudgetExceeded)
@@ -24506,6 +24568,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
                 self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
                 self.runtime_completion_result_run_id = Some(run_id);
                 // This run's result is now the one held open, and this run has
                 // no apply failure cause: the stored cause of an earlier run is
@@ -42520,6 +42583,27 @@ macro_rules! meerkat_catalog_machine_dsl {
                 disposition: QueuedInputAbandonDisposition::Untracked,
                 phase: None
             }
+        }
+
+        // An agent ends its turn by declaring that it takes no action.
+        // The machine records the declared reason while the tool batch
+        // that carried the declaration is in flight. The turn then ends
+        // at its next boundary: `BoundaryContinueToCalling` and
+        // `EnterExtraction` refuse while a reason is recorded, so no
+        // further model request follows, and `BoundaryCompleteCompleted`
+        // keeps the reason beside the completed terminal. A second
+        // declaration in the same turn replaces the first. The reason is
+        // what the agent declared: the machine does not judge whether
+        // the turn's other tool calls changed anything.
+        transition DeclareNoActionRecorded {
+            on input DeclareNoAction { run_id, reason }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "run_matches_current" { self.current_run_id == Some(run_id) }
+            guard "turn_waiting_for_ops" { self.turn_phase == TurnPhase::WaitingForOps }
+            update {
+                self.turn_no_action_reason = Some(reason);
+            }
+            to Running
         }
     }
         }

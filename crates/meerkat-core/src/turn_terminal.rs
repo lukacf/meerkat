@@ -224,6 +224,7 @@ mod tests {
             usage: crate::Usage::default().into(),
             terminal_cause_kind: None,
             assistant_message_id: None,
+            no_action: None,
         }
     }
 
@@ -352,6 +353,7 @@ mod tests {
                 interaction_id: InteractionId(uuid::Uuid::new_v4()),
                 result: "{\"answer\":42}".to_string(),
                 structured_output: Some(serde_json::json!({"answer": 42})),
+                no_action: None,
             })
             .expect("terminal");
         assert_eq!(terminal.kind, TurnTerminalKind::InteractionComplete);

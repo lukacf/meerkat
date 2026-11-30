@@ -8705,6 +8705,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AbandonQueuedInputUntrackedDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `DeclareNoActionRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`

@@ -22043,6 +22043,7 @@ realm_profile = "worker-v2"
                 extraction_error: None,
                 schema_warnings: None,
                 skill_diagnostics: None,
+                no_action: None,
             })
         }
 
@@ -22657,6 +22658,7 @@ comms = true
                 extraction_error: None,
                 schema_warnings: None,
                 skill_diagnostics: None,
+                no_action: None,
             })
         }
 
@@ -23164,6 +23166,7 @@ comms = true
                 extraction_error: None,
                 schema_warnings: None,
                 skill_diagnostics: None,
+                no_action: None,
             })
         }
 

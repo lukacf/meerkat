@@ -325,8 +325,9 @@ impl CompositeDispatcher {
         )));
 
         // Add utility tools
-        use crate::builtin::utility::{ApplyPatchTool, DateTimeTool, ViewImageTool};
+        use crate::builtin::utility::{ApplyPatchTool, DateTimeTool, NoActionTool, ViewImageTool};
         builtin_tools.push(Arc::new(DateTimeTool::new()));
+        builtin_tools.push(Arc::new(NoActionTool::new()));
         builtin_tools.push(Arc::new(ApplyPatchTool::new(project_root.clone())));
         builtin_tools.push(Arc::new(ViewImageTool::new(project_root.clone())));
 
@@ -435,8 +436,9 @@ impl CompositeDispatcher {
         )));
 
         // Add utility tools
-        use crate::builtin::utility::DateTimeTool;
+        use crate::builtin::utility::{DateTimeTool, NoActionTool};
         builtin_tools.push(Arc::new(DateTimeTool::new()));
+        builtin_tools.push(Arc::new(NoActionTool::new()));
 
         let mut allowed_tools = HashSet::new();
         let resolved_policy = config.resolve();

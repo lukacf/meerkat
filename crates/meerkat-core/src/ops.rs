@@ -101,6 +101,13 @@ pub enum SessionEffect {
     AppendAssistantBlocks {
         blocks: Vec<crate::types::AssistantBlock>,
     },
+    /// The agent declared, through the `no_action` tool, that it takes no
+    /// action. The turn owner hands the reason to the turn's machine, which
+    /// records it and ends the turn at the batch's boundary without another
+    /// model request.
+    DeclareNoAction {
+        reason: crate::no_action::NoActionReason,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

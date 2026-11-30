@@ -39,7 +39,8 @@ pub const COMMS_TOOL_NAMES: &[&str] = &[
 ];
 
 /// Tool names of the builtin utilities on every target: `datetime`, the
-/// native-only `apply_patch` and `view_image`, and the blob file tools.
+/// native-only `apply_patch` and `view_image`, the blob file tools, and
+/// `no_action`, which ends the agent's turn with a typed declaration.
 pub const UTILITY_TOOL_NAMES: &[&str] = &[
     "datetime",
     "apply_patch",
@@ -47,6 +48,7 @@ pub const UTILITY_TOOL_NAMES: &[&str] = &[
     "blob_save_file",
     "blob_load_file",
     "blob_inspect",
+    "no_action",
 ];
 
 /// Tool names of the skills family, available whatever the compiled

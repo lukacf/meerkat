@@ -895,6 +895,18 @@ where
                     self.session
                         .push(crate::types::Message::BlockAssistant(message));
                 }
+                crate::ops::SessionEffect::DeclareNoAction { .. } => {
+                    // Not a session mutation. The tool round that carried the
+                    // declaration hands it to the turn's machine and never
+                    // passes it here; reaching this arm means some other
+                    // path was given one, and dropping it would lose what the
+                    // agent declared.
+                    return Err(AgentError::InternalError(
+                        "a no-action declaration reached the session-effect merge; \
+                         it is applied by the tool round that carried it"
+                            .to_string(),
+                    ));
+                }
             }
         }
 
@@ -2099,6 +2111,7 @@ where
                 // Tracked by the loop, not read back from `result.text`, so a
                 // RunCompleted hook that rewrites the text cannot re-point it.
                 assistant_message_id: self.run_result_assistant_message,
+                no_action: result.no_action,
             },
         )
         .await;
@@ -9378,6 +9391,7 @@ mod snapshot_projection_tests {
             llm_retry_attempt: 0,
             llm_retry_max_retries: 0,
             llm_retry_selected_delay_ms: 0,
+            no_action_reason: None,
         }
     }
 

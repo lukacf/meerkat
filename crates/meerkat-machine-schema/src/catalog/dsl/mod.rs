@@ -3077,6 +3077,16 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 ],
             ),
             NamedTypeBinding::string_enum("TurnCancellationReason", &["Observed"]),
+            NamedTypeBinding::string_enum(
+                "NoActionReason",
+                &[
+                    "NothingToDo",
+                    "AlreadyDone",
+                    "NotAddressedToMe",
+                    "WaitingOnAnother",
+                    "Superseded",
+                ],
+            ),
             NamedTypeBinding::type_path_field_presence_set(
                 "ToolVisibilityWitness",
                 "crate::catalog::dsl::meerkat_machine::ToolVisibilityWitness",

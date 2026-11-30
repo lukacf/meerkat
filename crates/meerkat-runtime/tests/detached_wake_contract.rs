@@ -112,6 +112,7 @@ impl CoreExecutor for ResultExecutor {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             },
         ))
     }
@@ -163,6 +164,7 @@ async fn choke_004_feed_backed_idle_runtime_injects_continuation_without_manual_
                     skill_diagnostics: None,
                     run_usage: None,
                     request_usage: Vec::new(),
+                    no_action: None,
                 },
             ))
         }
@@ -514,6 +516,7 @@ async fn choke_004_completion_during_running_defers_wake() {
                     skill_diagnostics: None,
                     run_usage: None,
                     request_usage: Vec::new(),
+                    no_action: None,
                 },
             ))
         }
@@ -659,6 +662,7 @@ async fn choke_004_mob_member_child_completion_does_not_trigger_idle_wake() {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             };
             Ok(CoreApplyOutput::with_run_result(
                 RunBoundaryReceiptDraft {

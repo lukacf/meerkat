@@ -84,6 +84,14 @@ enum Answer {
     Tool { name: &'static str, args: Value },
     /// Prose and nothing else.
     Text(&'static str),
+    /// Prose and one tool call in the same reply.
+    TextAndTool {
+        text: &'static str,
+        name: &'static str,
+        args: Value,
+    },
+    /// Nothing at all: the reply ends without text and without a call.
+    Nothing,
 }
 
 /// Answers in order; past the end it repeats the last answer. Counts the
@@ -130,6 +138,20 @@ impl ScriptedModel {
                 }),
                 done(StopReason::EndTurn),
             ])),
+            Answer::TextAndTool { text, name, args } => Box::pin(futures::stream::iter([
+                Ok(LlmEvent::TextDelta {
+                    delta: text.into(),
+                    meta: None,
+                }),
+                Ok(LlmEvent::ToolCallComplete {
+                    id: format!("call-{index}"),
+                    name: name.into(),
+                    args,
+                    meta: None,
+                }),
+                done(StopReason::ToolUse),
+            ])),
+            Answer::Nothing => Box::pin(futures::stream::iter([done(StopReason::EndTurn)])),
         }
     }
 }
@@ -186,7 +208,7 @@ struct Fixture {
     service: Arc<EphemeralSessionService<FactoryAgentBuilder>>,
     session: SessionId,
     model: Arc<ScriptedModel>,
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
 }
 
 /// What one woken turn left behind, as a caller reads it.
@@ -255,7 +277,7 @@ impl Fixture {
             service,
             session,
             model,
-            _root: root,
+            root,
         }
     }
 
@@ -434,6 +456,155 @@ async fn a_turn_that_answers_in_prose_declares_nothing() {
         );
         assert_eq!(reading.model_requests, 1);
         assert_eq!(reading.transcript, ["user", "assistant"]);
+        fixture.close().await;
+    })
+    .await
+    .expect("the turn ends in time");
+}
+
+/// Every reason of the closed set is carried as the agent declared it, and
+/// what the declaring reply said is the run's text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_closed_reason_is_carried_as_declared() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        for reason in [
+            "nothing_to_do",
+            "already_done",
+            "not_addressed_to_me",
+            "waiting_on_another",
+            "superseded",
+        ] {
+            let fixture = Fixture::new(vec![
+                Answer::TextAndTool {
+                    text: PROSE,
+                    name: NO_ACTION_TOOL,
+                    args: json!({ "reason": reason }),
+                },
+                Answer::Text(FALLBACK),
+            ])
+            .await;
+            let reading = fixture.woken_turn().await;
+            assert_eq!(
+                reading.completion["no_action"],
+                json!({ "reason": reason }),
+                "the declared reason {reason} is on the run result: {}",
+                reading.completion
+            );
+            assert_eq!(
+                reading.completion["text"],
+                json!(PROSE),
+                "the run's text is what the declaring reply said"
+            );
+            assert_eq!(reading.completion["tool_calls"], json!(1));
+            assert_eq!(reading.model_requests, 1, "the model is not asked again");
+            fixture.close().await;
+        }
+    })
+    .await
+    .expect("the turns end in time");
+}
+
+/// The reason is what the agent declared, not a finding that nothing
+/// happened. A turn that wrote a file and then declared no action carries
+/// the declaration, the file stays written, and the run's tool-call count
+/// says what else ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declaration_after_a_tool_that_wrote_is_recorded_as_declared() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        let fixture = Fixture::new(vec![
+            Answer::Tool {
+                name: "apply_patch",
+                args: json!({
+                    "patch": "*** Begin Patch\n*** Add File: note.txt\n+written before the declaration\n*** End Patch"
+                }),
+            },
+            declares("already_done"),
+            Answer::Text(FALLBACK),
+        ])
+        .await;
+        let reading = fixture.woken_turn().await;
+
+        assert_eq!(
+            reading.completion["no_action"],
+            json!({ "reason": "already_done" }),
+            "the declaration stands after another tool call: {}",
+            reading.completion
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("note.txt"))
+                .expect("the earlier tool call wrote its file"),
+            "written before the declaration\n",
+            "the declaration undoes nothing"
+        );
+        assert_eq!(
+            reading.completion["tool_calls"],
+            json!(2),
+            "the run's tool-call count says what else ran"
+        );
+        assert_eq!(reading.model_requests, 2, "one request per round, none after");
+        assert_eq!(
+            reading.transcript,
+            ["user", "assistant", "tool_results", "assistant", "tool_results"]
+        );
+        fixture.close().await;
+    })
+    .await
+    .expect("the turn ends in time");
+}
+
+/// A word outside the closed set declares nothing: the call is answered
+/// with an error, the turn goes on, and the run completes as an ordinary
+/// completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reason_outside_the_closed_set_declares_nothing_and_the_turn_goes_on() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        let fixture = Fixture::new(vec![
+            Answer::Tool {
+                name: NO_ACTION_TOOL,
+                args: json!({ "reason": "did_nothing" }),
+            },
+            Answer::Text(FALLBACK),
+        ])
+        .await;
+        let reading = fixture.woken_turn().await;
+
+        assert_eq!(reading.completion["completion_type"], json!("completed"));
+        assert!(
+            reading.completion.get("no_action").is_none(),
+            "an unknown word declares nothing: {}",
+            reading.completion
+        );
+        assert_eq!(reading.completion["text"], json!(FALLBACK));
+        assert_eq!(
+            reading.model_requests, 2,
+            "the turn went on after the refusal"
+        );
+        assert_eq!(
+            reading.transcript,
+            ["user", "assistant", "tool_results", "assistant"]
+        );
+        fixture.close().await;
+    })
+    .await
+    .expect("the turn ends in time");
+}
+
+/// Control: a reply with no text and no call is still a failed turn, not a
+/// silent way to do nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_that_says_nothing_still_fails() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        let fixture = Fixture::new(vec![Answer::Nothing]).await;
+        let reading = fixture.woken_turn().await;
+
+        assert_ne!(
+            reading.completion["completion_type"],
+            json!("completed"),
+            "an empty reply does not complete the turn: {}",
+            reading.completion
+        );
+        assert!(reading.completion.get("no_action").is_none());
+        assert!(reading.run_completed_event.is_none());
         fixture.close().await;
     })
     .await

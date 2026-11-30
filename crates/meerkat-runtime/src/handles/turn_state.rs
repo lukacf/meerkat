@@ -270,6 +270,12 @@ impl RuntimeTurnStateHandle {
                     run_id: mm_dsl::RunId::from_domain(&run_id),
                 }
             }
+            TurnExecutionInput::DeclareNoAction { run_id, reason } => {
+                mm_dsl::MeerkatMachineInput::DeclareNoAction {
+                    run_id: mm_dsl::RunId::from_domain(&run_id),
+                    reason: dsl_no_action_reason(reason),
+                }
+            }
             TurnExecutionInput::LlmReturnedTerminal { run_id } => {
                 mm_dsl::MeerkatMachineInput::LlmReturnedTerminal {
                     run_id: mm_dsl::RunId::from_domain(&run_id),
@@ -795,6 +801,29 @@ fn project_turn_scalars(state: &mm_dsl::MeerkatMachineState) -> TurnStateScalars
         terminal_outcome: state.terminal_outcome.map(TurnTerminalOutcome::from),
         terminal_cause_kind: state.terminal_cause_kind.map(Into::into),
         extraction_attempts: state.extraction_attempts,
+        no_action_reason: state.turn_no_action_reason.map(core_no_action_reason),
+    }
+}
+
+/// The DSL's mirror of a declared no-action reason.
+const fn dsl_no_action_reason(reason: meerkat_core::NoActionReason) -> mm_dsl::NoActionReason {
+    match reason {
+        meerkat_core::NoActionReason::NothingToDo => mm_dsl::NoActionReason::NothingToDo,
+        meerkat_core::NoActionReason::AlreadyDone => mm_dsl::NoActionReason::AlreadyDone,
+        meerkat_core::NoActionReason::NotAddressedToMe => mm_dsl::NoActionReason::NotAddressedToMe,
+        meerkat_core::NoActionReason::WaitingOnAnother => mm_dsl::NoActionReason::WaitingOnAnother,
+        meerkat_core::NoActionReason::Superseded => mm_dsl::NoActionReason::Superseded,
+    }
+}
+
+/// The public reason a recorded DSL reason stands for.
+const fn core_no_action_reason(reason: mm_dsl::NoActionReason) -> meerkat_core::NoActionReason {
+    match reason {
+        mm_dsl::NoActionReason::NothingToDo => meerkat_core::NoActionReason::NothingToDo,
+        mm_dsl::NoActionReason::AlreadyDone => meerkat_core::NoActionReason::AlreadyDone,
+        mm_dsl::NoActionReason::NotAddressedToMe => meerkat_core::NoActionReason::NotAddressedToMe,
+        mm_dsl::NoActionReason::WaitingOnAnother => meerkat_core::NoActionReason::WaitingOnAnother,
+        mm_dsl::NoActionReason::Superseded => meerkat_core::NoActionReason::Superseded,
     }
 }
 
@@ -862,6 +891,7 @@ fn project_turn_state(
             MalformedTurnState("generated MeerkatMachine llm_retry_max_retries must fit u32")
         })?,
         llm_retry_selected_delay_ms: state.llm_retry_selected_delay_ms,
+        no_action_reason: state.turn_no_action_reason.map(core_no_action_reason),
     };
     let current_run_id = state
         .current_run_id
@@ -1915,6 +1945,7 @@ mod tests {
             llm_retry_max_retries: u32::try_from(state.llm_retry_max_retries)
                 .expect("generated MeerkatMachine llm_retry_max_retries must fit u32"),
             llm_retry_selected_delay_ms: state.llm_retry_selected_delay_ms,
+            no_action_reason: state.turn_no_action_reason.map(core_no_action_reason),
         }
     }
 
@@ -1981,6 +2012,7 @@ mod tests {
         TimeBudgetExceeded(u128),
         TurnLimit(u128),
         ForceCancelNoRun,
+        DeclareNoAction(u128),
     }
 
     fn oracle_run(n: u128) -> RunId {
@@ -2052,14 +2084,21 @@ mod tests {
             OracleStep::TimeBudgetExceeded(n) => handle.time_budget_exceeded(oracle_run(n)),
             OracleStep::TurnLimit(n) => handle.turn_limit_reached(oracle_run(n), 4, 4),
             OracleStep::ForceCancelNoRun => handle.force_cancel_no_run(),
+            OracleStep::DeclareNoAction(n) => handle
+                .apply_turn_input(TurnExecutionInput::DeclareNoAction {
+                    run_id: oracle_run(n),
+                    reason: meerkat_core::NoActionReason::WaitingOnAnother,
+                })
+                .map(|_| ()),
         }
     }
 
     /// Generated input scripts that between them reach every turn phase:
     /// tool rounds with barrier ops, immediate appends, extraction with a
     /// rejected attempt, retries, fatal and budget terminals, cancellation
-    /// now and after a boundary.
-    fn oracle_scripts() -> [Vec<OracleStep>; 5] {
+    /// now and after a boundary, and a tool round whose batch declared no
+    /// action: the machine refuses to continue it and completes it.
+    fn oracle_scripts() -> [Vec<OracleStep>; 6] {
         use OracleStep::*;
         [
             vec![
@@ -2126,6 +2165,21 @@ mod tests {
                 CancellationObserved(10),
             ],
             vec![ForceCancelNoRun, Start(11), PrimitiveApplied(11)],
+            vec![
+                Start(14),
+                PrimitiveApplied(14),
+                ToolCalls(14, 1),
+                DeclareNoAction(14),
+                RegisterOps(14),
+                BarrierSatisfied(14),
+                ToolsResolved(14),
+                // Refused: a declared no-action does not continue.
+                BoundaryContinue(14),
+                BoundaryComplete(14),
+                // The next run starts without the earlier declaration.
+                Start(15),
+                PrimitiveApplied(15),
+            ],
         ]
     }
 
@@ -2134,7 +2188,7 @@ mod tests {
     /// projection that inverts or collapses the policy is observable. The
     /// pattern names every field, so a field added to the snapshot must be
     /// added here.
-    fn snapshot_field_witnesses(snapshot: &TurnStateSnapshot) -> [(&'static str, bool); 26] {
+    fn snapshot_field_witnesses(snapshot: &TurnStateSnapshot) -> [(&'static str, bool); 27] {
         let TurnStateSnapshot {
             active_run_id,
             terminal_run_id,
@@ -2160,6 +2214,7 @@ mod tests {
             llm_retry_attempt,
             llm_retry_max_retries,
             llm_retry_selected_delay_ms,
+            no_action_reason,
         } = snapshot;
         let has_policy = |policy| pending_op_refs.iter().any(|op| op.wait_policy == policy);
         [
@@ -2195,6 +2250,7 @@ mod tests {
                 "llm_retry_selected_delay_ms",
                 *llm_retry_selected_delay_ms > 0,
             ),
+            ("no_action_reason", no_action_reason.is_some()),
         ]
     }
 
@@ -2373,6 +2429,10 @@ mod tests {
                 max_turns: 4,
             },
             OracleStep::ForceCancelNoRun => TurnExecutionInput::ForceCancelNoRun,
+            OracleStep::DeclareNoAction(n) => TurnExecutionInput::DeclareNoAction {
+                run_id: oracle_run(n),
+                reason: meerkat_core::NoActionReason::WaitingOnAnother,
+            },
         }
     }
 
@@ -2469,7 +2529,7 @@ mod tests {
     /// least once, so a field read from the wrong source is observable.
     #[test]
     fn borrowed_scalars_equal_copying_projection_scalars_on_every_input() {
-        let mut seen = [false; 6];
+        let mut seen = [false; 7];
         let mut compared = 0_usize;
         for script in oracle_scripts() {
             let handle = RuntimeTurnStateHandle::ephemeral();
@@ -2486,6 +2546,7 @@ mod tests {
                 seen[3] |= scalars.terminal_outcome.is_some();
                 seen[4] |= scalars.terminal_cause_kind.is_some();
                 seen[5] |= scalars.extraction_attempts > 0;
+                seen[6] |= scalars.no_action_reason.is_some();
                 compared += 1;
             };
             check(None);
@@ -2495,9 +2556,10 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, [true; 6],
+            seen, [true; 7],
             "cancel_after_boundary, has_barrier_ops, extraction_active, terminal_outcome, \
-             terminal_cause_kind, extraction_attempts must each be non-default once"
+             terminal_cause_kind, extraction_attempts, no_action_reason must each be \
+             non-default once"
         );
         assert!(compared >= 50, "only {compared} reads were compared");
     }

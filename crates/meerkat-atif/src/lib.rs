@@ -1152,6 +1152,7 @@ mod tests {
                     usage: Usage::default().into(),
                     terminal_cause_kind: None,
                     assistant_message_id: None,
+                    no_action: None,
                 },
             ),
         ];
@@ -1360,6 +1361,7 @@ mod tests {
                 usage: Usage::default().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
+                no_action: None,
             },
             // Extraction streams its JSON as deltas; they are not a turn.
             AgentEvent::TextDelta {
@@ -1550,6 +1552,7 @@ mod tests {
                 usage: Usage::default().into(),
                 terminal_cause_kind: None,
                 assistant_message_id: None,
+                no_action: None,
             },
             AgentEvent::ExtractionSucceeded {
                 session_id: id.clone(),
@@ -1622,6 +1625,7 @@ mod tests {
                     usage: Usage::default().into(),
                     terminal_cause_kind: None,
                     assistant_message_id: None,
+                    no_action: None,
                 },
             ),
             envelope(
@@ -1698,6 +1702,7 @@ mod tests {
             usage: Usage::default().into(),
             terminal_cause_kind: None,
             assistant_message_id: None,
+            no_action: None,
         }
     }
 

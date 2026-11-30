@@ -6839,6 +6839,7 @@ async fn completion_waiter_fails_closed_when_runtime_finalization_fails() {
                     skill_diagnostics: None,
                     run_usage: None,
                     request_usage: Vec::new(),
+                    no_action: None,
                 },
             ))
         }
@@ -7220,6 +7221,7 @@ async fn runtime_loop_checkpoints_session_snapshot_after_machine_commit() {
                     skill_diagnostics: None,
                     run_usage: None,
                     request_usage: Vec::new(),
+                    no_action: None,
                 },
             )
             .with_session(Arc::new(session))
@@ -7672,6 +7674,7 @@ async fn aborted_directed_candidate_checkpoint_recovers_exact_completed_terminal
             interaction_id: published_id,
             result,
             structured_output,
+            no_action: _,
         } => {
             assert_eq!(published_id.0, interaction_id.0);
             assert_eq!(result, "candidate completion survived abort");
@@ -7903,6 +7906,7 @@ async fn aborted_finalized_directed_publication_replays_once_and_preserves_compl
             interaction_id: published_id,
             result,
             structured_output,
+            no_action: _,
         } => {
             assert_eq!(published_id.0, interaction_id.0);
             assert_eq!(result, "finalized completion survived abort");
@@ -8309,6 +8313,7 @@ async fn idle_explicit_steer_peer_request_runs_through_runtime_loop() {
                     skill_diagnostics: None,
                     run_usage: None,
                     request_usage: Vec::new(),
+                    no_action: None,
                 },
             ))
         }
@@ -8441,6 +8446,7 @@ async fn runtime_loop_checkpoint_failure_is_completion_finalization_failure() {
                     skill_diagnostics: None,
                     run_usage: None,
                     request_usage: Vec::new(),
+                    no_action: None,
                 },
             )
             .with_session(Arc::new(session))
@@ -39420,6 +39426,7 @@ impl CoreExecutor for RuntimeRecoveryExecutor {
                 skill_diagnostics: None,
                 run_usage: None,
                 request_usage: Vec::new(),
+                no_action: None,
             },
         )
         .with_session(Arc::new(self.session.clone()))

@@ -7720,6 +7720,21 @@ impl Session {
         })
     }
 
+    /// The text of the latest assistant message, empty when it carries none,
+    /// paired with that message's occurrence id. Unlike
+    /// [`Self::last_assistant_text_occurrence`] it never reaches back past
+    /// the latest assistant message to an earlier one that has text: a turn
+    /// that ended by declaring no action reports what its own declaring
+    /// message said, not an earlier answer.
+    pub(crate) fn latest_assistant_message_text(
+        &self,
+    ) -> Option<(String, Option<crate::types::AssistantMessageId>)> {
+        self.messages.iter().rev().find_map(|m| match m {
+            Message::BlockAssistant(a) => Some((assistant_message_text(a), a.assistant_message_id)),
+            _ => None,
+        })
+    }
+
     /// Get the last assistant message text content.
     ///
     /// Concatenates both `Text` (display) and `Transcript` (spoken) blocks

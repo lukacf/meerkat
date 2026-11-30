@@ -4601,6 +4601,7 @@ mod tests {
             ),
             result: "actor B exact retained handle".to_string(),
             structured_output: None,
+            no_action: None,
         };
         retained
             .publish_interaction_terminals(std::slice::from_ref(&event))

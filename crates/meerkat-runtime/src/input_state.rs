@@ -988,13 +988,16 @@ impl<T: InteractionTerminalDigestPayload + ?Sized> InteractionTerminalDigestPayl
     }
 }
 
-/// `result` as the digests see it: without its reasoning effort report.
+/// `result` as the digests see it: without its reasoning effort report and
+/// without its no-action declaration.
 ///
 /// Every member of the run result is named here on purpose. A member that
 /// is added to the run result does not compile here until its place under
 /// the digests is decided: an earlier release drops a member it does not
 /// know and recomputes the digests without it (the rule is written at
 /// `RunResult::reasoning_effort` and at `InputTerminalCompletion::outcome`).
+/// The no-action declaration follows that rule: it stays in the stored
+/// value, and the digests do not bind it.
 fn run_result_without_level_report(
     result: &meerkat_core::types::RunResult,
 ) -> Box<meerkat_core::types::RunResult> {
@@ -1012,6 +1015,7 @@ fn run_result_without_level_report(
         schema_warnings,
         skill_diagnostics,
         reasoning_effort: _,
+        no_action: _,
     } = result.clone();
     Box::new(meerkat_core::types::RunResult {
         text,
@@ -1027,13 +1031,20 @@ fn run_result_without_level_report(
         schema_warnings,
         skill_diagnostics,
         reasoning_effort: None,
+        no_action: None,
     })
+}
+
+/// Whether `result` carries a member the digests leave out, so that its
+/// digest bytes differ from the bytes of the whole value.
+fn run_result_has_undigested_member(result: &meerkat_core::types::RunResult) -> bool {
+    result.reasoning_effort.is_some() || result.no_action.is_some()
 }
 
 impl InteractionTerminalDigestPayload for InteractionTerminalCandidate {
     fn digest_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         match self {
-            Self::RunResult { result } if result.reasoning_effort.is_some() => {
+            Self::RunResult { result } if run_result_has_undigested_member(result) => {
                 serde_json::to_vec(&Self::RunResult {
                     result: run_result_without_level_report(result),
                 })
@@ -1058,7 +1069,7 @@ where
         let (outcome, verdict) = (self.0.borrow(), self.1.borrow());
         match outcome {
             crate::completion::CompletionOutcome::Completed(result)
-                if result.reasoning_effort.is_some() =>
+                if run_result_has_undigested_member(result) =>
             {
                 serde_json::to_vec(&(
                     &crate::completion::CompletionOutcome::Completed(
@@ -1096,7 +1107,25 @@ impl InteractionTerminalDigestPayload for Vec<InputId> {
 
 impl InteractionTerminalDigestPayload for AgentEvent {
     fn digest_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(self)
+        match self {
+            // The stored-form rule of the run result holds for the terminal
+            // event built from it: an earlier release drops the no-action
+            // declaration when it decodes the stored event and recomputes
+            // the digest from what it decoded. The declaration stays in the
+            // stored event; this digest does not bind it.
+            AgentEvent::InteractionComplete {
+                interaction_id,
+                result,
+                structured_output,
+                no_action: Some(_),
+            } => serde_json::to_vec(&AgentEvent::InteractionComplete {
+                interaction_id: *interaction_id,
+                result: result.clone(),
+                structured_output: structured_output.clone(),
+                no_action: None,
+            }),
+            event => serde_json::to_vec(event),
+        }
     }
 }
 
@@ -1155,11 +1184,13 @@ pub(crate) fn interaction_terminal_event_for_id(
         AgentEvent::InteractionComplete {
             result,
             structured_output,
-            ..
+            no_action,
+            interaction_id: _,
         } => Some(AgentEvent::InteractionComplete {
             interaction_id,
             result: result.clone(),
             structured_output: structured_output.clone(),
+            no_action: *no_action,
         }),
         AgentEvent::InteractionCallbackPending {
             tool_name,
@@ -3281,7 +3312,11 @@ mod tests {
             schema_warnings,
             skill_diagnostics,
             reasoning_effort,
+            // The no-action declaration has rows of its own; this sample
+            // is the level report's and carries none.
+            no_action,
         } = &result;
+        assert!(no_action.is_none());
         assert!(
             run_usage.is_some()
                 && !request_usage.is_empty()
@@ -3458,6 +3493,178 @@ mod tests {
         assert_eq!(
             finalized_completion_of(&plain, false).candidate_digest,
             finalized_completion_of(&plain, true).candidate_digest
+        );
+    }
+
+    /// A run result that carries the agent's no-action declaration, and
+    /// nothing else the digests leave out.
+    fn run_result_with_declaration(
+        text: &str,
+        reason: meerkat_core::NoActionReason,
+    ) -> meerkat_core::types::RunResult {
+        let mut result = run_result_with_level_report(text, 1);
+        result.reasoning_effort = None;
+        result.no_action = Some(meerkat_core::NoActionDeclaration::new(reason));
+        result
+    }
+
+    /// The no-action declaration is not part of the digests of a terminal
+    /// completion: the candidate's digest, the receipt's and the terminal
+    /// event's are the same with the declaration, without it and with
+    /// another reason. An earlier release, whose run result and event have
+    /// no member for it, therefore recomputes the digests the row stores.
+    /// The stored value keeps the declaration, and everything else still
+    /// moves the digests.
+    #[test]
+    fn a_no_action_declaration_is_not_part_of_the_terminal_digests() {
+        use meerkat_core::NoActionReason;
+        let declared = run_result_with_declaration("answer", NoActionReason::AlreadyDone);
+        let mut undeclared = declared.clone();
+        undeclared.no_action = None;
+        let other_reason = run_result_with_declaration("answer", NoActionReason::Superseded);
+        let other_text = run_result_with_declaration("another answer", NoActionReason::AlreadyDone);
+        let finalization = InputTerminalCompletionFinalizationVerdict::Succeeded;
+        let candidate =
+            |result: &meerkat_core::types::RunResult| InteractionTerminalCandidate::RunResult {
+                result: Box::new(result.clone()),
+            };
+        let outcome = |result: &meerkat_core::types::RunResult| {
+            crate::completion::CompletionOutcome::Completed(Box::new(result.clone()))
+        };
+
+        for other in [&undeclared, &other_reason] {
+            assert_eq!(
+                interaction_terminal_payload_digest(&candidate(&declared)).unwrap(),
+                interaction_terminal_payload_digest(&candidate(other)).unwrap(),
+                "the candidate's digest"
+            );
+            assert_eq!(
+                interaction_terminal_payload_digest(&(&outcome(&declared), &finalization)).unwrap(),
+                interaction_terminal_payload_digest(&(&outcome(other), &finalization)).unwrap(),
+                "the receipt's digest"
+            );
+        }
+        assert_ne!(
+            interaction_terminal_payload_digest(&candidate(&declared)).unwrap(),
+            interaction_terminal_payload_digest(&candidate(&other_text)).unwrap(),
+            "the candidate's digest covers the result's text"
+        );
+        assert_ne!(
+            interaction_terminal_payload_digest(&(&outcome(&declared), &finalization)).unwrap(),
+            interaction_terminal_payload_digest(&(&outcome(&other_text), &finalization)).unwrap(),
+            "the receipt's digest covers the result's text"
+        );
+        assert_eq!(
+            serde_json::to_value(candidate(&declared)).unwrap()["result"]["no_action"],
+            serde_json::json!({"reason": "already_done"}),
+            "the stored candidate keeps the declaration"
+        );
+        // A declaration alone has one digested form: no build wrote a
+        // whole-value digest over it.
+        assert!(candidate(&declared).whole_value_bytes().is_none());
+
+        let interaction_id = InteractionId(uuid::Uuid::from_u128(7));
+        let event = |result: &str, no_action| AgentEvent::InteractionComplete {
+            interaction_id,
+            result: result.to_string(),
+            structured_output: None,
+            no_action,
+        };
+        let declaration = declared.no_action;
+        assert_eq!(
+            interaction_terminal_payload_digest(&event("answer", declaration)).unwrap(),
+            interaction_terminal_payload_digest(&event("answer", None)).unwrap(),
+            "the terminal event's digest"
+        );
+        assert_eq!(
+            interaction_terminal_payload_digest(&event("answer", declaration)).unwrap(),
+            interaction_terminal_payload_digest(&event("answer", other_reason.no_action)).unwrap(),
+            "the terminal event's digest, another reason"
+        );
+        assert_ne!(
+            interaction_terminal_payload_digest(&event("answer", declaration)).unwrap(),
+            interaction_terminal_payload_digest(&event("another answer", declaration)).unwrap(),
+            "the terminal event's digest covers its result"
+        );
+        assert_eq!(
+            serde_json::to_value(event("answer", declaration)).unwrap()["no_action"],
+            serde_json::json!({"reason": "already_done"}),
+            "the stored event keeps the declaration"
+        );
+    }
+
+    /// The rollback case: a finished turn's row whose candidate, outcome and
+    /// terminal event carry the declaration, read the way a release without
+    /// the member decodes it. That decoder drops the member and digests the
+    /// whole value it decoded. With the member removed that way the row
+    /// passes the row check, and the digests over what was decoded are the
+    /// digests the row stores.
+    #[test]
+    fn a_declared_turns_row_verifies_as_a_release_without_the_member_decodes_it() {
+        let declared =
+            run_result_with_declaration("answer", meerkat_core::NoActionReason::NothingToDo);
+        let written = finalized_completion_of(&declared, false);
+        assert_eq!(written.validate_row(), Ok(()));
+
+        let mut stored = serde_json::to_value(&written).unwrap();
+        for holder in ["candidate", "outcome"] {
+            let place = if holder == "candidate" {
+                &mut stored["candidate"]["result"]
+            } else {
+                &mut stored["outcome"]
+            };
+            let dropped = place.as_object_mut().unwrap().remove("no_action");
+            assert!(
+                dropped.is_some(),
+                "the stored {holder} holds the declaration: {stored}"
+            );
+        }
+        let decoded: InputTerminalCompletion = serde_json::from_value(stored).unwrap();
+        assert_eq!(decoded.validate_row(), Ok(()));
+        assert_eq!(
+            interaction_terminal_digest_of(serde_json::to_vec(decoded.candidate.as_ref().unwrap()))
+                .unwrap(),
+            written.candidate_digest,
+            "the digest over the decoded candidate is the stored one"
+        );
+        let InputTerminalCompletionPhase::Finalized {
+            receipt_digest,
+            finalization,
+        } = &written.phase
+        else {
+            panic!("the sample row is finalized");
+        };
+        assert_eq!(
+            &interaction_terminal_digest_of(serde_json::to_vec(&(
+                decoded.outcome.as_ref().unwrap(),
+                finalization
+            )))
+            .unwrap(),
+            receipt_digest,
+            "the digest over the decoded outcome and verdict is the stored one"
+        );
+
+        // The terminal event, the same way.
+        let event = AgentEvent::InteractionComplete {
+            interaction_id: InteractionId(uuid::Uuid::from_u128(9)),
+            result: "answer".to_string(),
+            structured_output: None,
+            no_action: declared.no_action,
+        };
+        let stored_digest = interaction_terminal_payload_digest(&event).unwrap();
+        let mut stored_event = serde_json::to_value(&event).unwrap();
+        assert!(
+            stored_event
+                .as_object_mut()
+                .unwrap()
+                .remove("no_action")
+                .is_some()
+        );
+        let decoded_event: AgentEvent = serde_json::from_value(stored_event).unwrap();
+        assert_eq!(
+            interaction_terminal_digest_of(serde_json::to_vec(&decoded_event)).unwrap(),
+            stored_digest,
+            "the digest over the decoded event is the stored one"
         );
     }
 
@@ -3695,6 +3902,7 @@ mod tests {
                     interaction_id: InteractionId(input_id.0),
                     result: marker.to_string(),
                     structured_output: None,
+                    no_action: None,
                 };
                 let event_digest = interaction_terminal_payload_digest(&event).unwrap();
                 let mut stored = StoredInputState::new_accepted(input_id.clone());

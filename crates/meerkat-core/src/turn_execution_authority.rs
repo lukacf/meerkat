@@ -521,6 +521,14 @@ pub enum TurnExecutionInput {
         run_id: RunId,
     },
     ForceCancelNoRun,
+    /// The agent declared that it takes no action. The machine records the
+    /// reason on the open turn while the declaring tool batch is in flight,
+    /// refuses to continue the turn past its next boundary, and keeps the
+    /// reason beside the completed terminal.
+    DeclareNoAction {
+        run_id: RunId,
+        reason: crate::no_action::NoActionReason,
+    },
 }
 
 /// Side effects emitted by turn transitions.

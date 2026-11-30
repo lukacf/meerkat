@@ -5980,6 +5980,7 @@ mod tests {
             usage: meerkat_core::Usage::default().into(),
             terminal_cause_kind: None,
             assistant_message_id: None,
+            no_action: None,
         };
         registry.observe_member_event_row_exact(&old_member, 5, &stale_event);
         let stale_record = BridgeTurnOutcomeRecord {

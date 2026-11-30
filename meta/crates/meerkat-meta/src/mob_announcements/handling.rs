@@ -272,6 +272,11 @@ pub(crate) fn classify(reading: &Value) -> Classified {
         Some(Value::Object(_)) => return Classified::Unreadable,
         _ => {}
     }
+    // Without a receipt too: an abandon reason or an outcome type this Meta
+    // does not know is not read by the phase.
+    if not_known {
+        return Classified::Unknown;
+    }
     let outcome = reading.get("terminal_outcome");
     match outcome
         .and_then(|outcome| outcome.get("outcome_type"))
@@ -335,19 +340,21 @@ fn follow(input_id: Option<&Value>) -> Classified {
 }
 
 /// Every outcome type this Meta knows, by the name each serializes under:
-/// the runtime's. A reading whose outcome names another is read closed, as
-/// unknown.
+/// the runtime's. A reading whose outcome names another, or none this Meta
+/// can read, is read closed, as unknown.
 const KNOWN_OUTCOME_TYPES: [&str; 4] = ["consumed", "superseded", "coalesced", "abandoned"];
 
-/// Whether a reading's terminal outcome names an outcome type this Meta
-/// does not know. An outcome that is not there, or that names no type, is
-/// not one: the receipt and the phase read it.
+/// Whether a reading's terminal outcome is there and names no outcome type
+/// this Meta knows: another type, or none it can read. An outcome that is
+/// not there is not one: the receipt and the phase read it.
 fn outcome_type_not_known(reading: &Value) -> bool {
-    reading
-        .get("terminal_outcome")
-        .and_then(|outcome| outcome.get("outcome_type"))
-        .and_then(Value::as_str)
-        .is_some_and(|outcome_type| !KNOWN_OUTCOME_TYPES.contains(&outcome_type))
+    match reading.get("terminal_outcome") {
+        None | Some(Value::Null) => false,
+        Some(outcome) => !outcome
+            .get("outcome_type")
+            .and_then(Value::as_str)
+            .is_some_and(|outcome_type| KNOWN_OUTCOME_TYPES.contains(&outcome_type)),
+    }
 }
 
 /// What a reading's terminal outcome says of an abandon.
@@ -897,6 +904,57 @@ mod tests {
             classify(&reading("consumed", Value::Null, json!("completed"))),
             Classified::Handled
         );
+    }
+
+    /// An outcome that is there and names no type this Meta can read is a
+    /// typed fact it does not have, as an abandon without a reason to read
+    /// is: the reading is unknown beside a receipt that says how the turn
+    /// ended, and without a receipt. A receipt that says the run's outcome
+    /// is unknown still holds the item, and a receipt that waits on a
+    /// callback is read again.
+    #[test]
+    fn an_outcome_that_names_no_type_is_unknown() {
+        let untyped = [
+            json!({}),
+            json!({ "outcome_type": 7 }),
+            json!({ "superseded_by": "input-2" }),
+            json!("consumed"),
+        ];
+        for outcome in &untyped {
+            for receipt in ["completed", "abandoned_with_error"] {
+                assert_eq!(
+                    classify(&reading("consumed", outcome.clone(), json!(receipt))),
+                    Classified::Unknown,
+                    "{outcome}, {receipt}"
+                );
+            }
+            assert_eq!(
+                classify(&reading("consumed", outcome.clone(), Value::Null)),
+                Classified::Unknown,
+                "{outcome}, without a receipt"
+            );
+            assert_eq!(
+                classify(&reading(
+                    "consumed",
+                    outcome.clone(),
+                    json!("outcome_unknown")
+                )),
+                Classified::Unhandled {
+                    cause: "outcome_unknown".into(),
+                    held: true
+                },
+                "{outcome}, outcome_unknown"
+            );
+            assert_eq!(
+                classify(&reading(
+                    "consumed",
+                    outcome.clone(),
+                    json!("callback_pending")
+                )),
+                Classified::Pending,
+                "{outcome}, callback_pending"
+            );
+        }
     }
 
     /// Only a pending handling moves, and a final read settles it.

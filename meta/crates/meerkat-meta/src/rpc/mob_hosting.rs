@@ -172,31 +172,41 @@ fn standing_withheld(mob_id: &MobId) -> meerkat_contracts::MobStandingResult {
     }
 }
 
-/// Whether `answered` is a word of the mob set's records about a mob that
-/// has no actor to ask, and not what a mob's actor observed: it carries no
-/// counts, and its word is one the set gives from its records (`finished`
-/// for a destroyed mob, `stopped`, `unloading`, `held`, `quarantined`,
-/// `dormant`, `loading`, `changed`, `set_incomplete`, `absent`). Every
-/// other answer is taken for an actor's: `idle`, `busy`, `closed` and
-/// `unknown` always, an answer with counts, and a word this build does not
-/// know.
-fn is_a_word_of_the_records(answered: &meerkat_contracts::MobStandingResult) -> bool {
-    use meerkat_contracts::WireMobStanding as Word;
-    answered.counts.is_none()
-        && answered.composed.is_none()
-        && matches!(
-            answered.standing,
-            Word::Finished
-                | Word::Stopped
-                | Word::Unloading
-                | Word::Held
-                | Word::Quarantined
-                | Word::Dormant
-                | Word::Loading
-                | Word::Changed
-                | Word::SetIncomplete
-                | Word::Absent
-        )
+/// The word of the mob set's records for a mob that has no actor to ask,
+/// from the set's typed read of the mob (`MobMcpState::mob_idle_observation`)
+/// and in the words the set itself renders it in
+/// (`MobStandingView::of`): `dormant`, `stopped`, `loading`, `unloading`,
+/// `held`, `quarantined`, `changed` or `set_incomplete`, with no counts.
+/// `None` for everything else: what a mob's actor observed, a mob that is
+/// gone by now, and a variant this build does not know.
+fn word_of_the_records(
+    mob_id: &MobId,
+    observed: &meerkat_mob_mcp::HostedMobIdle,
+) -> Option<meerkat_contracts::MobStandingResult> {
+    use meerkat_mob_mcp::HostedMobIdle as Read;
+    match observed {
+        Read::Unloading
+        | Read::Held
+        | Read::Quarantined
+        | Read::Dormant
+        | Read::DormantStopped
+        | Read::Loading
+        | Read::Changed
+        | Read::SetIncomplete => {
+            let rendered = meerkat_mob_mcp::MobStandingView::of(observed);
+            Some(meerkat_contracts::MobStandingResult {
+                mob_id: mob_id.to_string(),
+                standing: rendered.standing,
+                reason: rendered.reason,
+                causes: rendered.causes,
+                counts: rendered.counts,
+                composed: rendered.composed,
+            })
+        }
+        // An actor's observation, a destroyed or absent mob, and whatever
+        // a later build of the set adds: no word of the records.
+        _ => None,
+    }
 }
 
 /// Whether the host whose mob `mob` is serves this family. Two things must
@@ -766,7 +776,8 @@ impl HostOfMobs {
     ///
     /// It loads nothing: a mob that is not loaded is answered from the
     /// set's records with the word for that (`dormant`, `stopped`,
-    /// `quarantined`, `held`, `loading`, `unloading`), without counts. A
+    /// `quarantined`, `held`, `loading`, `unloading`, `changed`,
+    /// `set_incomplete`), without counts. A
     /// loaded mob's actor is asked on its own loop: once, when the mob's
     /// members own no mob with members; otherwise the set also asks the
     /// loaded mobs they own, each once or twice, as it does the mob itself.
@@ -812,20 +823,25 @@ impl HostOfMobs {
             .map_err(|error| mob_error(&error))
     }
 
-    /// The mob's own answer for the mob `mob_id`, asked once
-    /// (`MobMcpState::mob_own_standing`): the asked mob alone is asked, and
-    /// no mob its members own is read. It is asked for a caller who is no
-    /// administrator and only for a mob the records had as not loaded: that
-    /// caller is handed a word of the records and nothing an actor
-    /// observed ([`Self::standing_for_a_caller`]).
-    async fn asked_own_standing(
+    /// The mob set's typed read of the mob `mob_id`
+    /// (`MobMcpState::mob_idle_observation`), held to the bound of a
+    /// standing's answer: what the set's records say of a mob that has no
+    /// actor to ask, or what the mob's actor observed. It is taken for a
+    /// caller who is no administrator and only for a mob the records had as
+    /// not loaded: that caller is handed a word of the records and nothing
+    /// an actor observed ([`Self::standing_for_a_caller`]). `None` when the
+    /// read was refused or did not answer within the bound.
+    async fn observed_within_the_bound(
         &self,
         mob_id: &MobId,
-    ) -> Result<meerkat_contracts::MobStandingResult, JsonRpcError> {
-        self.set
-            .mob_own_standing(mob_id)
-            .await
-            .map_err(|error| mob_error(&error))
+    ) -> Option<meerkat_mob_mcp::HostedMobIdle> {
+        tokio::time::timeout(
+            meerkat_mob_mcp::MOB_STANDING_ANSWER_BOUND,
+            self.set.mob_idle_observation(mob_id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
     }
 
     /// The standing of the mob `mob_id`, which the records had at `placed`,
@@ -849,10 +865,12 @@ impl HostOfMobs {
     /// answers a word of its own records. That word is what the `state` of
     /// the mob's entry says, so it is handed on to a caller `meta/mobs/get`
     /// answers that entry, and to no other. The records were read before
-    /// the ask: when the mob was loaded in between, its actor answers, and
-    /// that answer is no word of the records
-    /// ([`is_a_word_of_the_records`]): a caller who is no administrator
-    /// reads the withheld answer in its place.
+    /// the set is asked, so the set's typed read decides what is handed on
+    /// ([`word_of_the_records`]): a record's word as the set renders it;
+    /// the door's refusal of an id the host does not have for a mob that
+    /// is gone by then; and the withheld answer for everything else, which
+    /// is what the actor of a mob loaded in between observed, a read that
+    /// was refused, and one that did not answer within the bound.
     async fn standing_for_a_caller(
         &self,
         mob_id: &MobId,
@@ -868,12 +886,16 @@ impl HostOfMobs {
         if matches!(placed, Standing::Loaded(_)) {
             return Ok(standing_withheld(mob_id));
         }
-        let answered = self.asked_own_standing(mob_id).await?;
-        if is_a_word_of_the_records(&answered) {
-            Ok(answered)
-        } else {
-            Ok(standing_withheld(mob_id))
+        let Some(observed) = self.observed_within_the_bound(mob_id).await else {
+            return Ok(standing_withheld(mob_id));
+        };
+        if matches!(
+            observed,
+            meerkat_mob_mcp::HostedMobIdle::Destroyed | meerkat_mob_mcp::HostedMobIdle::Absent
+        ) {
+            return Err(self.not_a_mob_of_the_host(mob_id));
         }
+        Ok(word_of_the_records(mob_id, &observed).unwrap_or_else(|| standing_withheld(mob_id)))
     }
 
     /// Load the mob `mob_id` for a read that names it, when the host
@@ -1754,84 +1776,42 @@ mod tests {
         );
     }
 
-    /// A word of the records carries no counts and no mark and is one of
-    /// the words the mob set gives for a mob that has no actor to ask.
-    /// Everything else is taken for what an actor observed: `idle`, `busy`,
-    /// `closed` and `unknown` with or without counts, a word this build
-    /// does not know, a record word that
-    /// carries counts or the mark, `finished` and `stopped` as an actor
-    /// gives them, with counts.
+    /// A word of the records is what the mob set's typed read says of a mob
+    /// that has no actor to ask, rendered as the set renders it: the word
+    /// and the mob's id, and nothing else on the wire. A mob that is gone
+    /// (destroyed here, or absent) has no word of the records.
     ///
-    /// The answers are built by the row. It shows the classification, and
-    /// not the family's way to it, which the rows of the family show on a
-    /// mob that is loaded between the records' read and the ask.
+    /// The row does not build an actor's observation: that a mob loaded
+    /// between the records' read and the ask is not answered so is a row of
+    /// the family, on a real mob.
     #[test]
-    fn a_word_of_the_records_has_no_counts_and_is_one_of_the_record_words() {
-        use meerkat_contracts::{
-            MobStandingResult, WireMobStanding, WireMobStandingComposed, WireMobStandingCounts,
-            WireMobUnknownCause,
-        };
-        let counts = WireMobStandingCounts {
-            roster_transitions: 0,
-            runs: 0,
-            parked_admission: 0,
-            foreground_owners: 0,
-        };
-        let answer =
-            |standing: WireMobStanding, counts: Option<WireMobStandingCounts>| MobStandingResult {
-                mob_id: "desk".to_string(),
-                standing,
-                reason: None,
-                causes: Vec::new(),
-                counts,
-                composed: None,
-            };
-        for word in [
-            WireMobStanding::Finished,
-            WireMobStanding::Stopped,
-            WireMobStanding::Unloading,
-            WireMobStanding::Held,
-            WireMobStanding::Quarantined,
-            WireMobStanding::Dormant,
-            WireMobStanding::Loading,
-            WireMobStanding::Changed,
-            WireMobStanding::SetIncomplete,
-            WireMobStanding::Absent,
+    fn a_word_of_the_records_is_rendered_from_the_sets_typed_read() {
+        use meerkat_mob_mcp::HostedMobIdle as Read;
+        let mob_id = MobId::from("desk");
+        for (read, word) in [
+            (Read::Unloading, "unloading"),
+            (Read::Held, "held"),
+            (Read::Quarantined, "quarantined"),
+            (Read::Dormant, "dormant"),
+            (Read::DormantStopped, "stopped"),
+            (Read::Loading, "loading"),
+            (Read::Changed, "changed"),
+            (Read::SetIncomplete, "set_incomplete"),
         ] {
-            assert!(
-                is_a_word_of_the_records(&answer(word.clone(), None)),
-                "{word:?} without counts is a word of the records"
-            );
-            assert!(
-                !is_a_word_of_the_records(&answer(word.clone(), Some(counts))),
-                "{word:?} with counts is what an actor observed"
+            assert_eq!(
+                word_of_the_records(&mob_id, &read)
+                    .and_then(|answer| serde_json::to_value(answer).ok()),
+                Some(json!({"mob_id": "desk", "standing": word})),
+                "{read:?}"
             );
         }
-        for word in [
-            WireMobStanding::Idle,
-            WireMobStanding::Busy,
-            WireMobStanding::Closed,
-            WireMobStanding::Unknown,
-            WireMobStanding::Unrecognized("a-later-word".to_string()),
-        ] {
-            for counts in [None, Some(counts)] {
-                assert!(
-                    !is_a_word_of_the_records(&answer(word.clone(), counts)),
-                    "{word:?} is never a word of the records"
-                );
-            }
+        for gone in [Read::Destroyed, Read::Absent] {
+            assert_eq!(
+                word_of_the_records(&mob_id, &gone),
+                None,
+                "{gone:?} is no word of the records"
+            );
         }
-        let marked = MobStandingResult {
-            composed: Some(WireMobStandingComposed {
-                own_standing: WireMobStanding::Unknown,
-                own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
-            }),
-            ..answer(WireMobStanding::Dormant, None)
-        };
-        assert!(
-            !is_a_word_of_the_records(&marked),
-            "an answer with the mark of a composed one is no word of the records"
-        );
     }
 
     /// The family refuses under one code with a closed set of five kinds,

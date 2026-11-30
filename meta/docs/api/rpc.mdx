@@ -1063,9 +1063,10 @@ Limits:
   `runtime.admin` where access is enforced, every caller where it is not.
   `meta/mobs/list` shows such a caller the mob's `state` from the same
   records. Every other caller reads the `members_not_visible` answer. Only
-  a word of the records is handed on in this way: an answer the mob's actor
-  gave goes to an administrator, and every other caller reads the
-  `members_not_visible` answer in its place.
+  one of these eight words is handed on in this way: an answer the mob's
+  actor gave goes to an administrator, and every other caller reads the
+  `members_not_visible` answer in its place; a mob that is gone by the
+  time it is asked is refused as an id the host does not have.
 - A mob one of the host's agents created is answered like every other mob:
   while it is loaded, an administrator reads its verdict and any other
   caller who may address it reads the `members_not_visible` answer.

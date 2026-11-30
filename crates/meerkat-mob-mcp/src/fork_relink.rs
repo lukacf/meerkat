@@ -171,16 +171,17 @@ pub struct RelinkDelivery {
     /// the child's mob is looked up, so a mob inserted later is found.
     managed_mobs: Option<ManagedMobs>,
     /// Scripted outcomes for the next child retirements, one per retirement,
-    /// before any reaches the mob (a test seam; `None` on every host).
+    /// before any reaches the mob (a test seam: a test build's field only).
+    #[cfg(test)]
     child_retirement_script:
         Option<Arc<std::sync::Mutex<std::collections::VecDeque<InjectedChildRetirement>>>>,
 }
 
 /// What a scripted child retirement does instead of reaching the mob (a test
 /// seam: see [`RelinkDelivery::with_child_retirement_script`]).
-#[doc(hidden)]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InjectedChildRetirement {
+pub(crate) enum InjectedChildRetirement {
     /// Fails, as a retirement whose cleanup fails does.
     Fail,
     /// Answers that the retirement is still in progress, as a saga whose
@@ -199,6 +200,7 @@ impl RelinkDelivery {
             runtime: state.runtime_adapter_for_relink(),
             completions: state.detached_delivery_route().ok(),
             managed_mobs: Some(state.managed_mobs()),
+            #[cfg(test)]
             child_retirement_script: None,
         }
     }
@@ -214,18 +216,18 @@ impl RelinkDelivery {
 
     /// This delivery failing its next `count` child retirements before they
     /// reach the mob, as a retirement whose cleanup fails does (a test seam).
-    #[doc(hidden)]
+    #[cfg(test)]
     #[must_use]
-    pub fn with_child_retirement_faults(self, count: usize) -> Self {
+    pub(crate) fn with_child_retirement_faults(self, count: usize) -> Self {
         self.with_child_retirement_script(std::iter::repeat_n(InjectedChildRetirement::Fail, count))
     }
 
     /// This delivery answering its next child retirements from `script`, one
     /// per retirement, before any reaches the mob; once the script is spent,
     /// retirements reach the mob (a test seam).
-    #[doc(hidden)]
+    #[cfg(test)]
     #[must_use]
-    pub fn with_child_retirement_script(
+    pub(crate) fn with_child_retirement_script(
         mut self,
         script: impl IntoIterator<Item = InjectedChildRetirement>,
     ) -> Self {
@@ -236,29 +238,36 @@ impl RelinkDelivery {
     }
 
     /// Retire `child` with its descendants: every retirement the re-link
-    /// makes goes through here.
+    /// makes goes through here. In a test build a scripted outcome, while
+    /// one is left, answers in the mob's place; no other build has a script
+    /// to read, so there the delivery itself is not read.
     async fn retire_child(
         &self,
         handle: &MobHandle,
         child: &AgentIdentity,
     ) -> Result<(), MobError> {
-        let injected = self.child_retirement_script.as_ref().and_then(|script| {
-            script
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front()
-        });
-        match injected {
-            Some(InjectedChildRetirement::Fail) => Err(MobError::Internal(
-                "injected re-link child retirement failure".to_string(),
-            )),
-            Some(InjectedChildRetirement::InProgress) => Err(MobError::RetirementInProgress {
-                session_id: meerkat_core::SessionId::new(),
-                stage: "injected: the runtime teardown did not converge".to_string(),
-            }),
-            Some(InjectedChildRetirement::Hang) => std::future::pending().await,
-            None => handle.retire_with_descendants(child.clone()).await,
+        #[cfg(test)]
+        {
+            let injected = self.child_retirement_script.as_ref().and_then(|script| {
+                script
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop_front()
+            });
+            if let Some(injected) = injected {
+                return match injected {
+                    InjectedChildRetirement::Fail => Err(MobError::Internal(
+                        "injected re-link child retirement failure".to_string(),
+                    )),
+                    InjectedChildRetirement::InProgress => Err(MobError::RetirementInProgress {
+                        session_id: meerkat_core::SessionId::new(),
+                        stage: "injected: the runtime teardown did not converge".to_string(),
+                    }),
+                    InjectedChildRetirement::Hang => std::future::pending().await,
+                };
+            }
         }
+        handle.retire_with_descendants(child.clone()).await
     }
 
     /// The member seated on `owner_session_id` in a mob other than

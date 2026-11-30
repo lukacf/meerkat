@@ -1671,7 +1671,8 @@ pub struct WireMobStandingCounts {
 pub struct WireMobStandingComposed {
     /// Where the mob stands by its own actor's observation alone.
     pub own_standing: WireMobStanding,
-    /// The causes of that own answer.
+    /// The causes of that own answer. They are not causes of the answer
+    /// that carries the mark: a composed answer has no `causes` of its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_causes: Vec<WireMobUnknownCause>,
 }

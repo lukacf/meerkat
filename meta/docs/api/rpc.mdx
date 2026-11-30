@@ -399,6 +399,19 @@ unwire and send across mobs (`meta/cross_mob/wire`, `meta/cross_mob/unwire`,
 `meta/cross_mob/unwire_local`) act on the member of the mob the request
 names.
 
+A `meta/cross_mob/send` to a mob on another gateway travels as one request
+on that gateway's control channel, and one such request carries at most
+65,536 bytes: the content together with the member and mob ids. A send
+that does not fit answers `-32602` with
+`{"kind": "request_too_large", "limit_bytes": 65536, "actual_bytes": N}`,
+where `actual_bytes` is the size of the request as it would have been
+written. It is judged before anything is written to the other gateway:
+nothing was sent, nothing is cut to fit, and the same content is refused
+again, so send less or send it in parts. A send to a mob of the same gateway
+has no such frame. The gateway's own request line on stdin has no size
+limit: a large request is read whole, and for a send to another gateway this
+answer is where its size is judged.
+
 What six of these methods record for the Console is kept per mob too:
 `meta/interact` and `meta/send_message` reserve an interaction and record
 the input, and `meta/respawn`, `meta/retire`, `meta/reset` and

@@ -214,6 +214,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   layouts that ran inside script, the tokens streamed and their quotient
   with four decimals, where it printed the quotient with two and said that
   a streamed token read geometry.
+- `meta/cross_mob/send` to a mob on another gateway refuses a content that
+  does not fit one request of that gateway's control channel, typed and
+  before anything is sent. One such request carries at most 65,536 bytes,
+  the content together with the member and mob ids. Before, the request
+  was written whole, the other gateway's listener refused the frame without
+  an answer, and the caller read `-32000` with no data and a message that
+  the control channel's read had failed, which reads like a peer that is
+  down. Now the size is judged before anything is written, and the method
+  answers `-32602` with
+  `{"kind": "request_too_large", "limit_bytes": 65536, "actual_bytes": N}`.
+  Nothing was sent, nothing is cut to fit, and the same content is refused
+  again; a content that fits is carried as before (shown through two
+  gateway processes). In Rust the refusal is the new
+  `RemoteMobError::RequestTooLarge { mob_id, endpoint, bytes, limit_bytes }`
+  (the enum is `#[non_exhaustive]`), which every request of the control
+  channel answers when it does not fit. Not changed: a send to a mob of the
+  same gateway, which has no such frame; the limit itself; every other
+  answer of the method; and the gateway's request line on stdin, which has
+  no size limit. See `docs/api/rpc.mdx`.
 
 ### Security
 

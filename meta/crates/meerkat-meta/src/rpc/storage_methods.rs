@@ -177,6 +177,7 @@ fn summary_covers_state_dir(summary: &ResolvedStorageSummary, requested: &Path) 
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;

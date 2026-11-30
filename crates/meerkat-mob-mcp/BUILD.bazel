@@ -173,7 +173,11 @@ rust_test(
         "src/fork_relink.rs",
         "src/public_mcp.rs",
     ],
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]) + [
+        "tests/fork_relink_support/mod.rs",
+        "tests/support/commit_gate.rs",
+        "tests/support/mod.rs",
+    ],
     visibility = ["//visibility:public"],
     rustc_env = {
         "CARGO_PKG_VERSION": "0.9.19",
@@ -1207,6 +1211,7 @@ rust_test(
     ],
     srcs = [
         "tests/fork_relink.rs",
+        "tests/fork_relink_support/mod.rs",
         "tests/support/commit_gate.rs",
         "tests/support/mod.rs",
     ],

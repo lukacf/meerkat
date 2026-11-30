@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# buildbuddy-module-lock-update - refresh MODULE.bazel.lock (and, when a
+# changed crate.spec requires it, the Bazel-only crate set's own Cargo
+# lockfile), and prove the result is settled. `make buildbuddy-lock-update`
+# runs this.
+#
+# Why two passes. tools/bazel/meerkat_live_crates.Cargo.lock is a recorded
+# input of the crate extension and also its output. The extension records the
+# file's digest when it starts, and cargo-bazel writes the file back at the
+# end. An evaluation that has to complete the file (a crate.spec of that set
+# changed, or the file was cut down to be resolved anew) therefore leaves a
+# module lock that records the digest of the file as it was BEFORE that
+# evaluation. The second pass sees the mismatch, evaluates again with the now
+# complete file, changes nothing in it, and records its digest.
+#
+# Why the second pass may not hide anything. When the first pass did not
+# rewrite the dedicated lockfile, the lockfile was already complete, and one
+# pass must be final: the second pass has to leave both files byte-equal to
+# what the first left. If it does not, the extension's output is not stable,
+# and this command fails instead of settling on whatever the second pass
+# wrote. When the first pass did rewrite the dedicated lockfile, the second
+# pass may change MODULE.bazel.lock (that is its job) but must not rewrite
+# the dedicated lockfile again.
+#
+# Last, the offline gate (scripts/check_bazel_module_lock_inputs.py) runs on
+# the result, so a refresh that left MODULE.bazel.lock and a file it records
+# out of step fails here, in the same command, and not at the next push. The
+# gate also refuses generated rows that the Cargo lockfiles do not account
+# for while the module lock records the workspace as it is (a module lock
+# changed as text can hold such rows); this command then says that the
+# refresh did not put them right, and points to the gate's lines.
+#
+# Usage: buildbuddy-module-lock-update [--root DIR]
+#   BUILDBUDDY_BB names the bb binary (default: the pinned CLI that
+#   scripts/install-buildbuddy-cli installs). --root DIR refreshes another
+#   checkout: the contract test's seam (scripts/test-bazel-module-lock-gate.sh).
+# Exit 0 = both locks are settled and the offline gate accepts them, 1 = a
+# pass failed, the result is not stable or the gate refuses it, 2 = usage.
+
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd -- "${script_dir}/.." && pwd)"
+if [[ "${1-}" == "--root" ]]; then
+  [[ $# -ge 2 && -d "$2" ]] || { echo "buildbuddy-module-lock-update: --root needs a directory" >&2; exit 2; }
+  root="$(cd -- "$2" && pwd)"
+  shift 2
+fi
+if [[ $# -ne 0 ]]; then
+  echo "usage: buildbuddy-module-lock-update [--root DIR]" >&2
+  exit 2
+fi
+
+module_lock="MODULE.bazel.lock"
+live_lock="tools/bazel/meerkat_live_crates.Cargo.lock"
+
+cd "${root}"
+
+if [[ -n "${BUILDBUDDY_BB:-}" ]]; then
+  bb_bin="${BUILDBUDDY_BB}"
+else
+  bb_bin="$("${script_dir}/install-buildbuddy-cli")"
+fi
+
+if [[ ! -f "${live_lock}" ]]; then
+  echo "buildbuddy-module-lock-update: ${live_lock} is missing." >&2
+  echo "  MODULE.bazel names it as the Cargo lockfile of meerkat_live_crates; restore it from git." >&2
+  exit 1
+fi
+
+snapshots="$(mktemp -d "${TMPDIR:-/tmp}/meerkat-module-lock-update.XXXXXX")"
+trap 'rm -rf "${snapshots}"' EXIT
+
+cp "${live_lock}" "${snapshots}/live.before"
+
+"${bb_bin}" mod deps --lockfile_mode=update
+
+cp "${live_lock}" "${snapshots}/live.pass1"
+cp "${module_lock}" "${snapshots}/module.pass1"
+
+"${bb_bin}" mod deps --lockfile_mode=update >/dev/null
+
+if ! cmp -s "${live_lock}" "${snapshots}/live.pass1"; then
+  echo "buildbuddy-module-lock-update: the second pass rewrote ${live_lock}." >&2
+  echo "  A complete Cargo lockfile must come back unchanged: the Bazel-only crate set's" >&2
+  echo "  resolution is not stable. Both files are left as the second pass wrote them;" >&2
+  echo "  do not commit them." >&2
+  exit 1
+fi
+
+completed_in_first_pass=1
+if cmp -s "${snapshots}/live.before" "${snapshots}/live.pass1"; then
+  completed_in_first_pass=0
+  # The dedicated lockfile was complete: one pass has to be final.
+  if ! cmp -s "${module_lock}" "${snapshots}/module.pass1"; then
+    echo "buildbuddy-module-lock-update: ${live_lock} was complete, yet the second pass" >&2
+    echo "  changed ${module_lock}. One pass must be final there: the crate extension's" >&2
+    echo "  output is not stable. Both files are left as the second pass wrote them;" >&2
+    echo "  do not commit them." >&2
+    exit 1
+  fi
+fi
+
+# The offline gate, in the same command: the module lock must record the
+# files as they now are. Without this a pass that left the two out of step
+# would report success here and be refused later by a gate whose advice is to
+# run this command again.
+python_bin="$("${script_dir}/require-python" 3.11 "$(basename -- "${BASH_SOURCE[0]}")")" || exit 1
+gate_status=0
+"${python_bin}" "${script_dir}/check_bazel_module_lock_inputs.py" "${root}" || gate_status=$?
+# The gate's exit status says which refusal it was, and each closing below
+# is true of every outcome it can follow. Each names what is not to be
+# committed: the module lock, and with it the dedicated lockfile where the
+# first pass of this run rewrote that file.
+if [[ "${completed_in_first_pass}" -eq 0 ]]; then
+  not_to_commit="${module_lock}"
+else
+  not_to_commit="${module_lock} or ${live_lock}, which the first pass of this run rewrote"
+fi
+if [[ "${gate_status}" -eq 3 ]]; then
+  # The lock records the workspace as it is, and generated rows are not rows
+  # of their Cargo lockfile or are under no crate repository. Said here: what
+  # this command did (two passes) and what the gate judged. Not said: that
+  # the two passes agree, which this command compares only where the first
+  # pass left the dedicated lockfile as it was; nor what another run would
+  # do, which nothing here judged.
+  echo "buildbuddy-module-lock-update: the refresh made its two passes and the offline gate" >&2
+  echo "  refuses the result (above): ${module_lock} records the workspace as it is, yet it" >&2
+  echo "  generates rows that the Cargo lockfiles do not account for." >&2
+  echo "  This refresh did not put that right. Put back a module lock that an evaluation wrote," >&2
+  echo "  as the gate says above, then run this command again." >&2
+  echo "  Do not commit ${not_to_commit}." >&2
+  exit 1
+fi
+if [[ "${gate_status}" -eq 4 ]]; then
+  # After two passes the lock does not record the workspace as it is: a file
+  # it records differs, or something it has to record is not recorded. Said
+  # here: what this command did and what the gate judged. The gate's advice
+  # for this status is to run this command, so the closing says that it has
+  # just run. Not said: what another run would do, which nothing here
+  # judged; nor that the gate "still" refuses, since it ran once.
+  echo "buildbuddy-module-lock-update: the refresh made its two passes and the offline gate" >&2
+  echo "  refuses the result (above): ${module_lock} does not record the workspace as it now" >&2
+  echo "  is. Two passes did not settle that. The gate's advice above is to run this" >&2
+  echo "  refresh; it has just run, and this is its result." >&2
+  echo "  Do not commit ${not_to_commit}." >&2
+  exit 1
+fi
+if [[ "${gate_status}" -ne 0 ]]; then
+  # Any other status: a refusal of another kind (a file the gate cannot read,
+  # a crate repository without a lockfile), or the gate itself failing. This
+  # says only that it did not accept the result.
+  echo "buildbuddy-module-lock-update: the refresh made its two passes, and the offline gate" >&2
+  echo "  did not accept the result (status ${gate_status}; its lines are above)." >&2
+  echo "  Until the gate accepts the result, do not commit ${not_to_commit}." >&2
+  exit 1
+fi
+
+if [[ "${completed_in_first_pass}" -eq 0 ]]; then
+  echo "Module lock settled in one pass; the second pass changed nothing (${live_lock} was complete)."
+else
+  echo "The first pass completed ${live_lock}; the second pass recorded it in ${module_lock}."
+  echo "Commit both files together."
+fi

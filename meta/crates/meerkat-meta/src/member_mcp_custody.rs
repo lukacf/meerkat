@@ -606,6 +606,7 @@ fn count_records(unsettled: &mut MemberMcpUnsettled, records: &[McpServerCloseRe
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

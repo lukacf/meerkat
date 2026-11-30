@@ -2485,6 +2485,7 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::redundant_clone, clippy::unwrap_used)]
 mod tests {
     use super::*;

@@ -6317,8 +6317,8 @@ impl IdentityRuntime {
     /// Update the record `memory_id` names: the new title, body and tags
     /// become its active content, and the earlier revision stays retrievable
     /// with provenance. Answers the record's id, which the update leaves as
-    /// it was where the provider keeps revisions
-    /// ([`Self::revise_agent_memory_by`]).
+    /// it was where the provider keeps revisions; `memory_id` may be the
+    /// record's id or the id of any of its revisions.
     pub async fn update_agent_memory(
         &self,
         realm: &str,

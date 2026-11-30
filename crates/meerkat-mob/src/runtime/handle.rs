@@ -18797,7 +18797,10 @@ impl MobHandle {
     /// spawned under it, so the record is answered only for a member the
     /// roster lists: a retired member's name reads `None`. The roster read
     /// is waited for, so `None` never stands for a roster that could not be
-    /// read. A member the machine holds Dormant has no
+    /// read. The wait is the roster lock's, so it can last as long as a
+    /// roster write does: the apply of a member wake holds the roster while
+    /// it restores the member, and a read that meets it answers after it.
+    /// A member the machine holds Dormant has no
     /// run open here and reads as [`Self::member_status`] reads it, with no
     /// observation needed.
     ///

@@ -173,6 +173,7 @@ pub struct RelinkDelivery {
     /// Scripted outcomes for the next child retirements, one per retirement,
     /// before any reaches the mob (a test seam: a test build's field only).
     #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
     child_retirement_script:
         Option<Arc<std::sync::Mutex<std::collections::VecDeque<InjectedChildRetirement>>>>,
 }
@@ -180,6 +181,7 @@ pub struct RelinkDelivery {
 /// What a scripted child retirement does instead of reaching the mob (a test
 /// seam: see [`RelinkDelivery::with_child_retirement_script`]).
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InjectedChildRetirement {
     /// Fails, as a retirement whose cleanup fails does.
@@ -201,6 +203,7 @@ impl RelinkDelivery {
             completions: state.detached_delivery_route().ok(),
             managed_mobs: Some(state.managed_mobs()),
             #[cfg(test)]
+            #[cfg(not(target_arch = "wasm32"))]
             child_retirement_script: None,
         }
     }
@@ -217,6 +220,7 @@ impl RelinkDelivery {
     /// This delivery failing its next `count` child retirements before they
     /// reach the mob, as a retirement whose cleanup fails does (a test seam).
     #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub(crate) fn with_child_retirement_faults(self, count: usize) -> Self {
         self.with_child_retirement_script(std::iter::repeat_n(InjectedChildRetirement::Fail, count))
@@ -226,6 +230,7 @@ impl RelinkDelivery {
     /// per retirement, before any reaches the mob; once the script is spent,
     /// retirements reach the mob (a test seam).
     #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub(crate) fn with_child_retirement_script(
         mut self,
@@ -247,6 +252,7 @@ impl RelinkDelivery {
         child: &AgentIdentity,
     ) -> Result<(), MobError> {
         #[cfg(test)]
+        #[cfg(not(target_arch = "wasm32"))]
         {
             let injected = self.child_retirement_script.as_ref().and_then(|script| {
                 script

@@ -1156,8 +1156,7 @@ async fn roster_ids_of(runtime: &UnifiedRuntime, mob_id: &str) -> Vec<String> {
 
 /// AN AGENT'S OWN MOB TOOLS SEAT NO MEMBER UNDER A RESERVED ID. A member
 /// under a generated runtime id that is not its agent's registered one is
-/// left out of the Console's member list, and the Console then withholds
-/// the mob's standing from every caller. An agent cannot make one: asked
+/// left out of the Console's member list. An agent cannot make one: asked
 /// in a real turn, on the launch's mob and on a mob the agent created,
 ///
 /// - `mob_spawn_member` refuses the id `rt:ghost:3`, its encoded roster

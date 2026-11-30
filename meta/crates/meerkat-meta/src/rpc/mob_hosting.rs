@@ -18,9 +18,10 @@
 //! (`MobMcpState::mob_standing`, the answer of Meerkat's `mob/standing`),
 //! handed on as the set gave it: a loaded mob's actor is asked once, within
 //! the set's bound, and nothing is loaded for a mob that is not loaded. On a
-//! door that shows each caller the members it may view, a caller who is not
-//! shown every member the answer would be read from reads `unknown` with
-//! the one cause `members_not_visible` in its place ([`MemberSight`]).
+//! door that has callers the answer follows what the caller is entitled to:
+//! an administrator reads it as the host does, and every other caller reads
+//! `unknown` with the one cause `members_not_visible` in its place for a
+//! loaded mob ([`StandingCaller`]).
 //! `lifecycle`, `redefine` and `destroy` act on
 //! a mob and so load one that is not loaded. They act on the mobs the host
 //! created beside its launch mob: the launch mob is listed and read, and a
@@ -129,74 +130,37 @@ pub(crate) const HOSTED_MOBS_FEATURE: &str = "hosted_mobs";
 /// as one it does not know.
 pub(crate) const MOB_STANDING_FEATURE: &str = "mob_standing";
 
-/// What a door shows its caller of the members of one mob the host has
-/// loaded, as that door's member list would answer the caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MembersShown {
-    /// Every row of the mob's roster: the member list would leave none out
-    /// for this caller.
-    Every,
-    /// The member list would leave a row out for this caller.
-    NotEvery,
-    /// The door reads no roster of this mob for a caller: it serves no
-    /// member list of it (a mob a member created), or the mob is not
-    /// loaded as a mob the door serves at this moment.
-    NoRoster,
-}
-
-impl MembersShown {
-    /// What a door's member list shows one caller of a mob's members, from
-    /// the list's own counts: `listed` rows before the caller's view was
-    /// applied, `kept` of them after it, and `skipped` roster entries the
-    /// list leaves out for every caller. The caller is shown every member
-    /// when the view kept every listed row and the list skipped no entry. A
-    /// skipped entry is a member of the roster that was judged for nobody,
-    /// so it counts as not shown, whoever asks.
-    pub(crate) fn of_a_listing(listed: usize, kept: usize, skipped: usize) -> Self {
-        if skipped == 0 && kept == listed {
-            Self::Every
-        } else {
-            Self::NotEvery
-        }
-    }
-}
-
 /// What a door with callers knows of the caller of one `meta/mobs/standing`
-/// request: which of the mob's members the door shows that caller, and two
-/// facts of the caller itself. The family asks it before it hands on a word
-/// of a mob's standing ([`HostOfMobs::standing`]); the door answers from
-/// the member visibility it already applies and gives the caller no right
-/// it did not have.
-pub(crate) trait MemberSight: Send + Sync {
-    /// What the door shows this caller of the members of the loaded mob
-    /// `mob_id`.
-    fn members_shown<'a>(
-        &'a self,
-        mob_id: &'a MobId,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MembersShown> + Send + 'a>>;
-
+/// request: two facts of what the caller is entitled to, and nothing of the
+/// mob. The family decides what that caller reads from these alone
+/// ([`HostOfMobs::standing_for_a_caller`]): what the mob's roster holds, what
+/// a member list would leave out for the caller and what the mob's members
+/// own change nothing of it. The door gives the caller no right it did not
+/// have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StandingCaller {
+    /// Whether the caller is an administrator of the door's access
+    /// configuration: a caller no member of any mob is kept from.
+    pub(crate) administrator: bool,
     /// Whether `meta/mobs/get` answers this caller the mob's entry, and so
     /// its `state`: the caller holds what the family's other methods need.
-    fn is_told_the_mobs_state(&self) -> bool;
-
-    /// Whether the caller is an administrator of the door's access
-    /// configuration: a caller no member is kept from.
-    fn is_administrator(&self) -> bool;
+    pub(crate) told_the_mobs_state: bool,
 }
 
 /// Who reads a mob's standing.
-pub(crate) enum StandingReader<'a> {
+pub(crate) enum StandingReader {
     /// The host itself (the stdio dispatch): every member is in its view.
     Host,
-    /// A caller of a door that shows each caller the members it may view.
-    Caller(&'a dyn MemberSight),
+    /// A caller of a door that has callers.
+    Caller(StandingCaller),
 }
 
-/// The answer of `meta/mobs/standing` to a caller who is not shown every
-/// member the mob's standing would be read from: `unknown` with the one
+/// The answer of `meta/mobs/standing` to a caller who is not entitled to
+/// every member the mob's standing is read from: `unknown` with the one
 /// cause `members_not_visible`, no reason and no counts. It is built from
-/// the mob's id alone, so it is the same answer whatever the members the
-/// caller is not shown are doing, and it names none of them.
+/// the mob's id alone, so it is the same answer whatever the mob's roster
+/// holds, whatever its members are doing and whatever they own, and it
+/// names none of them.
 fn standing_withheld(mob_id: &MobId) -> meerkat_contracts::MobStandingResult {
     meerkat_contracts::MobStandingResult {
         mob_id: mob_id.to_string(),
@@ -208,28 +172,31 @@ fn standing_withheld(mob_id: &MobId) -> meerkat_contracts::MobStandingResult {
     }
 }
 
-/// What a caller reads of the mob set's answer `answered` for the mob
-/// `mob_id`, once the door showed that caller every member of the mob
-/// itself. The answer is handed on as it is, unless it was read from the
-/// members of a mob one of this mob's members owns, whom the door did not
-/// judge for the caller: an answer that names `owned_mob_members_unread`,
-/// and an answer the set composed over those mobs, which carries the mark
-/// `composed` and no cause. Only an administrator, from whom no member is
-/// kept, reads such an answer, and any other caller reads the withheld
-/// answer.
-fn handed_on_to_a_caller_shown_every_member(
-    mob_id: &MobId,
-    answered: meerkat_contracts::MobStandingResult,
-    administrator: bool,
-) -> meerkat_contracts::MobStandingResult {
-    let read_from_an_owned_mob = answered.composed.is_some()
-        || answered
-            .causes
-            .contains(&meerkat_contracts::WireMobUnknownCause::OwnedMobMembersUnread);
-    if read_from_an_owned_mob && !administrator {
-        return standing_withheld(mob_id);
-    }
-    answered
+/// Whether `answered` is a word of the mob set's records about a mob that
+/// has no actor to ask, and not what a mob's actor observed: it carries no
+/// counts, and its word is one the set gives from its records (`finished`
+/// for a destroyed mob, `stopped`, `unloading`, `held`, `quarantined`,
+/// `dormant`, `loading`, `changed`, `set_incomplete`, `absent`). Every
+/// other answer is taken for an actor's: `idle`, `busy`, `closed` and
+/// `unknown` always, an answer with counts, and a word this build does not
+/// know.
+fn is_a_word_of_the_records(answered: &meerkat_contracts::MobStandingResult) -> bool {
+    use meerkat_contracts::WireMobStanding as Word;
+    answered.counts.is_none()
+        && answered.composed.is_none()
+        && matches!(
+            answered.standing,
+            Word::Finished
+                | Word::Stopped
+                | Word::Unloading
+                | Word::Held
+                | Word::Quarantined
+                | Word::Dormant
+                | Word::Loading
+                | Word::Changed
+                | Word::SetIncomplete
+                | Word::Absent
+        )
 }
 
 /// Whether the host whose mob `mob` is serves this family. Two things must
@@ -785,13 +752,13 @@ impl HostOfMobs {
     /// word of it and adds none: `idle` is said where the set says it, and an
     /// `unknown` carries the causes the set gave. The one answer this method
     /// gives of its own is the withheld one ([`standing_withheld`]), to a
-    /// caller of a door that does not show that caller every member
-    /// ([`Self::standing_for_a_caller`]); the host reads the set's answer
-    /// always.
+    /// caller of a door who is not entitled to every member the standing is
+    /// read from ([`Self::standing_for_a_caller`]); the host reads the set's
+    /// answer always.
     ///
     /// The order is `get`'s: the mob set's records (is it a mob of the
-    /// host), then the request's own parameters, then the reader's view of
-    /// the members and the one ask. An id
+    /// host), then the request's own parameters, then who reads and the
+    /// one ask. An id
     /// the host does not have answers this door's refusal of such an id, as
     /// on `get`, and never the set's word for an id no mob has: a door with
     /// callers answers a mob its caller may not address in the same way, and
@@ -808,17 +775,19 @@ impl HostOfMobs {
     async fn standing(
         &self,
         params: &Value,
-        reader: StandingReader<'_>,
+        reader: StandingReader,
     ) -> Result<Value, JsonRpcError> {
         let mob_id = named_mob(params)?;
         let Some(placed) = standing_of(&self.inventory().await?, &mob_id) else {
             return Err(self.not_a_mob_of_the_host(&mob_id));
         };
         let _: NamesAMob = typed(params)?;
+        #[cfg(test)]
+        destroy_seam::park("standing", mob_id.as_str()).await;
         let answered = match reader {
             StandingReader::Host => self.asked_standing(&mob_id).await?,
-            StandingReader::Caller(sight) => {
-                self.standing_for_a_caller(&mob_id, &placed, sight).await?
+            StandingReader::Caller(caller) => {
+                self.standing_for_a_caller(&mob_id, &placed, caller).await?
             }
         };
         serde_json::to_value(answered).map_err(|error| {
@@ -844,11 +813,11 @@ impl HostOfMobs {
     }
 
     /// The mob's own answer for the mob `mob_id`, asked once
-    /// (`MobMcpState::mob_own_standing`): the asked mob's actor alone is
-    /// asked, and no mob its members own is read. A caller who is no
-    /// administrator reads this one: the door did not judge the members of
-    /// those mobs for it, so nothing it reads may differ by what they are
-    /// doing, an answer that comes late included.
+    /// (`MobMcpState::mob_own_standing`): the asked mob alone is asked, and
+    /// no mob its members own is read. It is asked for a caller who is no
+    /// administrator and only for a mob the records had as not loaded: that
+    /// caller is handed a word of the records and nothing an actor
+    /// observed ([`Self::standing_for_a_caller`]).
     async fn asked_own_standing(
         &self,
         mob_id: &MobId,
@@ -859,77 +828,52 @@ impl HostOfMobs {
             .map_err(|error| mob_error(&error))
     }
 
-    /// The answer a caller of a door is given to read, before the door's
-    /// own rule for it: the set's answer for an administrator
-    /// ([`Self::asked_standing`]), the mob's own for every other caller
-    /// ([`Self::asked_own_standing`]).
-    async fn asked_standing_for_a_caller(
-        &self,
-        mob_id: &MobId,
-        administrator: bool,
-    ) -> Result<meerkat_contracts::MobStandingResult, JsonRpcError> {
-        if administrator {
-            self.asked_standing(mob_id).await
-        } else {
-            self.asked_own_standing(mob_id).await
-        }
-    }
-
     /// The standing of the mob `mob_id`, which the records had at `placed`,
-    /// for a caller of a door that shows each caller the members it may
-    /// view (`sight`). The caller reads the mob set's answer only where
-    /// that answer tells it of no member the door keeps from it, and the
-    /// withheld answer ([`standing_withheld`]) otherwise.
+    /// for a caller of a door that has callers. What the caller reads
+    /// follows from what the caller is entitled to and from nothing else:
+    /// not from the mob's roster, not from what a member list would leave
+    /// out for the caller, and not from what the mob's members own.
     ///
-    /// A loaded mob: the door is asked what it shows the caller of the
-    /// mob's members. When it does not show every member, the set is not
-    /// asked at all, so nothing the members the caller is not shown are
-    /// doing reaches the answer. When it does, an administrator reads the
-    /// set's answer, composed over the mobs the mob's members own where
-    /// the set composes one. Every other caller is given the mob's own
-    /// answer, for which no mob below it is asked, and reads it unless it
-    /// names `owned_mob_members_unread`: the door did not judge the members
-    /// of those mobs for the caller, so that caller reads the withheld
-    /// answer, the same whatever those mobs are doing. A mob whose roster
-    /// the door does not read (a mob a member created) is answered to an
-    /// administrator, from whom no member is kept.
+    /// An administrator of the door's access configuration is kept from no
+    /// member of any mob and reads the mob set's answer, as the host does:
+    /// composed over the mobs the mob's members own where the set composes
+    /// one.
     ///
-    /// A mob that is not loaded has no roster to read and no actor to ask:
-    /// the set answers a word of its own records. That word is what the
-    /// `state` of the mob's entry says, so it is handed on to a caller
-    /// `meta/mobs/get` answers that entry.
+    /// Every other caller reads the withheld answer ([`standing_withheld`])
+    /// for a loaded mob, and the set is not asked: the caller may be kept
+    /// from a member of the mob or of a mob below it, and an answer that
+    /// was given only where none is kept would tell the caller that one
+    /// exists.
+    ///
+    /// A mob that is not loaded has no roster and no actor to ask: the set
+    /// answers a word of its own records. That word is what the `state` of
+    /// the mob's entry says, so it is handed on to a caller `meta/mobs/get`
+    /// answers that entry, and to no other. The records were read before
+    /// the ask: when the mob was loaded in between, its actor answers, and
+    /// that answer is no word of the records
+    /// ([`is_a_word_of_the_records`]): a caller who is no administrator
+    /// reads the withheld answer in its place.
     async fn standing_for_a_caller(
         &self,
         mob_id: &MobId,
         placed: &Standing,
-        sight: &dyn MemberSight,
+        caller: StandingCaller,
     ) -> Result<meerkat_contracts::MobStandingResult, JsonRpcError> {
-        let administrator = sight.is_administrator();
-        if !matches!(placed, Standing::Loaded(_)) {
-            if !sight.is_told_the_mobs_state() {
-                return Ok(standing_withheld(mob_id));
-            }
-            return self
-                .asked_standing_for_a_caller(mob_id, administrator)
-                .await;
+        if !matches!(placed, Standing::Loaded(_)) && !caller.told_the_mobs_state {
+            return Ok(standing_withheld(mob_id));
         }
-        match sight.members_shown(mob_id).await {
-            MembersShown::Every => {}
-            MembersShown::NoRoster if administrator => {
-                return self.asked_standing(mob_id).await;
-            }
-            MembersShown::NotEvery | MembersShown::NoRoster => {
-                return Ok(standing_withheld(mob_id));
-            }
+        if caller.administrator {
+            return self.asked_standing(mob_id).await;
         }
-        let answered = self
-            .asked_standing_for_a_caller(mob_id, administrator)
-            .await?;
-        Ok(handed_on_to_a_caller_shown_every_member(
-            mob_id,
-            answered,
-            administrator,
-        ))
+        if matches!(placed, Standing::Loaded(_)) {
+            return Ok(standing_withheld(mob_id));
+        }
+        let answered = self.asked_own_standing(mob_id).await?;
+        if is_a_word_of_the_records(&answered) {
+            Ok(answered)
+        } else {
+            Ok(standing_withheld(mob_id))
+        }
     }
 
     /// Load the mob `mob_id` for a read that names it, when the host
@@ -1718,11 +1662,11 @@ pub(crate) async fn handle_mob_hosting_method_listing(
     }
 }
 
-/// `meta/mobs/standing` on a door that shows each caller the members it
-/// may view: the request of the caller `sight` speaks for, on the door
-/// `door`. The mob the request names is the door's to judge before it calls
-/// this ([`mob_a_request_names`]); what the caller then reads of the mob's
-/// standing is the family's to decide with the door's answers
+/// `meta/mobs/standing` on a door that has callers: the request of
+/// `caller`, on the door `door`. The mob the request names is the door's to
+/// judge before it calls this ([`mob_a_request_names`]); what the caller
+/// then reads of the mob's standing is the family's to decide from what the
+/// caller is entitled to
 /// ([`HostOfMobs::standing_for_a_caller`]). Such a door hands this method to
 /// no other entry of the family: [`handle_mob_hosting_method_listing`]
 /// answers it as the host reads it.
@@ -1730,15 +1674,16 @@ pub(crate) async fn handle_mob_standing_for_a_caller(
     resolver: &MobResolver,
     door: MobRefusalDoor,
     params: &Value,
-    sight: &dyn MemberSight,
+    caller: StandingCaller,
 ) -> Result<Value, JsonRpcError> {
     let host = HostOfMobs::of(resolver, door).await?;
-    host.standing(params, StandingReader::Caller(sight)).await
+    host.standing(params, StandingReader::Caller(caller)).await
 }
 
 /// Test seam: a row parks the next `destroy`, `redefine` or `lifecycle` of
 /// a mob between the handler's judgment of the mob and the change it asks
-/// for.
+/// for, or the next `standing` of a mob between its read of the records and
+/// its ask of the mob set.
 #[cfg(test)]
 pub(crate) mod destroy_seam {
     use std::collections::HashMap;
@@ -1793,35 +1738,6 @@ pub(crate) mod destroy_seam {
 mod tests {
     use super::*;
 
-    /// A caller is shown every member when the member list kept every
-    /// listed row for it and skipped no roster entry. A row the caller's
-    /// view left out, and an entry the list shows to nobody, each make it
-    /// "not every", an empty roster with a skipped entry too.
-    ///
-    /// The row counts; it does not list a roster. A roster that holds an
-    /// entry under a stale runtime id, or one whose binding cannot be read,
-    /// is not rowed from end to end: the rows' fixture has no identity
-    /// runtime, without which the list skips no entry.
-    #[test]
-    fn a_listing_shows_every_member_when_no_row_is_left_out_and_no_entry_was_skipped() {
-        use MembersShown::{Every, NotEvery};
-        for (listed, kept, skipped, shown) in [
-            (0, 0, 0, Every),
-            (2, 2, 0, Every),
-            (2, 1, 0, NotEvery),
-            (2, 0, 0, NotEvery),
-            (2, 2, 1, NotEvery),
-            (0, 0, 1, NotEvery),
-            (2, 1, 1, NotEvery),
-        ] {
-            assert_eq!(
-                MembersShown::of_a_listing(listed, kept, skipped),
-                shown,
-                "listed {listed}, kept {kept}, skipped {skipped}"
-            );
-        }
-    }
-
     /// The withheld answer is the word `unknown`, the one cause
     /// `members_not_visible` and the mob's id, and nothing else on the
     /// wire: no reason and no counts.
@@ -1838,120 +1754,84 @@ mod tests {
         );
     }
 
-    /// An answer that names `owned_mob_members_unread` was read from the
-    /// members of a mob one of this mob's members owns, whom the door did
-    /// not judge for the caller. An administrator reads it as it is; any
-    /// other caller, though shown every member of the mob itself, reads
-    /// the withheld answer, with the counts and the other causes gone. An
-    /// answer without that cause and without the mark of a composed answer
-    /// is handed on to both as it is.
+    /// A word of the records carries no counts and no mark and is one of
+    /// the words the mob set gives for a mob that has no actor to ask.
+    /// Everything else is taken for what an actor observed: `idle`, `busy`,
+    /// `closed` and `unknown` with or without counts, a word this build
+    /// does not know, a record word that
+    /// carries counts or the mark, `finished` and `stopped` as an actor
+    /// gives them, with counts.
     ///
-    /// The answers are built by the row. It shows the decision on such an
-    /// answer, and not the Console's way to this decision, which the rows
-    /// of the family show on a mob whose member owns a mob.
+    /// The answers are built by the row. It shows the classification, and
+    /// not the family's way to it, which the rows of the family show on a
+    /// mob that is loaded between the records' read and the ask.
     #[test]
-    fn an_answer_read_from_an_owned_mob_is_handed_on_to_an_administrator_alone() {
-        use meerkat_contracts::{
-            MobStandingResult, WireMobStanding, WireMobStandingCounts, WireMobUnknownCause,
-        };
-        let mob_id = MobId::from("desk");
-        let counts = Some(WireMobStandingCounts {
-            roster_transitions: 0,
-            runs: 0,
-            parked_admission: 0,
-            foreground_owners: 0,
-        });
-        let read_from_an_owned_mob = MobStandingResult {
-            mob_id: mob_id.to_string(),
-            standing: WireMobStanding::Unknown,
-            reason: None,
-            causes: vec![
-                WireMobUnknownCause::SessionExitUnread,
-                WireMobUnknownCause::OwnedMobMembersUnread,
-            ],
-            counts,
-            composed: None,
-        };
-        assert_eq!(
-            handed_on_to_a_caller_shown_every_member(&mob_id, read_from_an_owned_mob.clone(), true),
-            read_from_an_owned_mob,
-            "an administrator reads the mob set's answer"
-        );
-        assert_eq!(
-            handed_on_to_a_caller_shown_every_member(&mob_id, read_from_an_owned_mob, false),
-            standing_withheld(&mob_id),
-            "any other caller reads the withheld answer"
-        );
-        let of_the_mob_alone = MobStandingResult {
-            mob_id: mob_id.to_string(),
-            standing: WireMobStanding::Unknown,
-            reason: None,
-            causes: vec![WireMobUnknownCause::SessionExitUnread],
-            counts,
-            composed: None,
-        };
-        for administrator in [true, false] {
-            assert_eq!(
-                handed_on_to_a_caller_shown_every_member(
-                    &mob_id,
-                    of_the_mob_alone.clone(),
-                    administrator
-                ),
-                of_the_mob_alone,
-                "an answer read from the mob's own members is handed on as it is"
-            );
-        }
-    }
-
-    /// An answer the mob set composed over the mobs this mob's members own
-    /// carries the mark `composed` and no cause: it too was read from
-    /// members the door did not judge for the caller. An administrator
-    /// reads a composed `idle` and a composed `busy` as they are; any other
-    /// caller reads the withheld answer for each, with the word, the counts
-    /// and the mark gone.
-    ///
-    /// The answers are built by the row. On the Console a caller who is no
-    /// administrator is not given a composed answer to begin with: the
-    /// door reads the mob's own answer for it.
-    #[test]
-    fn an_answer_composed_over_owned_mobs_is_handed_on_to_an_administrator_alone() {
+    fn a_word_of_the_records_has_no_counts_and_is_one_of_the_record_words() {
         use meerkat_contracts::{
             MobStandingResult, WireMobStanding, WireMobStandingComposed, WireMobStandingCounts,
             WireMobUnknownCause,
         };
-        let mob_id = MobId::from("desk");
-        for composed_word in [WireMobStanding::Idle, WireMobStanding::Busy] {
-            let composed_over_owned_mobs = MobStandingResult {
-                mob_id: mob_id.to_string(),
-                standing: composed_word,
+        let counts = WireMobStandingCounts {
+            roster_transitions: 0,
+            runs: 0,
+            parked_admission: 0,
+            foreground_owners: 0,
+        };
+        let answer =
+            |standing: WireMobStanding, counts: Option<WireMobStandingCounts>| MobStandingResult {
+                mob_id: "desk".to_string(),
+                standing,
                 reason: None,
                 causes: Vec::new(),
-                counts: Some(WireMobStandingCounts {
-                    roster_transitions: 0,
-                    runs: 0,
-                    parked_admission: 0,
-                    foreground_owners: 0,
-                }),
-                composed: Some(WireMobStandingComposed {
-                    own_standing: WireMobStanding::Unknown,
-                    own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
-                }),
+                counts,
+                composed: None,
             };
-            assert_eq!(
-                handed_on_to_a_caller_shown_every_member(
-                    &mob_id,
-                    composed_over_owned_mobs.clone(),
-                    true
-                ),
-                composed_over_owned_mobs,
-                "an administrator reads the answer the mob set composed"
+        for word in [
+            WireMobStanding::Finished,
+            WireMobStanding::Stopped,
+            WireMobStanding::Unloading,
+            WireMobStanding::Held,
+            WireMobStanding::Quarantined,
+            WireMobStanding::Dormant,
+            WireMobStanding::Loading,
+            WireMobStanding::Changed,
+            WireMobStanding::SetIncomplete,
+            WireMobStanding::Absent,
+        ] {
+            assert!(
+                is_a_word_of_the_records(&answer(word.clone(), None)),
+                "{word:?} without counts is a word of the records"
             );
-            assert_eq!(
-                handed_on_to_a_caller_shown_every_member(&mob_id, composed_over_owned_mobs, false),
-                standing_withheld(&mob_id),
-                "any other caller reads the withheld answer for a composed one"
+            assert!(
+                !is_a_word_of_the_records(&answer(word.clone(), Some(counts))),
+                "{word:?} with counts is what an actor observed"
             );
         }
+        for word in [
+            WireMobStanding::Idle,
+            WireMobStanding::Busy,
+            WireMobStanding::Closed,
+            WireMobStanding::Unknown,
+            WireMobStanding::Unrecognized("a-later-word".to_string()),
+        ] {
+            for counts in [None, Some(counts)] {
+                assert!(
+                    !is_a_word_of_the_records(&answer(word.clone(), counts)),
+                    "{word:?} is never a word of the records"
+                );
+            }
+        }
+        let marked = MobStandingResult {
+            composed: Some(WireMobStandingComposed {
+                own_standing: WireMobStanding::Unknown,
+                own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
+            }),
+            ..answer(WireMobStanding::Dormant, None)
+        };
+        assert!(
+            !is_a_word_of_the_records(&marked),
+            "an answer with the mark of a composed one is no word of the records"
+        );
     }
 
     /// The family refuses under one code with a closed set of five kinds,

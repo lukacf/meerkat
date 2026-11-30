@@ -10257,8 +10257,8 @@ async fn an_identity_request_of_a_caller_who_is_no_verified_person_states_nothin
 /// on each of the other six with the door's access refusal, the reads too,
 /// and nothing is read or changed. The standing of the launch mob, which
 /// every caller addresses, is answered to that person with no grant: the
-/// mob has no member, so the person is shown every member and reads the
-/// answer the host reads. A person a rule gives the grant reads the list.
+/// person is no administrator and reads the withheld answer, not the idle
+/// the host reads. A person a rule gives the grant reads the list.
 /// An administrator is answered by the family on each of the seven; for
 /// the standing the row asks only that an answer comes, and which answer
 /// each caller reads is rowed with the hosting family
@@ -10304,11 +10304,16 @@ async fn the_methods_over_the_mobs_of_the_host_but_the_standing_are_refused_with
             ));
         }
     }
-    // The standing needs no grant: the same person is answered it for the
-    // launch mob. The mob has no member, so the person is shown every
-    // member: the answer is the one the host reads, the idle mob with its
-    // counts.
+    // The standing needs no grant at the entry: the same person is answered
+    // it for the launch mob. The person is no administrator, so the answer
+    // is the withheld one, though the mob has no member and stands idle
+    // for the host.
     let of_the_host = crate::rpc::mob_hosting_tests::stood(&launch, &launch_mob, "idle").await;
+    let withheld = json!({
+        "mob_id": launch_mob,
+        "standing": "unknown",
+        "causes": ["members_not_visible"],
+    });
     let answer = ask_as(
         &app,
         rpc_request("meta/mobs/standing", &json!({"mob_id": launch_mob})),
@@ -10316,10 +10321,10 @@ async fn the_methods_over_the_mobs_of_the_host_but_the_standing_are_refused_with
     )
     .await;
     let body = body_of(&answer);
-    if body.get("error").is_some() || body["result"] != of_the_host {
+    if body.get("error").is_some() || body["result"] != withheld || of_the_host == withheld {
         wrong.push(format!(
-            "meta/mobs/standing: a person without the admin grant does not read the standing \
-             of the launch mob as the host reads it ({of_the_host}): {} {:.200}",
+            "meta/mobs/standing: a person without the admin grant does not read the withheld \
+             answer for the launch mob (the host reads {of_the_host}): {} {:.200}",
             answer.0, answer.2
         ));
     }

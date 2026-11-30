@@ -1874,8 +1874,10 @@ fi
 
 # The refusal of a name with a digit, on a copy of the lane whose line of
 # shard names gains one: the answer is exactly that refusal, with the name.
+# A lane file that cannot be read leaves the copy empty and fails this row;
+# it does not end the script.
 digit_lane="$tlc_env_tmp/lane-with-a-digit-name.sh"
-sed -E 's/^([[:space:]]*(audits-[a-z0-9]+\|)*audits-[a-z0-9]+)(\) return 0 ;;)$/\1|audits-a2\3/' "$tlc_lane_file" > "$digit_lane"
+sed -E 's/^([[:space:]]*(audits-[a-z0-9]+\|)*audits-[a-z0-9]+)(\) return 0 ;;)$/\1|audits-a2\3/' "$tlc_lane_file" > "$digit_lane" || true
 digit_refusal="$(shard_lists_refusal "$digit_lane")"
 if [ "$digit_refusal" = "the lane names audits-a2, with a digit in the name: this check steps a run by the last letter only and has no rule for what follows such a name" ]; then
   ok "TLC lane shard lists: a shard name with a digit is refused by name"

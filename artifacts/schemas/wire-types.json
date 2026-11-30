@@ -148061,7 +148061,7 @@
           },
           {
             "const": "idle",
-            "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts.",
+            "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts. An answer that carries `composed` covers the mobs the\nmob's members own on the same host too.",
             "type": "string"
           },
           {
@@ -148130,6 +148130,26 @@
           }
         ],
         "description": "Where a mob stands, as `mob/standing` answers it. The first six words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nsix are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. Only\n`idle` says idle: a quiet running mob whose evidence was not all read\nreads `unknown`. The vocabulary may grow: a reader keeps a word it\ndoes not know and treats it as unknown, never as idle."
+      },
+      "WireMobStandingComposed": {
+        "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob and the mobs its members own can read them together and\nanswer `idle` or `busy` in that answer's place. Such an answer carries\nthis mark, and an answer that is the mob's own, as its actor observed\nit, never does: the two are told apart by its presence. The mark holds\nwhat the mob's own observation said, so the answer keeps both. It stands\nonly beside a composed `idle` or `busy`.",
+        "properties": {
+          "own_causes": {
+            "description": "The causes of that own answer.",
+            "items": {
+              "$ref": "#/$defs/WireMobUnknownCause"
+            },
+            "type": "array"
+          },
+          "own_standing": {
+            "$ref": "#/$defs/WireMobStanding",
+            "description": "Where the mob stands by its own actor's observation alone."
+          }
+        },
+        "required": [
+          "own_standing"
+        ],
+        "type": "object"
       },
       "WireMobStandingCounts": {
         "description": "The four counts an idle close reads, as diagnostics of a `mob/standing`\nanswer. All four at zero is not by itself idle: `standing` says.",
@@ -148341,6 +148361,17 @@
         },
         "type": "array"
       },
+      "composed": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WireMobStandingComposed"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Present exactly when the host composed `standing` over the mobs the\nmob's members own; absent when `standing` is the mob's own answer.\nA reader that does not know this member reads the answer without\nit."
+      },
       "counts": {
         "anyOf": [
           {
@@ -148350,7 +148381,7 @@
             "type": "null"
           }
         ],
-        "description": "The idle close's four counts. Present when the mob's actor answered."
+        "description": "The idle close's four counts. Present when the mob's actor answered.\nThey are the asked mob's own, also in a composed answer."
       },
       "mob_id": {
         "type": "string"
@@ -208356,7 +208387,7 @@
       },
       {
         "const": "idle",
-        "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts.",
+        "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts. An answer that carries `composed` covers the mobs the\nmob's members own on the same host too.",
         "type": "string"
       },
       {
@@ -208426,6 +208457,218 @@
     ],
     "description": "Where a mob stands, as `mob/standing` answers it. The first six words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nsix are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. Only\n`idle` says idle: a quiet running mob whose evidence was not all read\nreads `unknown`. The vocabulary may grow: a reader keeps a word it\ndoes not know and treats it as unknown, never as idle.",
     "title": "WireMobStanding"
+  },
+  "WireMobStandingComposed": {
+    "$defs": {
+      "WireMobStanding": {
+        "anyOf": [
+          {
+            "const": "busy",
+            "description": "Work is in flight or owed in the mob.",
+            "type": "string"
+          },
+          {
+            "const": "idle",
+            "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts. An answer that carries `composed` covers the mobs the\nmob's members own on the same host too.",
+            "type": "string"
+          },
+          {
+            "const": "finished",
+            "description": "The mob has finished and takes no more work; `reason` says how.\nAlso given, with `destroyed` and no counts, for an id whose mob\nthis host process destroyed, until the process restarts.",
+            "type": "string"
+          },
+          {
+            "const": "closed",
+            "description": "The mob's admission is closed and this actor takes no more work;\n`reason` says why. Closed is not finished.",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "description": "The mob is stopped: paused until it is resumed. Also given, with\nno counts, for a mob that is not loaded when the host's record of\nit says it is stopped.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names each piece of evidence it could not\nread, could not validate or found lost.",
+            "type": "string"
+          },
+          {
+            "const": "unloading",
+            "description": "The mob's idle unload is admitted and not answered yet: its actor\nmay still answer busy.",
+            "type": "string"
+          },
+          {
+            "const": "held",
+            "description": "A child mob held before activation, until its owner resolves.",
+            "type": "string"
+          },
+          {
+            "const": "quarantined",
+            "description": "The mob's store did not restore and is kept quarantined.",
+            "type": "string"
+          },
+          {
+            "const": "dormant",
+            "description": "The mob is known and not loaded; this read loads nothing. A mob\nthat completed and was then unloaded reads this: finished is told\nonly while the mob is loaded or, for a destroy, until the host\nprocess restarts. A stopped mob reads this until the host has\nread its store's stop.",
+            "type": "string"
+          },
+          {
+            "const": "loading",
+            "description": "The mob's one load is in flight.",
+            "type": "string"
+          },
+          {
+            "const": "changed",
+            "description": "Another actor serves the mob by now: ask again.",
+            "type": "string"
+          },
+          {
+            "const": "set_incomplete",
+            "description": "The host has not read every mob it holds yet: a mob of this id\nmay exist.",
+            "type": "string"
+          },
+          {
+            "const": "absent",
+            "description": "The host has no mob of this id. An id whose create is in flight\nreads this until the mob is there, and so does a mob that was\ndestroyed before the host process last started.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Where a mob stands, as `mob/standing` answers it. The first six words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nsix are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. Only\n`idle` says idle: a quiet running mob whose evidence was not all read\nreads `unknown`. The vocabulary may grow: a reader keeps a word it\ndoes not know and treats it as unknown, never as idle."
+      },
+      "WireMobUnknownCause": {
+        "anyOf": [
+          {
+            "const": "no_runtime_adapter",
+            "description": "The mob has no runtime to ask about its members' work.",
+            "type": "string"
+          },
+          {
+            "const": "members_placed",
+            "description": "Members are placed on another host, whose work is not read.",
+            "type": "string"
+          },
+          {
+            "const": "sessions_not_readable",
+            "description": "A member's session is not registered with the runtime of this\nprocess, and its store did not say in time whether it holds\ndurable work.",
+            "type": "string"
+          },
+          {
+            "const": "member_inbox_unread",
+            "description": "A member's inbox could not be read.",
+            "type": "string"
+          },
+          {
+            "const": "peer_delivery_unconfirmed",
+            "description": "The mob handed an item to a member's inbox (a peer message, a\nnotice, an injected event) and what became of it can no longer\nbe read.",
+            "type": "string"
+          },
+          {
+            "const": "unstable",
+            "description": "The evidence moved while it was read, on every attempt of the\nobservation.",
+            "type": "string"
+          },
+          {
+            "const": "member_work_unvalidated",
+            "description": "A member's runtime work could not be read without waiting, or\nwas not complete.",
+            "type": "string"
+          },
+          {
+            "const": "detached_work_lost",
+            "description": "A task the mob owned ended without settling its work: what it\ncarried is lost from view.",
+            "type": "string"
+          },
+          {
+            "const": "aborted_task_left_work",
+            "description": "The mob aborted a task of its own while it kept running, and\nwhat that task had started in a member's runtime is not held by\nanything the observation reads.",
+            "type": "string"
+          },
+          {
+            "const": "session_exit_unread",
+            "description": "Which removed session actors are still exiting could not be\nread, or one is still exiting under a session this mob never\nbound.",
+            "type": "string"
+          },
+          {
+            "const": "live_channel_unread",
+            "description": "A member's live channel work is not vouched for: the replay of\nthe rows a closed live channel left did not end cleanly (a row\nof the closed channel is not in the transcript, or whether\nevery row landed is not known), or that replay is still\noutstanding for a member that has gone dormant. While a live\nchannel is open, or its replay runs under a member hosted\nhere, the mob reads busy. A live channel that closed cleanly\nleaves no cause. The cause follows the live channel admitted\nlast on the session: a replay that did not end cleanly stands\nuntil another live channel is admitted there (what that\nchannel's own close leaves then decides) or the session is\nregistered anew.",
+            "type": "string"
+          },
+          {
+            "const": "remote_turn_intents_unread",
+            "description": "The last scan of the remote turn intents could not read its\nstore.",
+            "type": "string"
+          },
+          {
+            "const": "previous_attachment_cleanup",
+            "description": "A member's previous attachment was still stopping when this\nactor took the member over.",
+            "type": "string"
+          },
+          {
+            "const": "inputs_owed_to_no_registration",
+            "description": "A member's resume failed after its inputs were requeued, and its\nrun state has not been read again since.",
+            "type": "string"
+          },
+          {
+            "const": "scan_not_run",
+            "description": "The observation did not make its full read of the members: the\nmob was not quiet when the observation began. Ask again.",
+            "type": "string"
+          },
+          {
+            "const": "owned_mob_members_unread",
+            "description": "A session of this mob seats a member of another mob (one a\nmember of this mob created or owns), whose work is not read.",
+            "type": "string"
+          },
+          {
+            "const": "member_operation_missing",
+            "description": "The mob holds a member as seated whose operation its owner's\nregistry does not hold as running or in flight.",
+            "type": "string"
+          },
+          {
+            "const": "observation_timed_out",
+            "description": "The mob's actor did not answer the observation within the\nsurface's bound: it may be inside a long command.",
+            "type": "string"
+          },
+          {
+            "const": "observation_failed",
+            "description": "The mob's actor refused the observation or could not be asked\n(it is shutting down, or it is gone). `mob/standing` answers an\nerror only for the read's own refusals: a caller without the\nlist scope, or a host that is standing down.",
+            "type": "string"
+          },
+          {
+            "const": "members_not_visible",
+            "description": "The caller may not view every member this answer would be read\nfrom (the mob's own members, or those of a mob its members\nown), so the surface does not tell them where the mob stands.\nAnswered only by a surface that filters members by the\ncaller's access, as the one cause and without counts, whatever\nthe members the caller cannot view are doing. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "One piece of evidence an observation of a quiet mob could not read,\ncould not validate or found lost, so that it answers `unknown`\ninstead of idle. An `unknown` an observation gives names at least\none. The vocabulary may grow: a reader keeps a cause it does not\nknow."
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob and the mobs its members own can read them together and\nanswer `idle` or `busy` in that answer's place. Such an answer carries\nthis mark, and an answer that is the mob's own, as its actor observed\nit, never does: the two are told apart by its presence. The mark holds\nwhat the mob's own observation said, so the answer keeps both. It stands\nonly beside a composed `idle` or `busy`.",
+    "properties": {
+      "own_causes": {
+        "description": "The causes of that own answer.",
+        "items": {
+          "$ref": "#/$defs/WireMobUnknownCause"
+        },
+        "type": "array"
+      },
+      "own_standing": {
+        "$ref": "#/$defs/WireMobStanding",
+        "description": "Where the mob stands by its own actor's observation alone."
+      }
+    },
+    "required": [
+      "own_standing"
+    ],
+    "title": "WireMobStandingComposed",
+    "type": "object"
   },
   "WireMobStandingCounts": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

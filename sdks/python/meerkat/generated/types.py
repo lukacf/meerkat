@@ -4284,6 +4284,7 @@ class MobStandingResult:
     mob_id: str
     standing: WireMobStanding
     causes: Optional[list[WireMobUnknownCause]] = None
+    composed: Optional[WireMobStandingComposed] = None
     counts: Optional[WireMobStandingCounts] = None
     reason: Optional[WireMobStandingReason] = None
 
@@ -4296,6 +4297,24 @@ answer. All four at zero is not by itself idle: `standing` says."""
     parked_admission: int
     roster_transitions: int
     runs: int
+
+
+@dataclass
+class WireMobStandingComposed:
+    """The mark of a standing the host composed, and the mob's own answer
+beside it.
+
+A mob's actor reads its own members and nothing outside them: while a
+member of the mob owns a mob with seated members, the actor answers
+`unknown` with the one cause `owned_mob_members_unread`. A host that
+serves the mob and the mobs its members own can read them together and
+answer `idle` or `busy` in that answer's place. Such an answer carries
+this mark, and an answer that is the mob's own, as its actor observed
+it, never does: the two are told apart by its presence. The mark holds
+what the mob's own observation said, so the answer keeps both. It stands
+only beside a composed `idle` or `busy`."""
+    own_standing: WireMobStanding
+    own_causes: Optional[list[WireMobUnknownCause]] = None
 
 
 @dataclass

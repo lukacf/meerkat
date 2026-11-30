@@ -1269,6 +1269,48 @@ impl AgentMobToolSurface {
         ))
     }
 
+    /// Whether this surface's caller may view the mob `handle` serves, for
+    /// a standing it asked for: the question a composed standing asks of
+    /// every mob it would read (the mob that was asked about and the mobs
+    /// below it), before the mob is observed.
+    ///
+    /// The caller may view a mob it could read with its own tools: it
+    /// manages the mob as it runs now (the admission `mob_list` and
+    /// `mob_list_members` apply: [`Self::authority_over`] and MobMachine's
+    /// verdict), and the mob's host hides none of the mob's members from
+    /// the caller's member tools. Nothing is granted here and nothing is
+    /// kept; a refusal of either read answers `false`.
+    pub(crate) async fn may_view_for_standing(&self, mob_id: &MobId, handle: &MobHandle) -> bool {
+        let handle = handle.clone().with_command_authority(
+            meerkat_mob::CommandAuthority::principal_for_agent(self.control_principal.clone()),
+        );
+        let can_manage_mob = self
+            .authority_over(mob_id, &handle)
+            .await
+            .can_manage_mob(mob_id.as_str(), handle.incarnation());
+        if !matches!(
+            handle.resolve_current_mob_admission(can_manage_mob).await,
+            Ok(meerkat_mob::CurrentMobAdmission::Allowed)
+        ) {
+            return false;
+        }
+        if !handle.has_member_tool_audience() {
+            return true;
+        }
+        let roster = handle.roster().await;
+        let caller = roster
+            .find_by_bridge_session_id(&self.owner_bridge_session_id)
+            .map(|entry| entry.agent_identity.clone());
+        let members: Vec<AgentIdentity> = roster
+            .list()
+            .map(|entry| entry.agent_identity.clone())
+            .collect();
+        handle
+            .members_hidden_from(caller.as_ref(), &members)
+            .await
+            .is_empty()
+    }
+
     /// Answers the handle the spawn was admitted against: the spawn acts
     /// through it and never resolves the mob id again.
     async fn ensure_spawn_member_scope(
@@ -3556,16 +3598,22 @@ impl AgentMobToolSurface {
 
         // The list does not observe the mob: it reads the roster. Only a
         // caller with manage scope that ASKS for it (`include_standing`)
-        // also gets the mob's own standing: the typed observation of the
-        // mob the list was read from, in the words every surface renders.
-        // That costs one command on the mob's actor loop, so it is not done
-        // on every list. A caller without manage scope sees its own members
-        // only and is not told the standing of the whole mob, asked or not.
-        // An actor that refuses the read or does not answer within the
-        // bound reads `unknown` with that cause; nothing of an error's text
-        // is given.
+        // also gets the mob's standing: the typed observation of the mob
+        // the list was read from, in the words every surface renders, and
+        // the answer `mob/standing` gives, composed over the mobs the
+        // mob's members own by the same rule through the same path, as far
+        // as the caller may view those mobs itself. That costs one command
+        // on the mob's actor loop (and, for a composed answer, on the loop
+        // of each mob below), so it is not done on every list. A caller
+        // without manage scope sees its own members only and is not told
+        // the standing of the whole mob, asked or not. An actor that
+        // refuses the read or does not answer within the bound reads
+        // `unknown` with that cause; nothing of an error's text is given.
         if manage && include_standing {
-            let standing = crate::MobStandingView::ask(&handle).await;
+            let standing = self
+                .state
+                .mob_standing_for_agent(&mob_id, &handle, self)
+                .await;
             return Self::encode_result(call, json!({"members": members, "standing": standing}));
         }
         Self::encode_result(call, json!({"members": members}))
@@ -4556,10 +4604,19 @@ fn build_tool_defs_with_profile_support(
              when the mob did not answer in time). It says idle only when nothing is in \
              flight and every piece of evidence was read and held still; a quiet mob it \
              could not read completely reads unknown, which is not idle. Idle is the mob's \
-             own work only, at that moment: it may be busy again when you next act. Asking \
-             costs the mob one step of its own work loop, in which it reads its members, so \
-             ask when you need the answer, not on every list. Without manage scope the result has no `standing`, asked or not: \
-             you are told about your own members, not about the mob as a whole.\n\n\
+             own work only, at that moment: it may be busy again when you next act. While a \
+             member of the mob owns a mob of its own with members, the mob by itself reads \
+             unknown with the cause owned_mob_members_unread. If you manage every one of \
+             those mobs too, the host reads them together and answers for all of them: idle \
+             when they are all quiet and nothing moved while they were read, busy when one \
+             of them is working. Such an answer \
+             carries `composed`, with what the mob said by itself (own_standing, \
+             own_causes), and its counts are still the mob's own. If you do not manage them \
+             all, or one of them could not be read, the answer is the mob's own unknown. \
+             Asking costs the mob one step of its own work loop, in which it reads its \
+             members, so ask when you need the answer, not on every list. Without manage \
+             scope the result has no `standing`, asked or not: you are told about your own \
+             members, not about the mob as a whole.\n\n\
              Without manage scope over the mob, you see only the members you own: the members \
              you forked and, transitively, the members they forked. A member the mob's host \
              keeps from your member tools is not listed, with manage scope too.",

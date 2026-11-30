@@ -5,6 +5,7 @@
 import type {
   MobStandingResult,
   WireMobStanding,
+  WireMobStandingComposed,
   WireMobStandingReason,
   WireMobUnknownCause,
 } from "../src/generated/types.js";
@@ -40,9 +41,42 @@ function readsAsIdle(answer: MobStandingResult): boolean {
   }
 }
 
+// The mark of a composed answer is an optional member of the answer. An
+// answer without it is a `MobStandingResult`, and so is one with it; its
+// own words are the answer's own vocabularies, so a word this SDK does not
+// list is accepted inside it too.
+const mark: WireMobStandingComposed = {
+  own_standing: "unknown",
+  own_causes: ["owned_mob_members_unread"],
+};
+const composedIdle: MobStandingResult = {
+  mob_id: "planner",
+  standing: "idle",
+  composed: mark,
+};
+const laterMark: WireMobStandingComposed = {
+  own_standing: "an_own_word_from_a_later_server",
+};
+// @ts-expect-error The mark holds the mob's own standing.
+const emptyMark: WireMobStandingComposed = {};
+
+/**
+ * A reader that tells the two answers apart: the mob's own word, or the
+ * host's word with the mob's own beside it. A composed answer with a word
+ * the reader does not know is still not idle.
+ */
+function ownStanding(answer: MobStandingResult): WireMobStanding {
+  return answer.composed ? answer.composed.own_standing : answer.standing;
+}
+
 // @ts-expect-error A standing is a word, not a number.
 const notAWord: WireMobStanding = 7;
 void [
+  mark,
+  composedIdle,
+  laterMark,
+  emptyMark,
+  ownStanding,
   standing,
   reason,
   cause,

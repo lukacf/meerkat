@@ -315,7 +315,15 @@ owner) says where one mob stands without loading it: `busy`, `idle`,
 and why a mob is not served otherwise (`dormant`, `quarantined`, `absent` and
 so on). It says `idle` only when every piece of evidence the observation
 reads was read, found nothing and held still; a quiet mob it could not read
-to the end is `unknown` with the causes that stand.
+to the end is `unknown` with the causes that stand. A mob whose member owns a
+mob with members reads `unknown` with `owned_mob_members_unread` by itself;
+the host that serves both reads them together and answers `idle` (all
+quiet, and nothing moved while they were read) or `busy` (one of them
+working) in its place, with `composed` holding
+the mob's own answer and `counts` still the mob's own; a composed answer has
+no `causes` of its own. It composes only when it read every mob below and
+their members account for exactly what the mob did not match; otherwise the
+answer stays the mob's own.
 `MobMcpState::mob_inventory` reads the managed, held and quarantined
 mobs in one read (each id in exactly one), and `quarantined_mobs` and
 `held_child_mobs` fail rather than answer empty when the restore fails. A
@@ -1170,7 +1178,7 @@ With generated authority, `AgentMobToolSurface`
 | `council` | Fork existing specialist members into a temporary discussion mob, run bounded rounds/merge, and clean up; the sealed outcome is recorded in the convener's transcript as a durable `BackgroundJob` notice (blocking on one-shot hosts) |
 | `mob_retire_member` | Archive a member and its session (manage scope, or the caller owns the member) |
 | `mob_check_member` | Check a member's execution status and output; `standing` says where the member stands in one word, never idle (manage scope, or the caller owns the member) |
-| `mob_list_members` | List members of a mob (without manage scope: only the caller's own descendants). With manage scope and `include_standing: true` the result also carries the mob's own `standing` (`idle` only when every piece of evidence was read; otherwise `unknown` with `causes`) |
+| `mob_list_members` | List members of a mob (without manage scope: only the caller's own descendants). With manage scope and `include_standing: true` the result also carries the mob's `standing` (`idle` only when every piece of evidence was read; otherwise `unknown` with `causes`). For a mob whose members own mobs it is the composed answer, with `composed`, as far as the caller's own view goes (it manages every mob that would be read and no host hides a member of those mobs from it) and when the host could read them all; the mob's own otherwise |
 | `mob_list` | List all mobs |
 | `mob_wire` | Wire a member to a local or external peer (creates comms trust) |
 | `mob_unwire` | Remove a wiring relationship between a member and a peer |

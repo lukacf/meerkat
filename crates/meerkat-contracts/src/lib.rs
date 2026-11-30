@@ -648,6 +648,7 @@ pub use wire::{
     WireMobRunUsageAttribution,
     WireMobRuntimeMode,
     WireMobStanding,
+    WireMobStandingComposed,
     WireMobStandingCounts,
     WireMobStandingReason,
     WireMobToolConfig,

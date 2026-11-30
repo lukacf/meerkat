@@ -3324,6 +3324,7 @@ export interface MobRestoreRetryResult {
 
 export interface MobStandingResult {
   causes?: WireMobUnknownCause[];
+  composed?: WireMobStandingComposed | null;
   counts?: WireMobStandingCounts | null;
   mob_id: string;
   reason?: WireMobStandingReason | null;
@@ -3335,6 +3336,11 @@ export interface WireMobStandingCounts {
   parked_admission: number;
   roster_transitions: number;
   runs: number;
+}
+
+export interface WireMobStandingComposed {
+  own_causes?: WireMobUnknownCause[];
+  own_standing: WireMobStanding;
 }
 
 export interface MobClaimCallbackRouteParams {

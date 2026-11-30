@@ -1477,7 +1477,8 @@ tolerant_wire_vocabulary! {
         /// admission and nothing outside it (a schedule that is due, a
         /// delivery another owner holds for a member, the mobs its members
         /// created), and the mob may be busy again when the caller next
-        /// acts.
+        /// acts. An answer that carries `composed` covers the mobs the
+        /// mob's members own on the same host too.
         Idle => "idle",
         /// The mob has finished and takes no more work; `reason` says how.
         /// Also given, with `destroyed` and no counts, for an id whose mob
@@ -1653,6 +1654,29 @@ pub struct WireMobStandingCounts {
     pub foreground_owners: u64,
 }
 
+/// The mark of a standing the host composed, and the mob's own answer
+/// beside it.
+///
+/// A mob's actor reads its own members and nothing outside them: while a
+/// member of the mob owns a mob with seated members, the actor answers
+/// `unknown` with the one cause `owned_mob_members_unread`. A host that
+/// serves the mob and the mobs its members own can read them together and
+/// answer `idle` or `busy` in that answer's place. Such an answer carries
+/// this mark, and an answer that is the mob's own, as its actor observed
+/// it, never does: the two are told apart by its presence. The mark holds
+/// what the mob's own observation said, so the answer keeps both. It stands
+/// only beside a composed `idle` or `busy`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WireMobStandingComposed {
+    /// Where the mob stands by its own actor's observation alone.
+    pub own_standing: WireMobStanding,
+    /// The causes of that own answer. They are not causes of the answer
+    /// that carries the mark: a composed answer has no `causes` of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_causes: Vec<WireMobUnknownCause>,
+}
+
 /// Response payload for `mob/standing`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1669,8 +1693,15 @@ pub struct MobStandingResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub causes: Vec<WireMobUnknownCause>,
     /// The idle close's four counts. Present when the mob's actor answered.
+    /// They are the asked mob's own, also in a composed answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counts: Option<WireMobStandingCounts>,
+    /// Present exactly when the host composed `standing` over the mobs the
+    /// mob's members own; absent when `standing` is the mob's own answer.
+    /// A reader that does not know this member reads the answer without
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composed: Option<WireMobStandingComposed>,
 }
 
 /// Request payload for `mob/spawn`.
@@ -6216,6 +6247,7 @@ mod tests {
                 WireMobUnknownCause::MemberWorkUnvalidated,
             ],
             counts: Some(counts),
+            composed: None,
         };
         let value = serde_json::to_value(&unknown).expect("serialize unknown standing");
         assert_eq!(
@@ -6242,6 +6274,7 @@ mod tests {
             reason: Some(WireMobStandingReason::Completed),
             causes: Vec::new(),
             counts: Some(counts),
+            composed: None,
         };
         let value = serde_json::to_value(&finished).expect("serialize finished standing");
         assert_eq!(value["reason"], serde_json::json!("completed"));
@@ -6253,6 +6286,7 @@ mod tests {
             reason: None,
             causes: Vec::new(),
             counts: None,
+            composed: None,
         };
         let value = serde_json::to_value(&dormant).expect("serialize dormant standing");
         assert_eq!(
@@ -6262,6 +6296,176 @@ mod tests {
         let decoded: MobStandingResult =
             serde_json::from_value(value).expect("decode dormant standing");
         assert_eq!(decoded, dormant);
+    }
+
+    /// A standing the host composed carries its mark, with the mob's own
+    /// answer in it; an answer that is the mob's own carries none, and its
+    /// bytes are what they were before the mark existed.
+    #[test]
+    fn a_composed_mob_standing_carries_its_mark_with_the_mobs_own_answer() {
+        let counts = WireMobStandingCounts {
+            roster_transitions: 0,
+            runs: 0,
+            parked_admission: 0,
+            foreground_owners: 0,
+        };
+        let composed = MobStandingResult {
+            mob_id: "planner".to_string(),
+            standing: WireMobStanding::Idle,
+            reason: None,
+            causes: Vec::new(),
+            counts: Some(counts),
+            composed: Some(WireMobStandingComposed {
+                own_standing: WireMobStanding::Unknown,
+                own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
+            }),
+        };
+        let value = serde_json::to_value(&composed).expect("serialize a composed standing");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "mob_id": "planner",
+                "standing": "idle",
+                "counts": {
+                    "roster_transitions": 0,
+                    "runs": 0,
+                    "parked_admission": 0,
+                    "foreground_owners": 0,
+                },
+                "composed": {
+                    "own_standing": "unknown",
+                    "own_causes": ["owned_mob_members_unread"],
+                },
+            })
+        );
+        let decoded: MobStandingResult =
+            serde_json::from_value(value).expect("decode a composed standing");
+        assert_eq!(decoded, composed);
+
+        // The mob's own answer: no mark, in either direction.
+        let own = MobStandingResult {
+            composed: None,
+            ..composed
+        };
+        let value = serde_json::to_value(&own).expect("serialize the mob's own standing");
+        assert!(value.get("composed").is_none(), "{value}");
+        let decoded: MobStandingResult =
+            serde_json::from_value(value).expect("decode the mob's own standing");
+        assert_eq!(decoded.composed, None);
+    }
+
+    /// The mark is optional on the wire: a reader built before it existed
+    /// (the answer's four members and nothing else) reads a composed answer,
+    /// and this version reads an answer that was written without it.
+    #[test]
+    fn a_reader_that_does_not_know_the_mark_still_reads_a_composed_standing() {
+        /// `MobStandingResult` as it was before the mark.
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        struct BeforeTheMark {
+            mob_id: String,
+            standing: WireMobStanding,
+            #[serde(default)]
+            reason: Option<WireMobStandingReason>,
+            #[serde(default)]
+            causes: Vec<WireMobUnknownCause>,
+            #[serde(default)]
+            counts: Option<WireMobStandingCounts>,
+        }
+        let composed = serde_json::json!({
+            "mob_id": "planner",
+            "standing": "busy",
+            "counts": {
+                "roster_transitions": 0,
+                "runs": 0,
+                "parked_admission": 0,
+                "foreground_owners": 0,
+            },
+            "composed": {
+                "own_standing": "unknown",
+                "own_causes": ["owned_mob_members_unread"],
+            },
+        });
+        let older: BeforeTheMark =
+            serde_json::from_value(composed.clone()).expect("an older reader decodes the answer");
+        assert_eq!(older.mob_id, "planner");
+        assert_eq!(older.standing, WireMobStanding::Busy);
+        assert_eq!(older.reason, None);
+        assert!(older.causes.is_empty());
+        assert!(older.counts.is_some());
+
+        // An answer of a host that wrote no mark.
+        let mut unmarked = composed;
+        unmarked
+            .as_object_mut()
+            .expect("an object")
+            .remove("composed");
+        let decoded: MobStandingResult =
+            serde_json::from_value(unmarked).expect("decode an answer without the mark");
+        assert_eq!(decoded.composed, None);
+        assert_eq!(decoded.standing, WireMobStanding::Busy);
+    }
+
+    /// The mark does not weaken the rule of the vocabularies: a standing
+    /// word this version does not know stays that word beside a mark, and
+    /// the words inside the mark are kept as sent too. Nothing reads either
+    /// as idle.
+    #[test]
+    fn a_word_this_version_does_not_know_is_kept_beside_and_inside_the_mark() {
+        let later = serde_json::json!({
+            "mob_id": "planner",
+            "standing": "a_later_word",
+            "composed": {
+                "own_standing": "a_later_own_word",
+                "own_causes": ["a_later_cause"],
+                "a_later_member": true,
+            },
+        });
+        let decoded: MobStandingResult =
+            serde_json::from_value(later).expect("decode a later answer");
+        assert_eq!(
+            decoded.standing,
+            WireMobStanding::Unrecognized("a_later_word".to_string())
+        );
+        assert_ne!(decoded.standing, WireMobStanding::Idle);
+        let mark = decoded.composed.expect("the mark is kept");
+        assert_eq!(
+            mark.own_standing,
+            WireMobStanding::Unrecognized("a_later_own_word".to_string())
+        );
+        assert_eq!(
+            mark.own_causes,
+            [WireMobUnknownCause::Unrecognized(
+                "a_later_cause".to_string()
+            )]
+        );
+    }
+
+    /// The schema of the answer lists the mark as an optional member.
+    #[cfg(feature = "schema")]
+    #[test]
+    fn the_mob_standing_schema_lists_the_mark_as_optional() {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(MobStandingResult)).expect("schema value");
+        assert!(
+            schema["properties"].get("composed").is_some(),
+            "the answer's schema names the mark: {schema}"
+        );
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("the required members")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(required, ["mob_id", "standing"], "{schema}");
+        let mark = serde_json::to_value(schemars::schema_for!(WireMobStandingComposed))
+            .expect("schema value");
+        let required: Vec<&str> = mark["required"]
+            .as_array()
+            .expect("the required members of the mark")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(required, ["own_standing"], "{mark}");
     }
 
     /// A deferred custody restore is a closed snake_case object at the top

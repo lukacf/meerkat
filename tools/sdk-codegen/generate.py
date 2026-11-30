@@ -212,6 +212,7 @@ MOB_RPC_CONTRACT_TYPES = [
     "MobRestoreRetryResult",
     "MobStandingResult",
     "WireMobStandingCounts",
+    "WireMobStandingComposed",
     "MobClaimCallbackRouteParams",
     "MobClaimCallbackRouteResult",
     "MobSubmitWorkParams",
@@ -959,6 +960,9 @@ MOB_RPC_PROMOTED_SCHEMA_DEFS = frozenset(
         "WireMobLifecycleFailure",
         # The four counts of a `mob/standing` answer: keep `counts` typed.
         "WireMobStandingCounts",
+        # The mark of a composed `mob/standing` answer: keep `composed`
+        # typed.
+        "WireMobStandingComposed",
         *BRIDGE_NESTED_CONTRACT_TYPES,
         *BRIDGE_NESTED_ALIAS_TYPES,
         *BRIDGE_REJECTION_NESTED_ALIAS_TYPES,

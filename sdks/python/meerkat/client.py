@@ -3730,7 +3730,7 @@ class MeerkatClient:
         """Where a mob stands.
 
         Wraps the ``mob/standing`` RPC. Answers ``{mob_id, standing,
-        reason?, causes?, counts?}``. For a served mob ``standing`` is
+        reason?, causes?, counts?, composed?}``. For a served mob ``standing`` is
         ``"busy"``, ``"idle"``, ``"finished"`` (``reason`` ``"completed"``
         or ``"destroyed"``), ``"closed"`` (``reason`` says why admission
         closed; closed is not finished), ``"stopped"`` or ``"unknown"``.
@@ -3746,10 +3746,22 @@ class MeerkatClient:
         ``"set_incomplete"``, ``"absent"``) without counts;
         the read loads nothing. A mob whose actor does not answer within
         the server's bound answers ``"unknown"`` with the cause
-        ``"observation_timed_out"``. The three vocabularies may grow: a
-        word this SDK does not know is returned as sent; treat it as
-        unknown, never as idle. Needs the console owner, as ``mob/list``
-        does.
+        ``"observation_timed_out"``. While a member of the mob owns a mob
+        with members of its own, the mob by itself answers ``"unknown"``
+        with the cause ``"owned_mob_members_unread"``; a host that serves
+        those mobs too reads them together and, when it could read them
+        all, answers ``"idle"`` when they are all quiet and nothing moved
+        while they were read, or ``"busy"`` when one of them is working.
+        Such an answer carries ``composed``,
+        with what the mob said by itself (``own_standing``,
+        ``own_causes``), and its ``counts`` are still the mob's own; an
+        answer without ``composed`` is the mob's own. Read the causes of
+        an answer from its own ``causes``: a composed answer has none,
+        and ``composed["own_causes"]`` are what the mob said by itself,
+        not a reason why the answer is unknown. The three vocabularies
+        may grow: a word this SDK does not know is returned as sent;
+        treat it as unknown, never as idle, with or without
+        ``composed``. Needs the console owner, as ``mob/list`` does.
         """
         return await self._request("mob/standing", {"mob_id": mob_id})
 

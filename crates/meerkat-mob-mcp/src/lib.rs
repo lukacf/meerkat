@@ -1218,6 +1218,10 @@ impl DormantStoreDuty {
     /// store, as every failed read was before: the load quarantines a
     /// store that cannot be read, at once, and nothing else does. A
     /// failure the store did not type is given no meaning here.
+    ///
+    /// No store the set opens gives the typed answer today: it opens the
+    /// bundled SQLite store, which types none of its failures so. Until a
+    /// store does, every store is treated as before.
     fn of_failed_read(read: DormantStoreRead, unavailable: bool, error: String) -> Self {
         if unavailable {
             Self::NotKnown { read, error }
@@ -46749,6 +46753,9 @@ mod tests {
         /// is not loaded for that: the sweep asks it again, the second ask
         /// reads it as a store a load owes nothing, and the mob stays not
         /// loaded.
+        ///
+        /// The typed answer comes from the test seam: no store the set
+        /// opens gives it today.
         #[tokio::test]
         async fn a_dormant_store_the_sweep_could_not_read_once_is_asked_again_and_not_loaded() {
             let svc = Arc::new(MockSessionSvc::new());
@@ -46945,6 +46952,9 @@ mod tests {
         /// second is loaded for that work: the duty the unanswered read hid
         /// is done at the ask that answers. Here the store is empty, which
         /// its load sweeps away.
+        ///
+        /// The typed answer comes from the test seam: no store the set
+        /// opens gives it today.
         #[tokio::test]
         async fn a_dormant_store_that_owes_work_at_a_later_ask_is_loaded_for_it() {
             let svc = Arc::new(MockSessionSvc::new());
@@ -46990,6 +47000,9 @@ mod tests {
         /// assertion by time: the row gives the sweep a unit of one
         /// millisecond and reads what was asked and what was loaded, never
         /// how long it took.
+        ///
+        /// The typed answer comes from the test seam: no store the set
+        /// opens gives it today.
         #[tokio::test]
         async fn a_dormant_store_the_sweep_could_never_read_is_loaded_once_after_its_last_ask() {
             let svc = Arc::new(MockSessionSvc::new());

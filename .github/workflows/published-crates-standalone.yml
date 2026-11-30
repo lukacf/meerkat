@@ -100,26 +100,32 @@ jobs:
           --isolate "${STANDALONE_CENSUS_ISOLATED}"
           --out "${{ runner.temp }}/standalone-census"
 
-      # The isolated job runs its crate's census as four steps, one per
-      # command of the check (`--phase`), in the census's order and in one
-      # output directory, and uploads that directory's parts and logs after
-      # each. The check runs for hours, and a lost runner leaves no report:
-      # with a step and an upload per command, the commands that finished
-      # keep their exit codes and logs, and the job's steps show which
-      # command was running. Each phase prints its command's output into the
-      # step's log as it arrives, and one line of the runner's free memory,
-      # free disk and load (each beside its total) at its start, every
-      # minute and at its end. Each of those lines is appended to
+      # The isolated job runs its crate's census as five steps (`--phase`),
+      # in the census's order and in one output directory: the packaging and
+      # unpacking, then one step per command of the check; and it uploads
+      # that directory's parts and logs after each. The check runs for
+      # hours, and a lost runner leaves no report (and its log may not be
+      # kept): with a step and an upload per piece of the work, the pieces
+      # that finished keep their exit codes and logs, and the job's steps
+      # show which one was running: the packaging, or which command. Each
+      # command's phase prints its command's output into the
+      # step's log as it arrives, and every phase one line of the runner's
+      # free memory, free disk and load (each beside its total) at its
+      # start, every minute and at its end. Each of those lines is appended to
       # logs/resources.log as it is printed, so the upload after a phase
       # holds the lines printed up to then, also when the phase failed or
-      # was stopped. A lost runner uploads nothing more: what stays of its
-      # phase is whatever of the step's log was kept, and the earlier
+      # was stopped: the upload after the packaging carries the runner's
+      # totals and its first lines. A lost runner uploads nothing more: what
+      # stays of its phase is the step's start time, and the earlier
       # phases' uploads. The lines are the jobs script's own and not
       # scripts/ci-resource-readings.sh's, which prints into the step's log
       # only and has no load, no line at a phase's end and no kept file.
-      # The four phases run the commands the one-step census runs and the
+      # The five steps do the work of the one-step census in its order (the
+      # same packaging, then the same four commands) and the
       # last writes the same census.json, which exists only when every part
-      # does. A phase fails when its command fails, so the job fails as it
+      # does. A failed packaging fails its step, and the naive build then
+      # does not start, as it does not in the one-step census. A command's
+      # phase fails when its command fails, so the job fails as it
       # does today; the later phases still run (`!cancelled()`), as the
       # one-step census runs its later commands after a failed one, and one
       # that finds an earlier part missing stops before its command. What a
@@ -128,6 +134,27 @@ jobs:
       # reads the job's result and no part.
       # scripts/test_published_crates_standalone.py holds the steps to the
       # census's phases.
+      - name: Standalone census, packaging (before phase 1)
+        if: ${{ matrix.shard == 'isolated' }}
+        run: >-
+          python3 scripts/published_crates_standalone_jobs.py run
+          --job "${{ matrix.shard }}"
+          --partitions 8
+          --isolate "${STANDALONE_CENSUS_ISOLATED}"
+          --out "${{ runner.temp }}/standalone-census"
+          --phase package
+
+      - name: Upload census parts after the packaging
+        if: ${{ always() && matrix.shard == 'isolated' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: published-crates-standalone-${{ matrix.shard }}-phase-0-package
+          path: |
+            ${{ runner.temp }}/standalone-census/parts
+            ${{ runner.temp }}/standalone-census/logs
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Standalone census, phase 1 of 4 (naive build)
         if: ${{ matrix.shard == 'isolated' }}
         run: >-

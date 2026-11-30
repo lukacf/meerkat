@@ -151,7 +151,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and takes the other two through Meerkat's schedule, tools and core crates
   and `object_store`. The root `deny.toml` records who uses each crate and
   what would replace it. A vulnerability reported against any of the three
-  has its own advisory id and still fails the audit.
+  has its own advisory id and still fails the audit. `meta/deny.toml` also
+  ignores RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3, an arithmetic bug in
+  its AVX-512 backend) as not affecting Meta's builds: in that version the
+  backend is compiled only by a nightly compiler, and Meta builds on the
+  pinned stable toolchain. The entry states when it is to be removed.
 
 ### Upgrade notes
 

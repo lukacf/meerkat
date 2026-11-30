@@ -105,9 +105,9 @@ ignore = [
     "RUSTSEC-2026-0620",
     # The three entries below are "unmaintained" notices (informational): each
     # reports that a crate has no maintainer, not a defect in it, and none has
-    # a patched version to move to. Ignored on 2026-11-28. A vulnerability
-    # reported against any of these crates has its own advisory id and still
-    # fails this check.
+    # a patched version to move to. These reasons were written on 2026-11-28.
+    # A vulnerability reported against any of these crates has its own
+    # advisory id and still fails this check.
     #
     # RUSTSEC-2026-0543: chrono (0.4.45 in the lock).
     # WHO USES IT: 27 workspace packages name it directly, for the timestamps

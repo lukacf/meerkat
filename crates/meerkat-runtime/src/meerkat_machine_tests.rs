@@ -61847,25 +61847,45 @@ fn past_run_settlement_notice() -> chrono::DateTime<chrono::Utc> {
         + chrono::Duration::seconds(1)
 }
 
-/// Poll the run settlement census at `now` until it publishes `expected`,
-/// admitting only `None` (a transient unreadable ledger) on the way; any
-/// other count is a wrong reading and fails immediately.
+/// Poll the run settlement census at `now` until a completed reading (one in
+/// which every session was read) publishes `expected`; any other completed
+/// count is a wrong reading and fails immediately.
+///
+/// A read that misses a session's lock is not a reading at `now`. With no
+/// session positively unsettled the census answers it with its last
+/// completed reading, never with `None`, and the rows below move the
+/// reader's clock between reads, so that answer can be another clock's
+/// count: neither a wrong reading of this clock nor a reading of it at all.
+/// The census's own record tells the two apart: only a completed reading
+/// stores the last completed count. So a marker is parked there before each
+/// read, a read that leaves the marker completed nothing and is asked again,
+/// and the count it would have answered with is put back.
 async fn run_settlement_census_settles_at(
     machine: &Arc<MeerkatMachine>,
     now: impl Fn() -> chrono::DateTime<chrono::Utc>,
     expected: usize,
     claim: &str,
 ) {
+    /// No census count: a census counts sessions.
+    const NO_COMPLETED_READING: usize = usize::MAX;
+    let last_completed = &machine.unsettled_run_last_completed_count;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match machine
-                .unsettled_run_session_count_at(crate::run_progress::RUN_SETTLEMENT_NOTICE, now())
-            {
+            let earlier = last_completed.swap(NO_COMPLETED_READING, Ordering::Relaxed);
+            let answer = machine
+                .unsettled_run_session_count_at(crate::run_progress::RUN_SETTLEMENT_NOTICE, now());
+            if last_completed.load(Ordering::Relaxed) == NO_COMPLETED_READING {
+                // The session registry or a session's lock was missed.
+                last_completed.store(earlier, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                continue;
+            }
+            match answer {
                 Some(count) if count == expected => break,
                 Some(count) => {
                     panic!("census read {count} while exactly {expected} was true: {claim}")
                 }
-                None => tokio::task::yield_now().await,
+                None => panic!("a completed census reading published no count: {claim}"),
             }
         }
     })

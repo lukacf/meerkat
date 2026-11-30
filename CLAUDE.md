@@ -1117,6 +1117,10 @@ machine-verify-deep-compositions`: Deep TLC over the compositions that fit
 the 900 s per-run cap; a capped run fails as TLC INCOMPLETE; then the
 AuthMachine source-credential publication audit with `--whole-domain`, over
 the whole domains of the restore inputs its CI profile samples), `sdk-host`,
+`nushell-rows` (`scripts/ci-nightly-nushell-rows.sh`: the shell tool's
+ignored real-shell rows against the one Nushell release
+`ci/nushell-pin.json` pins, with `MEERKAT_REQUIRE_NUSHELL=1`, under which a
+row that needs Nushell and finds no `nu` fails; no gate reads its result),
 `gcp-buildbuddy`
 (`buildbuddy.yml` in `full-fresh` mode: the whole Bazel graph), plus the
 existing `lint` (clippy `--all-targets`), `lint-feature-matrix`,

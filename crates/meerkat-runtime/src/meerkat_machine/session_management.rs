@@ -9581,8 +9581,10 @@ impl MeerkatMachine {
                         // left for such an input. What the stop made owed
                         // is sent by its own cleanup, before any caller is
                         // answered, so a caller that left at its grace
-                        // loses nothing. A failed cleanup sends nothing: its
-                        // retry, or the registration's next end, does.
+                        // loses nothing. A failed cleanup sends nothing:
+                        // what is still owed then is sent at a retry of the
+                        // stop or at the registration's next end, if one
+                        // comes.
                         if result.is_ok() {
                             worker_machine
                                 .send_owed_peer_end_answers_of_stopped_registration(

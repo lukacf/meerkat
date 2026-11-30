@@ -508,13 +508,16 @@ impl RecordedTurn<'_> {
         }
     }
 
+    /// The item `step` answered about: a read answers the `item`, a write
+    /// its `receipt`. Both carry the id, the revision and the status.
     fn item(&self, step: &str, expected_id: Option<&str>) -> Result<ObservedItem, String> {
         let value = self
             .result(step)?
             .ok_or_else(|| format!("{step} has no recorded result"))?;
         let item = value
             .get("item")
-            .ok_or_else(|| format!("{step} has no item: {value}"))?;
+            .or_else(|| value.get("receipt"))
+            .ok_or_else(|| format!("{step} has no item and no receipt: {value}"))?;
         let id = item
             .get("id")
             .and_then(Value::as_str)
@@ -1651,8 +1654,9 @@ mod tests {
             messages.push(result(
                 scenario,
                 step,
-                json!({"item": {
+                json!({"receipt": {
                     "id": id, "revision": 1, "status": "open",
+                    "changed": {"kind": "created"},
                 }}),
             ));
         }
@@ -1705,9 +1709,9 @@ mod tests {
         messages.push(result(
             scenario,
             "create-event-item",
-            json!({"item": {
+            json!({"receipt": {
                 "id": "observed-event-item", "revision": 7, "status": "open",
-                "title": "Review WorkGraph activity",
+                "changed": {"kind": "created", "title": "Review WorkGraph activity"},
             }}),
         ));
         messages
@@ -1849,8 +1853,9 @@ mod tests {
             messages.push(result(
                 &scenario,
                 step,
-                json!({"item": {
+                json!({"receipt": {
                     "id": id, "revision": revision, "status": "in_progress",
+                    "changed": {"kind": "claimed"},
                 }}),
             ));
         }
@@ -2027,17 +2032,18 @@ mod tests {
     fn complete_graph_checks_both_readiness_transition_and_final_snapshot() {
         let scenario = scenario(ScenarioKind::Workgraph);
         let mut messages = linked(&scenario);
-        for (step, id, revision, status) in [
-            ("claim-review", "review-id", 8, "in_progress"),
-            ("claim-render", "render-id", 12, "in_progress"),
-            ("close-review", "review-id", 9, "completed"),
-            ("close-render", "render-id", 13, "completed"),
+        for (step, id, revision, status, kind) in [
+            ("claim-review", "review-id", 8, "in_progress", "claimed"),
+            ("claim-render", "render-id", 12, "in_progress", "claimed"),
+            ("close-review", "review-id", 9, "completed", "closed"),
+            ("close-render", "render-id", 13, "completed", "closed"),
         ] {
             messages.push(result(
                 &scenario,
                 step,
-                json!({"item": {
+                json!({"receipt": {
                     "id": id, "revision": revision, "status": status,
+                    "changed": {"kind": kind},
                 }}),
             ));
         }
@@ -2058,8 +2064,9 @@ mod tests {
         messages.push(result(
             &scenario,
             "claim-publish",
-            json!({"item": {
+            json!({"receipt": {
                 "id": "publish-id", "revision": 16, "status": "in_progress",
+                "changed": {"kind": "claimed"},
             }}),
         ));
         let close = calls(scenario_turn(&scenario, &messages).unwrap());
@@ -2067,8 +2074,9 @@ mod tests {
         messages.push(result(
             &scenario,
             "close-publish",
-            json!({"item": {
+            json!({"receipt": {
                 "id": "publish-id", "revision": 17, "status": "completed",
+                "changed": {"kind": "closed"},
             }}),
         ));
         assert_eq!(

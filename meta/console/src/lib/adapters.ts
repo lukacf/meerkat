@@ -1676,6 +1676,80 @@ function foldWorkGraphItem(
   return itemId;
 }
 
+// A mutation tool answers a receipt of its write and not the item: the
+// item's id, its revision, status and owner after the write, when it was
+// written, and per kind of change the short new values a row shows (a
+// create's or an update's title, priority and due time; the reference an
+// add_evidence added). The fold moves the row from that alone. What the
+// receipt does not speak of stays as the last read of the item left it; a
+// value the receipt says changed without carrying it (the description, the
+// labels) is dropped, since the draft's copy is no longer the item's.
+function foldWorkGraphReceipt(
+  state: WorkGraphFoldState,
+  value: unknown,
+  frameIso: string | undefined,
+): string | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const itemId = workGraphString(record.id);
+  if (!itemId) return null;
+  const revision = typeof record.revision === "number" ? record.revision : undefined;
+  const existing = state.items.get(itemId);
+  // The whole item's rule: a receipt without a revision, or of an earlier
+  // one, never displaces a draft whose revision is known. A receipt of the
+  // draft's own revision is the write the draft already shows (the same
+  // call's second frame, or a read made after the write), so it changes
+  // nothing either: a receipt is a change, and folding it twice would
+  // repeat it.
+  if (
+    existing &&
+    existing.revision !== undefined &&
+    (revision === undefined || existing.revision >= revision)
+  ) {
+    if (frameIso) existing.lastEventAt = frameIso;
+    return itemId;
+  }
+  const changed = record.changed && typeof record.changed === "object"
+    ? record.changed as Record<string, unknown>
+    : {};
+  const kind = workGraphString(changed.kind);
+  const fields = Array.isArray(changed.fields)
+    ? changed.fields.filter((field): field is string => typeof field === "string")
+    : [];
+  // A create sets every field; an update names the ones it set.
+  const wrote = (field: string): boolean => kind === "created" || fields.includes(field);
+  // The receipt's owner is who holds the item after the write, by key id and
+  // display name; no owner means nobody holds it now.
+  const owner = record.owner && typeof record.owner === "object"
+    ? record.owner as Record<string, unknown>
+    : null;
+  const writtenAt = workGraphString(record.updated_at);
+  let evidence = existing?.evidence;
+  if (kind === "evidence_added") {
+    // The line a whole item's reference without a label reads as.
+    const line = [workGraphString(changed.evidence_kind), workGraphString(changed.evidence_id)]
+      .filter(Boolean)
+      .join(" ");
+    if (line) evidence = [...(existing?.evidence ?? []), line];
+  }
+  state.items.set(itemId, {
+    itemId,
+    title: (wrote("title") ? workGraphString(changed.title) : undefined) || existing?.title || itemId,
+    status: workGraphString(record.status) || existing?.status || "open",
+    priority: (wrote("priority") ? workGraphString(changed.priority) : undefined) ?? existing?.priority,
+    ownerLabel: owner ? workGraphString(owner.display_name) || workGraphString(owner.id) : undefined,
+    revision,
+    dueAt: wrote("due_at") ? workGraphString(changed.due_at) : existing?.dueAt,
+    description: wrote("description") ? undefined : existing?.description,
+    labels: wrote("labels") ? undefined : existing?.labels,
+    evidence,
+    createdAt: existing?.createdAt ?? (kind === "created" ? writtenAt : undefined),
+    updatedAt: writtenAt ?? existing?.updatedAt,
+    lastEventAt: frameIso || existing?.lastEventAt,
+  });
+  return itemId;
+}
+
 function workGraphBindingStatus(value: unknown): { label: string; active: boolean } {
   const record = value && typeof value === "object" ? value as Record<string, unknown> : null;
   const state = workGraphString(record?.state) || "active";
@@ -2220,6 +2294,15 @@ function buildWorkGraphEntries(
           if (bindingId) contribution.bindingIds.push(bindingId);
         };
         foldItem(result.item);
+        // A mutation's answer: its receipt, folded onto the item's row. A
+        // refresh echo is a re-read and carries none.
+        if (!isRefresh) {
+          const receiptItemId = foldWorkGraphReceipt(state, result.receipt, frameIso);
+          if (receiptItemId) {
+            contribution.itemIds.push(receiptItemId);
+            state.directItemIds.add(receiptItemId);
+          }
+        }
         if (Array.isArray(result.items)) {
           for (const value of result.items) foldItem(value, true);
         }

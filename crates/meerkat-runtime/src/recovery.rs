@@ -2564,7 +2564,8 @@ fn observe_prior_commits(
 
 /// The run each input is still bound to, for every non-terminal input the
 /// store holds in Staged, Applied or AppliedPendingConsumption with a last
-/// run. A store that cannot list its input rows proves nothing bound: a cursor
+/// run and that recovery keeps (see `stored_input_bound_run`). A store that
+/// cannot list its input rows proves nothing bound: a cursor
 /// tail then classifies as an ordinary interrupted tail, never as continuable.
 async fn load_bound_input_runs(
     store: &dyn RuntimeStore,
@@ -2592,7 +2593,15 @@ async fn load_bound_input_runs(
 }
 
 /// The run a stored input row keeps bound for a run cursor: the row's last
-/// run, when the row is Staged, Applied or AppliedPendingConsumption.
+/// run, when the row is Staged, Applied or AppliedPendingConsumption and
+/// recovery keeps the row.
+///
+/// A row recovery discards binds nothing. Whether it discards a row is the
+/// generated durability classification's answer, the same one the recovery
+/// of the input ledger acts on, asked here as that recovery asks it for a
+/// row of the unfinished set. A run cursor whose inputs include such a row
+/// names an input that will not be there when the run could begin again, so
+/// its tail is an ordinary interrupted one, repaired and not continued.
 fn stored_input_bound_run(
     bundle: &crate::input_state::StoredInputState,
 ) -> Result<Option<RunId>, DurableTailRecoveryError> {
@@ -2605,7 +2614,23 @@ fn stored_input_bound_run(
     let Some(run_id) = bundle.seed.last_run_id.clone() else {
         return Ok(None);
     };
-    Ok(bound_phase.then_some(run_id))
+    if !bound_phase {
+        return Ok(None);
+    }
+    let disposition = crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+        &bundle.state,
+        false,
+    )
+    .map_err(|error| {
+        DurableTailRecoveryError::Authority(format!(
+            "the durability classification of stored input {} did not answer: {error}",
+            bundle.state.input_id
+        ))
+    })?;
+    if disposition == mm_dsl::RecoveredInputRecoveryDisposition::Discard {
+        return Ok(None);
+    }
+    Ok(Some(run_id))
 }
 
 async fn load_recovery_preparation(
@@ -4517,11 +4542,12 @@ mod store_authority_tests {
     }
 
     /// The class the generated tail classifier gives a provisional tail whose
-    /// run cursor names `named`, with `rows` read for the cursor's evidence
-    /// the way the store's rows are, and whether it carries a continuation.
+    /// run cursor names the inputs of `named`, with `rows` read for the
+    /// cursor's evidence the way the store's rows are, and whether it
+    /// carries a continuation.
     fn cursor_tail_class(
         run_id: &RunId,
-        named: &crate::input_state::StoredInputState,
+        named: &[&crate::input_state::StoredInputState],
         rows: &[&crate::input_state::StoredInputState],
     ) -> (DurableTailRecoveryClass, bool) {
         let bound_input_runs: HashMap<InputId, RunId> = rows
@@ -4537,7 +4563,7 @@ mod store_authority_tests {
             Vec::new(),
             Some(cursor(
                 run_id,
-                vec![named.state.input_id.clone()],
+                named.iter().map(|row| row.state.input_id.clone()).collect(),
                 RunResumePoint::ToolsPending {
                     assistant_message: staged_tool_call_message(run_id),
                 },
@@ -4626,16 +4652,21 @@ mod store_authority_tests {
         // The generated tail classifier: a cursor that names a kept input
         // continues; one that names the discarded input is an interrupted
         // tail's, the class of a cursor whose inputs are no longer bound,
-        // with no continuation.
+        // with no continuation. So is one that names the discarded input
+        // beside a kept one: every input a cursor names must be bound.
         let rows = [&prompt, &unclassed, &job_end];
         assert_eq!(
-            cursor_tail_class(&run_id, &prompt, &rows),
+            cursor_tail_class(&run_id, &[&prompt], &rows),
             (DurableTailRecoveryClass::ContinuableCandidate, true)
         );
-        let unbound = cursor_tail_class(&run_id, &prompt, &[]);
+        let unbound = cursor_tail_class(&run_id, &[&prompt], &[]);
         assert_ne!(unbound.0, DurableTailRecoveryClass::ContinuableCandidate);
         assert!(!unbound.1);
-        assert_eq!(cursor_tail_class(&run_id, &job_end, &rows), unbound);
+        assert_eq!(cursor_tail_class(&run_id, &[&job_end], &rows), unbound);
+        assert_eq!(
+            cursor_tail_class(&run_id, &[&prompt, &job_end], &rows),
+            unbound
+        );
     }
 
     #[test]

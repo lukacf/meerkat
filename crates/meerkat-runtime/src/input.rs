@@ -992,7 +992,8 @@ pub struct ContinuationInput {
 /// last member, written only when set. That release reads an ordinary
 /// continuation and ignores the member; this one reads the member back as
 /// [`ContinuationKind::StarterJobEnded`]. A row that names that kind itself
-/// still reads as it.
+/// still reads as it. The member beside any other kind changes nothing: no
+/// code writes such a row, and it reads as the kind it names.
 #[derive(Serialize, Deserialize)]
 struct StoredContinuationInput {
     header: InputHeader,
@@ -3702,7 +3703,12 @@ mod tests {
     /// stored form of a job-end continuation is read by whichever release
     /// opens the state next. The previous release's parse of that form
     /// succeeds and reads an ordinary continuation on the queue lane that
-    /// carries the job's record.
+    /// carries the job's record. The stand-in below copies that release's
+    /// kind and durability classes and the members this row asserts (of the
+    /// header, the durability alone); the handling mode and the append are
+    /// read with this release's types, unchanged since. A second ended
+    /// job's record rides `additional_turn_appends`, a member that release
+    /// does not read either.
     #[test]
     fn a_stored_job_end_continuation_is_read_by_the_previous_release_as_an_ordinary_one() {
         let input = Input::Continuation(ContinuationInput::starter_job_ended(
@@ -3787,6 +3793,33 @@ mod tests {
             }
             other => panic!("Expected Continuation, got {other:?}"),
         }
+    }
+
+    /// The member turns only an ordinary continuation into a job-end one.
+    /// No code writes a row that sets it beside another kind; such a row
+    /// reads as the kind it names, and is stored again without the member.
+    #[test]
+    fn a_stored_member_beside_another_kind_reads_as_that_kind() {
+        let input = Input::Continuation(ContinuationInput::starter_job_ended(
+            job_end_record("job-1"),
+            Vec::new(),
+        ));
+        let mut stored = serde_json::to_value(&input).unwrap();
+        assert_eq!(stored["starter_job_ended"], true);
+        stored["continuation_kind"] = serde_json::Value::String("workgraph_attention".into());
+        let read = serde_json::from_value::<Input>(stored).unwrap();
+        match &read {
+            Input::Continuation(continuation) => {
+                assert_eq!(
+                    continuation.continuation_kind,
+                    ContinuationKind::WorkgraphAttention
+                );
+            }
+            other => panic!("Expected Continuation, got {other:?}"),
+        }
+        let stored_again = serde_json::to_value(&read).unwrap();
+        assert_eq!(stored_again["continuation_kind"], "workgraph_attention");
+        assert!(stored_again.get("starter_job_ended").is_none());
     }
 
     #[test]

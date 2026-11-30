@@ -15837,9 +15837,10 @@ impl MobMcpState {
     /// Like every read of the set it takes the set's census first. That is
     /// the set's own start, not a load for this call: a set that restores
     /// eagerly restores its mobs there, and a set that loads on demand
-    /// loads only the mobs whose members hold work. A handle is valid when
-    /// it is handed out and is not held for its caller (see
-    /// [`Self::handle_for`]).
+    /// loads only the mobs whose members hold work, or every mob that is
+    /// stored and not loaded when its start scan cannot tell which mobs
+    /// those are. A handle is valid when it is handed out and is not held
+    /// for its caller (see [`Self::handle_for`]).
     pub async fn handle_if_managed(&self, mob_id: &MobId) -> Result<Option<MobHandle>, MobError> {
         self.ensure_restored().await?;
         let hosted = self.hosted.read().await;
@@ -47817,29 +47818,50 @@ mod tests {
         }
 
         /// A quarantined mob is not handed out by the read of one mob that
-        /// loads nothing, and the read tries no restore: no store is
-        /// opened, and the store stays quarantined as it was.
+        /// loads nothing, and the read tries no restore. The store here is
+        /// quarantined as one that could not serve (`store_unavailable`),
+        /// the one quarantine a lookup of the mob by its id tries again:
+        /// the read opens no store and leaves the quarantine as it was, and
+        /// the lookup that follows restores the mob. A read that tried the
+        /// restore would open the store and hand the mob out.
         #[tokio::test]
         async fn the_handle_of_a_quarantined_mob_is_not_handed_out_and_no_restore_is_tried() {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
             let mobs =
-                mobs_of_an_earlier_process(&svc, root.path(), &["quarantine-original"]).await;
-            let copy = MobId::from("quarantine-copy");
-            copy_store_under(root.path(), &mobs[0], &copy);
+                mobs_of_an_earlier_process(&svc, root.path(), &["quarantine-unavailable"]).await;
             let lazy = lazy_state(&svc, root.path());
-            lazy.mob_status(&copy)
-                .await
-                .expect_err("the copy has no mob of its own id to serve");
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+            // A load the record admitted and nobody ran: the next request
+            // for a load ends it, and its store is quarantined as one that
+            // could not serve.
+            let admission = lazy.hosted.write().await.admit_load_as_a_lookup(&mobs[0]);
+            let hosted_set::LoadAdmission::Admitted { attempt, .. } = admission else {
+                panic!("the dormant store's record admits the load");
+            };
+            drop(attempt);
+            assert!(matches!(
+                lazy.hosted.write().await.admit_load_as_a_lookup(&mobs[0]),
+                hosted_set::LoadAdmission::NotDormant
+            ));
+            let unavailable = vec![(
+                mobs[0].clone(),
+                meerkat_mob::MobQuarantineClass::StoreUnavailable,
+            )];
+            let before = inventory(&lazy).await;
             assert_eq!(
-                quarantined_ids(&inventory(&lazy).await),
-                vec![copy.clone()],
-                "the copy's store is quarantined"
+                before
+                    .quarantined
+                    .iter()
+                    .map(|row| (row.mob_id.clone(), row.class))
+                    .collect::<Vec<_>>(),
+                unavailable,
+                "the store is quarantined as one that could not serve"
             );
             let opens = lazy.store_opens_for_test();
 
             let read = lazy
-                .handle_if_managed(&copy)
+                .handle_if_managed(&mobs[0])
                 .await
                 .expect("the read of a quarantined mob");
             assert!(read.is_none(), "no handle of a quarantined mob");
@@ -47849,12 +47871,27 @@ mod tests {
                 "the read opened no store: it tried no restore"
             );
             let after = inventory(&lazy).await;
-            assert_eq!(quarantined_ids(&after), vec![copy]);
             assert_eq!(
-                after.dormant,
-                vec![mobs[0].clone()],
-                "the original is still not loaded"
+                after
+                    .quarantined
+                    .iter()
+                    .map(|row| (row.mob_id.clone(), row.class))
+                    .collect::<Vec<_>>(),
+                unavailable,
+                "the store is still quarantined as it was"
             );
+            assert!(managed_ids(&after).is_empty(), "{:?}", managed_ids(&after));
+
+            // What the read did not do: a lookup of the mob by its id tries
+            // this quarantine again and serves the mob.
+            lazy.mob_status(&mobs[0])
+                .await
+                .expect("a lookup by id re-attempts the store and serves the mob");
+            assert!(
+                lazy.store_opens_for_test() > opens,
+                "the lookup's re-attempt opened the store"
+            );
+            assert_eq!(managed_ids(&inventory(&lazy).await), mobs);
         }
 
         /// A mob whose one load is in flight is read from its store: the

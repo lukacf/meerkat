@@ -212,6 +212,29 @@ async fn got(host: &UnifiedRuntime, mob_id: &str) -> Value {
     result(host, "meta/mobs/get", json!({"mob_id": mob_id})).await["mob"].clone()
 }
 
+/// The entry of `mob_id` once it reads `quarantined`: the fact a row waits
+/// for when the store is judged by a task of the host and not by the row's
+/// own request. The bound is a hang guard: a store that is never judged
+/// fails the row here, with the entry last read.
+async fn got_once_quarantined(host: &UnifiedRuntime, mob_id: &str) -> Value {
+    let mut last = Value::Null;
+    let judged = tokio::time::timeout(Duration::from_mins(1), async {
+        loop {
+            last = got(host, mob_id).await;
+            if last["state"] == json!("quarantined") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        judged.is_ok(),
+        "the host never judged the store of {mob_id}; its entry last read: {last}"
+    );
+    last
+}
+
 /// Whether `error` is the stdio dispatch's refusal of an id the host does
 /// not have, naming `requested` and the host's launch mob.
 fn is_not_a_mob_of_the_host(error: &Value, requested: &str, default_mob: &str) -> bool {
@@ -3108,6 +3131,11 @@ async fn a_get_whose_load_meets_a_store_that_cannot_be_opened_answers_the_quaran
 /// stop, a redefinition and a destroy of it answer the mob set's refusal of
 /// a quarantined mob, and so does a create under its id: the id stays taken
 /// until the store is repaired. The other mobs of the host are served.
+///
+/// The store is judged by the host's own read of its stores after the start
+/// (the mob set's sweep, a task of the set), not by a request of the row.
+/// The row waits for that fact: it reads the entry until it is
+/// `quarantined`, under a hang guard, and asserts nothing by time.
 #[tokio::test]
 async fn a_mob_whose_store_cannot_be_opened_is_quarantined_and_keeps_its_id() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -3127,7 +3155,7 @@ async fn a_mob_whose_store_cannot_be_opened_is_quarantined_and_keeps_its_id() {
     std::fs::write(&store, b"this is not a mob store").expect("damage the second mob's store");
 
     let host = stored_host(&temp, &launch_mob).await;
-    let read = got(&host, &second).await;
+    let read = got_once_quarantined(&host, &second).await;
     assert_eq!(read["state"], json!("quarantined"), "{read}");
     assert_eq!(read["default"], json!(false), "{read}");
     assert!(read["quarantine"]["class"].is_string(), "{read}");

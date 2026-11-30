@@ -737,6 +737,55 @@ async fn the_first_start_steps_read_of_the_hosted_mobs_loads_no_mob_put_to_sleep
     shut_down(&host, &[]).await;
 }
 
+/// The first-start step's read names a mob the inventory listed as running
+/// that the set no longer hands out, in whichever of its sets the mob is by
+/// then. The row takes the set's inventory while a second mob runs, puts
+/// that mob to sleep, damages its store and has a request load it, so the
+/// set quarantines it. The step's read, handed the inventory it took, names
+/// the mob among the mobs that do not run. A read that kept only the mobs
+/// the set then lists as running or as not loaded would leave it out, as a
+/// mob that is gone.
+#[tokio::test]
+async fn the_first_start_steps_read_names_a_mob_quarantined_since_the_list() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    let default_id = host.mob_handle().mob_id().clone();
+    let second = second_mob(&host, definition("quarantined-under-the-step")).await;
+    let set = set_of(&host);
+    let listed = set.mob_inventory().await.expect("the mob set's inventory");
+    assert!(
+        listed.managed.iter().any(|(mob_id, _)| mob_id == &second),
+        "the inventory lists the second mob as running"
+    );
+    asleep(&host, &[&second]).await;
+    damage_the_store_of(&stored, &second);
+    assert!(
+        host.resolve_mob(Some(&second)).await.is_err(),
+        "a request's load of the damaged store fails"
+    );
+    let now = set.mob_inventory().await.expect("the mob set's inventory");
+    assert!(
+        now.quarantined.iter().any(|mob| mob.mob_id == second),
+        "the set quarantined the mob: {now:?}"
+    );
+
+    let logs =
+        crate::memory::set_aside::HostedMobLogs::of_listed(&set, default_id.as_str(), listed)
+            .await
+            .expect("the step's read of the hosted mobs");
+    let mobs = logs.mobs();
+    assert!(
+        mobs.journals.is_empty(),
+        "no log is taken of a mob that does not run"
+    );
+    assert_eq!(
+        mobs.not_restored,
+        vec![second.to_string()],
+        "the mob quarantined since the list is named among the mobs that do not run"
+    );
+    shut_down(&host, &[]).await;
+}
+
 /// The question that loads nothing answers what a request is answered,
 /// also for a mob the set put to sleep before the table made its entry.
 /// The row holds the table's follower, so no pass runs between the create

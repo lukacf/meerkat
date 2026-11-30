@@ -24,6 +24,11 @@
 //!
 //! Every gateway is the shipped binary driven over its stdin protocol, with
 //! `demo_llm` (no network, no credential).
+//!
+//! A row on a fixed address needs one port for both of its gateways, so it
+//! probes a free port and releases it before the gateway binds it. Another
+//! process of the host can take the port in between; the gateway then says
+//! so, and the row is run again on another port (`on_a_fixed_port`).
 
 #![allow(
     clippy::expect_used,
@@ -98,6 +103,73 @@ fn probe_port() -> u16 {
         .local_addr()
         .expect("probe addr")
         .port()
+}
+
+/// How many times a fixed-port row is run before a taken port is its failure.
+const FIXED_PORT_ATTEMPTS: usize = 3;
+
+/// What the gateway says of a member whose listener it could not bind
+/// because another socket holds the address: in the answer to the request
+/// that builds the member, and in the reason it lists the member broken with.
+const PORT_TAKEN: &str = "Failed to start comms listeners: Listener error: Address already in use";
+
+/// A gateway found its fixed port taken by another process: what it said.
+/// It is the one outcome of a fixed-port row that says nothing about the
+/// gateway.
+#[derive(Debug)]
+struct PortTaken(String);
+
+/// Runs `row` on a loopback address whose port was free a moment ago.
+///
+/// The port is released before the gateway binds it (at its first member
+/// build, and again at its restart), and any process of the host can take it
+/// in between: every loopback connection and every `:0` bind draws on the
+/// same ports. A row that returns [`PortTaken`] is run again from the start,
+/// on another port (and, in the row, on a new state directory), at most
+/// [`FIXED_PORT_ATTEMPTS`] times; nothing else is tried again. Each attempt
+/// that found the port taken prints one line, so a row that passed after
+/// one leaves a trace. Returns what the gateways said on those attempts.
+fn on_a_fixed_port(row: impl Fn(&str) -> Result<(), PortTaken>) -> Vec<String> {
+    let mut taken = Vec::new();
+    while taken.len() < FIXED_PORT_ATTEMPTS {
+        let address = format!("127.0.0.1:{}", probe_port());
+        match row(&address) {
+            Ok(()) => return taken,
+            Err(PortTaken(said)) => {
+                eprintln!(
+                    "[{}] attempt {} of {FIXED_PORT_ATTEMPTS}: the gateway found its port \
+                     {address} in use, the row is run again: {said}",
+                    thread::current().name().unwrap_or("fixed-port row"),
+                    taken.len() + 1
+                );
+                taken.push(said);
+            }
+        }
+    }
+    panic!(
+        "the gateway found its port in use on each of {FIXED_PORT_ATTEMPTS} attempts: {taken:#?}"
+    );
+}
+
+/// When a guard row takes a fixed-port row's port, as another process of the
+/// host can.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    Never,
+    BeforeTheFirstBuild,
+    BeforeTheRestart,
+}
+
+impl Taken {
+    /// A listener on `address` when this is `at`. A bind refused here means
+    /// another process already took the port, which holds it just as well.
+    fn hold(self, at: Self, address: &str) -> Option<std::net::TcpListener> {
+        if self == at {
+            std::net::TcpListener::bind(address).ok()
+        } else {
+            None
+        }
+    }
 }
 
 struct Gateway {
@@ -347,6 +419,52 @@ impl Gateway {
         }
     }
 
+    /// [`PortTaken`] when this gateway found its fixed port taken: it lists
+    /// a member broken by [`PORT_TAKEN`] and no member active. With a member
+    /// active the port is held by the gateway itself; nothing is read as
+    /// taken then, and the row goes on to its own assertions. The refusal
+    /// rows fail there on a second member that met the port
+    /// (`assert_refused_cleanly`); the roster rows' wait takes a broken
+    /// second member whatever its reason is, as it did before this read.
+    fn found_its_port_free(&mut self) -> Result<(), PortTaken> {
+        let entries = self.member_entries();
+        if entries.iter().any(|entry| entry["state"] == "active") {
+            return Ok(());
+        }
+        let said = entries
+            .iter()
+            .filter(|entry| entry["state"] == "broken")
+            .filter_map(|entry| entry["error"].as_str())
+            .find(|reason| reason.contains(PORT_TAKEN));
+        said.map_or(Ok(()), |said| Err(PortTaken(said.to_string())))
+    }
+
+    /// [`Gateway::members_once`] on a fixed port: the wait also ends, with
+    /// [`PortTaken`], once the gateway found its port taken.
+    fn members_once_on_a_fixed_port(
+        &mut self,
+        what: &str,
+        settled: impl Fn(&[(String, String)]) -> bool,
+    ) -> Result<Vec<(String, String)>, PortTaken> {
+        let deadline = Instant::now() + RPC_TIMEOUT;
+        loop {
+            self.found_its_port_free()?;
+            let members = self.members();
+            if settled(&members) {
+                return Ok(members);
+            }
+            if Instant::now() >= deadline {
+                let listed = self.member_entries();
+                panic!(
+                    "[{}] {what}: listed {listed:?}\n{}",
+                    self.label,
+                    self.stderr_tail()
+                );
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// `text`, a refusal or a broken member's reason, carries nothing of
     /// `holder`, the member that has the place: not its name, its mob, its
     /// session or anything of its endpoint (peer id, key, address).
@@ -496,6 +614,25 @@ fn assert_ensured(gateway: &mut Gateway, member: &str) {
         gateway.label,
         gateway.stderr_tail()
     );
+}
+
+/// [`assert_ensured`] for the first member of a gateway on a fixed port,
+/// whose build binds the port: [`PortTaken`] when the gateway answers that
+/// another socket holds it; every other error fails the row.
+fn assert_ensured_on_a_fixed_port(gateway: &mut Gateway, member: &str) -> Result<(), PortTaken> {
+    let response = gateway.ensure_member(member);
+    if let Some(said) = response["error"]["message"].as_str()
+        && said.contains(PORT_TAKEN)
+    {
+        return Err(PortTaken(said.to_string()));
+    }
+    assert!(
+        response.get("error").is_none(),
+        "[{}] ensure_member {member} failed: {response}\n{}",
+        gateway.label,
+        gateway.stderr_tail()
+    );
+    Ok(())
 }
 
 /// One way of asking the gateway for another member.
@@ -659,26 +796,29 @@ fn a_second_socket_member_on_kernel_picked_ports_is_refused_cleanly_and_the_gate
 
 #[test]
 fn a_second_socket_member_on_a_fixed_port_is_refused_cleanly_and_the_first_survives_a_restart() {
-    let state = tempfile::tempdir().expect("state dir");
-    let address = format!("127.0.0.1:{}", probe_port());
-    let mut gateway = boot("fixed-port", state.path(), &address);
-    assert_ensured(&mut gateway, "alice");
-    let alice = gateway.peer_info("alice");
+    on_a_fixed_port(|address| {
+        let state = tempfile::tempdir().expect("state dir");
+        let mut gateway = boot("fixed-port", state.path(), address);
+        assert_ensured_on_a_fixed_port(&mut gateway, "alice")?;
+        let alice = gateway.peer_info("alice");
 
-    assert_refused_cleanly(&mut gateway, "alice", ensure("carol"));
-    gateway.shutdown_and_reap();
+        assert_refused_cleanly(&mut gateway, "alice", ensure("carol"));
+        gateway.shutdown_and_reap();
 
-    let mut restarted = boot("fixed-port-restart", state.path(), &address);
-    assert_eq!(
-        restarted.members(),
-        [("alice".to_string(), "active".to_string())]
-    );
-    assert_eq!(
-        restarted.peer_info("alice"),
-        alice,
-        "the first member keeps its key, peer id and address across the restart"
-    );
-    restarted.shutdown_and_reap();
+        let mut restarted = boot("fixed-port-restart", state.path(), address);
+        restarted.found_its_port_free()?;
+        assert_eq!(
+            restarted.members(),
+            [("alice".to_string(), "active".to_string())]
+        );
+        assert_eq!(
+            restarted.peer_info("alice"),
+            alice,
+            "the first member keeps its key, peer id and address across the restart"
+        );
+        restarted.shutdown_and_reap();
+        Ok(())
+    });
 }
 
 /// A helper and a fork are members too: each is refused as a second member
@@ -792,67 +932,77 @@ fn a_roster_of_two_socket_members_starts_with_one_member_and_the_other_broken() 
 /// stays broken with nothing of the holder in its reason.
 #[test]
 fn at_a_restart_the_member_with_the_recorded_endpoint_holds_the_place() {
-    let state = tempfile::tempdir().expect("state dir");
-    let address = format!("127.0.0.1:{}", probe_port());
-    let roster = ["alice", "zed"];
-    let count = |members: &[(String, String)], state: &str| {
-        members.iter().filter(|(_, listed)| listed == state).count()
-    };
+    on_a_fixed_port(|address| {
+        let state = tempfile::tempdir().expect("state dir");
+        let roster = ["alice", "zed"];
+        let count = |members: &[(String, String)], state: &str| {
+            members.iter().filter(|(_, listed)| listed == state).count()
+        };
 
-    let mut first = boot_with("recorded-1", state.path(), &address, Some(&roster));
-    let asked: Vec<Value> = roster.iter().map(|identity| first.warm(identity)).collect();
-    let members = first.members_once(
-        &format!("one member is built and the other refused (asked: {asked:?})"),
-        |members| {
-            members.len() == 2 && count(members, "active") == 1 && count(members, "broken") == 1
-        },
-    );
-    let holder = the_one(&members, "active");
-    let refused = the_one(&members, "broken");
-    let holder_info = first.peer_info(&holder);
-    first.shutdown_and_reap();
+        let mut first = boot_with("recorded-1", state.path(), address, Some(&roster));
+        let asked: Vec<Value> = roster.iter().map(|identity| first.warm(identity)).collect();
+        let members = first.members_once_on_a_fixed_port(
+            &format!("one member is built and the other refused (asked: {asked:?})"),
+            |members| {
+                members.len() == 2 && count(members, "active") == 1 && count(members, "broken") == 1
+            },
+        )?;
+        let holder = the_one(&members, "active");
+        let refused = the_one(&members, "broken");
+        let holder_info = first.peer_info(&holder);
+        first.shutdown_and_reap();
 
-    let mut gateway = boot_with("recorded-2", state.path(), &address, Some(&roster));
-    // The member that was not built is asked for first.
-    let asked = [gateway.warm(&refused), gateway.warm(&holder)];
-    gateway.members_once(
-        &format!("the recorded member is restored and the other is not (asked: {asked:?})"),
-        |members| {
-            let listed = |member: &str, state: &str| {
-                members
-                    .iter()
-                    .any(|(name, listed)| name == member && listed == state)
-            };
-            members.len() == 2 && listed(&holder, "active") && listed(&refused, "broken")
-        },
-    );
-    assert_eq!(
-        gateway.peer_info(&holder),
-        holder_info,
-        "the restored member keeps its key, peer id and address"
-    );
-    // Core fails the restore of a member that was never built before its
-    // session is created, with its own reason; whatever the reason says, it
-    // carries nothing of the member that holds the place.
-    let reason = gateway.broken_reason(&refused);
-    gateway.assert_nothing_of(&holder, &reason);
-    assert_no_route_was_taken(&gateway);
-    gateway.shutdown_and_reap();
+        let mut gateway = boot_with("recorded-2", state.path(), address, Some(&roster));
+        // The member that was not built is asked for first.
+        let asked = [gateway.warm(&refused), gateway.warm(&holder)];
+        gateway.members_once_on_a_fixed_port(
+            &format!("the recorded member is restored and the other is not (asked: {asked:?})"),
+            |members| {
+                let listed = |member: &str, state: &str| {
+                    members
+                        .iter()
+                        .any(|(name, listed)| name == member && listed == state)
+                };
+                members.len() == 2 && listed(&holder, "active") && listed(&refused, "broken")
+            },
+        )?;
+        assert_eq!(
+            gateway.peer_info(&holder),
+            holder_info,
+            "the restored member keeps its key, peer id and address"
+        );
+        // Core fails the restore of a member that was never built before its
+        // session is created, with its own reason; whatever the reason says, it
+        // carries nothing of the member that holds the place.
+        let reason = gateway.broken_reason(&refused);
+        gateway.assert_nothing_of(&holder, &reason);
+        assert_no_route_was_taken(&gateway);
+        gateway.shutdown_and_reap();
+        Ok(())
+    });
 }
 
 /// Twin: a single member on a fixed address, with no second member asked for.
 #[test]
 fn one_socket_member_on_a_fixed_port_keeps_its_endpoint_across_a_restart() {
+    on_a_fixed_port(|address| one_member_keeps_its_endpoint(address, Taken::Never));
+}
+
+/// The twin row on `address`. `taken` is `Taken::Never` in the row itself;
+/// the two guard rows below take the port once.
+fn one_member_keeps_its_endpoint(address: &str, taken: Taken) -> Result<(), PortTaken> {
     let state = tempfile::tempdir().expect("state dir");
-    let address = format!("127.0.0.1:{}", probe_port());
-    let mut gateway = boot("one-member", state.path(), &address);
-    assert_ensured(&mut gateway, "alice");
+    let _taken_before_the_first_build = taken.hold(Taken::BeforeTheFirstBuild, address);
+    let mut gateway = boot("one-member", state.path(), address);
+    assert_ensured_on_a_fixed_port(&mut gateway, "alice")?;
     let alice = gateway.peer_info("alice");
     let key = std::fs::read(state.path().join(".rkat/identity/identity.key"))
         .expect("the gateway's member comms key");
     gateway.shutdown_and_reap();
 
-    let mut restarted = boot("one-member-restart", state.path(), &address);
+    let _taken_before_the_restart = taken.hold(Taken::BeforeTheRestart, address);
+    let mut restarted = boot("one-member-restart", state.path(), address);
+    restarted.found_its_port_free()?;
     assert_eq!(
         restarted.members(),
         [("alice".to_string(), "active".to_string())]
@@ -864,4 +1014,40 @@ fn one_socket_member_on_a_fixed_port_keeps_its_endpoint_across_a_restart() {
         "the member comms key file is unchanged"
     );
     restarted.shutdown_and_reap();
+    Ok(())
+}
+
+/// The fixture's own answer to a taken port, on the real gateway: the first
+/// attempt of the twin row has its port taken at `taken`, as another process
+/// of the host can take it. The gateway must say so in the words
+/// [`PORT_TAKEN`] pins, and the whole row must then pass on a free port.
+fn assert_a_taken_port_is_tried_again(taken: Taken) {
+    let attempts = std::cell::Cell::new(0_usize);
+    let said = on_a_fixed_port(|address| {
+        attempts.set(attempts.get() + 1);
+        let taken = if attempts.get() == 1 {
+            taken
+        } else {
+            Taken::Never
+        };
+        one_member_keeps_its_endpoint(address, taken)
+    });
+    assert!(
+        attempts.get() >= 2,
+        "the attempt whose port was taken must be reported as such, and the row run again"
+    );
+    let first = said
+        .first()
+        .expect("the attempt whose port was taken must report it");
+    assert!(first.contains(PORT_TAKEN), "{first}");
+}
+
+#[test]
+fn a_fixed_port_taken_before_the_first_member_is_built_is_tried_again_on_a_free_port() {
+    assert_a_taken_port_is_tried_again(Taken::BeforeTheFirstBuild);
+}
+
+#[test]
+fn a_fixed_port_taken_before_the_restart_is_tried_again_on_a_free_port() {
+    assert_a_taken_port_is_tried_again(Taken::BeforeTheRestart);
 }

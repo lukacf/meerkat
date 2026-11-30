@@ -3618,6 +3618,16 @@ async fn run_directed_turn_watcher(
                     );
                     return;
                 }
+                Err(RecoveredTurnRetention::ReceiptContradictsTerminal) => {
+                    tracing::error!(
+                        session_id = %session,
+                        input_id = %input_id,
+                        phase = ?attribution.phase,
+                        terminal_outcome = ?attribution.terminal_outcome,
+                        "recovered directed turn's receipt reads completed beside a terminal that is not consumed; recording nothing and retaining Pending"
+                    );
+                    return;
+                }
                 Err(retention) => {
                     tracing::warn!(
                         session_id = %session,

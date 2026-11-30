@@ -3776,6 +3776,10 @@ pub enum InputAbandonReason {
     /// the host's resumed-run admission refused it, or the input was kept
     /// governed work whose controller client the host did not supply again.
     ResumeRefused,
+    /// The input was bound to a run that resumed after a restart and then
+    /// failed: the run's committed rounds may have carried the input out,
+    /// and the input ends with the run.
+    ResumedRunFailed,
 }
 
 impl From<&crate::input_state::InputAbandonReason> for InputAbandonReason {
@@ -3795,6 +3799,7 @@ impl From<&crate::input_state::InputAbandonReason> for InputAbandonReason {
             }
             crate::input_state::InputAbandonReason::RequeueExpired => Self::RequeueExpired,
             crate::input_state::InputAbandonReason::ResumeRefused => Self::ResumeRefused,
+            crate::input_state::InputAbandonReason::ResumedRunFailed => Self::ResumedRunFailed,
         }
     }
 }
@@ -3815,6 +3820,7 @@ impl InputAbandonReason {
             Self::ToolProcessInterrupted => "tool_process_interrupted",
             Self::RequeueExpired => "requeue_expired",
             Self::ResumeRefused => "resume_refused",
+            Self::ResumedRunFailed => "resumed_run_failed",
         }
     }
 }

@@ -274,9 +274,11 @@ pub enum InboundIdClaim {
 /// delivery is not promised.
 ///
 /// - The pass is bounded. An answer whose send is in flight when the bound
-///   is reached is already claimed: it is not sent, and it is lost. An
-///   answer the pass had not reached stays owed and is sent at the next end
-///   of the same registration, if one comes.
+///   is reached is already claimed: it is not owed any more and its send is
+///   not repeated. The send is cut where it stands, and the runtime that
+///   owed the answer does not learn whether it reached the peer. An answer
+///   the pass had not reached stays owed and is sent at the next end of the
+///   same registration, if one comes.
 /// - A session whose comms drain serves no runtime runs no pass: what is
 ///   owed stays owed, unsent.
 /// - A stop whose cleanup fails runs no pass: what is still owed then is

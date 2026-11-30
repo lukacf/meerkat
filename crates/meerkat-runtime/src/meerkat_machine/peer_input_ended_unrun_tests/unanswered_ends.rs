@@ -1,5 +1,5 @@
-//! Ends that answer nothing, and answers that are lost or stay owed: the
-//! explicit gaps.
+//! Ends that answer nothing, and answers whose send is cut or that stay
+//! owed: the explicit gaps.
 //!
 //! An answer for an accepted peer input that ended is the machine's fact
 //! while it is owed, and it is held in memory only. It stops being owed when
@@ -15,11 +15,13 @@
 //!   ([`a_degraded_registration_is_discarded_and_its_senders_read_nothing`]);
 //! - the pass that sends what is owed at an end is bounded, and each answer
 //!   is claimed before its frame is handed to the transport: an answer whose
-//!   send is in flight when the bound fires is already claimed, is not sent
-//!   and is not owed any more, so it is lost. An answer the pass had not
-//!   reached stays owed, in memory, and is sent at the next end of the same
-//!   registration, if one comes
-//!   ([`an_answer_in_flight_at_the_bound_is_lost_and_one_not_reached_stays_owed`]);
+//!   send is in flight when the bound fires is already claimed and is not
+//!   owed any more. Its send is cut where it stands and is not repeated;
+//!   whether a cut send reached the peer, the runtime that owed the answer
+//!   does not learn. An answer the pass had not reached stays owed, in
+//!   memory, and is sent at the next end of the same registration, if one
+//!   comes
+//!   ([`an_answer_in_flight_at_the_bound_is_no_longer_owed_and_one_not_reached_stays_owed`]);
 //! - a registration whose drain serves no runtime has no sender at its
 //!   unregister: the entry is left and its handles are closed
 //!   (`an_unrun_end_owes_one_answer` in the parent module, at its
@@ -231,16 +233,22 @@ impl meerkat_core::agent::CommsRuntime for StallingTransport {
 /// return. The retire's pass takes one answer, claims it and awaits the
 /// transport; the bound fires and the retire returns.
 ///
-/// - The answer that was in flight is LOST: it was claimed before the
-///   transport was tried, so it is not owed any more, and it was not sent.
-///   Nothing sends it later, at this registration's next end or ever.
+/// - The answer that was in flight is no longer owed: it was claimed before
+///   the transport was tried. Its send is cut at the bound, and no later
+///   pass sends it again, at this registration's next end or ever. Whether
+///   a cut send reached the peer this row cannot say: its stand-in's
+///   transport never returns, so nothing is recorded as sent. In production
+///   the awaited send of a reply returns at the hand-off, without waiting
+///   for the peer's acknowledgement (an in-process peer's queue admits the
+///   frame, or the frame is written to a socket), so a send cut there may
+///   already have left.
 /// - The answer the pass had not reached stays owed, in memory. No later
 ///   attempt is scheduled for it. The destroy that follows is the next end
 ///   of the same registration: its transport returns, and that answer is
 ///   sent there, once. Had no further end come, it would have stayed unsent
 ///   too.
 #[tokio::test]
-async fn an_answer_in_flight_at_the_bound_is_lost_and_one_not_reached_stays_owed() {
+async fn an_answer_in_flight_at_the_bound_is_no_longer_owed_and_one_not_reached_stays_owed() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, handle) = idle_session(&machine).await;
     let runtime = Arc::new(StallingTransport {
@@ -311,6 +319,6 @@ async fn an_answer_in_flight_at_the_bound_is_lost_and_one_not_reached_stays_owed
             [None, None],
         ),
         "at the destroy that followed: (answers sent, what is still owed for the two): the \
-         answer that was in flight at the bound is neither sent nor owed"
+         answer that was in flight at the bound is not owed and is not sent again"
     );
 }

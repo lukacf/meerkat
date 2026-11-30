@@ -10,9 +10,9 @@
 //! end through neither (a registration discarded for a durability reload, a
 //! process that dies), or through the reader with no sender behind it (a
 //! drain that serves no runtime), and the sender's pass is bounded. Those
-//! ends answer nothing or lose what was owed; they are the gaps the
-//! `unanswered_ends` module names. The rows here name each place, with what
-//! a sender reads there.
+//! ends answer nothing, leave what was owed unsent or cut its send; they are
+//! the gaps the `unanswered_ends` module names. The rows here name each
+//! place, with what a sender reads there.
 //!
 //! Ends of a session (the marked record becomes the owed unfinished answer,
 //! and it is sent at that end, once):
@@ -54,8 +54,8 @@
 //!   replaced executor's inputs end (its reason is `Cancelled`):
 //!   [`a_marked_record_stands_across_a_recycle_and_a_replaced_executors_sweep`].
 //!
-//! Ends that answer nothing, and answers that are lost or stay owed, are the
-//! explicit gaps: the `unanswered_ends` module names each.
+//! Ends that answer nothing, and answers whose send is cut or that stay owed,
+//! are the explicit gaps: the `unanswered_ends` module names each.
 
 use super::*;
 

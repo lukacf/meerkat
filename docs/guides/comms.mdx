@@ -748,9 +748,11 @@ learned nothing about its input.
   input's own end is observed, or in the pass an end of its session runs.
   There is no retry, no timer and no store for it.
 - That pass is bounded at 5 seconds. An answer whose send is in flight when
-  the bound is reached is already claimed: it is not sent, and it is lost. An
-  answer the pass had not reached stays owed and is sent at the next end of
-  the same registration, if one comes.
+  the bound is reached is already claimed: it is not owed any more and its
+  send is not repeated. The send is cut where it stands, and the runtime
+  that owed the answer does not learn whether it reached the peer. An answer
+  the pass had not reached stays owed and is sent at the next end of the
+  same registration, if one comes.
 - A session whose comms drain serves no runtime runs no pass.
 - A stop whose cleanup fails runs no pass: what is still owed then is sent at
   a retry of the stop or at the registration's next end, if one comes. An

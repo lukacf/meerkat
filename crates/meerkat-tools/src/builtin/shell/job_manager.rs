@@ -470,27 +470,7 @@ impl JobManager {
         let service = durable.service();
         let now = unix_time_ms();
         for job in &jobs {
-            if job.machine_state.lifecycle_phase == JobPhase::Running
-                && job
-                    .machine_state
-                    .lease_expires_at_ms
-                    .is_some_and(|lease_expires_at_ms| now > lease_expires_at_ms)
-            {
-                let attempt_id =
-                    job.machine_state
-                        .current_attempt_id
-                        .as_ref()
-                        .ok_or_else(|| {
-                            shell_io(format!(
-                                "running job {} has no committed attempt",
-                                job.job_id
-                            ))
-                        })?;
-                let write = AttemptWriteAuthority {
-                    attempt_id: meerkat_jobs::AttemptId::new(attempt_id)
-                        .map_err(shell_job_error)?,
-                    fence: meerkat_jobs::FenceToken::new(job.machine_state.current_fence),
-                };
+            if let Some(write) = expired_running_attempt(job, now)? {
                 service
                     .observe_lease_expired(&job.job_id, write, now)
                     .await
@@ -2989,12 +2969,49 @@ async fn own_stored_job(
         }))
 }
 
+/// The write authority of the attempt that runs `job`, when its lease has
+/// expired at `now_ms`: the worker that claimed the job stopped renewing it,
+/// so no attempt is left to settle the job or to read a request for it.
+/// `None` for a job that is not running or whose lease still holds.
+///
+/// # Errors
+///
+/// The job is running without a committed attempt.
+fn expired_running_attempt(
+    job: &meerkat_jobs::StoredJob,
+    now_ms: u64,
+) -> Result<Option<AttemptWriteAuthority>, ShellError> {
+    let lease_expired = job.machine_state.lifecycle_phase == JobPhase::Running
+        && job
+            .machine_state
+            .lease_expires_at_ms
+            .is_some_and(|lease_expires_at_ms| now_ms > lease_expires_at_ms);
+    if !lease_expired {
+        return Ok(None);
+    }
+    let attempt_id = job
+        .machine_state
+        .current_attempt_id
+        .as_ref()
+        .ok_or_else(|| {
+            shell_io(format!(
+                "running job {} has no committed attempt",
+                job.job_id
+            ))
+        })?;
+    Ok(Some(AttemptWriteAuthority {
+        attempt_id: meerkat_jobs::AttemptId::new(attempt_id).map_err(shell_job_error)?,
+        fence: meerkat_jobs::FenceToken::new(job.machine_state.current_fence),
+    }))
+}
+
 /// What became of the shell jobs of a session that is over, when their end
 /// was requested ([`end_session_shell_jobs`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionShellJobsEnd {
-    /// Jobs no attempt was running: each is cancelled now.
+    /// Jobs no attempt was running (never claimed, waiting for a retry, or
+    /// claimed by a worker whose lease expired): each is cancelled now.
     pub cancelled: Vec<meerkat_jobs::JobId>,
     /// Jobs an attempt is running: each now holds a durable cancel request.
     /// The attempt reads it on its next lease heartbeat, ends the job's
@@ -3018,7 +3035,10 @@ pub struct SessionShellJobsEnd {
 /// job of another session, realm tag or kind is not touched.
 ///
 /// The request is the durable one a `shell_job_cancel` call makes, so it
-/// reaches an attempt whichever process runs it. One job's refused request
+/// reaches an attempt whichever process runs it. A job whose worker's lease
+/// expired is first observed as lost, as a recovery of the session's jobs
+/// observes it, and the request then ends it at once: the session will not
+/// be built again, so no later recovery would. One job's refused request
 /// does not stop the others: it is listed and the rest are still asked.
 ///
 /// # Errors
@@ -3034,6 +3054,7 @@ pub async fn end_session_shell_jobs(
         .await
         .map_err(shell_job_error)?;
     let service = DetachedJobService::new(job_store);
+    let now = unix_time_ms();
     let mut end = SessionShellJobsEnd::default();
     for job in jobs {
         if job.terminal_result.is_some()
@@ -3043,6 +3064,30 @@ pub async fn end_session_shell_jobs(
             )
         {
             continue;
+        }
+        // A job whose worker stopped renewing its lease has no attempt to
+        // read a request. As a recovery of the session's jobs does, the loss
+        // is observed first, so that the request ends the job at once. An
+        // observation that is refused (the worker renewed after all) leaves
+        // the plain request, which a live attempt reads.
+        match expired_running_attempt(&job, now) {
+            Ok(Some(write)) => {
+                if let Err(error) = service.observe_lease_expired(&job.job_id, write, now).await {
+                    debug!(
+                        job_id = %job.job_id,
+                        %error,
+                        "the expired lease of an ended session's job was not observed"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                debug!(
+                    job_id = %job.job_id,
+                    %error,
+                    "the attempt of an ended session's job could not be read"
+                );
+            }
         }
         match service.request_cancel(&job.job_id).await {
             Ok(snapshot) => match snapshot.terminal_result {

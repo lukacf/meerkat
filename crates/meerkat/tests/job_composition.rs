@@ -2803,13 +2803,13 @@ mod shell_family_monitor {
         jobs.submit(spec).await.expect("submit the copy").job_id
     }
 
-    /// The end of an archived session's jobs reaches that session's jobs
-    /// only. A job no worker runs is cancelled at once, and a job another
-    /// session started under the same realm tag is left as it is: nothing
-    /// is requested for it.
-    #[tokio::test]
-    async fn an_archived_sessions_end_leaves_another_sessions_job_alone() {
-        let temp = tempfile::tempdir().expect("tempdir");
+    /// One host lifetime in which a session's own `shell` call recorded one
+    /// durable background job, under the realm tag of a mob member's build,
+    /// that ended by itself. Answers the lifetime, the session and that job,
+    /// whose specification the rows copy.
+    async fn a_session_whose_own_job_ended(
+        root: &Path,
+    ) -> (Lifetime, SessionId, meerkat_jobs::StoredJob) {
         let (script, seen) = OneCallScript::new(
             "shell",
             serde_json::json!({
@@ -2818,13 +2818,11 @@ mod shell_family_monitor {
                 "timeout_secs": 30,
             }),
         );
-        let lifetime = Lifetime::open(temp.path(), true, script).await;
+        let lifetime = Lifetime::open(root, true, script).await;
         let session = Session::new();
         let session_id = session.id().clone();
         lifetime.run_session(session, Profile::open()).await;
 
-        // Staging: the session's own call recorded one durable job, which
-        // ends by itself.
         let call_refused = seen
             .lock()
             .expect("seen")
@@ -2836,13 +2834,20 @@ mod shell_family_monitor {
             Some(false),
             "staging: the session's background `shell` call is answered without an error"
         );
-        let started = jobs_of(&lifetime, &session_id).await;
+        let mut started = jobs_of(&lifetime, &session_id).await;
         assert_eq!(
             started.len(),
             1,
             "staging: the call recorded one durable job of the session"
         );
-        let finished = ended(&lifetime.job_store, &started[0].job_id, SETTLE).await;
+        let recorded = started.remove(0);
+        assert_eq!(
+            recorded.spec.realm_id,
+            mob_realm().as_str(),
+            "staging: the job is under the realm tag of the session's build, a mob's, \
+             not the realm the store was opened as"
+        );
+        let finished = ended(&lifetime.job_store, &recorded.job_id, SETTLE).await;
         assert!(
             matches!(
                 finished.terminal_result,
@@ -2851,15 +2856,26 @@ mod shell_family_monitor {
             "staging: the session's own job ended by itself: {:?}",
             finished.terminal_result
         );
+        (lifetime, session_id, recorded)
+    }
+
+    /// The end of an archived session's jobs reaches that session's jobs
+    /// only. A job no worker runs is cancelled at once, and a job another
+    /// session started under the same realm tag is left as it is: nothing
+    /// is requested for it.
+    #[tokio::test]
+    async fn an_archived_sessions_end_leaves_another_sessions_job_alone() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (lifetime, session_id, recorded) = a_session_whose_own_job_ended(temp.path()).await;
 
         // Two more jobs with that job's specification, neither claimed by a
         // worker: one of the session, one of another session.
         let other_session = SessionId::new();
-        let own = an_unclaimed_copy_of(&lifetime, &started[0], &session_id, "own-unclaimed").await;
+        let own = an_unclaimed_copy_of(&lifetime, &recorded, &session_id, "own-unclaimed").await;
         let foreign =
-            an_unclaimed_copy_of(&lifetime, &started[0], &other_session, "another-session").await;
+            an_unclaimed_copy_of(&lifetime, &recorded, &other_session, "another-session").await;
         assert_eq!(
-            started[0].spec.realm_id,
+            recorded.spec.realm_id,
             lifetime
                 .job_store
                 .get(&foreign)
@@ -2893,6 +2909,58 @@ mod shell_family_monitor {
             "another session's job is left as it is (terminal {:?}, cancel requested: {})",
             foreign_after.terminal_result,
             foreign_after.cancel_requested
+        );
+    }
+
+    /// A job of the archived session whose worker is gone (it claimed the
+    /// job, and its lease expired long ago, as a host stop leaves a running
+    /// job) has no attempt to read a cancel request. The archive ends it
+    /// itself: the job is cancelled when the archive answers, and is not
+    /// left as a running job that only holds a request.
+    #[tokio::test]
+    async fn an_archived_sessions_job_whose_worker_is_gone_is_cancelled() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (lifetime, session_id, recorded) = a_session_whose_own_job_ended(temp.path()).await;
+
+        let lost = an_unclaimed_copy_of(&lifetime, &recorded, &session_id, "lost-worker").await;
+        DetachedJobService::new(lifetime.job_store.clone())
+            .claim_attempt(
+                &lost,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("shell-worker:gone").expect("worker"),
+                    1,
+                    10,
+                    meerkat::RunnerHandleRef::new("inproc-shell:gone").expect("handle"),
+                ),
+            )
+            .await
+            .expect("the lost worker's claim");
+        let before = ended(&lifetime.job_store, &lost, std::time::Duration::ZERO).await;
+        assert!(
+            before.terminal_result.is_none() && !before.cancel_requested,
+            "staging: the lost worker's job is running, with no cancel requested \
+             (phase {:?}, terminal {:?})",
+            before.phase,
+            before.terminal_result
+        );
+
+        lifetime
+            .service
+            .archive_with_machine_protocol(
+                &session_id,
+                meerkat::MachineSessionArchiveProtocol::from_machine(lifetime.adapter.as_ref()),
+            )
+            .await
+            .expect("archive the session through machine authority");
+
+        let after = ended(&lifetime.job_store, &lost, std::time::Duration::ZERO).await;
+        assert_eq!(
+            after.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "the archived session's job whose worker is gone is cancelled when the archive \
+             answers (phase {:?}, cancel requested: {})",
+            after.phase,
+            after.cancel_requested
         );
     }
 }

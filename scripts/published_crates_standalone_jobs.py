@@ -21,11 +21,13 @@ leaves every other crate in the job the census's own stride puts it in:
 
   published_crates_standalone_jobs.py run --job isolated --partitions N
       --isolate NAME --out DIR --phase PHASE
-      One command of NAME's census (`census --phase PHASE`): the workflow
+      One step of NAME's census (`census --phase PHASE`): the workflow
       runs the isolated job's census as one step per phase, in the census's
       order and with one DIR, and uploads DIR's parts and logs after each,
       so a runner lost under a later phase leaves the earlier phases'
-      results. The phases together run the commands the unphased job runs
+      results. The first phase, `package`, is the packaging and unpacking;
+      each of the others is one command of the check. The phases together
+      do the work the unphased job does, in its order,
       and the last writes the same census.json. It also prints one line of
       the runner's free memory, free disk and load, each beside its total,
       when the phase starts, every minute while it runs and when it ends,
@@ -45,7 +47,8 @@ because a census without `--crate` tests every release crate: it says that
 it has nothing to test and exits 0, as a census of an empty partition does.
 
 Exit: `run` is non-zero when the census fails (make's status); with
-`--phase` it is non-zero when the phase's command fails, and for the last
+`--phase` it is non-zero when the packaging or the phase's command fails,
+and for the last
 phase when the crate's row has any problem, so the step of a failed command
 fails and with it the job. 2 = usage error (an unknown job or phase, a phase
 for a partition job, a NAME that is not a crate name, a release list with a
@@ -185,7 +188,7 @@ def resource_readings(phase: str, out: pathlib.Path, interval: float):
     out/logs/resources.log as it is printed: the job log shows the lines as
     they happen, and the file holds every line printed so far, so the upload
     after a phase that failed or was stopped has them too. The census makes
-    that directory in its first phase: a line printed before it exists is
+    that directory in its packaging phase: a line printed before it exists is
     written with the next one. (scripts/ci-resource-readings.sh, Meta CI's
     sampler, prints into a step's log only; a lost runner's log is not
     always kept, the earlier phases' uploads are.) Readings only: no cause
@@ -274,10 +277,10 @@ def main(argv: list[str]) -> int:
         census = census_module()
         crates = census.release_crates(ROOT)
         if args.command == "plan":
-            return plan(crates, args.partitions, args.isolate, census.CENSUS_PHASES)
+            return plan(crates, args.partitions, args.isolate, census.CENSUS_STEPS)
         if args.phase is None:
             return run(crates, args.job, args.partitions, args.isolate, args.out)
-        return run(crates, args.job, args.partitions, args.isolate, args.out, args.phase, census.CENSUS_PHASES)
+        return run(crates, args.job, args.partitions, args.isolate, args.out, args.phase, census.CENSUS_STEPS)
     except UsageError as err:
         print(f"published_crates_standalone_jobs: {err}", file=sys.stderr)
         return 2

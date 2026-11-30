@@ -584,10 +584,12 @@ Lifecycle and identity:
   `mob/standing` (where a mob stands: `busy`, `idle`, `finished`, `closed`, `stopped`
   or `unknown` with `causes`, or why it is not served; `idle` only when every piece of
   evidence was read; console owner). For a mob whose members own mobs on the same host,
-  the host reads those mobs too and answers `idle` or `busy` in place of the mob's own
-  `unknown` with `owned_mob_members_unread`; that answer carries `composed` (the mob's
-  own `own_standing` and `own_causes`) and still the mob's own `counts`. An answer
-  without `composed` is the mob's own
+  the host reads those mobs too and, when it read every one of them and their members
+  account for exactly what the mob did not match, answers `idle` (all quiet) or `busy`
+  (one of them working) in place of the mob's own `unknown` with
+  `owned_mob_members_unread`; that answer carries `composed` (the mob's own
+  `own_standing` and `own_causes`), still the mob's own `counts`, and no `causes` of its
+  own. Otherwise, and without `composed`, the answer is the mob's own
 - `mob/members`, `mob/list_members_matching`, `mob/member_status`
 - `mob/spawn`, `mob/spawn_many`, `mob/spawn_helper`, `mob/fork_helper`
 - `mob/ensure_member`, `mob/reconcile`
@@ -1263,7 +1265,7 @@ objective/durable-fork prerequisites:
 | `council` | Take a `topic` and existing `{mob_id, member_id, role}` participants; fork them into a bounded temporary discussion mob and clean up; the sealed outcome is recorded once in the convener's transcript as a durable `BackgroundJob` system notice (blocks on one-shot hosts) |
 | `mob_retire_member` | Archive a member and its session; manage scope, or the caller owns the member (retiring a fork child also retires its own forks) |
 | `mob_check_member` | Check a member's execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle; manage scope, or the caller owns the member |
-| `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants. With manage scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`); for a mob whose members own mobs it is the composed answer of `mob/standing`, with `composed`, when the caller manages every one of those mobs, and the mob's own otherwise |
+| `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants. With manage scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`); for a mob whose members own mobs it is the composed answer of `mob/standing`, with `composed`, as far as the caller's own view goes (it manages every mob that would be read and no host hides a member of those mobs from it) and when the host could read them all; the mob's own otherwise |
 | `mob_list` | List all mobs |
 | `mob_wire` | Wire a local mob member to a local or typed external peer |
 | `mob_unwire` | Remove a mob wiring relationship |

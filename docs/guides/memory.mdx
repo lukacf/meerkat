@@ -385,6 +385,71 @@ Returns a JSON array of result objects:
   `session_id`, and there is no cross-session recall.
 </ResponseField>
 
+## The `memory_handover` tool
+
+A compaction's summary is written for the agent: by a summarization call, by a
+host curator, or by the mechanical fallback. It is prose. What the agent
+itself must not lose across a compaction, it writes down with
+`memory_handover`. Every session that can be compacted has the tool, whether or
+not it has a memory store and `memory_search`; its name belongs to the memory
+family's vocabulary, so a tool selection names or denies it there.
+
+### Parameters
+
+<ParamField path="obligations" type="string[]">
+  What the agent owes, to whom, and until when.
+</ParamField>
+
+<ParamField path="decisions" type="string[]">
+  What was decided, and by whom.
+</ParamField>
+
+<ParamField path="ids" type="object[]">
+  The ids the agent will need again. Each entry has a `label` (what the id
+  names) and the `id`, exactly as it was issued.
+</ParamField>
+
+<ParamField path="next_actions" type="string[]">
+  What the agent does next, in order.
+</ParamField>
+
+A call names at least one field. A field it names replaces that field of the
+handover; a field it does not name stays; an empty list clears a field. Each
+field holds at most 32 entries and 4096 bytes, so the whole handover is
+bounded. The tool answers an accepted call with a structured receipt,
+`{"recorded": {...}}`, of the fields it took.
+
+### What a compaction does with it
+
+The compaction that folds the rows holding the agent's calls puts the handover
+on the summary row it inserts, as a structured content block beside the
+summary's text:
+
+```json
+{
+  "handover": {
+    "obligations": ["Answer the release owner once the candidate is green."],
+    "decisions": ["The fix lands in this release, not the next."],
+    "ids": [{ "label": "work item", "id": "work_01a22cbd" }],
+    "next_actions": ["Run the candidate's legs."]
+  }
+}
+```
+
+- The handover is what the tool recorded, field for field. No summarizer
+  writes it, and nothing is read out of the summary's prose or out of the
+  model's tool arguments: the compaction reads the tool's own receipts.
+- Every later compaction carries it on from the summary row it replaces,
+  edited by the calls it folds. A resumed session reads the stored row; nothing
+  is written again.
+- A call the tool refused (invalid arguments, or governed work without that
+  write) is not carried.
+- Rust hosts read it typed with `CompactionHandover::of_summary_row`.
+
+The handover is the agent's note to itself within one session. Work other
+agents or people depend on belongs in WorkGraph or a schedule; the handover
+holds its id.
+
 ## Memory store implementations
 
 <Tabs>

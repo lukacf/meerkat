@@ -1782,10 +1782,13 @@ fn metadata_memory_override_for_realm(
     }
 }
 
-/// Tool names of the memory family (`meerkat_memory::MemorySearchDispatcher`),
-/// known whatever the compiled features so a deny list means the same thing
-/// on every build; pinned by a drift test where the family is compiled.
-pub(crate) const MEMORY_TOOL_NAMES: &[&str] = &["memory_search"];
+/// Tool names of the memory family: `memory_search`
+/// (`meerkat_memory::MemorySearchDispatcher`, mounted with the memory store)
+/// and `memory_handover` (`meerkat_session::CompactionHandoverDispatcher`,
+/// mounted wherever a session can be compacted). Known whatever the compiled
+/// features so a deny list means the same thing on every build; pinned by a
+/// drift test where both are compiled.
+pub(crate) const MEMORY_TOOL_NAMES: &[&str] = &["memory_search", "memory_handover"];
 
 /// The mob operator authority facts a restored member's settled build holds
 /// that its persisted authority record does not: spawn profiles per mob,
@@ -11848,7 +11851,9 @@ impl AgentFactory {
             });
         }
 
-        // 12c. Wire compactor (when session-compaction is enabled)
+        // 12c. Wire compactor (when session-compaction is enabled), and with
+        // it the agent's handover tool: every session that can be compacted
+        // has `memory_handover`, whether or not it has a memory store.
         #[cfg(feature = "session-compaction")]
         {
             let compactor = Arc::new(meerkat_session::DefaultCompactor::new(
@@ -11862,6 +11867,16 @@ impl AgentFactory {
                 ),
             ));
             builder = builder.compactor(compactor);
+            let handover_dispatcher =
+                meerkat_session::CompactionHandoverDispatcher::for_session(session_id.clone());
+            let gateway = meerkat_core::ToolGatewayBuilder::new()
+                .add_dispatcher(tools)
+                .add_dispatcher(Arc::new(handover_dispatcher))
+                .build()
+                .map_err(|e| {
+                    BuildAgentError::Config(format!("Failed to compose the handover tool: {e}"))
+                })?;
+            tools = Arc::new(gateway);
         }
         // Host-supplied summary curator: substitutes summary content
         // production only; the trigger/rebuild stay with the compactor above.
@@ -30020,14 +30035,16 @@ mod host_prompt_sections_tests {
     }
 }
 
-#[cfg(all(test, feature = "memory-store-session"))]
+#[cfg(all(test, feature = "memory-store-session", feature = "session-compaction"))]
 mod memory_vocabulary_tests {
     #[test]
     fn memory_tool_names_match_the_memory_family() {
-        assert_eq!(
-            super::MEMORY_TOOL_NAMES,
-            meerkat_memory::MemorySearchDispatcher::tool_names()
-        );
+        let family: Vec<&str> = meerkat_memory::MemorySearchDispatcher::tool_names()
+            .iter()
+            .chain(meerkat_session::CompactionHandoverDispatcher::tool_names())
+            .copied()
+            .collect();
+        assert_eq!(super::MEMORY_TOOL_NAMES, family);
     }
 }
 

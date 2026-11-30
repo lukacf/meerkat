@@ -29,6 +29,36 @@ not live work state, not a scheduler, and not a commitment graph.
 - Use Schedule for future wakeups and recurrence.
 - Use builtin tasks for private scratch tracking.
 
+## Your Handover
+
+When older turns are compacted away, the summary of them is written for you.
+It is prose, and it can miss what you owe. What your next context must not
+lose, you write down yourself with `memory_handover`:
+
+- `obligations`: what you owe, to whom, and until when.
+- `decisions`: what was decided, and by whom.
+- `ids`: the ids you will need again, each with a `label` and the `id` exactly
+  as you were given it (a work item, a schedule, a record, a file).
+- `next_actions`: what you do next, in order.
+
+A call replaces the fields it names and keeps the others; an empty list clears
+a field. Each field holds at most 32 entries and 4096 bytes.
+
+After a compaction, your handover stands on the summary row as structured
+data, `{"handover": {...}}`, beside the summary's text, exactly as you wrote
+it, and every later compaction carries it on. Nothing is read out of the
+summary's prose. So:
+
+- Keep it current. Write it when you take on or settle an obligation, when a
+  decision is made, when you are given an id you will need again, and when
+  your next action changes. A compaction is not announced: what you have not
+  written when it comes is only in the summary.
+- Where the summary and your handover disagree, the handover is what you
+  wrote.
+- The handover is a note to yourself in this session. It is not shared work
+  state: an obligation other agents or people depend on belongs in WorkGraph
+  or a schedule, and the handover holds its id.
+
 ## Scores
 
 - Scores range from `0.0` to `1.0`.

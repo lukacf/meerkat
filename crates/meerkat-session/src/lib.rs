@@ -31,6 +31,9 @@ pub(crate) mod turn_admission;
 #[cfg(feature = "session-compaction")]
 pub mod compactor;
 
+#[cfg(feature = "session-compaction")]
+pub mod handover;
+
 #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
 pub mod event_store;
 
@@ -69,6 +72,9 @@ pub type BroadcastEventReceiver =
 
 #[cfg(feature = "session-compaction")]
 pub use compactor::DefaultCompactor;
+
+#[cfg(feature = "session-compaction")]
+pub use handover::CompactionHandoverDispatcher;
 
 #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
 pub use persistent::{

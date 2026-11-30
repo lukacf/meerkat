@@ -41,8 +41,9 @@ pub use super::capabilities::{
 
 use super::records::{
     InjectionLogEntry, InjectionSurface, ManifestTier, MemoryAuthor, MemoryId, MemoryKind,
-    MemoryProvenance, MemoryScope, NewMemoryRecord, ProposalId, RecordMeta, RecordStatus,
-    TrustTier, UsageEvent, UsageStats, age_days, content_hash, validate_record_fields,
+    MemoryProvenance, MemoryRecordEdit, MemoryScope, NewMemoryRecord, ProposalId, RecordMeta,
+    RecordStatus, TrustTier, UsageEvent, UsageStats, WholeMemoryRecord, age_days, content_hash,
+    validate_record_fields,
 };
 use super::review::{
     QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome, QuarantineReviewRefusal,
@@ -2118,6 +2119,205 @@ impl SqliteAgentMemoryStore {
         })
     }
 
+    /// The active records of `scope` that `request` selects, each as a whole
+    /// and under its record id.
+    fn recall_whole_blocking(
+        &self,
+        scope: &MemoryScope,
+        request: &AgentMemoryRecallRequest,
+    ) -> Result<Vec<WholeMemoryRecord>, AgentMemoryError> {
+        self.with_realm_conn(scope.realm(), |conn| {
+            let records = active_scope_records(conn, scope)?;
+            let selected = select_recall_records(
+                records.iter().cloned().map(project_record).collect(),
+                request,
+            );
+            let mut by_revision: HashMap<MemoryId, super::records::MemoryRecord> = records
+                .into_iter()
+                .map(|record| (record.id.clone(), record))
+                .collect();
+            selected
+                .into_iter()
+                .filter_map(|selected| by_revision.remove(&selected.memory_id))
+                .map(|record| whole_record(conn, record))
+                .collect()
+        })
+    }
+
+    /// The record `memory_id` names in `scope`, as a whole and under its
+    /// record id.
+    fn read_whole_blocking(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+    ) -> Result<Option<WholeMemoryRecord>, AgentMemoryError> {
+        self.with_realm_conn(scope.realm(), |conn| {
+            active_revision_of(conn, scope, memory_id)?
+                .map(|record| whole_record(conn, record))
+                .transpose()
+        })
+    }
+
+    /// §8.2 Recorder field-level edit: the active revision of the record
+    /// `memory_id` names is read and superseded in one store operation, so
+    /// a field the edit does not name is the field that revision holds. The
+    /// write law is the supersede's (tier ceiling, taint quarantine); the
+    /// receipt names the record's id, which the edit leaves as it was.
+    fn edit_with_author_blocking(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        edit: MemoryRecordEdit,
+        author: MemoryAuthor,
+    ) -> Result<AuthoredWriteReceipt, AgentMemoryError> {
+        if edit.is_empty() {
+            return Err(AgentMemoryError::InvalidRecord(
+                "an edit names at least one field".to_string(),
+            ));
+        }
+        let gate = self.gate();
+        let events = self.events();
+        self.with_realm_conn(scope.realm(), |conn| {
+            let Some(active) = active_revision_of(conn, scope, memory_id)? else {
+                let held = held_revision_of(conn, scope, memory_id)?.is_some();
+                return Err(AgentMemoryError::InvalidRecord(if held {
+                    format!(
+                        "record '{memory_id}' is held for review: it can be edited once it is \
+                         released"
+                    )
+                } else {
+                    format!(
+                        "record '{memory_id}' is not a record of the requested scope, or was \
+                         forgotten"
+                    )
+                }));
+            };
+            let record_id = first_revision_id(conn, &active.id)?;
+            let record = edit.applied_to(&active);
+            let title = compact_whitespace(&record.title);
+            let body = record.body.trim().to_string();
+            validate_record_fields(&title, &record.description, &body)
+                .map_err(AgentMemoryError::InvalidRecord)?;
+            let tags = normalize_tags(record.tags)?;
+            // An edit that changes nothing stores no revision.
+            if record.kind == active.kind
+                && title == active.title
+                && record.description == active.description
+                && body == active.body
+                && tags == active.tags
+                && record.verification == active.provenance.verification
+            {
+                return Ok(AuthoredWriteReceipt {
+                    memory_id: record_id,
+                    status: active.status,
+                });
+            }
+            let batch = StagedMutationBatch {
+                kind: StagedBatchKind::FreshWrite,
+                realm: scope.realm().to_string(),
+                author,
+                ops: vec![StagedOp::Supersede {
+                    id: None,
+                    prior: active.id.clone(),
+                    record: NewMemoryRecord {
+                        title,
+                        body,
+                        tags,
+                        ..record
+                    },
+                    trust: TrustTier::AgentObserved,
+                    derived_from: Vec::new(),
+                    rationale: None,
+                }],
+            };
+            let receipt = apply_batch_tx(
+                conn,
+                &batch,
+                gate.as_deref(),
+                events.as_deref(),
+                &mint_token("direct"),
+                now_ms(),
+            )?;
+            let revision_id = receipt.memory_ids.first().cloned().ok_or_else(|| {
+                AgentMemoryError::Io("edit commit returned no revision id".to_string())
+            })?;
+            let revision = load_record(conn, scope.realm(), &revision_id)?.ok_or_else(|| {
+                AgentMemoryError::Io("edited revision vanished mid-commit".to_string())
+            })?;
+            Ok(AuthoredWriteReceipt {
+                memory_id: record_id,
+                status: revision.status,
+            })
+        })
+    }
+
+    /// §8.2 Recorder tombstone by record id: the active revision of the
+    /// record `memory_id` names is found and tombstoned in one store
+    /// operation, whichever revision's id was given. A record that is still
+    /// held for review has no active revision: the id its writer was given
+    /// names the held revision, and that one is tombstoned, so a writer can
+    /// take back a write the store is holding.
+    fn forget_record_blocking(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        author: MemoryAuthor,
+    ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+        let gate = self.gate();
+        let events = self.events();
+        self.with_realm_conn(scope.realm(), |conn| {
+            let (forgotten_revision, record_id) = match active_revision_of(conn, scope, memory_id)?
+            {
+                Some(active) => {
+                    let record_id = first_revision_id(conn, &active.id)?;
+                    (active.id, record_id)
+                }
+                None => match held_revision_of(conn, scope, memory_id)? {
+                    Some(held) => (held.id.clone(), held.id),
+                    None => {
+                        return Ok(AgentMemoryForgetResult {
+                            memory_id: memory_id.to_string(),
+                            deleted: false,
+                        });
+                    }
+                },
+            };
+            let batch = StagedMutationBatch {
+                kind: StagedBatchKind::FreshWrite,
+                realm: scope.realm().to_string(),
+                author,
+                ops: vec![StagedOp::Tombstone {
+                    id: forgotten_revision,
+                    rationale: None,
+                }],
+            };
+            apply_batch_tx(
+                conn,
+                &batch,
+                gate.as_deref(),
+                events.as_deref(),
+                &mint_token("direct"),
+                now_ms(),
+            )?;
+            Ok(AgentMemoryForgetResult {
+                memory_id: record_id,
+                deleted: true,
+            })
+        })
+    }
+
+    /// The record id of each of the revisions `ids` of `realm`, in order; an
+    /// id that names no stored revision stands for itself.
+    fn record_ids_blocking(
+        &self,
+        realm: &str,
+        ids: &[MemoryId],
+    ) -> Result<Vec<MemoryId>, AgentMemoryError> {
+        self.with_realm_conn(realm, |conn| {
+            ids.iter().map(|id| first_revision_id(conn, id)).collect()
+        })
+    }
+
     /// §8.2 Recorder create: agent-authored, gate-enforced, dedup-guarded.
     fn remember_authored_blocking(
         &self,
@@ -2806,6 +3006,73 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
     }
 
     fn supports_authored_writes(&self) -> bool {
+        true
+    }
+
+    async fn recall_whole(
+        &self,
+        scope: &MemoryScope,
+        request: AgentMemoryRecallRequest,
+    ) -> Result<Vec<WholeMemoryRecord>, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        run_blocking(move || store.recall_whole_blocking(&scope, &request)).await
+    }
+
+    async fn read_whole(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+    ) -> Result<Option<WholeMemoryRecord>, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        let memory_id = memory_id.to_string();
+        run_blocking(move || store.read_whole_blocking(&scope, &memory_id)).await
+    }
+
+    async fn edit_authored(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        edit: MemoryRecordEdit,
+        author: MemoryAuthor,
+    ) -> Result<AuthoredWriteReceipt, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        let memory_id = memory_id.to_string();
+        run_blocking(move || store.edit_with_author_blocking(&scope, &memory_id, edit, author))
+            .await
+    }
+
+    async fn forget_record_authored(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        author: MemoryAuthor,
+    ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+        let memory_id = memory_id.trim().to_string();
+        if memory_id.is_empty() {
+            return Err(AgentMemoryError::InvalidRecord(
+                "memory_id must not be empty".to_string(),
+            ));
+        }
+        let store = self.clone();
+        let scope = scope.clone();
+        run_blocking(move || store.forget_record_blocking(&scope, &memory_id, author)).await
+    }
+
+    async fn record_ids(
+        &self,
+        realm: &str,
+        ids: &[MemoryId],
+    ) -> Result<Vec<MemoryId>, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        let ids = ids.to_vec();
+        run_blocking(move || store.record_ids_blocking(&realm, &ids)).await
+    }
+
+    fn supports_whole_records(&self) -> bool {
         true
     }
 
@@ -5249,6 +5516,126 @@ fn load_record(
         .optional()
         .map_err(sql_err)?;
     row.map(|row| row.into_record(realm)).transpose()
+}
+
+/// The id of the record the revision `revision_id` belongs to: the id of
+/// its first revision, the end of its `supersedes` edges. Revisions are
+/// never removed, so the answer is the same after every later edit. A held
+/// record a review released was copied to a successor and tombstoned; the
+/// successor belongs to the record the held one began, so the id the writer
+/// was given for it stays the record's id. An id that names no stored
+/// revision stands for itself.
+fn first_revision_id(conn: &Connection, revision_id: &str) -> Result<MemoryId, AgentMemoryError> {
+    let mut first = revision_id.to_string();
+    let mut seen = std::collections::BTreeSet::from([first.clone()]);
+    loop {
+        // The join steps only to a prior revision that is stored.
+        let superseded: Option<String> = conn
+            .query_row(
+                "SELECT prior.memory_id FROM records AS revision \
+                 JOIN records AS prior ON prior.memory_id = revision.supersedes \
+                 WHERE revision.memory_id = ?1",
+                params![first],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let prior = match superseded {
+            Some(prior) => Some(prior),
+            None => released_origin_of(conn, &first)?,
+        };
+        match prior {
+            Some(prior) if seen.insert(prior.clone()) => first = prior,
+            _ => return Ok(first),
+        }
+    }
+}
+
+/// The held record whose release `revision_id` is, when it is one: the
+/// stored record its id names it the successor of
+/// ([`release_successor_id`]) and its `derived_from` names.
+fn released_origin_of(
+    conn: &Connection,
+    revision_id: &str,
+) -> Result<Option<MemoryId>, AgentMemoryError> {
+    let Some(origin) = revision_id.strip_suffix(super::review::RELEASE_SUCCESSOR_SUFFIX) else {
+        return Ok(None);
+    };
+    let derived_from: Option<String> = conn
+        .query_row(
+            "SELECT successor.derived_from FROM records AS successor \
+             JOIN records AS origin ON origin.memory_id = ?2 \
+             WHERE successor.memory_id = ?1",
+            params![revision_id, origin],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let derives_from_origin = derived_from
+        .and_then(|derived_from| serde_json::from_str::<Vec<MemoryId>>(&derived_from).ok())
+        .is_some_and(|derived_from| derived_from.iter().any(|id| id == origin));
+    Ok(derives_from_origin.then(|| origin.to_string()))
+}
+
+/// The active revision of the record `memory_id` names in `scope`:
+/// `memory_id`'s own revision when it is active, else the revision that
+/// superseded it, or the successor a review released it as, followed to the
+/// active one. `None` when `memory_id` names no revision of `scope`, or the
+/// record's latest revision is not active (tombstoned without a release, or
+/// still held for review).
+fn active_revision_of(
+    conn: &Connection,
+    scope: &MemoryScope,
+    memory_id: &str,
+) -> Result<Option<super::records::MemoryRecord>, AgentMemoryError> {
+    let mut id = memory_id.trim().to_string();
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.insert(id.clone()) {
+        let Some(revision) = load_record(conn, scope.realm(), &id)? else {
+            return Ok(None);
+        };
+        if revision.scope != *scope {
+            return Ok(None);
+        }
+        match &revision.status {
+            RecordStatus::Active => return Ok(Some(revision)),
+            RecordStatus::Superseded { by } => id = by.clone(),
+            RecordStatus::Tombstoned => {
+                let successor = release_successor_id(&revision.id);
+                if released_origin_of(conn, &successor)?.as_deref() != Some(revision.id.as_str()) {
+                    return Ok(None);
+                }
+                id = successor;
+            }
+            RecordStatus::Quarantined { .. } => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// The revision `memory_id` itself names in `scope`, when it is held for
+/// review.
+fn held_revision_of(
+    conn: &Connection,
+    scope: &MemoryScope,
+    memory_id: &str,
+) -> Result<Option<super::records::MemoryRecord>, AgentMemoryError> {
+    Ok(
+        load_record(conn, scope.realm(), memory_id.trim())?.filter(|revision| {
+            revision.scope == *scope && matches!(revision.status, RecordStatus::Quarantined { .. })
+        }),
+    )
+}
+
+/// `record`, an active revision, as a whole under its record id.
+fn whole_record(
+    conn: &Connection,
+    record: super::records::MemoryRecord,
+) -> Result<WholeMemoryRecord, AgentMemoryError> {
+    Ok(WholeMemoryRecord {
+        record_id: first_revision_id(conn, &record.id)?,
+        record,
+    })
 }
 
 /// Wire-compat projection: MemoryRecord → AgentMemoryRecord keeps
@@ -9015,6 +9402,115 @@ mod tests {
             .await?;
         assert_eq!(recalled.len(), 1);
         assert_eq!(recalled[0].memory_id, successor.memory_id);
+        Ok(())
+    }
+
+    /// A held edit leaves the record's content and its id as they were, and
+    /// its release makes the edit the record's content under the same id. A
+    /// held new record that is released keeps the id its writer was given.
+    #[tokio::test]
+    async fn a_record_keeps_its_id_through_a_held_edit_and_through_a_release()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let (store, _sink) = tainted_lead_store(dir.path())?;
+        let (title, first_body) = ("Reading pace", "One book a month.");
+        let edited_body = "Two books a month since the move.";
+        let record_id = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory(title, first_body),
+            )
+            .await?
+            .memory_id;
+
+        // The edit is held: the receipt names the record, which reads as it
+        // did, under its id.
+        let held = store
+            .edit_authored(
+                &lead_scope(),
+                &record_id,
+                MemoryRecordEdit {
+                    body: Some(edited_body.to_string()),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert!(matches!(held.status, RecordStatus::Quarantined { .. }));
+        assert_eq!(held.memory_id, record_id);
+        let before_release = store
+            .read_whole(&lead_scope(), &record_id)
+            .await?
+            .ok_or("the record reads while its edit is held")?;
+        assert_eq!(before_release.record_id, record_id);
+        assert_eq!(before_release.record.body, first_body);
+        assert_eq!(before_release.record.title, title);
+
+        // The held revision is the record's trailing claimant.
+        let chain = store.supersede_chain(REVIEW_REALM, &record_id, 8).await?;
+        let held_revision = chain.last().ok_or("the held revision")?.id.clone();
+        assert_ne!(held_revision, record_id);
+        store
+            .review_quarantined(review(
+                &held_revision,
+                title,
+                edited_body,
+                QuarantineDecision::Release,
+            ))
+            .await?;
+        let after_release = store
+            .read_whole(&lead_scope(), &record_id)
+            .await?
+            .ok_or("the record reads after the release")?;
+        assert_eq!(after_release.record_id, record_id);
+        assert_eq!(after_release.record.body, edited_body);
+        assert_eq!(after_release.record.title, title);
+        // Every id the record has had names it.
+        for id in [&record_id, &held_revision, &after_release.record.id] {
+            let named = store
+                .read_whole(&lead_scope(), id)
+                .await?
+                .ok_or("an id of the record names it")?;
+            assert_eq!(named.record_id, record_id, "{id}");
+            assert_eq!(named.record.id, after_release.record.id, "{id}");
+        }
+
+        // A held new record is read by nobody until it is released, and then
+        // under the id its writer was given.
+        let (new_title, new_body) = ("Morning drink", "Green tea, no sugar.");
+        let held_new = store
+            .remember_authored(&lead_scope(), payload(new_title, new_body), lead_author())
+            .await?;
+        assert!(matches!(held_new.status, RecordStatus::Quarantined { .. }));
+        assert!(
+            store
+                .read_whole(&lead_scope(), &held_new.memory_id)
+                .await?
+                .is_none(),
+            "a held record is not read"
+        );
+        store
+            .review_quarantined(review(
+                &held_new.memory_id,
+                new_title,
+                new_body,
+                QuarantineDecision::Release,
+            ))
+            .await?;
+        let released = store
+            .read_whole(&lead_scope(), &held_new.memory_id)
+            .await?
+            .ok_or("the released record reads under the id its writer was given")?;
+        assert_eq!(released.record_id, held_new.memory_id);
+        assert_eq!(released.record.body, new_body);
+        assert_eq!(
+            store
+                .record_ids(REVIEW_REALM, std::slice::from_ref(&released.record.id))
+                .await?,
+            [held_new.memory_id.clone()],
+            "the released revision belongs to the record the held one began"
+        );
         Ok(())
     }
 

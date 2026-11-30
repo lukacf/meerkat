@@ -580,6 +580,108 @@ pub struct NewMemoryRecord {
     pub verification: Option<VerificationClaim>,
 }
 
+/// Prefix of the tags that record how a fact was learned (the Recorder's
+/// `epistemic:operator_said`).
+pub const EPISTEMIC_TAG_PREFIX: &str = "epistemic:";
+
+/// A field-level edit of one record. A field the edit names replaces that
+/// field of the record's active revision; a field it does not name is kept
+/// as that revision holds it. The record keeps its id
+/// ([`WholeMemoryRecord::record_id`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryRecordEdit {
+    pub kind: Option<MemoryKind>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub body: Option<String>,
+    pub tags: Option<Vec<String>>,
+    /// Tags the edit adds to the record's tags, whether it names `tags` or
+    /// keeps them.
+    pub added_tags: Vec<String>,
+    pub verification: Option<VerificationClaim>,
+}
+
+impl MemoryRecordEdit {
+    /// Whether the edit names no field.
+    pub fn is_empty(&self) -> bool {
+        self.kind.is_none()
+            && self.title.is_none()
+            && self.description.is_none()
+            && self.body.is_none()
+            && self.tags.is_none()
+            && self.added_tags.is_empty()
+            && self.verification.is_none()
+    }
+
+    /// The record `active` becomes under this edit: every named field from
+    /// the edit, every other field from `active`. The evidence and the
+    /// verification claim back the body: an edit that keeps the body keeps
+    /// them, one that names a new body carries no evidence and only the
+    /// claim it names itself.
+    pub fn applied_to(self, active: &MemoryRecord) -> NewMemoryRecord {
+        let keeps_body = self
+            .body
+            .as_ref()
+            .is_none_or(|body| body.trim() == active.body.trim());
+        let (evidence, kept_verification) = if keeps_body {
+            (
+                active.provenance.evidence.clone(),
+                active.provenance.verification.clone(),
+            )
+        } else {
+            (Vec::new(), None)
+        };
+        // A tag that records how the fact was learned is not the editor's to
+        // drop: an edit that names tags replaces the others and keeps these.
+        let mut tags = match self.tags {
+            None => active.tags.clone(),
+            Some(mut named) => {
+                for kept in active
+                    .tags
+                    .iter()
+                    .filter(|tag| tag.starts_with(EPISTEMIC_TAG_PREFIX))
+                {
+                    if !named.contains(kept) {
+                        named.push(kept.clone());
+                    }
+                }
+                named
+            }
+        };
+        for added in self.added_tags {
+            if !tags.contains(&added) {
+                tags.push(added);
+            }
+        }
+        NewMemoryRecord {
+            kind: self.kind.unwrap_or(active.kind),
+            title: self.title.unwrap_or_else(|| active.title.clone()),
+            description: self
+                .description
+                .unwrap_or_else(|| active.description.clone()),
+            body: self.body.unwrap_or_else(|| active.body.clone()),
+            tags,
+            evidence,
+            verification: self.verification.or(kept_verification),
+        }
+    }
+}
+
+/// One record as a whole, under the id that names it across its edits.
+///
+/// An edit stores a new revision and keeps the earlier ones, so a revision's
+/// own id ([`MemoryRecord::id`]) names one state of the record. `record_id`
+/// names the record: it is the id of its first revision and stays the same
+/// however often the record is edited. Any revision's id names its record
+/// where a record id is taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholeMemoryRecord {
+    /// The record's id.
+    pub record_id: MemoryId,
+    /// The record's active revision.
+    pub record: MemoryRecord,
+}
+
 /// Manifest row (§7.3): id+kind+title+description+age+rank. Deliberately
 /// body-free — the manifest is an index, never a dump.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

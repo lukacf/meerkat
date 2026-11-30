@@ -1530,6 +1530,7 @@ impl MeerkatMachine {
                     // await since M was taken, so a caller dropped mid-await
                     // only detaches it, and the destroy commits and
                     // publishes, or fails typed, as a whole.
+                    let destroyed_session_id = session_id.clone();
                     let destroy = MutationGuardedDestroy {
                         runtime_id,
                         session_id,
@@ -1549,6 +1550,10 @@ impl MeerkatMachine {
                             "the runtime destroy task ended before it answered: {error}"
                         ))
                     })??;
+                    // The destroy ended the session for the peer records the
+                    // machine held marked: what it made owed is sent now.
+                    self.send_owed_peer_end_answers_through_drain_runtime(&destroyed_session_id)
+                        .await;
                     Ok(MeerkatMachineCommandResult::DestroyReport(report))
                 })
             }

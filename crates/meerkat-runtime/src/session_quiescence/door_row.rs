@@ -646,6 +646,11 @@ const HANDLE_WRAPPER_CALLS: &[(&str, &str, usize)] = &[
         "let effects = self.dsl.apply_signal_with_effects(",
         1,
     ),
+    (
+        "handles/peer_interaction.rs",
+        "let effects = self.dsl.apply_signal_with_effects(",
+        2,
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1450,8 +1455,15 @@ fn mutator_trait_scope_failures(files: &[SourceFile]) -> Vec<String> {
     failures
 }
 
+/// The crate's `src`, from the manifest directory the test runner names at
+/// run time: a path taken at compile time would be the builder's, and an
+/// archived test binary runs on another machine.
 fn crate_source() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set for test processes"),
+    )
+    .join("src")
 }
 
 #[test]

@@ -741,6 +741,13 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
   [native governed embedding](/rust/native-authorization)), and the absolute
   working directory of the command hooks and MCP stdio servers it confines.
 
+Confinement applies to launched processes only. The file tools (`apply_patch`,
+`view_image`, `blob_save_file`, `blob_load_file`) run inside the host and are
+not confined, so a `custom` requirement for `shell` whose `write` list leaves
+the project root out gives a shell that cannot change the files the file tools
+write there, and one whose `read` list leaves it out gives a shell that cannot
+read them.
+
 Every path is absolute, without `.` or `..` components. Unknown keys, modes
 and fields are refused, not ignored.
 

@@ -1004,6 +1004,44 @@ impl From<PeerResponseAddresseeVerdict> for meerkat_core::PeerResponseAddresseeV
     }
 }
 
+/// How an accepted peer input ended when its receiver owes its sender an
+/// answer, mirroring [`meerkat_core::PeerInputEndOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerInputEndOutcome {
+    #[default]
+    EndedWithoutRun,
+    EndedUnfinished,
+}
+
+/// Machine-owned verdict on who holds an inbound peer interaction's id,
+/// mirroring [`meerkat_core::InboundIdClaim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum InboundPeerIdClaimVerdict {
+    #[default]
+    Unclaimed,
+    ClaimedBySender,
+    ClaimedByAnother,
+}
+
+impl From<PeerInputEndOutcome> for meerkat_core::PeerInputEndOutcome {
+    fn from(outcome: PeerInputEndOutcome) -> Self {
+        match outcome {
+            PeerInputEndOutcome::EndedWithoutRun => Self::EndedWithoutRun,
+            PeerInputEndOutcome::EndedUnfinished => Self::EndedUnfinished,
+        }
+    }
+}
+
+impl From<InboundPeerIdClaimVerdict> for meerkat_core::InboundIdClaim {
+    fn from(verdict: InboundPeerIdClaimVerdict) -> Self {
+        match verdict {
+            InboundPeerIdClaimVerdict::Unclaimed => Self::Unclaimed,
+            InboundPeerIdClaimVerdict::ClaimedBySender => Self::ClaimedBySender,
+            InboundPeerIdClaimVerdict::ClaimedByAnother => Self::ClaimedByAnother,
+        }
+    }
+}
+
 /// Machine-owned verdict on the sender of a response to an outbound peer
 /// request, mirroring [`meerkat_core::PeerResponseSenderVerdict`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -3757,6 +3795,10 @@ pub enum InputAbandonReason {
     /// the host's resumed-run admission refused it, or the input was kept
     /// governed work whose controller client the host did not supply again.
     ResumeRefused,
+    /// The input was bound to a run that resumed after a restart and then
+    /// failed: the run's committed rounds may have carried the input out,
+    /// and the input ends with the run.
+    ResumedRunFailed,
 }
 
 impl From<&crate::input_state::InputAbandonReason> for InputAbandonReason {
@@ -3776,6 +3818,7 @@ impl From<&crate::input_state::InputAbandonReason> for InputAbandonReason {
             }
             crate::input_state::InputAbandonReason::RequeueExpired => Self::RequeueExpired,
             crate::input_state::InputAbandonReason::ResumeRefused => Self::ResumeRefused,
+            crate::input_state::InputAbandonReason::ResumedRunFailed => Self::ResumedRunFailed,
         }
     }
 }
@@ -3796,6 +3839,7 @@ impl InputAbandonReason {
             Self::ToolProcessInterrupted => "tool_process_interrupted",
             Self::RequeueExpired => "requeue_expired",
             Self::ResumeRefused => "resume_refused",
+            Self::ResumedRunFailed => "resumed_run_failed",
         }
     }
 }

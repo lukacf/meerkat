@@ -4,6 +4,7 @@ Tests that identity-first methods exist on MetaRuntime and
 delegate to the correct RPC methods with correct argument shapes.
 """
 import asyncio
+import dataclasses
 import json
 import os
 import subprocess
@@ -532,23 +533,66 @@ class TestDispatchMethod:
         }
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("through_handle", [False, True])
+    @pytest.mark.parametrize(
+        "complete",
+        [
+            lambda built: setattr(built, "idempotency_key", "source-event-42") or built,
+            lambda built: dataclasses.replace(built, idempotency_key="source-event-42"),
+        ],
+        ids=["the-key-set-on-the-input", "dataclasses-replace"],
+    )
+    async def test_dispatch_sends_a_helper_input_completed_after_it_was_built(
+        self, through_handle, complete
+    ):
+        # The released 0.9.19 helper took a correlation id and had no keyword
+        # for the idempotency key: a caller built the input with the helper
+        # and completed the pair on it. That input is dispatched as the whole
+        # pair it is by then.
+        rt, transport = _make_runtime(result={"accepted": True})
+        built = DispatchInput.connector("connector event", correlation_id="source-thread-7")
+        dispatch = complete(built)
+
+        if through_handle:
+            await rt.agent("gate:main").dispatch(dispatch)
+        else:
+            await rt.dispatch("gate:main", dispatch)
+
+        assert len(transport.calls) == 1
+        assert transport.calls[0]["method"] == "meta/dispatch"
+        assert transport.calls[0]["params"] == {
+            "identity": "gate:main",
+            "dispatch_input": {
+                "content": "connector event",
+                "origin": "connector",
+                "correlation_id": "source-thread-7",
+                "idempotency_key": "source-event-42",
+            },
+        }
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "half",
         [{"correlation_id": "source-thread-7"}, {"idempotency_key": "source-event-42"}],
         ids=["correlation-id-alone", "idempotency-key-alone"],
     )
-    async def test_dispatch_sends_nothing_for_a_connector_helper_half_pair(self, half):
-        # The helper refuses one key without the other where the input is
-        # built. A dispatch written as one expression therefore raises
-        # before the runtime is asked for anything: no request is sent.
+    async def test_dispatch_sends_a_connector_helper_half_pair_as_given(self, half):
+        # The helper builds one key without the other, and the SDK sends it
+        # as given: the gateway refuses a half pair and delivers nothing, as
+        # it does for one from the constructor or from dispatch_text.
         rt, transport = _make_runtime(result={"accepted": True})
-        with pytest.raises(
-            ValueError, match="correlation_id and idempotency_key must be supplied together"
-        ):
-            await rt.dispatch(
-                "gate:main", DispatchInput.connector("connector event", **half)
-            )
-        assert transport.calls == []
+        await rt.dispatch("gate:main", DispatchInput.connector("connector event", **half))
+
+        assert len(transport.calls) == 1
+        assert transport.calls[0]["method"] == "meta/dispatch"
+        assert transport.calls[0]["params"] == {
+            "identity": "gate:main",
+            "dispatch_input": {
+                "content": "connector event",
+                "origin": "connector",
+                **half,
+            },
+        }
 
     @pytest.mark.asyncio
     async def test_dispatch_sends_correct_params(self):

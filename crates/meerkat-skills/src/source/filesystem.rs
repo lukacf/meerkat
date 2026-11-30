@@ -6,16 +6,287 @@
 //! is deleted. A filesystem skill is addressed solely by its
 //! `(source_uuid, skill_name)` tuple.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use meerkat_core::skills::{
-    SkillDescriptor, SkillDocument, SkillError, SkillFilter, SkillKey, SkillName, SkillScope,
-    SkillSource, SourceHealthSnapshot, SourceHealthThresholds, SourceUuid, apply_filter,
-    classify_source_health,
+    SkillArtifact, SkillArtifactContent, SkillDescriptor, SkillDocument, SkillError, SkillFilter,
+    SkillKey, SkillName, SkillScope, SkillSource, SourceHealthSnapshot, SourceHealthThresholds,
+    SourceUuid, apply_filter, classify_source_health,
 };
 
 use crate::parser::parse_skill_md;
+
+/// The directory, inside a skill's own directory, whose Markdown files are
+/// that skill's resources.
+const RESOURCE_DIRECTORY: &str = "references";
+
+/// The extension of a resource file.
+const RESOURCE_EXTENSION: &str = ".md";
+
+/// Media type of the resources a filesystem skill serves.
+const RESOURCE_MIME_TYPE: &str = "text/markdown";
+
+/// The most resources one filesystem skill serves; a skill with more answers
+/// an error for the listing and for every read.
+pub const MAX_SKILL_RESOURCES: usize = 64;
+
+/// The largest resource, in bytes, a read of a filesystem skill returns; a
+/// larger one is listed with its length and its read answers an error.
+pub const MAX_SKILL_RESOURCE_BYTES: u64 = 256 * 1024;
+
+/// One resource of a skill: its file name inside the skill's `references`
+/// directory and its length when that directory was read.
+struct SkillResource {
+    name: String,
+    byte_length: u64,
+}
+
+impl SkillResource {
+    /// The path the resource is listed and read under.
+    fn path(&self) -> String {
+        format!("{RESOURCE_DIRECTORY}/{}", self.name)
+    }
+}
+
+/// A skill's resources read through directory handles.
+///
+/// The source root is opened, then the skill's directory relative to that
+/// handle, then its `references` directory relative to the skill's handle,
+/// then a resource relative to the `references` handle. No step follows a
+/// link, and no path is resolved by name a second time: what a resource is
+/// (a regular file, its length) is read from the opened file itself. So a
+/// resource is always a file inside the named skill's own directory, and a
+/// link anywhere on the way is refused, wherever it leads.
+#[cfg(unix)]
+mod confined {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+
+    use meerkat_core::skills::{SkillError, SkillKey};
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    use super::{
+        MAX_SKILL_RESOURCE_BYTES, MAX_SKILL_RESOURCES, RESOURCE_DIRECTORY, RESOURCE_EXTENSION,
+        SkillResource,
+    };
+
+    /// The `references` directory of one skill, held open.
+    pub(super) struct ResourceDirectory {
+        /// `None` when the skill has no `references` directory.
+        directory: Option<OwnedFd>,
+    }
+
+    /// A directory, never a link to one.
+    fn directory_flags() -> OFlags {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    }
+
+    fn load_error(message: String) -> SkillError {
+        SkillError::Load(message.into())
+    }
+
+    /// What the entry `name` of `directory` itself is, without following it.
+    fn entry_type(directory: &OwnedFd, name: &str) -> Result<Option<FileType>, Errno> {
+        match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(FileType::from_raw_mode(stat.st_mode))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    impl ResourceDirectory {
+        /// Open the `references` directory of the skill `key` under the
+        /// source root `root`.
+        pub(super) fn open(key: &SkillKey, root: &Path) -> Result<Self, SkillError> {
+            let root = rustix::fs::open(
+                root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| load_error(format!("open the source of skill {key}: {err}")))?;
+            let slug = key.skill_name.as_str();
+            let skill = rustix::fs::openat(&root, slug, directory_flags(), Mode::empty()).map_err(
+                |err| match entry_type(&root, slug) {
+                    Ok(Some(FileType::Symlink)) => load_error(format!(
+                        "the directory of skill {key} is a link; its resources are not served"
+                    )),
+                    _ => load_error(format!("open the directory of skill {key}: {err}")),
+                },
+            )?;
+            let directory = match rustix::fs::openat(
+                &skill,
+                RESOURCE_DIRECTORY,
+                directory_flags(),
+                Mode::empty(),
+            ) {
+                Ok(directory) => Some(directory),
+                Err(err) => match entry_type(&skill, RESOURCE_DIRECTORY) {
+                    // No such directory, or a file of that name: the
+                    // skill has no resources.
+                    Ok(None) => None,
+                    Ok(Some(FileType::Symlink)) => {
+                        return Err(load_error(format!(
+                            "the {RESOURCE_DIRECTORY} directory of skill {key} is a link; its \
+                                 resources are not served"
+                        )));
+                    }
+                    Ok(Some(FileType::Directory)) | Err(_) => {
+                        return Err(load_error(format!(
+                            "open the {RESOURCE_DIRECTORY} directory of skill {key}: {err}"
+                        )));
+                    }
+                    Ok(Some(_)) => None,
+                },
+            };
+            Ok(Self { directory })
+        }
+
+        /// The resources, sorted by name: the entries that are themselves
+        /// regular files, whose name ends in `.md` and does not start with a
+        /// dot. An entry that is a link is not a resource.
+        pub(super) fn list(&self, key: &SkillKey) -> Result<Vec<SkillResource>, SkillError> {
+            let Some(directory) = &self.directory else {
+                return Ok(Vec::new());
+            };
+            let unreadable =
+                |err: Errno| load_error(format!("read the resources of skill {key}: {err}"));
+            let mut resources = Vec::new();
+            for entry in Dir::read_from(directory).map_err(unreadable)? {
+                let entry = entry.map_err(unreadable)?;
+                let Ok(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.ends_with(RESOURCE_EXTENSION) {
+                    continue;
+                }
+                let Ok(stat) = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                else {
+                    continue;
+                };
+                match FileType::from_raw_mode(stat.st_mode) {
+                    FileType::RegularFile => {}
+                    FileType::Symlink => {
+                        tracing::warn!(
+                            skill = %key,
+                            resource = name,
+                            "skipping skill resource: it is a link"
+                        );
+                        continue;
+                    }
+                    _ => continue,
+                }
+                resources.push(SkillResource {
+                    name: name.to_string(),
+                    byte_length: u64::try_from(stat.st_size).unwrap_or(0),
+                });
+            }
+            if resources.len() > MAX_SKILL_RESOURCES {
+                return Err(load_error(format!(
+                    "skill {key} has {} resources, more than the limit of {MAX_SKILL_RESOURCES}",
+                    resources.len()
+                )));
+            }
+            resources.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(resources)
+        }
+
+        /// Read one listed resource whole. The file is opened relative to
+        /// the held directory without following a link, and what it is and
+        /// how long it is are read from the opened file. Refuses anything
+        /// but a regular file, a resource longer than
+        /// [`MAX_SKILL_RESOURCE_BYTES`] and one that is not UTF-8.
+        pub(super) fn read(
+            &self,
+            key: &SkillKey,
+            resource: &SkillResource,
+        ) -> Result<String, SkillError> {
+            let path = resource.path();
+            let unreadable =
+                |err: Errno| load_error(format!("read resource '{path}' of skill {key}: {err}"));
+            let too_long = || {
+                load_error(format!(
+                    "resource '{path}' of skill {key} is longer than the limit of \
+                     {MAX_SKILL_RESOURCE_BYTES} bytes"
+                ))
+            };
+            let Some(directory) = &self.directory else {
+                return Err(load_error(format!("skill {key} has no resource '{path}'")));
+            };
+            let file = rustix::fs::openat(
+                directory,
+                resource.name.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(unreadable)?;
+            let stat = rustix::fs::fstat(&file).map_err(unreadable)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(load_error(format!(
+                    "resource '{path}' of skill {key} is not a regular file"
+                )));
+            }
+            if !u64::try_from(stat.st_size).is_ok_and(|length| length <= MAX_SKILL_RESOURCE_BYTES) {
+                return Err(too_long());
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::from(file)
+                .take(MAX_SKILL_RESOURCE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|err| {
+                    load_error(format!("read resource '{path}' of skill {key}: {err}"))
+                })?;
+            if !u64::try_from(bytes.len()).is_ok_and(|length| length <= MAX_SKILL_RESOURCE_BYTES) {
+                return Err(too_long());
+            }
+            String::from_utf8(bytes).map_err(|_| {
+                load_error(format!(
+                    "resource '{path}' of skill {key} is not valid UTF-8"
+                ))
+            })
+        }
+    }
+}
+
+/// Without directory handles a resource cannot be confined to the skill's
+/// own directory, so nothing is served.
+#[cfg(not(unix))]
+mod confined {
+    use std::path::Path;
+
+    use meerkat_core::skills::{SkillError, SkillKey};
+
+    use super::SkillResource;
+
+    pub(super) struct ResourceDirectory;
+
+    fn unsupported(key: &SkillKey) -> SkillError {
+        SkillError::Load(
+            format!("the resources of skill {key} are not served on this platform").into(),
+        )
+    }
+
+    impl ResourceDirectory {
+        pub(super) fn open(key: &SkillKey, _root: &Path) -> Result<Self, SkillError> {
+            Err(unsupported(key))
+        }
+
+        pub(super) fn list(&self, key: &SkillKey) -> Result<Vec<SkillResource>, SkillError> {
+            Err(unsupported(key))
+        }
+
+        pub(super) fn read(
+            &self,
+            key: &SkillKey,
+            _resource: &SkillResource,
+        ) -> Result<String, SkillError> {
+            Err(unsupported(key))
+        }
+    }
+}
 
 /// Filesystem-backed skill source rooted at `root`.
 pub struct FilesystemSkillSource {
@@ -27,6 +298,9 @@ pub struct FilesystemSkillSource {
     // A shared predicate, which a panic cannot leave half-changed, so the
     // source stays `UnwindSafe` and `RefUnwindSafe`.
     untrusted_targets: Option<std::panic::AssertUnwindSafe<crate::UntrustedPaths>>,
+    // The skills whose own Markdown resources the host lets this source
+    // serve. Empty unless the host names one.
+    resource_skills: BTreeSet<SkillName>,
 }
 
 impl FilesystemSkillSource {
@@ -52,7 +326,43 @@ impl FilesystemSkillSource {
             thresholds,
             health: Arc::new(RwLock::new(SourceHealthSnapshot::default())),
             untrusted_targets: None,
+            resource_skills: BTreeSet::new(),
         }
+    }
+
+    /// Let the skill resource tools serve the own Markdown of the skills
+    /// `skills` names. A host opts in per source and per skill; a source
+    /// built without this call serves no resources, as before. The tools
+    /// serve resources only for a skill the session may load, through a
+    /// handle confined to the skill's directory.
+    ///
+    /// For a named skill this source loads, the resource listing is the
+    /// regular files `references/*.md` directly inside the skill's own
+    /// directory (no name starting with a dot), each as
+    /// `references/<name>.md`, and a read returns the content of a path
+    /// equal to a listed one. A named skill with no such file answers an
+    /// empty listing.
+    ///
+    /// Nothing else is served. A skill the host did not name, a key of
+    /// another source and a skill this source does not load answer
+    /// [`SkillError::NotFound`], as a source without resources does, and so
+    /// does every key of a source that carries the builtin source id. Links
+    /// are not served: the skill's directory and its `references` directory
+    /// are opened as directories of the source itself, and one that is a
+    /// link answers [`SkillError::Load`]; an entry that is a link is not a
+    /// resource, also when it leads to a file of the skill itself. On a
+    /// target that is neither Unix nor wasm32 (Windows among them) nothing
+    /// is served: every named skill answers [`SkillError::Load`] there. On
+    /// wasm32 this source is not built. A read
+    /// of any path that is not a listed one (a file of another skill, a
+    /// shared document, a path with `..`, an absolute path) answers
+    /// [`SkillError::Load`], and so do a skill with more than
+    /// [`MAX_SKILL_RESOURCES`] resources, a resource longer than
+    /// [`MAX_SKILL_RESOURCE_BYTES`] and one that is not UTF-8.
+    #[must_use]
+    pub fn with_skill_resources(mut self, skills: impl IntoIterator<Item = SkillName>) -> Self {
+        self.resource_skills.extend(skills);
+        self
     }
 
     /// Judge each skill a link leads out of this source's directory where
@@ -131,6 +441,31 @@ impl FilesystemSkillSource {
             *health = snapshot;
         }
     }
+
+    /// The resources of `key`, sorted by name, and the handle they are read
+    /// through, when the host named the skill and this source loads it.
+    /// [`SkillError::NotFound`] otherwise: a skill the host did not name has
+    /// no resource listing here, exactly as in a source that serves no
+    /// resources. A source that carries the builtin source id serves none:
+    /// that id belongs to the embedded skills.
+    async fn skill_resources(
+        &self,
+        key: &SkillKey,
+    ) -> Result<(confined::ResourceDirectory, Vec<SkillResource>), SkillError> {
+        if key.source_uuid != self.source_uuid
+            || self.source_uuid == SourceUuid::builtin()
+            || !self.resource_skills.contains(&key.skill_name)
+        {
+            return Err(SkillError::NotFound { key: key.clone() });
+        }
+        // The skill must be one this source loads: its directory directly
+        // under the root, `SKILL.md` present and parsing, not linked to a
+        // path the host does not trust.
+        self.load(key).await?;
+        let directory = confined::ResourceDirectory::open(key, &self.root)?;
+        let resources = directory.list(key)?;
+        Ok((directory, resources))
+    }
 }
 
 impl SkillSource for FilesystemSkillSource {
@@ -197,6 +532,47 @@ impl SkillSource for FilesystemSkillSource {
     async fn health_snapshot(&self) -> Result<SourceHealthSnapshot, SkillError> {
         Ok(self.health.read().map(|s| s.clone()).unwrap_or_default())
     }
+
+    /// The resources of a skill the host named with
+    /// [`FilesystemSkillSource::with_skill_resources`]; for every other key
+    /// the answer of a source that serves no resources.
+    async fn list_artifacts(&self, key: &SkillKey) -> Result<Vec<SkillArtifact>, SkillError> {
+        let (_directory, resources) = self.skill_resources(key).await?;
+        Ok(resources
+            .into_iter()
+            .map(|resource| SkillArtifact {
+                path: resource.path(),
+                mime_type: RESOURCE_MIME_TYPE.to_string(),
+                byte_length: usize::try_from(resource.byte_length).unwrap_or(usize::MAX),
+            })
+            .collect())
+    }
+
+    /// The content of one listed resource. The path must equal a listed one,
+    /// and the file is read through the same directory handle the listing
+    /// was read from: no path is joined to a directory or resolved by name,
+    /// so nothing outside the listing can be named.
+    async fn read_artifact(
+        &self,
+        key: &SkillKey,
+        artifact_path: &str,
+    ) -> Result<SkillArtifactContent, SkillError> {
+        let (directory, resources) = self.skill_resources(key).await?;
+        let Some(resource) = resources
+            .into_iter()
+            .find(|resource| resource.path() == artifact_path)
+        else {
+            return Err(SkillError::Load(
+                format!("skill {key} has no resource '{artifact_path}'").into(),
+            ));
+        };
+        let content = directory.read(key, &resource)?;
+        Ok(SkillArtifactContent {
+            path: resource.path(),
+            mime_type: RESOURCE_MIME_TYPE.to_string(),
+            content,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -246,5 +622,71 @@ mod tests {
             SourceHealthState::Healthy,
             "an invalid skill must degrade source health, not stay Default-Healthy"
         );
+    }
+
+    /// The read of a resource trusts only the file it opened. Handed a name
+    /// that is a link, a directory or a named pipe, it reads nothing: the
+    /// link is not opened, and the other two are judged by what the opened
+    /// file is.
+    #[cfg(unix)]
+    #[test]
+    fn resource_read_opens_without_following_and_judges_the_opened_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let references = tmp.path().join("alpha").join(RESOURCE_DIRECTORY);
+        std::fs::create_dir_all(&references).unwrap();
+        std::fs::write(references.join("real.md"), "# Real\n").unwrap();
+        std::os::unix::fs::symlink("real.md", references.join("link.md")).unwrap();
+        std::fs::create_dir(references.join("directory.md")).unwrap();
+        let key = SkillKey {
+            source_uuid: SourceUuid::parse("dc256086-0d2f-4f61-a307-320d4148107f").unwrap(),
+            skill_name: SkillName::parse("alpha").unwrap(),
+        };
+        let directory = confined::ResourceDirectory::open(&key, tmp.path()).unwrap();
+        let resource = |name: &str| SkillResource {
+            name: name.to_string(),
+            byte_length: 0,
+        };
+        let not_regular = |name: &str| {
+            format!("resource 'references/{name}' of skill {key} is not a regular file")
+        };
+
+        // A regular file is read.
+        assert_eq!(
+            directory.read(&key, &resource("real.md")).unwrap(),
+            "# Real\n"
+        );
+
+        // A link is not opened, although it leads to that regular file.
+        let refused = directory.read(&key, &resource("link.md")).unwrap_err();
+        let unopened = format!("read resource 'references/link.md' of skill {key}: ");
+        assert!(
+            matches!(&refused, SkillError::Load(message) if message.starts_with(&unopened)),
+            "{refused:?}"
+        );
+
+        // A directory opens; the opened file says it is no regular file.
+        let refused = directory.read(&key, &resource("directory.md")).unwrap_err();
+        assert!(
+            matches!(&refused, SkillError::Load(message) if **message == not_regular("directory.md")),
+            "{refused:?}"
+        );
+
+        // So does a named pipe, and the open does not wait for a writer.
+        #[cfg(target_os = "linux")]
+        {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                references.join("pipe.md"),
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            let refused = directory.read(&key, &resource("pipe.md")).unwrap_err();
+            assert!(
+                matches!(&refused, SkillError::Load(message) if **message == not_regular("pipe.md")),
+                "{refused:?}"
+            );
+        }
     }
 }

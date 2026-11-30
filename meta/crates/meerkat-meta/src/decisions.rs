@@ -314,6 +314,7 @@ pub fn validate_release_metadata(metadata: &ReleaseMetadata) -> Result<(), Decis
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;

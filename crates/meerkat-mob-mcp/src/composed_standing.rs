@@ -1570,6 +1570,371 @@ mod tests {
         }
     }
 
+    /// A WIRING IN A MOB BELOW BETWEEN THE TWO ROUNDS. Two members of the
+    /// helper mob are wired to each other while a read is parked after its
+    /// first round, and the helper mob stands idle again by its own
+    /// observation before the read goes on. Both rounds observed every mob
+    /// quiet, with equal observations. The wiring is a state the helper
+    /// mob's machine published, and it moved forward-only facts of member
+    /// sessions in both mobs: either says that the tree did not hold still.
+    /// The read answers the mob's own `unknown` with the cause and no mark,
+    /// never `idle`; the next read, with nothing moving, composes `idle`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wiring_in_a_mob_below_between_the_rounds_keeps_the_mob_unknown() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = runtime_backed_state(root.path());
+        let (launch, helper) =
+            planner_owning_a_quiet_helper(&state, "composed-wire", "composed-wire-helper").await;
+        // A second member of the helper mob, seated by the host: the
+        // helper mob has two members to wire.
+        state
+            .mob_spawn(
+                &helper,
+                ProfileName::from("worker"),
+                AgentIdentity::from("helper-two"),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                Some(meerkat_mob::MobBackendKind::Session),
+                None,
+            )
+            .await
+            .expect("the host seats a second member in the helper mob");
+        composed_idle(&state, &launch, "two members in the helper mob").await;
+
+        let hold = Arc::new(crate::InsertHold::default());
+        let arrived = test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
+        let parked = tokio::spawn({
+            let state = Arc::clone(&state);
+            let launch = launch.clone();
+            async move { composed_words(&state, &launch).await }
+        });
+        tokio::time::timeout(Duration::from_mins(1), arrived.notified())
+            .await
+            .expect("the read reaches the gap between its rounds");
+
+        state
+            .mob_wire(
+                &helper,
+                AgentIdentity::from("helper-one"),
+                meerkat_mob::PeerTarget::Local(AgentIdentity::from("helper-two")),
+            )
+            .await
+            .expect("wire the helper mob's two members");
+        let helper_handle = state
+            .handle_for(&helper)
+            .await
+            .expect("the helper's handle");
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let observed = helper_handle
+                    .observe_idle()
+                    .await
+                    .expect("the helper observes");
+                if observed.standing() == MobStanding::Idle {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the helper mob stands idle again after the wiring");
+        drop(helper_handle);
+
+        hold.release.notify_one();
+        let wired = parked.await.expect("the parked read ends");
+        println!("ROW two members of the helper mob wired between the rounds: {wired}");
+        assert_eq!(wired["standing"], json!("unknown"), "{wired}");
+        assert_eq!(
+            wired["causes"],
+            json!(["owned_mob_members_unread"]),
+            "{wired}"
+        );
+        assert!(wired.get("composed").is_none(), "{wired}");
+
+        composed_idle(&state, &launch, "the read after it, nothing moving").await;
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
+    }
+
+    /// A MOB BELOW THAT IS NOT LOADED, ON A HOST THAT UNLOADS IDLE MOBS. The
+    /// idle unload takes the helper mob alone: an owner lease keeps the
+    /// launch's mob loaded through the pass. The planner's session still
+    /// holds the helper mob's member, so the mob's own observation still
+    /// answers `unknown` with the cause. The host finds the helper mob
+    /// below (by the record of its creation) and does not read it: a mob
+    /// that is not loaded is not a quiet one, and nothing is loaded to
+    /// answer. So the answer is the mob's own `unknown`, without a mark,
+    /// and the read does not load the helper mob. Once the helper mob is
+    /// loaded again the answer is composed again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mob_below_that_is_not_loaded_keeps_the_mob_unknown_and_is_not_loaded() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = on_demand_state(root.path());
+        let launch = state
+            .mob_create_definition(definition("composed-kept"))
+            .await
+            .expect("create the launch's mob");
+        let helper =
+            seat_a_planner_owning_a_quiet_helper(&state, &launch, "composed-kept-helper").await;
+
+        let lease = state
+            .handle_for(&launch)
+            .await
+            .expect("the launch's handle")
+            .acquire_owner()
+            .expect("an owner lease on the launch's mob");
+        let unloaded =
+            tokio::time::timeout(Duration::from_mins(1), state.unload_idle_mobs_for_tests())
+                .await
+                .expect("the unload pass finishes");
+        drop(lease);
+        println!("ROW the idle unload pass under the launch's lease unloaded: {unloaded:?}");
+        assert_eq!(
+            unloaded,
+            std::slice::from_ref(&helper),
+            "the pass takes the helper mob alone"
+        );
+
+        // The lease is gone: the mob's own observation names the helper
+        // mob's member again.
+        let launch_handle = state
+            .handle_for(&launch)
+            .await
+            .expect("the launch's handle");
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let observed = launch_handle
+                    .observe_idle()
+                    .await
+                    .expect("the launch observes");
+                if own_reading(&observed) == OwnReading::OwnedMembersUnread(1) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the launch's own observation names the helper mob's member");
+        drop(launch_handle);
+
+        for round in 0..3 {
+            let answered = composed_words(&state, &launch).await;
+            println!("ROW the helper mob not loaded ({round}): {answered}");
+            assert_eq!(
+                answered,
+                json!({
+                    "mob_id": launch.as_str(),
+                    "standing": "unknown",
+                    "causes": ["owned_mob_members_unread"],
+                    "counts": {
+                        "foreground_owners": 0,
+                        "parked_admission": 0,
+                        "roster_transitions": 0,
+                        "runs": 0,
+                    },
+                }),
+                "the answer is the mob's own word, whole and without a mark"
+            );
+        }
+        let inventory = state.mob_inventory().await.expect("the inventory");
+        assert!(
+            inventory.dormant.contains(&helper)
+                && !inventory
+                    .managed
+                    .iter()
+                    .any(|(mob_id, _)| *mob_id == helper),
+            "the reads loaded nothing: the helper mob is still known and not loaded"
+        );
+
+        let helper_handle = state
+            .handle_for(&helper)
+            .await
+            .expect("the helper mob loads again");
+        drop(helper_handle);
+        composed_idle(&state, &launch, "the helper mob loaded again").await;
+        let again = composed_words(&state, &launch).await;
+        println!("ROW the helper mob loaded again: {again}");
+        assert_eq!(again["standing"], json!("idle"), "{again}");
+        assert!(again["composed"].is_object(), "{again}");
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
+    }
+
+    /// HOW LONG THE CAUSE LASTS, ON A HOST THAT UNLOADS IDLE MOBS. A mob's
+    /// own observation answers `unknown` with `owned_mob_members_unread`
+    /// while a member operation that is no member of the mob stands under
+    /// one of its sessions: here the helper mob's member, which the planner
+    /// seated. That operation is a fact of the seating. It lasts until the
+    /// member ends or until the planner's session is registered anew, and
+    /// nothing restores it after that.
+    ///
+    /// - Before: the mob's own observation names the one member, and the
+    ///   host composes `idle` with the mark.
+    /// - The idle unload takes both mobs (the idle close is decided on the
+    ///   released read, which does not know what was not read); while they
+    ///   are not loaded the read answers `dormant` and loads nothing.
+    /// - Both loaded again: the helper mob's member is still seated in its
+    ///   own mob, and the mob's own observation is `idle` with nothing
+    ///   unread. The host still knows whose the helper mob is, from the
+    ///   record of its creation, and reads it with the mob: the answer is
+    ///   `idle` WITH the mark, the mob's own `idle` in it, and `busy` with
+    ///   that mark while the helper mob is busy. It is never the mob's own
+    ///   bare `idle` while a mob its member created is there to be read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_an_unload_and_load_the_mob_a_member_created_is_still_read() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = on_demand_state(root.path());
+        let launch = state
+            .mob_create_definition(definition("composed-reload"))
+            .await
+            .expect("create the launch's mob");
+        let helper =
+            seat_a_planner_owning_a_quiet_helper(&state, &launch, "composed-reload-helper").await;
+
+        let before = state
+            .handle_for(&launch)
+            .await
+            .expect("the launch's handle")
+            .observe_idle()
+            .await
+            .expect("the launch's own observation");
+        assert_eq!(
+            own_reading(&before),
+            OwnReading::OwnedMembersUnread(1),
+            "before the unload: {before:?}"
+        );
+        let composed = composed_words(&state, &launch).await;
+        println!("ROW before the unload: {composed}");
+        assert_eq!(composed["standing"], json!("idle"), "{composed}");
+        assert!(composed["composed"].is_object(), "{composed}");
+
+        let unloaded =
+            tokio::time::timeout(Duration::from_mins(1), state.unload_idle_mobs_for_tests())
+                .await
+                .expect("the unload pass finishes");
+        println!("ROW the idle unload pass unloaded: {unloaded:?}");
+        assert!(
+            unloaded.contains(&launch) && unloaded.contains(&helper),
+            "the pass takes both mobs: {unloaded:?}"
+        );
+        let not_loaded = composed_words(&state, &launch).await;
+        println!("ROW while the mob is not loaded: {not_loaded}");
+        assert_eq!(
+            not_loaded,
+            json!({ "mob_id": launch.as_str(), "standing": "dormant" })
+        );
+
+        let launch_handle = state
+            .handle_for(&launch)
+            .await
+            .expect("the launch's mob loads again");
+        let helper_handle = state
+            .handle_for(&helper)
+            .await
+            .expect("the helper mob loads again");
+        let seated: Vec<String> = helper_handle
+            .list_all_members()
+            .await
+            .iter()
+            .map(|member| member.agent_identity.to_string())
+            .collect();
+        assert_eq!(
+            seated,
+            ["helper-one"],
+            "the helper mob's member is still seated"
+        );
+        // Each mob settles after its load.
+        for (handle, which) in [(&launch_handle, "launch"), (&helper_handle, "helper")] {
+            tokio::time::timeout(Duration::from_mins(1), async {
+                loop {
+                    let observed = handle.observe_idle().await.expect("the mob observes");
+                    if observed.standing() == MobStanding::Idle {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the {which}'s mob stands idle by itself after its load"));
+        }
+        let after = launch_handle
+            .observe_idle()
+            .await
+            .expect("the launch's own observation after the load");
+        println!(
+            "ROW after the load, the mob's own observation: standing {} \
+             owned_mob_members_unread {}",
+            after.standing().as_str(),
+            after.unread.owned_mob_members_unread
+        );
+        assert_eq!(own_reading(&after), OwnReading::Idle, "{after:?}");
+        assert!(after.unread.is_none(), "{after:?}");
+
+        // After the load the host reads the helper mob with the mob, found
+        // by the record of its creation: `idle` with the mark, the mob's
+        // own `idle` and no cause in it, and the mob's own counts.
+        let composed_over_own_idle = |words: &serde_json::Value, standing: &str| {
+            words["standing"] == json!(standing)
+                && words["composed"]["own_standing"] == json!("idle")
+                && words["composed"].get("own_causes").is_none()
+                && words.get("causes").is_none()
+        };
+        let asked_until = |wanted: &'static str| {
+            let (state, launch) = (&state, &launch);
+            async move {
+                let mut last = serde_json::Value::Null;
+                let settled = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let words = composed_words(state, launch).await;
+                        assert!(
+                            !(words["standing"] == json!("idle")
+                                && words.get("composed").is_none()),
+                            "a bare idle beside a mob a member created: {words}"
+                        );
+                        if composed_over_own_idle(&words, wanted) {
+                            break words;
+                        }
+                        last = words;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await;
+                let Ok(words) = settled else {
+                    panic!("never composed {wanted} over the helper mob; last answer: {last}");
+                };
+                words
+            }
+        };
+        let answered = asked_until("idle").await;
+        println!("ROW after the load, mob/standing: {answered}");
+        assert!(answered["counts"].is_object(), "{answered}");
+
+        // The helper mob busy (an owner lease): the answer for the launch
+        // is `busy` with the same mark.
+        let lease = helper_handle.acquire_owner().expect("an owner lease");
+        let helper_words = composed_words(&state, &helper).await;
+        let beside_busy = asked_until("busy").await;
+        println!("ROW after the load, the helper mob leased: helper {helper_words}");
+        println!("ROW after the load, the helper mob leased: launch {beside_busy}");
+        assert_eq!(helper_words["standing"], json!("busy"), "{helper_words}");
+        drop(lease);
+        drop(launch_handle);
+        drop(helper_handle);
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
+    }
+
     /// [`call`], with the tool's result.
     async fn call_json(
         tools: &Arc<dyn AgentToolDispatcher>,

@@ -747,5 +747,6 @@ impl MemberBuildPreparer for IdentityBuildPreparer {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "build_preparer_tests.rs"]
 mod tests;

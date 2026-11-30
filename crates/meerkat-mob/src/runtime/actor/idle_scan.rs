@@ -82,8 +82,11 @@
 //! through the two passes; any other marked object is read at step 6 only.
 //!
 //! THE MEMBERS' OPERATIONS, BY IDENTITY. A seated member is an operation
-//! that stands in the registry of the session that owns it for the member's
-//! whole life. It is no work of that session, and the runtime's read leaves
+//! that stands in the registry of the session that owns it: the session
+//! that seated it, or the member's own session (a mob's start binds every
+//! member under its own session; an owner that is another session is a fact
+//! of the seating, which no recovery and no later start restores). It is no
+//! work of that session, and the runtime's read leaves
 //! it out of the open operations and returns it by its source. For every
 //! session the scan reads as registered, in both passes, those sources are
 //! matched against the sources of the members this mob's adapter binds to
@@ -138,10 +141,18 @@
 //!   intended: the work ended with nobody seeing how, and no later read
 //!   can show that what it had started is done. A mob built anew counts
 //!   from zero.
-//! - `owned_mob_members_unread` stands for the whole life of a member of
-//!   another mob that a session of this mob holds seated (THE MEMBERS'
-//!   OPERATIONS, above): a mob whose members seat members in other mobs
-//!   does not read idle while one of those is seated.
+//! - `owned_mob_members_unread` stands while the registry of a session of
+//!   this mob holds the standing operation of a member of another mob (THE
+//!   MEMBERS' OPERATIONS, above): from that member's seating by a member of
+//!   this mob until the member ends, or until that session is registered
+//!   anew, whichever comes first. The runtime keeps only terminal operation
+//!   records across a recovery, and a start of the other mob binds its
+//!   member under the member's own session, so nothing puts the operation
+//!   back. After this mob was unloaded and loaded again, or the process
+//!   restarted, the cause is therefore gone and this observation can read
+//!   idle while that member is still seated in its own mob. This
+//!   observation never read that mob's work; only the cause's presence
+//!   changes.
 //! - `aborted_task_left_work` stands until the runtime holds no
 //!   registration of the marked session: for a member that stays, as long
 //!   as it stays registered. An aborted flow run of which the marks hold

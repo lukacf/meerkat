@@ -5,6 +5,11 @@
     clippy::redundant_clone
 )]
 
+// The crate under its own name, in its own unit tests only: the test support
+// files shared with the integration tests name it so.
+#[cfg(test)]
+extern crate self as meerkat_mob_mcp;
+
 mod agent_input;
 mod agent_tools;
 mod child_mcp_servers;
@@ -19,6 +24,9 @@ pub(crate) mod detached_completion_sink;
 pub(crate) mod detached_completion_sink;
 pub mod detached_delivery;
 pub mod fork_relink;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod fork_relink_test_door_rows;
 mod hosted_set;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod identity_entry_doors_tests;
@@ -34,6 +42,12 @@ mod schedule_host;
 mod state_tasks;
 mod surface;
 pub mod temporary_council;
+/// The fixtures of the integration tests (`tests/support`), for the unit
+/// rows that drive a door only a test build has.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 mod workgraph_flow;
 pub use agent_tools::{
     AgentMobToolSurface, AgentMobToolSurfaceFactory, archive_session_with_mob_cleanup,
@@ -3406,7 +3420,8 @@ pub struct MobMcpState {
     fork_relinked_mobs: std::sync::Mutex<std::collections::BTreeSet<MobId>>,
     /// Set by [`Self::fail_next_store_restore_for_tests`] and taken by the
     /// next restore of a mob store, which then answers that the store could
-    /// not serve.
+    /// not serve. A test build's state only.
+    #[cfg(test)]
     #[cfg(not(target_arch = "wasm32"))]
     fail_next_store_restore: std::sync::atomic::AtomicBool,
     /// Set once the realm-local capability expiry/cleanup driver is running.
@@ -3614,6 +3629,7 @@ impl MobMcpState {
             .unwrap_or(u64::MAX),
             fork_relink_scheduled: std::sync::atomic::AtomicBool::new(false),
             fork_relinked_mobs: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            #[cfg(test)]
             #[cfg(not(target_arch = "wasm32"))]
             fail_next_store_restore: std::sync::atomic::AtomicBool::new(false),
             local_forked_participant_sweeper_started: std::sync::atomic::AtomicBool::new(false),
@@ -6149,10 +6165,11 @@ impl MobMcpState {
     /// Make the next restore of a mob store answer that the store could not
     /// serve, once: that store is quarantined as `store_unavailable`, as it
     /// is when the store it reads meets an outage, and nothing else changes.
-    /// The restore after it is not failed. Tests only.
-    #[doc(hidden)]
+    /// The restore after it is not failed. A test build's door: only this
+    /// crate's unit tests can call it.
+    #[cfg(test)]
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn fail_next_store_restore_for_tests(&self) {
+    pub(crate) fn fail_next_store_restore_for_tests(&self) {
         self.fail_next_store_restore
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -7100,17 +7117,21 @@ impl MobMcpState {
         // here. A store this state already manages, and the store of a mob
         // it destroyed whose cleanup is owed, admit neither: the census does
         // not list them again.
-        if self
-            .fail_next_store_restore
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+
+        // The test door, in a test build only: this one restore meets a
+        // store that could not serve, before anything of the store is read.
+        #[cfg(test)]
         {
-            // The test door: this one restore meets a store that could not
-            // serve, before anything of the store is read.
-            return Err(StoreQuarantine::store_read(
-                meerkat_mob::store::MobStoreError::Unavailable(
-                    "the restore of this store was failed once for a test".to_string(),
-                ),
-            ));
+            if self
+                .fail_next_store_restore
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(StoreQuarantine::store_read(
+                    meerkat_mob::store::MobStoreError::Unavailable(
+                        "the restore of this store was failed once for a test".to_string(),
+                    ),
+                ));
+            }
         }
         // The default mob's store is opened as it is (the store the
         // launch's read kept, when it read): it keeps the realm profiles of
@@ -14238,7 +14259,7 @@ impl MobMcpState {
     /// cause, and the same words given here where its actor read `idle`
     /// and a mob was found below it; a mob with no mob below it answers
     /// its own bare `idle`. The counts stay the mob's own.
-    /// [`Self::mob_idle_observation`], [`Self::mob_own_standing`] and a
+    /// [`Self::mob_idle_observation`] and a
     /// handle's [`MobStandingView::ask`] give the mob's own answer,
     /// uncomposed. All the reads of one answer share the one bound. The
     /// agent tool that carries a mob's standing (`mob_list_members` with
@@ -14253,46 +14274,6 @@ impl MobMcpState {
     ) -> Result<meerkat_contracts::MobStandingResult, MobError> {
         self.standing_within_the_bound(mob_id, self.mob_standing_over_owned_mobs(mob_id))
             .await
-    }
-
-    /// Where the mob `mob_id` stands BY ITSELF: the answer of
-    /// [`Self::mob_standing`] before anything is composed, in the same
-    /// words. The mob's actor is asked once and nothing else is read: no
-    /// mob one of its members owns is observed, asked or waited on, so the
-    /// answer is a function of this mob alone, and it never carries
-    /// `composed`. While a session of the mob holds a seated member of
-    /// another mob it answers `unknown` with the cause
-    /// `owned_mob_members_unread` here, also while [`Self::mob_standing`]
-    /// answers `idle` or `busy` for it; once that session was registered
-    /// anew (an unload and load of the mob, a restart) it answers `idle`
-    /// here, whatever a mob its members created is doing, while
-    /// [`Self::mob_standing`] reads that mob too. For a mob with no mob
-    /// below it the two reads answer the same.
-    ///
-    /// Everything else is as [`Self::mob_standing`] has it: the console
-    /// owner's check as the first statement, the read's own refusals as
-    /// errors, the answers of a mob that is not served, `unknown` with
-    /// `observation_failed` for an actor that refuses the read, and the one
-    /// bound ([`MOB_STANDING_ANSWER_BOUND`]) with its late answer.
-    ///
-    /// It is for a host that shows a standing to a caller who may not view
-    /// the mobs below the one it asks about: that caller's answer must not
-    /// depend on those mobs, not even on how long they take to answer.
-    pub async fn mob_own_standing(
-        &self,
-        mob_id: &MobId,
-    ) -> Result<meerkat_contracts::MobStandingResult, MobError> {
-        let own = async {
-            Ok::<MobStandingWords, MobError>(
-                match self.mob_idle_observation_asked(mob_id).await? {
-                    HostedMobIdleAsked::Answered(observed) => MobStandingWords::of(&observed),
-                    HostedMobIdleAsked::ActorRefused(_) => MobStandingWords::unanswered(
-                        meerkat_contracts::WireMobUnknownCause::ObservationFailed,
-                    ),
-                },
-            )
-        };
-        self.standing_within_the_bound(mob_id, own).await
     }
 
     /// One read of a standing, held to the one bound of a standing's answer
@@ -19429,6 +19410,10 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod lineage_rows;
 
+    // The wake lifecycle of the WorkGraph Flow reconciler.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod workgraph_flow_reconciler_rows;
+
     /// Debug-stack budget for the console observation path.
     ///
     /// Hosts call `mob_handles_snapshot` deep inside request handlers on a
@@ -20011,7 +19996,12 @@ mod tests {
         notify: Arc<Notify>,
     }
 
-    struct MockInjector;
+    /// Answers every subscribed interaction with "ok", at once unless the
+    /// service that made it was given a delay
+    /// (`MockSessionSvc::set_interaction_answer_delay_ms`).
+    struct MockInjector {
+        answer_after: Duration,
+    }
 
     impl EventInjector for MockInjector {
         fn inject(
@@ -20049,7 +20039,11 @@ mod tests {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let interaction_id = InteractionId(uuid::Uuid::new_v4());
             let interaction_id_for_task = interaction_id;
+            let answer_after = self.answer_after;
             tokio::spawn(async move {
+                if !answer_after.is_zero() {
+                    sleep(answer_after).await;
+                }
                 let _ = tx
                     .send(AgentEvent::InteractionComplete {
                         interaction_id: interaction_id_for_task,
@@ -20437,6 +20431,9 @@ mod tests {
         last_start_turn: RwLock<Option<(SessionId, String)>>,
         counter: AtomicU64,
         start_turn_delay_ms: AtomicU64,
+        /// How long a subscribed interaction (a Flow step's turn) takes to
+        /// answer. Zero, the default, answers at once.
+        interaction_answer_delay_ms: AtomicU64,
         start_turn_calls: AtomicU64,
         /// Sessions created or revived through the actor-slot path, the one
         /// every member activation takes.
@@ -20560,6 +20557,7 @@ mod tests {
                 last_start_turn: RwLock::new(None),
                 counter: AtomicU64::new(0),
                 start_turn_delay_ms: AtomicU64::new(0),
+                interaction_answer_delay_ms: AtomicU64::new(0),
                 start_turn_calls: AtomicU64::new(0),
                 session_activations: AtomicU64::new(0),
                 persisted_full_loads: AtomicU64::new(0),
@@ -20696,6 +20694,9 @@ mod tests {
                 counter: AtomicU64::new(self.counter.load(Ordering::Relaxed)),
                 start_turn_delay_ms: AtomicU64::new(
                     self.start_turn_delay_ms.load(Ordering::Relaxed),
+                ),
+                interaction_answer_delay_ms: AtomicU64::new(
+                    self.interaction_answer_delay_ms.load(Ordering::Relaxed),
                 ),
                 start_turn_calls: AtomicU64::new(0),
                 session_activations: AtomicU64::new(0),
@@ -20932,6 +20933,21 @@ mod tests {
 
         fn set_turn_delay_ms(&self, delay_ms: u64) {
             self.start_turn_delay_ms.store(delay_ms, Ordering::Relaxed);
+        }
+
+        /// Make every subscribed interaction created from here on answer
+        /// after `delay_ms`: a Flow step's turn then takes that long.
+        fn set_interaction_answer_delay_ms(&self, delay_ms: u64) {
+            self.interaction_answer_delay_ms
+                .store(delay_ms, Ordering::Relaxed);
+        }
+
+        fn mock_injector(&self) -> MockInjector {
+            MockInjector {
+                answer_after: Duration::from_millis(
+                    self.interaction_answer_delay_ms.load(Ordering::Relaxed),
+                ),
+            }
         }
 
         fn session_activation_count(&self) -> u64 {
@@ -21212,7 +21228,7 @@ mod tests {
             if !self.sessions.read().await.contains_key(session_id) {
                 return None;
             }
-            Some(Arc::new(MockInjector))
+            Some(Arc::new(self.mock_injector()))
         }
 
         async fn interaction_event_injector(
@@ -21222,7 +21238,7 @@ mod tests {
             if !self.sessions.read().await.contains_key(session_id) {
                 return None;
             }
-            Some(Arc::new(MockInjector))
+            Some(Arc::new(self.mock_injector()))
         }
     }
 
@@ -23538,6 +23554,68 @@ mod tests {
         );
     }
 
+    /// The first read of a bound Flow's binding that `settled` holds of.
+    ///
+    /// The binding is read at each change of its mob's machine state and at
+    /// no timer. A run's end is such a change, committed after the run's
+    /// terminal is in the store: the wake the host's own reconciler reads a
+    /// binding at. Every read of a run replays its authority inputs, so
+    /// reading on a timer competes with the run for the processor, and how
+    /// long the run then takes is the host's load, not a fact of the row.
+    /// Every read must succeed. The bound is a hang guard, the one the lazy
+    /// hosted set's waits use, and no budget for the run: when it passes the
+    /// row fails with `unsettled` and where the last read stood. That tells a
+    /// run that never ended (the last read's run is not terminal) from one
+    /// that ended with no machine change after it (the last read is behind
+    /// the store).
+    async fn bound_flow_settled(
+        state: &MobMcpState,
+        mob_id: &MobId,
+        item: &meerkat::WorkItem,
+        binding_id: &meerkat::WorkExecutionBindingId,
+        unsettled: &str,
+        settled: impl Fn(&WorkGraphFlowReconcileResult) -> bool,
+    ) -> WorkGraphFlowReconcileResult {
+        let mut machine_changes = state
+            .handle_for(mob_id)
+            .await
+            .expect("the bound Flow's mob handle")
+            .machine_state_changes();
+        let mut last_read = None;
+        let settled_read = tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let reconciled = state
+                    .reconcile_workgraph_flow(
+                        Some(item.realm_id.clone()),
+                        Some(item.namespace.clone()),
+                        binding_id.clone(),
+                    )
+                    .await
+                    .expect("reconcile bound Flow");
+                if settled(&reconciled) {
+                    break reconciled;
+                }
+                last_read = Some((
+                    reconciled.run.as_ref().map(|run| run.status.clone()),
+                    reconciled.evidence_projected,
+                    reconciled.work_item_closed,
+                ));
+                machine_changes
+                    .changed()
+                    .await
+                    .expect("the mob's actor runs until its flow has ended");
+            }
+        })
+        .await;
+        settled_read.unwrap_or_else(|_| match last_read {
+            Some((run_status, evidence_projected, work_item_closed)) => panic!(
+                "{unsettled}: the last read stood at run status {run_status:?}, \
+                 evidence_projected {evidence_projected}, work_item_closed {work_item_closed}"
+            ),
+            None => panic!("{unsettled}: no read of the binding returned"),
+        })
+    }
+
     #[tokio::test]
     async fn workgraph_flow_bridge_projects_terminal_failure_before_retry_eligibility() {
         let svc = Arc::new(MockSessionSvc::new());
@@ -23590,27 +23668,21 @@ mod tests {
             .expect("launch bound Flow");
 
         let binding_id = launched.binding.binding_id;
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let terminal = loop {
-            let reconciled = state
-                .reconcile_workgraph_flow(
-                    Some(item.realm_id.clone()),
-                    Some(item.namespace.clone()),
-                    binding_id.clone(),
-                )
-                .await
-                .expect("reconcile bound Flow");
-            if reconciled
-                .run
-                .as_ref()
-                .is_some_and(|run| matches!(run.status, meerkat_mob::MobRunStatus::Failed))
-                && reconciled.evidence_projected
-            {
-                break reconciled;
-            }
-            assert!(Instant::now() < deadline, "bound Flow did not terminalize");
-            sleep(Duration::from_millis(25)).await;
-        };
+        let terminal = bound_flow_settled(
+            &state,
+            &meerkat_mob::MobId::from(mob_id.as_str()),
+            &item,
+            &binding_id,
+            "bound Flow did not terminalize",
+            |reconciled| {
+                reconciled
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| matches!(run.status, meerkat_mob::MobRunStatus::Failed))
+                    && reconciled.evidence_projected
+            },
+        )
+        .await;
 
         assert_eq!(terminal.item.status, meerkat::WorkStatus::Open);
         assert!(terminal.item.evidence_refs.iter().any(|evidence| {
@@ -23679,22 +23751,15 @@ mod tests {
             .await
             .expect("launch bound Flow");
 
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let completed = loop {
-            let reconciled = state
-                .reconcile_workgraph_flow(
-                    Some(item.realm_id.clone()),
-                    Some(item.namespace.clone()),
-                    launched.binding.binding_id.clone(),
-                )
-                .await
-                .expect("reconcile bound Flow");
-            if reconciled.work_item_closed {
-                break reconciled;
-            }
-            assert!(Instant::now() < deadline, "bound Flow did not close work");
-            sleep(Duration::from_millis(25)).await;
-        };
+        let completed = bound_flow_settled(
+            &state,
+            &meerkat_mob::MobId::from(mob_id.as_str()),
+            &item,
+            &launched.binding.binding_id,
+            "bound Flow did not close work",
+            |reconciled| reconciled.work_item_closed,
+        )
+        .await;
 
         assert!(completed.evidence_projected);
         assert_eq!(completed.item.status, meerkat::WorkStatus::Completed);
@@ -52728,28 +52793,23 @@ mod tests {
                 .expect("launch bound Flow");
             let binding_id = launched.binding.binding_id;
             // The run ends before the process does.
-            let deadline = Instant::now() + Duration::from_secs(8);
-            loop {
-                let reconciled = before
-                    .reconcile_workgraph_flow(
-                        Some(item.realm_id.clone()),
-                        Some(item.namespace.clone()),
-                        binding_id.clone(),
-                    )
-                    .await
-                    .expect("reconcile bound Flow");
-                if reconciled.run.as_ref().is_some_and(|run| {
-                    matches!(
-                        run.status,
-                        meerkat_mob::MobRunStatus::Completed | meerkat_mob::MobRunStatus::Failed
-                    )
-                }) && reconciled.evidence_projected
-                {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "bound Flow did not terminalize");
-                sleep(Duration::from_millis(25)).await;
-            }
+            bound_flow_settled(
+                &before,
+                &mob_id,
+                &item,
+                &binding_id,
+                "bound Flow did not terminalize",
+                |reconciled| {
+                    reconciled.run.as_ref().is_some_and(|run| {
+                        matches!(
+                            run.status,
+                            meerkat_mob::MobRunStatus::Completed
+                                | meerkat_mob::MobRunStatus::Failed
+                        )
+                    }) && reconciled.evidence_projected
+                },
+            )
+            .await;
             before
                 .handle_for(&mob_id)
                 .await

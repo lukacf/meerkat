@@ -2114,6 +2114,9 @@ where
     /// and never reaches this run's commits.
     fn begin_round_commits(&mut self, run_id: &RunId) {
         self.session.clear_run_cursor();
+        // The session's record of a declared run speaks of its last run:
+        // this run makes that one an earlier run.
+        self.session.clear_no_action_record();
         let commits_enabled = self.round_commits_enabled();
         self.round_commits = RunRoundCommits {
             run_id: Some(run_id.clone()),

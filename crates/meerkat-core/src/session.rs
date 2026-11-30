@@ -2280,6 +2280,9 @@ fn is_session_authority_metadata_key(key: &str) -> bool {
     // share this raw-mutation guard but never supply execution authority.
     key == SESSION_TRANSCRIPT_REWRITE_PREFIX_AUTHORITY_KEY
         || key == SESSION_AUTHORED_CACHE_BREAKPOINTS_KEY
+        // The record of a declared run's end is the session's own: no raw
+        // write sets it, and a fork, another session, does not carry it.
+        || key == SESSION_NO_ACTION_RECORD_KEY
         || key.starts_with(context_control::CONTEXT_CONTROL_AUDIT_PREFIX)
         || crate::surface_metadata::ReservedMetadataKey::is_session_authority(key)
 }
@@ -8406,14 +8409,47 @@ impl Session {
         Ok(())
     }
 
+    /// Remove the record of a declared run's end: a run that starts makes
+    /// the record's run an earlier one.
+    pub(crate) fn clear_no_action_record(&mut self) {
+        self.remove_metadata_unchecked(SESSION_NO_ACTION_RECORD_KEY);
+    }
+
     /// The record of this session's last run, when that run ended by
     /// declaring no action ([`crate::no_action::NoActionRecord`]).
     ///
-    /// `None` when nothing is on record: the last run did not declare.
+    /// `None` when nothing is on record that this session vouches for: the
+    /// last run did not declare, or the stored member is not this session's
+    /// record of its last run. The member is answered only when
+    ///
+    /// - it decodes and its binding verifies for this session, its run and
+    ///   its reason (a copy in another session and an edited reason or run
+    ///   are not answered), and
+    /// - the latest assistant message of the transcript that names a run
+    ///   names the record's run. A build that does not know the record
+    ///   keeps the member through its own later runs; their messages follow
+    ///   the declaring one, so the earlier run's reason is never answered
+    ///   for them.
+    ///
+    /// The record speaks of the last run only: this build removes it when a
+    /// run starts. Compare [`crate::no_action::NoActionRecord::run_id`] with
+    /// the run you ask about.
     pub fn no_action_record(&self) -> Option<crate::no_action::NoActionRecord> {
         let stored: StoredNoActionRecord =
             serde_json::from_value(self.metadata.get(SESSION_NO_ACTION_RECORD_KEY)?.clone())
                 .ok()?;
+        if stored.binding
+            != no_action_record_binding(&self.id, &stored.run_id, stored.reason.as_str())
+        {
+            return None;
+        }
+        let latest_run = self.messages.iter().rev().find_map(|m| match m {
+            Message::BlockAssistant(a) => a.identity.run_id.as_ref(),
+            _ => None,
+        })?;
+        if *latest_run != stored.run_id {
+            return None;
+        }
         Some(crate::no_action::NoActionRecord::new(
             stored.run_id,
             crate::no_action::NoActionDeclaration::new(stored.reason),

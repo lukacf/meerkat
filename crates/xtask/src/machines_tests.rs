@@ -51,12 +51,23 @@ fn tlc_success_uses_process_status_not_stdout_folklore() {
 #[test]
 fn owner_tests_are_registered_only_for_remaining_canonical_surfaces() {
     let meerkat = owner_test_specs_for_machine("meerkat_machine");
-    assert_eq!(meerkat.len(), 4);
+    assert_eq!(meerkat.len(), 5);
     assert!(
         meerkat
             .iter()
             .all(|spec| spec.package == "meerkat-integration-tests")
     );
+    // A deferred request owes two facts, each a required entry of its own:
+    // the phase is unchanged, and the active visibility state is untouched.
+    for required in [
+        "session_tool_visibility_kernel_accepts_deferred_request_without_phase_change",
+        "session_tool_visibility_kernel_deferred_request_leaves_active_state_untouched",
+    ] {
+        assert!(
+            meerkat.iter().any(|spec| spec.filter == required),
+            "{required} is a required owner test of the session machine"
+        );
+    }
 
     let mob = owner_test_specs_for_machine("mob_machine");
     assert_eq!(mob.len(), 1);

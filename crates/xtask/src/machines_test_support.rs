@@ -349,6 +349,12 @@ fn owner_test_specs_for_machine(slug: &str) -> &'static [OwnerTestSpec] {
             target: "session_tool_visibility_kernel",
             filter: "session_tool_visibility_kernel_accepts_deferred_request_without_phase_change",
         },
+        OwnerTestSpec {
+            package: "meerkat-integration-tests",
+            features: &[],
+            target: "session_tool_visibility_kernel",
+            filter: "session_tool_visibility_kernel_deferred_request_leaves_active_state_untouched",
+        },
     ];
     const MOB: &[OwnerTestSpec] = &[OwnerTestSpec {
         package: "meerkat-mob",

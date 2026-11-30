@@ -4094,6 +4094,167 @@ memory = false
         Ok(())
     }
 
+    /// The records one `recall` call answers, as the tool rendered them.
+    async fn recall_rows(
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
+        args: serde_json::Value,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+        let (text, is_error) = call_memory_tool(dispatcher, args).await?;
+        if is_error {
+            return Err(format!("recall failed: {text}").into());
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// A recall answers the whole record under an id that stays the record's
+    /// id across edits, and an edit that names one field changes that field
+    /// only. Every unmet fact is reported, so one run shows all of them.
+    #[tokio::test]
+    async fn memory_tool_recall_answers_the_whole_record_and_a_field_edit_keeps_its_id()
+    -> Result<(), Box<dyn Error>> {
+        const TITLE: &str = "Release notes owner";
+        const DESCRIPTION: &str = "who writes the release notes";
+        const FIRST_BODY: &str = "The platform team writes the release notes.";
+        const EDITED_BODY: &str = "The documentation agent writes the release notes.";
+        const EDITED_AGAIN_BODY: &str = "The documentation agent writes them, after the tag.";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider, AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": FIRST_BODY,
+                "description": DESCRIPTION,
+                "tags": ["release"],
+                "kind": "preference",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+
+        let mut unmet: Vec<String> = Vec::new();
+
+        // A recall of a relevant memory answers the whole record.
+        let recalled = recall_rows(
+            &dispatcher,
+            serde_json::json!({"action": "recall", "query_text": "release notes owner"}),
+        )
+        .await?;
+        assert_eq!(recalled.len(), 1, "{recalled:?}");
+        let before = recalled[0].clone();
+        let memory_id = before["memory_id"]
+            .as_str()
+            .ok_or("a recalled record names its id")?
+            .to_string();
+        assert_eq!(before["title"], TITLE);
+        assert_eq!(before["body"], FIRST_BODY);
+        for (field, expected) in [("description", DESCRIPTION), ("kind", "preference")] {
+            if before[field] != expected {
+                unmet.push(format!(
+                    "recall answers no `{field}` of the record: {}",
+                    before[field]
+                ));
+            }
+        }
+
+        // An edit that names one field is taken and changes that field only;
+        // so does one that names two. Both keep the record's id.
+        let edits = [
+            (
+                "the body alone",
+                serde_json::json!({
+                    "action": "update",
+                    "memory_id": memory_id,
+                    "body": EDITED_BODY,
+                }),
+                EDITED_BODY,
+            ),
+            (
+                "the title and the body",
+                serde_json::json!({
+                    "action": "update",
+                    "memory_id": memory_id,
+                    "title": TITLE,
+                    "body": EDITED_AGAIN_BODY,
+                }),
+                EDITED_AGAIN_BODY,
+            ),
+        ];
+        for (named, edit, expected_body) in edits {
+            let (text, is_error) = call_memory_tool(&dispatcher, edit).await?;
+            if is_error {
+                unmet.push(format!("an edit of {named} is refused: {text}"));
+                continue;
+            }
+
+            // The record is read back by its id, which the edit kept.
+            let by_id = recall_rows(
+                &dispatcher,
+                serde_json::json!({"action": "recall", "memory_id": memory_id}),
+            )
+            .await?;
+            assert_eq!(by_id.len(), 1, "one record under one id: {by_id:?}");
+            let after = &by_id[0];
+            if after["memory_id"] != memory_id.as_str() {
+                unmet.push(format!(
+                    "the edit of {named} changed the record's id from {memory_id} to {}",
+                    after["memory_id"]
+                ));
+            }
+            if after["body"] != expected_body {
+                unmet.push(format!(
+                    "after the edit of {named} the record's body is {}",
+                    after["body"]
+                ));
+            }
+            for (field, expected) in [
+                ("title", TITLE),
+                ("description", DESCRIPTION),
+                ("kind", "preference"),
+            ] {
+                if after[field] != expected {
+                    unmet.push(format!(
+                        "the edit of {named} did not keep `{field}`: {}",
+                        after[field]
+                    ));
+                }
+            }
+            let keeps_its_tag = after["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|tag| tag == "release"));
+            if !keeps_its_tag {
+                unmet.push(format!(
+                    "the edit of {named} did not keep the record's tag: {}",
+                    after["tags"]
+                ));
+            }
+
+            // A search answers the same single record under the same id.
+            let searched = recall_rows(
+                &dispatcher,
+                serde_json::json!({"action": "recall", "query_text": "release notes owner"}),
+            )
+            .await?;
+            assert_eq!(searched.len(), 1, "an edit leaves one record: {searched:?}");
+            if searched[0]["memory_id"] != memory_id.as_str() {
+                unmet.push(format!(
+                    "a search after the edit of {named} names another id: {}",
+                    searched[0]["memory_id"]
+                ));
+            }
+        }
+
+        assert!(unmet.is_empty(), "{unmet:#?}");
+        Ok(())
+    }
+
     /// Dispatch one `memory` call in a run whose requester is `requester`.
     async fn call_memory_tool_for(
         dispatcher: &Arc<dyn AgentToolDispatcher>,

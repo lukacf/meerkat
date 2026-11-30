@@ -205,8 +205,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `op_sources`: `Map<String, OperationSource>`
 - `op_starter_jobs`: `Map<String, String>`
 - `op_starter_work`: `Map<String, StarterWorkKind>`
-- `op_starter_delivery_offered`: `Option<String>`
-- `op_starter_delivery_committed`: `Option<String>`
+- `op_starter_delivery_refused`: `Set<String>`
 - `op_peer_ready`: `Map<String, Bool>`
 - `op_progress_counts`: `Map<String, u64>`
 - `active_op_count`: `u64`
@@ -951,8 +950,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyOperationStarterResume`(operation_id: String)
 - `ReserveStarterJobEndedTurn`(runtime_running: Bool)
 - `SettleStarterJobEndedTurnReservation`(reservation: u64, committed: Bool)
-- `OfferOperationStarterDelivery`(operation_id: String)
-- `SettleOperationStarterDeliveryOffer`(operation_id: String, committed: Bool)
 - `ReleaseOperationStarterDelivery`(operation_id: String)
 
 ## Signals
@@ -16441,121 +16438,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `holds_a_place`
 - To: `Running`
 
-### `OfferOperationStarterDeliveryIdle`
-- From: `Idle`
-- On: `OfferOperationStarterDelivery`(operation_id)
-- Guards:
-  - `holds_starter_fact`
-  - `work_retained`
-  - `end_its_attempt_observed_and_not_taken`
-- To: `Idle`
-
-### `OfferOperationStarterDeliveryAttached`
-- From: `Attached`
-- On: `OfferOperationStarterDelivery`(operation_id)
-- Guards:
-  - `holds_starter_fact`
-  - `work_retained`
-  - `end_its_attempt_observed_and_not_taken`
-- To: `Attached`
-
-### `OfferOperationStarterDeliveryRunning`
-- From: `Running`
-- On: `OfferOperationStarterDelivery`(operation_id)
-- Guards:
-  - `holds_starter_fact`
-  - `work_retained`
-  - `end_its_attempt_observed_and_not_taken`
-- To: `Running`
-
-### `OfferOperationStarterDeliveryRetired`
-- From: `Retired`
-- On: `OfferOperationStarterDelivery`(operation_id)
-- Guards:
-  - `holds_starter_fact`
-  - `work_retained`
-  - `end_its_attempt_observed_and_not_taken`
-- To: `Retired`
-
-### `OfferOperationStarterDeliveryStopped`
-- From: `Stopped`
-- On: `OfferOperationStarterDelivery`(operation_id)
-- Guards:
-  - `holds_starter_fact`
-  - `work_retained`
-  - `end_its_attempt_observed_and_not_taken`
-- To: `Stopped`
-
-### `SettleOperationStarterDeliveryOfferCommittedIdle`
-- From: `Idle`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `committed`
-- To: `Idle`
-
-### `SettleOperationStarterDeliveryOfferCommittedAttached`
-- From: `Attached`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `committed`
-- To: `Attached`
-
-### `SettleOperationStarterDeliveryOfferCommittedRunning`
-- From: `Running`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `committed`
-- To: `Running`
-
-### `SettleOperationStarterDeliveryOfferCommittedRetired`
-- From: `Retired`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `committed`
-- To: `Retired`
-
-### `SettleOperationStarterDeliveryOfferCommittedStopped`
-- From: `Stopped`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `committed`
-- To: `Stopped`
-
-### `SettleOperationStarterDeliveryOfferWithdrawnIdle`
-- From: `Idle`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `not_committed`
-- To: `Idle`
-
-### `SettleOperationStarterDeliveryOfferWithdrawnAttached`
-- From: `Attached`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `not_committed`
-- To: `Attached`
-
-### `SettleOperationStarterDeliveryOfferWithdrawnRunning`
-- From: `Running`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `not_committed`
-- To: `Running`
-
-### `SettleOperationStarterDeliveryOfferWithdrawnRetired`
-- From: `Retired`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `not_committed`
-- To: `Retired`
-
-### `SettleOperationStarterDeliveryOfferWithdrawnStopped`
-- From: `Stopped`
-- On: `SettleOperationStarterDeliveryOffer`(operation_id, committed)
-- Guards:
-  - `not_committed`
-- To: `Stopped`
-
 ### `ReleaseOperationStarterDeliveryIdle`
 - From: `Idle`
 - On: `ReleaseOperationStarterDelivery`(operation_id)
@@ -16839,7 +16721,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `no_delivery_named_or_no_resume_owed`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Idle`
 
@@ -16849,7 +16731,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `no_delivery_named_or_no_resume_owed`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Attached`
 
@@ -16859,7 +16741,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `no_delivery_named_or_no_resume_owed`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Running`
 
@@ -16869,7 +16751,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `no_delivery_named_or_no_resume_owed`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Retired`
 
@@ -16879,7 +16761,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `no_delivery_named_or_no_resume_owed`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `EvictCompletedRecord`
 - To: `Stopped`
 
@@ -16889,7 +16771,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `delivery_named`
+  - `delivery_not_refused`
   - `holds_starter_fact`
   - `work_retained`
   - `end_its_attempt_observed_and_not_taken`
@@ -16902,7 +16784,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `delivery_named`
+  - `delivery_not_refused`
   - `holds_starter_fact`
   - `work_retained`
   - `end_its_attempt_observed_and_not_taken`
@@ -16915,7 +16797,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `delivery_named`
+  - `delivery_not_refused`
   - `holds_starter_fact`
   - `work_retained`
   - `end_its_attempt_observed_and_not_taken`
@@ -16928,7 +16810,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `delivery_named`
+  - `delivery_not_refused`
   - `holds_starter_fact`
   - `work_retained`
   - `end_its_attempt_observed_and_not_taken`
@@ -16941,7 +16823,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
-  - `delivery_named`
+  - `delivery_not_refused`
   - `holds_starter_fact`
   - `work_retained`
   - `end_its_attempt_observed_and_not_taken`

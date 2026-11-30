@@ -3446,8 +3446,6 @@ runtime_internal_inputs!(
         ClassifyOperationStarterResume,
         ReserveStarterJobEndedTurn,
         SettleStarterJobEndedTurnReservation,
-        OfferOperationStarterDelivery,
-        SettleOperationStarterDeliveryOffer,
         ReleaseOperationStarterDelivery,
         ClassifyOperationDurability,
         ClassifyRecoveredInputDurability,

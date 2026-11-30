@@ -7229,9 +7229,6 @@ struct EndedStarterJob {
     /// The job's completion-feed sequence: the order the wake hands ends
     /// over in, and how far its cursors move.
     seq: meerkat_core::completion_feed::CompletionSeq,
-    /// The registry's operation the job is: what the wake names when it
-    /// offers the job's end to the retained-work carrier.
-    operation_id: meerkat_core::ops::OperationId,
     display_name: String,
     job_id: String,
     status: meerkat_core::event::BackgroundJobTerminalStatus,
@@ -7260,7 +7257,6 @@ fn ended_starter_job(
     }
     EndedStarterJob {
         seq: entry.seq,
-        operation_id: entry.operation_id.clone(),
         display_name: entry.display_name.clone(),
         job_id,
         status: meerkat_core::event::BackgroundJobTerminalStatus::from_terminal_outcome(
@@ -7375,22 +7371,11 @@ enum RetainedHandOver {
 /// failed hand-over takes the same place and not a second one). Without a
 /// carrier, and at the bound, the ordinary notice-only continuation is
 /// offered, which a governed runtime refuses as before.
-///
-/// Before the carrier is asked, the wake names the end it offers on the
-/// registry that holds the job's starter fact, and after the carrier
-/// answered it settles that offer with the one fact it read: a delivery of
-/// this end is committed, or none is. From the offer until a turn takes the
-/// end or the delivery owner refuses the row, the registry's bounded
-/// retention of ended operations does not take the operation, so the
-/// delivery owner can still confirm the committed row with it. A registry
-/// that does not take the offer holds no such end any more: the carrier is
-/// not asked, and the wake asks again.
 async fn hand_over_retained_starter_job_end(
     driver: &crate::meerkat_machine::SharedDriver,
     ended: Vec<EndedStarterJob>,
     carrier: Option<Arc<dyn crate::starter_job_end::StarterJobEndCarrier>>,
     session_id: &meerkat_core::types::SessionId,
-    registry: Option<&dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry>,
 ) -> RetainedHandOver {
     use crate::starter_job_end::StarterJobEndDelivery;
     async fn offer_ordinary_wake(driver: &crate::meerkat_machine::SharedDriver) -> bool {
@@ -7432,32 +7417,22 @@ async fn hand_over_retained_starter_job_end(
     };
     let seq = job.seq;
     let job_id = job.job_id.clone();
-    let operation_id = job.operation_id.clone();
-    let offered = match registry {
-        Some(registry) => registry
-            .offer_operation_starter_delivery(&operation_id)
-            .map_err(|error| format!("the registry did not take the offer of its end: {error}")),
-        None => Ok(()),
-    };
     let record = starter_job_record(job);
-    let delivered = match offered {
-        Ok(()) => match crate::starter_job_end::starter_job_end_result_digest(&record) {
-            Ok(result_digest) => {
-                carrier
-                    .deliver(
-                        session_id,
-                        crate::starter_job_end::StarterJobEnd {
-                            job_id: job_id.clone(),
-                            record,
-                            retained_work,
-                            result_digest,
-                        },
-                    )
-                    .await
-            }
-            Err(error) => Err(format!("its record could not be digested: {error}")),
-        },
-        Err(error) => Err(error),
+    let delivered = match crate::starter_job_end::starter_job_end_result_digest(&record) {
+        Ok(result_digest) => {
+            carrier
+                .deliver(
+                    session_id,
+                    crate::starter_job_end::StarterJobEnd {
+                        job_id: job_id.clone(),
+                        record,
+                        retained_work,
+                        result_digest,
+                    },
+                )
+                .await
+        }
+        Err(error) => Err(format!("its record could not be digested: {error}")),
     };
     // Whether this wake committed a new delivery (one governed turn comes
     // of it), and what the wake does next.
@@ -7474,21 +7449,6 @@ async fn hand_over_retained_starter_job_end(
             (false, RetainedHandOver::AskAgain)
         }
     };
-    // The wake settles its offer on the registry: a delivery of this end
-    // is committed (by this wake or by an earlier attempt), or none is.
-    if let Some(registry) = registry {
-        let delivery_committed = matches!(outcome, RetainedHandOver::Through(_));
-        if let Err(error) =
-            registry.settle_operation_starter_delivery_offer(&operation_id, delivery_committed)
-        {
-            tracing::warn!(
-                %job_id,
-                %error,
-                delivery_committed,
-                "the offer of a starter job's end was not settled on its registry"
-            );
-        }
-    }
     // The wake settles the reservation it opened: kept when it committed,
     // given back when it did not.
     let settled = {
@@ -7648,7 +7608,6 @@ async fn maybe_inject_feed_wake(
             ended,
             carrier,
             &authority_binding.session_id,
-            Some(registry),
         )
         .await
         {
@@ -16684,7 +16643,6 @@ mod tests {
         ends.iter()
             .map(|(job_id, seq)| EndedStarterJob {
                 seq: *seq,
-                operation_id: meerkat_core::ops::OperationId::new(),
                 display_name: "shell background job".to_string(),
                 job_id: (*job_id).to_string(),
                 status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
@@ -16710,7 +16668,6 @@ mod tests {
             retained_ends(ends),
             Some(Arc::clone(carrier) as Arc<dyn crate::starter_job_end::StarterJobEndCarrier>),
             &SessionId::new(),
-            None,
         )
         .await
     }
@@ -16821,7 +16778,6 @@ mod tests {
                 batch_ended_starter_jobs(&batch, through, &registry),
                 Some(Arc::clone(&carrier) as Arc<dyn crate::starter_job_end::StarterJobEndCarrier>),
                 &session,
-                Some(&registry),
             )
             .await
         };
@@ -16945,8 +16901,7 @@ mod tests {
                 &driver,
                 retained_ends(&[("x", 1)]),
                 None,
-                &SessionId::new(),
-                None
+                &SessionId::new()
             )
             .await,
             RetainedHandOver::Ordinary(true)

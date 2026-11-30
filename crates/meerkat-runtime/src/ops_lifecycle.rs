@@ -1253,11 +1253,12 @@ impl ShellState {
         }
 
         // FIFO retention + eviction. The generated machine answers for each
-        // candidate, oldest first: evicted, or held because the delivery of
-        // its end is offered or committed and its resume is still owed. A
-        // held operation is passed over with its record and its retained
-        // work, and does not count toward the bound; the machine names at
-        // most two operations, so at most two stay past it.
+        // candidate, oldest first: evicted, or held because the resume of
+        // its starting run's retained work is still owed for its end (and
+        // the delivery owner has not refused it). A held operation is
+        // passed over with its record and its retained work, and does not
+        // count toward the bound: the registration's retained starter jobs
+        // whose end no turn has taken stay past it, and nothing else.
         self.completed_order.push_back(id.clone());
         let mut held = 0;
         while self.completed_order.len() > self.max_completed + held {
@@ -1292,8 +1293,8 @@ impl ShellState {
     }
 
     /// Ask the generated machine to evict the ended operation `id`. `true`
-    /// when it was evicted, `false` when the machine holds it (the delivery
-    /// of its end is offered or committed and its resume is still owed).
+    /// when it was evicted, `false` when the machine holds it (the resume of
+    /// its starting run's retained work is still owed for its end).
     fn evict_completed_unless_held(&mut self, id: &OperationId) -> Result<bool, OpsLifecycleError> {
         let operation_id_key = mm_dsl::OperationId::from_domain(id).0;
         let effects = self.dsl_apply_with_effects(
@@ -2170,8 +2171,9 @@ impl ShellState {
         epoch_id: meerkat_core::RuntimeEpochId,
         _cursor_state: &meerkat_core::EpochCursorState,
     ) -> Result<PersistedOpsSnapshot, OpsLifecycleError> {
-        // An operation kept past the retention bound (the delivery of its
-        // end is offered or committed) is stored as evicted, and its feed
+        // An operation kept past the retention bound (the resume of its
+        // starting run's retained work is still owed) is stored as evicted,
+        // and its feed
         // row as dropped: a restart keeps no retained work, so the recovered
         // registry would release it at once, and the stored form stays the
         // one a registry with no such operation writes.
@@ -3076,10 +3078,11 @@ impl RuntimeOpsLifecycleRegistry {
     }
 
     /// The delivery owner refused the committed delivery of the starter job
-    /// `job_id`'s end for good: the registration no longer names it, so the
+    /// `job_id`'s end for good: no resume is owed for it any more, so the
     /// bounded retention of ended operations takes the operation in its
-    /// turn. A job this registration holds no retained starter fact for
-    /// names nothing, and nothing is done.
+    /// turn. The registration's resume classifier is not touched. For a job
+    /// this registration holds no retained starter fact for, nothing is
+    /// done.
     pub fn release_starter_job_end_delivery(&self, job_id: &str) -> Result<(), OpsLifecycleError> {
         let mut state = self.write_state()?;
         let named: Option<OperationId> = {
@@ -3956,29 +3959,6 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         id: &OperationId,
     ) -> Result<Option<meerkat_core::retained_work::RetainedWorkIdentity>, OpsLifecycleError> {
         self.write_state()?.operation_starter_resume(id)
-    }
-
-    fn offer_operation_starter_delivery(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
-        self.write_state()?.dsl_apply(
-            mm_dsl::MeerkatMachineInput::OfferOperationStarterDelivery {
-                operation_id: mm_dsl::OperationId::from_domain(id).0,
-            },
-            "OfferOperationStarterDelivery",
-        )
-    }
-
-    fn settle_operation_starter_delivery_offer(
-        &self,
-        id: &OperationId,
-        committed: bool,
-    ) -> Result<(), OpsLifecycleError> {
-        self.write_state()?.dsl_apply(
-            mm_dsl::MeerkatMachineInput::SettleOperationStarterDeliveryOffer {
-                operation_id: mm_dsl::OperationId::from_domain(id).0,
-                committed,
-            },
-            "SettleOperationStarterDeliveryOffer",
-        )
     }
 
     fn settle_operation_starter_job(

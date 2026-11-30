@@ -702,32 +702,6 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         Ok(None)
     }
 
-    /// Name the ended starter job whose end is about to be offered to the
-    /// retained-work carrier. The caller states only that it is about to
-    /// ask the carrier; the registry's generated machine takes the offer
-    /// only for an end its resume classifier answers yes for, and from then
-    /// the bounded retention of ended operations keeps the operation while
-    /// that answer stands. An error means no offer was taken, and the caller
-    /// does not ask the carrier.
-    ///
-    /// The provided answer takes nothing and is `Ok`.
-    fn offer_operation_starter_delivery(&self, _id: &OperationId) -> Result<(), OpsLifecycleError> {
-        Ok(())
-    }
-
-    /// Settle the offer of [`Self::offer_operation_starter_delivery`] with
-    /// the one fact the caller read from the carrier: a delivery of this
-    /// end is committed (`true`: now, or by an earlier attempt), or none is.
-    ///
-    /// The provided answer does nothing and is `Ok`.
-    fn settle_operation_starter_delivery_offer(
-        &self,
-        _id: &OperationId,
-        _committed: bool,
-    ) -> Result<(), OpsLifecycleError> {
-        Ok(())
-    }
-
     /// Tell the registry which end is about to be applied to an operation
     /// and who applies it. The producer calls it before every end it applies
     /// and states only what it read: the kind of end and the applier. The

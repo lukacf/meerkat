@@ -1563,6 +1563,13 @@ printf '\377\376\000\001' > "${root}/Cargo.toml"
 pair_refused "a root manifest that is not UTF-8 text" 1 "$root" \
   "the root manifest cannot be read as a workspace manifest (it is not UTF-8 text: "
 pair_silent_of "a root manifest that is not UTF-8 text" "it is not TOML" "conflict markers"
+#     So is a module lock that is not UTF-8, and not "not valid JSON".
+root="$(pair_root lock-not-text)"
+printf '\377\376\000\001' > "${root}/MODULE.bazel.lock"
+pair_refused "a module lock that is not UTF-8 text" 1 "$root" \
+  "MODULE.bazel.lock: module lockfile is not UTF-8 text: " \
+  "Nothing else was checked. Put back a module lock that an evaluation wrote"
+pair_silent_of "a module lock that is not UTF-8 text" "is not valid JSON"
 
 # 41. The accepted line names the module lock's path. A character of the
 #     path that the output's encoding cannot write is printed as an escape;

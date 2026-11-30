@@ -106,9 +106,10 @@ the module lock is accepted treats every nonzero status as a refusal.
      back a module lock that an evaluation wrote.
   1  Any other refusal, with nothing judged out of date. Something could not
      be read, so a part of the check was not made: the module lock is
-     missing, is not JSON, writes a key twice, has another shape, is nested
-     deeper than the parser reads, holds a value the parser does not
-     convert, or records a path that cannot be one; MODULE.bazel, the root
+     missing, is not UTF-8 text, is not JSON, writes a key twice, has another
+     shape, is nested deeper than the parser reads, holds a value the parser
+     does not convert, or records a path that cannot be one; MODULE.bazel,
+     the root
      Cargo.toml, a recorded input or a Cargo lockfile cannot be read, the
      members of the workspace cannot be found (a directory that may not be
      listed or searched, a member pattern this check does not read), or a
@@ -686,8 +687,13 @@ def main() -> int:
         print(f"{lock_path}: module lockfile is missing", file=sys.stderr)
         print("  Restore it (git restore MODULE.bazel.lock), or write it: make buildbuddy-lock-update", file=sys.stderr)
         return REFUSED
-    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+    except json.JSONDecodeError as error:
         print(f"{lock_path}: module lockfile is not valid JSON: {error}", file=sys.stderr)
+        print(restore, file=sys.stderr)
+        return REFUSED
+    except UnicodeDecodeError as error:
+        # Its own words, as for a root manifest that is not UTF-8.
+        print(f"{lock_path}: module lockfile is not UTF-8 text: {error}", file=sys.stderr)
         print(restore, file=sys.stderr)
         return REFUSED
     except LockRefused as error:

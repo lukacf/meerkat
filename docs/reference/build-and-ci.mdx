@@ -185,7 +185,8 @@ The offline gate (`make verify-bazel-module-lock-inputs`,
 - what it cannot read: a module lock that is missing, is not JSON, writes a
   key twice in one object, has another shape (as far as the gate reads it:
   the attributes of another extension's repositories are not its business),
-  is nested deeper than the parser reads
+  is nested deeper than the parser reads, holds a value the parser does not
+  convert
   or records a path that cannot be one; `MODULE.bazel`, the root
   `Cargo.toml`, a member directory, a recorded input or a Cargo lockfile
   that cannot be read; and a `workspace.members` pattern with a wildcard

@@ -57,6 +57,12 @@ impl MonitorStartTool {
     ) -> Result<ToolOutput, BuiltinToolError> {
         let input: MonitorStartInput = serde_json::from_value(args)
             .map_err(|error| BuiltinToolError::invalid_args(error.to_string()))?;
+        if input.stdin.is_some() {
+            return Err(BuiltinToolError::invalid_args(
+                "monitor_start takes no stdin: a monitor's command reads end of input. \
+                 Put the script in `command`, or write it to a file and have the command run it.",
+            ));
+        }
         let timeout_secs = input
             .timeout_secs
             .unwrap_or(self.config.default_timeout_secs);
@@ -231,6 +237,12 @@ struct MonitorStartInput {
     notification_window_ms: Option<u64>,
     #[serde(default)]
     max_retained_diagnostic_bytes: Option<usize>,
+    /// Not an argument of this tool, and not in its schema. The shell tool
+    /// takes `stdin`; a monitor does not. It is read here only so that a
+    /// call that names it is refused instead of losing it without a word.
+    #[serde(default)]
+    #[schemars(skip)]
+    stdin: Option<Value>,
 }
 
 #[async_trait]

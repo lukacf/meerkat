@@ -595,3 +595,108 @@ fn round_trip(control_a: &str, control_b: &str) -> Result<(), PortTaken> {
     gateway_b.shutdown_and_reap();
     Ok(())
 }
+
+/// The most bytes one request to another gateway's control listener takes.
+const CONTROL_FRAME_BYTES: u64 = 64 * 1024;
+
+/// A `meta/cross_mob/send` whose content does not fit one request to the
+/// other gateway is refused as too large, with the limit and the request's
+/// size, and the same door still carries a content that fits.
+#[test]
+fn a_cross_mob_send_over_one_control_request_is_refused_as_too_large() {
+    on_two_control_ports(send_over_one_control_request);
+}
+
+fn send_over_one_control_request(control_a: &str, control_b: &str) -> Result<(), PortTaken> {
+    let state_a = tempfile::tempdir().expect("state dir a");
+    let state_b = tempfile::tempdir().expect("state dir b");
+    let keys_a = GatewayPeerKeys::load_or_create(state_a.path()).expect("gateway A keys");
+    let keys_b = GatewayPeerKeys::load_or_create(state_b.path()).expect("gateway B keys");
+    let contacts_a = format!(
+        "[mobs]\n\"two-proc-b\" = {{ transport = \"{control_b}\", pubkey = \"{}\" }}\n",
+        keys_b.pubkey_b64()
+    );
+    let contacts_b = format!(
+        "[mobs]\n\"two-proc-a\" = {{ transport = \"{control_a}\", pubkey = \"{}\" }}\n",
+        keys_a.pubkey_b64()
+    );
+    let grants_a = format!(
+        "[control_grants.gateway-b]\npubkey = \"{}\"\nverbs = [\"lookup_member\", \"inject\"]\nmembers = [\"alice\"]\n",
+        keys_b.pubkey_b64()
+    );
+    let grants_b = format!(
+        "[control_grants.gateway-a]\npubkey = \"{}\"\nverbs = [\"lookup_member\", \"inject\"]\nmembers = [\"bob\"]\n",
+        keys_a.pubkey_b64()
+    );
+    let mut gateway_a = boot(
+        "A",
+        state_a.path(),
+        MOB_A,
+        control_a,
+        &contacts_a,
+        &grants_a,
+    )?;
+    let mut gateway_b = boot(
+        "B",
+        state_b.path(),
+        MOB_B,
+        control_b,
+        &contacts_b,
+        &grants_b,
+    )?;
+    spawn_member(&mut gateway_a, "alice");
+    spawn_member(&mut gateway_b, "bob");
+    // The answer is read whether it is a result or an error: the row judges
+    // the refusal itself.
+    let send = |gateway: &mut Gateway, label: &str, content: String| {
+        gateway.exchange(
+            label,
+            "meta/cross_mob/send",
+            json!({
+                "from_member_id": "alice",
+                "remote_member_id": "bob",
+                "remote_mob_id": "two-proc-b",
+                "content": content,
+            }),
+            RPC_TIMEOUT,
+        )
+    };
+
+    let over = usize::try_from(CONTROL_FRAME_BYTES).expect("a frame's size") + 1024;
+    let response = send(&mut gateway_a, "send-over-one-request", "a".repeat(over));
+
+    let error = &response["error"];
+    assert!(
+        response["result"].is_null() && error.is_object(),
+        "[A] a content over one control request is refused"
+    );
+    assert_eq!(
+        (error["code"].as_i64(), error["data"]["kind"].as_str()),
+        (Some(-32602), Some("request_too_large")),
+        "[A] the refusal is typed: code {} data {} message {}",
+        error["code"],
+        error["data"],
+        error["message"]
+    );
+    assert_eq!(
+        error["data"]["limit_bytes"].as_u64(),
+        Some(CONTROL_FRAME_BYTES)
+    );
+    assert!(
+        error["data"]["actual_bytes"]
+            .as_u64()
+            .is_some_and(|actual| actual > CONTROL_FRAME_BYTES),
+        "[A] the refusal carries the request's size: {}",
+        error["data"]
+    );
+
+    let response = send(&mut gateway_a, "send-that-fits", MARKER_A_TO_B.to_string());
+    assert!(
+        response["result"]["session_id"].is_string(),
+        "[A] the door still carries a content that fits: {response}"
+    );
+
+    gateway_a.shutdown_and_reap();
+    gateway_b.shutdown_and_reap();
+    Ok(())
+}

@@ -1031,6 +1031,240 @@ mod tests {
         }
     }
 
+    /// [`call`], with the tool's result.
+    async fn call_json(
+        tools: &Arc<dyn AgentToolDispatcher>,
+        name: &'static str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        let raw = serde_json::value::RawValue::from_string(args.to_string()).unwrap();
+        let outcome = tools
+            .dispatch(ToolCallView {
+                id: "composed-standing-row",
+                name,
+                args: &raw,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        serde_json::from_str(&outcome.result.text_content()).expect("a json tool result")
+    }
+
+    /// The mob `launch` with its planner, and the quiet mob `helper` the
+    /// planner created with its own tool and seated one member in. Answers
+    /// once the launch's mob stands `idle` through the composed read.
+    async fn planner_owning_a_quiet_helper(
+        state: &Arc<MobMcpState>,
+        launch: &str,
+        helper: &str,
+    ) -> (MobId, MobId) {
+        let launch = state
+            .mob_create_definition(definition(launch))
+            .await
+            .expect("create the launch's mob");
+        state
+            .mob_spawn(
+                &launch,
+                ProfileName::from("worker"),
+                AgentIdentity::from("planner"),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                Some(meerkat_mob::MobBackendKind::Session),
+                None,
+            )
+            .await
+            .expect("seat the planner");
+        let planner = state
+            .handle_for(&launch)
+            .await
+            .expect("the launch's handle")
+            .resolve_bridge_session_id(&AgentIdentity::from("planner"))
+            .await
+            .expect("the planner's session");
+        let tools: Arc<dyn AgentToolDispatcher> = Arc::new(crate::AgentMobToolSurface::new(
+            Arc::clone(state),
+            None,
+            meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
+                .expect("generated authority"),
+            "claude-sonnet-4-5".to_string(),
+            planner.clone(),
+            None,
+            None,
+            None,
+        ));
+        let tools = tools
+            .bind_ops_lifecycle(
+                Arc::new(meerkat_runtime::ops_lifecycle::RuntimeOpsLifecycleRegistry::new()),
+                planner,
+            )
+            .expect("bind ops lifecycle")
+            .into_dispatcher();
+        let helper = MobId::from(helper);
+        call(
+            &tools,
+            "mob_create",
+            json!({ "definition": {
+                "id": helper.as_str(),
+                "profiles": { "worker": {
+                    "model": "claude-sonnet-4-5",
+                    "tools": { "comms": true },
+                } },
+            } }),
+        )
+        .await;
+        call(
+            &tools,
+            "mob_spawn_member",
+            json!({
+                "mob_id": helper.as_str(),
+                "profile": "worker",
+                "member_id": "helper-one",
+                "runtime_mode": "turn_driven",
+            }),
+        )
+        .await;
+        composed_idle(state, &launch, "the planner owns a quiet helper mob").await;
+        (launch, helper)
+    }
+
+    /// The mob tools of a session that is no member of any mob and manages
+    /// each of `mobs` as it runs now.
+    async fn tools_managing(
+        state: &Arc<MobMcpState>,
+        mobs: &[&MobId],
+    ) -> Arc<dyn AgentToolDispatcher> {
+        let mut authority =
+            meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
+                .expect("generated authority");
+        for mob in mobs {
+            let incarnation = state
+                .handle_for(mob)
+                .await
+                .expect("the mob's handle")
+                .live_incarnation();
+            authority = meerkat_runtime::mob_operator_authority::grant_manage_mob(
+                &authority,
+                mob.as_str(),
+                incarnation,
+            )
+            .expect("grant manage scope");
+        }
+        Arc::new(crate::AgentMobToolSurface::new(
+            Arc::clone(state),
+            None,
+            authority,
+            "claude-sonnet-4-5".to_string(),
+            SessionId::new(),
+            None,
+            None,
+            None,
+        ))
+    }
+
+    /// A LATE COMPOSED ANSWER IS UNKNOWN WITH THE TIMED-OUT CAUSE AND NO
+    /// COUNTS. The bound of a standing read covers every read of one
+    /// answer, the reads of the mobs below included. A composed read of a
+    /// quiet planner's mob is parked between its two rounds and never
+    /// released in time: `mob/standing` answers at its bound, `unknown`
+    /// with exactly `observation_timed_out`, no counts and no mark, and
+    /// nothing of the mob's own observation, which the read already held.
+    /// The tool that carries a standing answers the same words, with the
+    /// sentence of a read that was not answered in time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_composed_read_that_is_late_answers_unknown_with_the_timed_out_cause() {
+        // How long the row waits for an answer that is due after five
+        // seconds. A fixed time, not derived from the bound it checks.
+        let patience = Duration::from_secs(20);
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = runtime_backed_state(root.path());
+        let (launch, helper) =
+            planner_owning_a_quiet_helper(&state, "composed-late", "composed-late-helper").await;
+
+        // `mob/standing`, parked between its rounds.
+        let hold = Arc::new(crate::InsertHold::default());
+        test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
+        let asked = std::time::Instant::now();
+        let late = tokio::time::timeout(patience, state.mob_standing(&launch))
+            .await
+            .expect("mob/standing answers at its bound while its read is parked")
+            .expect("the surface answers");
+        let waited = asked.elapsed();
+        assert!(
+            hold.reached.load(std::sync::atomic::Ordering::SeqCst),
+            "the read was parked between its rounds"
+        );
+        let late = json!(late);
+        println!("ROW mob/standing, the composed read late (answered after {waited:?}): {late}");
+        assert_eq!(
+            late,
+            json!({
+                "mob_id": launch.as_str(),
+                "standing": "unknown",
+                "causes": ["observation_timed_out"],
+            })
+        );
+        assert!(
+            waited >= Duration::from_secs(5),
+            "answered at the bound of five seconds, not before: {waited:?}"
+        );
+
+        // The tool, for a caller that manages both mobs: composed when the
+        // read is in time, the same late answer when it is not.
+        let tools = tools_managing(&state, &[&launch, &helper]).await;
+        let asks = json!({ "mob_id": launch.as_str(), "include_standing": true });
+        let in_time = tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let listed = call_json(&tools, "mob_list_members", asks.clone()).await;
+                if listed["standing"]["standing"] == json!("idle") {
+                    break listed;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the tool's composed read answers idle when nothing parks it");
+        assert!(
+            in_time["standing"]["composed"].is_object(),
+            "the tool's read is the composed one: {in_time}"
+        );
+
+        let hold = Arc::new(crate::InsertHold::default());
+        test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
+        let asked = std::time::Instant::now();
+        let listed = tokio::time::timeout(
+            patience,
+            call_json(&tools, "mob_list_members", asks.clone()),
+        )
+        .await
+        .expect("the tool answers at the bound while its read is parked");
+        let waited = asked.elapsed();
+        assert!(
+            hold.reached.load(std::sync::atomic::Ordering::SeqCst),
+            "the tool's read was parked between its rounds"
+        );
+        let late = &listed["standing"];
+        println!("ROW the tool, the composed read late (answered after {waited:?}): {late}");
+        assert_eq!(late["standing"], json!("unknown"), "{late}");
+        assert_eq!(late["causes"], json!(["observation_timed_out"]), "{late}");
+        assert!(late.get("counts").is_none(), "{late}");
+        assert!(late.get("composed").is_none(), "{late}");
+        assert!(late.get("reason").is_none(), "{late}");
+        assert!(
+            late["sentence"]
+                .as_str()
+                .is_some_and(|sentence| sentence.contains("did not answer this read in time")),
+            "{late}"
+        );
+        assert!(
+            waited >= Duration::from_secs(5),
+            "answered at the bound of five seconds, not before: {waited:?}"
+        );
+
+        for (mob_id, handle) in state.mob_handles_snapshot().await.unwrap_or_default() {
+            if state.mob_destroy(&mob_id).await.is_err() {
+                let _ = handle.shutdown().await;
+            }
+        }
+    }
+
     /// The observation of a quiet running mob that read everything: a real
     /// actor's answer, with every part set to the value that reads idle.
     async fn quiet() -> MobIdleObservation {

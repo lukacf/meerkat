@@ -3049,6 +3049,18 @@ impl MeerkatMachine {
                 .await
             }
         };
+        // The retire ended the session for the peer records the machine
+        // held marked: what it made owed is sent now, while the wire the
+        // input came over may still stand. It is sent before the retire's
+        // own answer: a step that failed after the durable retire (the
+        // first error below) does not undo the retirement, and nothing else
+        // would send what it made owed. A registration that the archive
+        // itself loaded from the store has been removed above when no step
+        // failed: the pass then finds no registration and sends nothing.
+        // Such a registration holds no peer record, so nothing was owed
+        // for it.
+        self.send_owed_peer_end_answers_through_drain_runtime(&session_id)
+            .await;
         if let Some(error) = first_error {
             return Err(error);
         }

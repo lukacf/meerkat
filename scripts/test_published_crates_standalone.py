@@ -1357,6 +1357,7 @@ def workflow_census_steps():
         steps.append({
             "name": name,
             "if": member(r"^        if: (.*)$"),
+            "id": member(r"^        id: (.*)$"),
             "uses": member(r"^        uses: (.*)$"),
             "run": run.split() if run else None,
             "artifact": member(r"^          name: (.*)$"),
@@ -2296,8 +2297,17 @@ class CensusWorkflow(unittest.TestCase):
     ).split()
     OUT = "${{ runner.temp }}/standalone-census"
     PHASE_IF = "${{ matrix.shard == 'isolated' }}"
+    # The naive build: when the packaging step itself passed, whatever the
+    # upload after the packaging did, and not after a cancel.
+    NAIVE_IF = "${{ !cancelled() && matrix.shard == 'isolated' && steps.packaging.outcome == 'success' }}"
     LATER_PHASE_IF = "${{ !cancelled() && matrix.shard == 'isolated' }}"
     UPLOAD_IF = "${{ always() && matrix.shard == 'isolated' }}"
+    PACKAGING = "Standalone census, packaging (before phase 1)"
+    PACKAGING_UPLOAD = "Upload census parts after the packaging"
+    NAIVE = "Standalone census, phase 1 of 4 (naive build)"
+    LATER_PHASES = ["Standalone census, phase 2 of 4 (tests)",
+                    "Standalone census, phase 3 of 4 (standalone test names)",
+                    "Standalone census, phase 4 of 4 (workspace test names, report)"]
     # The steps every job of the matrix ran before the phases, in order.
     EVERY_JOBS_STEPS = ["Checkout", "Setup Rust", "Setup sccache", "Setup mold linker", "Cache cargo",
                         "Standalone census", "Upload census report"]
@@ -2323,7 +2333,8 @@ class CensusWorkflow(unittest.TestCase):
     def test_the_phases_are_guarded_to_the_isolated_job_and_the_other_jobs_run_what_they_ran(self):
         self.assertEqual(pcj.ISOLATED, "isolated")
         steps = workflow_census_steps()
-        confined = [step for step in steps if step["if"] in (self.PHASE_IF, self.LATER_PHASE_IF, self.UPLOAD_IF)]
+        confined = [step for step in steps
+                    if step["if"] in (self.PHASE_IF, self.NAIVE_IF, self.LATER_PHASE_IF, self.UPLOAD_IF)]
         others = [step for step in steps if step not in confined]
         # Every step the phases added runs in the isolated job alone.
         self.assertEqual(len(confined), 2 * len(pcs.CENSUS_STEPS))
@@ -2345,16 +2356,119 @@ class CensusWorkflow(unittest.TestCase):
         # later phases start whatever it was (only a cancelled job stops them).
         self.assertNotIn("continue-on-error", text)
         self.assertNotIn("|| true", text)
-        # The packaging and the naive build start only when what is before
-        # them passed: the one-step census does not build after a failed
-        # packaging either.
+        # The packaging starts only when what is before it passed, and the
+        # naive build only when the packaging step passed: the one-step
+        # census does not build after a failed packaging either.
         self.assertEqual([step["if"] for step in phases],
-                         [self.PHASE_IF, self.PHASE_IF, *[self.LATER_PHASE_IF] * 3])
+                         [self.PHASE_IF, self.NAIVE_IF, *[self.LATER_PHASE_IF] * 3])
         for step in phases:
             self.assertEqual(step["run"][: len(self.RUN)], self.RUN)
             self.assertEqual(len(step["run"]), len(self.RUN) + 2, "the jobs script is the step's whole command")
         # The gate is the one it was: it reads the census job's result.
         self.assertTrue(CENSUS_WORKFLOW.read_text().endswith(self.GATE))
+
+    @staticmethod
+    def started(steps, shard, failing=(), cancelled_before=None):
+        """The names of the census job's steps that start in the job of
+        `shard`, by the conditions the workflow states, when the steps named
+        in `failing` fail and every other step that starts passes, and the
+        run is cancelled before the step `cancelled_before`.
+
+        The conditions are evaluated as GitHub documents them: a condition
+        without a status function carries an implicit `success()`, true
+        while no earlier step failed and the run is not cancelled;
+        `always()` is true; `!cancelled()` is true unless the run was
+        cancelled; `steps.<id>.outcome` is the named earlier step's own
+        result (success, failure, or skipped when it did not start). This
+        is that documented behaviour written down, not a run of it; a
+        condition of another form fails the row, so a new form is modelled
+        before it is relied on."""
+        failed = cancelled = False
+        outcomes, started = {}, []
+        for step in steps:
+            cancelled = cancelled or step["name"] == cancelled_before
+            terms = []
+            if step["if"] is not None:
+                assert step["if"].startswith("${{") and step["if"].endswith("}}"), step["if"]
+                terms = [term.strip() for term in step["if"][3:-2].split("&&")]
+            starts = True
+            if not any(term in ("always()", "!cancelled()", "success()") for term in terms):
+                starts = not failed and not cancelled
+            for term in terms:
+                outcome = re.fullmatch(r"steps\.([a-z_]+)\.outcome == '(success|failure|skipped)'", term)
+                if term == "always()":
+                    value = True
+                elif term == "!cancelled()":
+                    value = not cancelled
+                elif term == "success()":
+                    value = not failed and not cancelled
+                elif term in ("matrix.shard == 'isolated'", "matrix.shard != 'isolated'"):
+                    value = (shard == "isolated") == ("==" in term)
+                elif outcome is not None:
+                    assert outcome.group(1) in outcomes, f"{step['name']} reads a step that is not before it: {term}"
+                    value = outcomes[outcome.group(1)] == outcome.group(2)
+                else:
+                    raise AssertionError(f"{step['name']}: a condition this row does not model: {term!r}")
+                starts = starts and value
+            result = "skipped"
+            if starts:
+                started.append(step["name"])
+                result = "failure" if step["name"] in failing else "success"
+                failed = failed or result == "failure"
+            if step["id"] is not None:
+                outcomes[step["id"]] = result
+        return started
+
+    def test_the_naive_build_starts_exactly_when_the_packaging_step_itself_passed(self):
+        text = "\n".join(self.lines())
+        steps = workflow_census_steps()
+        names = [step["name"] for step in steps]
+        for name in (self.PACKAGING, self.PACKAGING_UPLOAD, self.NAIVE, *self.LATER_PHASES):
+            self.assertIn(name, names)
+        # The packaging step is the one step with an id, and the naive build
+        # reads that step's own outcome. No step's failure is forgiven.
+        self.assertEqual({step["name"]: step["id"] for step in steps if step["id"] is not None},
+                         {self.PACKAGING: "packaging"})
+        self.assertEqual(steps[names.index(self.NAIVE)]["if"], self.NAIVE_IF)
+        self.assertNotIn("continue-on-error", text)
+
+        def isolated(**what):
+            return self.started(steps, pcj.ISOLATED, **what)
+
+        # Every step passes: the isolated job starts everything but the
+        # one-step census.
+        self.assertEqual(isolated(), [name for name in names if name != "Standalone census"])
+        # The upload after the packaging fails: the naive build still starts
+        # (on main no upload stood before the first build), and so do the
+        # later phases.
+        started = isolated(failing=[self.PACKAGING_UPLOAD])
+        self.assertIn(self.NAIVE, started)
+        self.assertEqual([name for name in self.LATER_PHASES if name in started], self.LATER_PHASES)
+        # The packaging fails: no naive build, as in the one-step census.
+        # Its upload runs, and the later phases start (and stop on the
+        # missing part: the census's own rows).
+        started = isolated(failing=[self.PACKAGING])
+        self.assertNotIn(self.NAIVE, started)
+        self.assertIn(self.PACKAGING_UPLOAD, started)
+        self.assertEqual([name for name in self.LATER_PHASES if name in started], self.LATER_PHASES)
+        # A setup step fails: neither the packaging nor the naive build.
+        started = isolated(failing=["Setup Rust"])
+        self.assertNotIn(self.PACKAGING, started)
+        self.assertNotIn(self.NAIVE, started)
+        # Cancelled after a packaging that passed: no command's phase starts,
+        # the uploads do.
+        started = isolated(cancelled_before=self.PACKAGING_UPLOAD)
+        self.assertIn(self.PACKAGING, started)
+        self.assertFalse([name for name in (self.NAIVE, *self.LATER_PHASES) if name in started])
+        self.assertIn(self.PACKAGING_UPLOAD, started)
+        self.assertIn("Upload census report", started)
+        # The naive build fails: the later phases still start.
+        started = isolated(failing=[self.NAIVE])
+        self.assertEqual([name for name in self.LATER_PHASES if name in started], self.LATER_PHASES)
+        # A numbered job starts the steps it always had, also when its
+        # census fails, and none of the isolated job's.
+        self.assertEqual(self.started(steps, "3"), self.EVERY_JOBS_STEPS)
+        self.assertEqual(self.started(steps, "3", failing=["Standalone census"]), self.EVERY_JOBS_STEPS)
 
     def test_a_phases_upload_is_named_as_a_part_and_only_the_last_step_uploads_the_report(self):
         text = "\n".join(self.lines())
@@ -2423,7 +2537,7 @@ class CensusWorkflow(unittest.TestCase):
                 # builds nothing after a failed packaging); a later command's
                 # phase also after a failed phase, as the one-step census
                 # runs its later commands after a failed one.
-                self.assertEqual(step["if"], self.PHASE_IF if number <= 1 else self.LATER_PHASE_IF)
+                self.assertEqual(step["if"], (self.PHASE_IF, self.NAIVE_IF)[number] if number <= 1 else self.LATER_PHASE_IF)
                 self.assertIsNone(step["uses"])
                 # After the phase whatever its outcome, and only in this job.
                 self.assertEqual(upload["if"], self.UPLOAD_IF)

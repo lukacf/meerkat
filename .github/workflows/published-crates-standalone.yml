@@ -104,8 +104,8 @@ jobs:
       # in the census's order and in one output directory: the packaging and
       # unpacking, then one step per command of the check; and it uploads
       # that directory's parts and logs after each. The check runs for
-      # hours, and a lost runner leaves no report (and its log may not be
-      # kept): with a step and an upload per piece of the work, the pieces
+      # hours, and a lost runner leaves no report: with a step and an
+      # upload per piece of the work, the pieces
       # that finished keep their exit codes and logs, and the job's steps
       # show which one was running: the packaging, or which command. Each
       # command's phase prints its command's output into the
@@ -116,15 +116,18 @@ jobs:
       # holds the lines printed up to then, also when the phase failed or
       # was stopped: the upload after the packaging carries the runner's
       # totals and its first lines. A lost runner uploads nothing more: what
-      # stays of its phase is the step's start time, and the earlier
-      # phases' uploads. The lines are the jobs script's own and not
+      # stays of its phase is whatever of the step's log was kept, and the
+      # earlier phases' uploads. The lines are the jobs script's own and not
       # scripts/ci-resource-readings.sh's, which prints into the step's log
       # only and has no load, no line at a phase's end and no kept file.
       # The five steps do the work of the one-step census in its order (the
       # same packaging, then the same four commands) and the
       # last writes the same census.json, which exists only when every part
       # does. A failed packaging fails its step, and the naive build then
-      # does not start, as it does not in the one-step census. A command's
+      # does not start, as it does not in the one-step census: the naive
+      # build starts exactly when the packaging step itself passed
+      # (`steps.packaging.outcome`), whatever the upload after the packaging
+      # did, and never after a cancel. A command's
       # phase fails when its command fails, so the job fails as it
       # does today; the later phases still run (`!cancelled()`), as the
       # one-step census runs its later commands after a failed one, and one
@@ -135,6 +138,7 @@ jobs:
       # scripts/test_published_crates_standalone.py holds the steps to the
       # census's phases.
       - name: Standalone census, packaging (before phase 1)
+        id: packaging
         if: ${{ matrix.shard == 'isolated' }}
         run: >-
           python3 scripts/published_crates_standalone_jobs.py run
@@ -156,7 +160,7 @@ jobs:
           retention-days: 30
 
       - name: Standalone census, phase 1 of 4 (naive build)
-        if: ${{ matrix.shard == 'isolated' }}
+        if: ${{ !cancelled() && matrix.shard == 'isolated' && steps.packaging.outcome == 'success' }}
         run: >-
           python3 scripts/published_crates_standalone_jobs.py run
           --job "${{ matrix.shard }}"

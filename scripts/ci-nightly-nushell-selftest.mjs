@@ -221,14 +221,30 @@ assert.ok(
 );
 let launches = 0;
 if (existsSync(resolve(root, COMPOSITE))) {
+  // The composite tests' Nushell launches find the program through one
+  // helper that fails the row where it is not on PATH. Every ignored row
+  // under the second prefix must call it for `nu`, so none can join the
+  // filter and pass without Nushell.
   const composite = read(COMPOSITE).split("\n");
   composite.forEach((line, index) => {
-    const name = /^\s*(?:async )?fn ([a-z0-9_]*nushell[a-z0-9_]*)\(/.exec(line)?.[1];
-    if (name && composite.slice(Math.max(0, index - 4), index).some((above) => above.includes("#[ignore"))) {
-      assert.match(name, /^a_nushell_launch_/, `an ignored Nushell row of the composite tests is under the filter's second prefix: ${name}`);
-      launches += 1;
-    }
+    const found = /^(\s*)(?:async )?fn ([a-z0-9_]*nushell[a-z0-9_]*)\(/.exec(line);
+    if (!found || !composite.slice(Math.max(0, index - 4), index).some((above) => above.includes("#[ignore"))) return;
+    const [, indent, name] = found;
+    assert.match(name, /^a_nushell_launch_/, `an ignored Nushell row of the composite tests is under the filter's second prefix: ${name}`);
+    const end = composite.findIndex((later, at) => at > index && later === `${indent}}`);
+    assert.ok(end > index, `the row's end is found: ${name}`);
+    assert.ok(
+      composite.slice(index + 1, end).some((inside) => inside.includes('program_on_path("nu")')),
+      `the row finds Nushell through the helper that fails without it: ${name}`,
+    );
+    launches += 1;
   });
+  if (launches > 0) {
+    assert.ok(
+      composite.join("\n").includes('fn program_on_path(name: &str) -> PathBuf {\n    which::which(name)\n        .unwrap_or_else(|_| panic!("this row launches `{name}`: put it on PATH for the run"))\n}'),
+      "the helper fails the row where the program is not on PATH",
+    );
+  }
 }
 console.log(
   `rows under the filter, by the sources: ${marked.length} of the shell tool (${guarded} take the Nushell guard, ${onSh} set sh), ` +

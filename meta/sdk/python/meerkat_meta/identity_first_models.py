@@ -731,12 +731,13 @@ class DispatchInput:
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> DispatchInput:
-        """Connector-origin dispatch, with both delivery keys or neither.
+        """Connector-origin dispatch, with the delivery keys as given.
 
-        Raises ValueError when only one delivery key is supplied.
+        The two keys go together, and the gateway judges that: it refuses
+        a dispatch that carries one without the other and delivers nothing.
+        Nothing is checked here, so an input may be built with one key and
+        completed before it is dispatched.
         """
-        if (correlation_id is None) != (idempotency_key is None):
-            raise ValueError("correlation_id and idempotency_key must be supplied together")
         return cls(
             content=content,
             origin="connector",

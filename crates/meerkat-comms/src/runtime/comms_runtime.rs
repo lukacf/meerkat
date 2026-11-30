@@ -1169,6 +1169,60 @@ impl CoreCommsRuntime for CommsRuntime {
         self.send_with_governed_origin(cmd, None).await
     }
 
+    /// The one answer for an accepted peer input that ended at this runtime
+    /// before a run finished with it. The machine names the peer it is owed
+    /// to and which end it was; the entry is claimed before the frame is
+    /// handed to the transport, so a send the transport refuses is not
+    /// repeated and nothing is sent later.
+    async fn send_peer_input_end_answer(
+        &self,
+        in_reply_to: meerkat_core::InteractionId,
+    ) -> Result<SendReceipt, SendError> {
+        let peer_handle = self.require_peer_interaction_authority("PeerInputEnded")?;
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(in_reply_to.0);
+        let Some(owed) = peer_handle.end_answer_owed(corr_id) else {
+            return Err(SendError::Validation(format!(
+                "no answer is owed for an ended input under corr_id {corr_id}"
+            )));
+        };
+        // A request's reply is handled as the request asked: the machine
+        // keeps the request's lane until the claim. A plain message has no
+        // lane on record and its answer waits in the queue lane.
+        let handling_mode = peer_handle
+            .inbound_handling_mode(corr_id)
+            .unwrap_or(meerkat_core::types::HandlingMode::Queue);
+        peer_handle
+            .end_answer_claimed(corr_id, owed.addressee)
+            .map_err(|err| {
+                SendError::Validation(format!(
+                    "DSL rejected PeerEndAnswerClaimed for corr_id {corr_id}: {err}"
+                ))
+            })?;
+        let send_outcome = self
+            .send_peer_command(
+                &PeerRoute::new(owed.addressee),
+                crate::types::MessageKind::Response {
+                    in_reply_to: in_reply_to.0,
+                    status: crate::Status::Failed,
+                    result: owed.outcome.answer_result(),
+                    blocks: None,
+                    content_taint: None,
+                    handling_mode: Some(handling_mode),
+                    objective_id: None,
+                },
+                None,
+                None,
+            )
+            .await?;
+        Ok(SendReceipt::PeerResponseSent {
+            envelope_id: send_outcome.envelope_id,
+            in_reply_to,
+            // As for every response: the transport write does not prove
+            // receiver admission.
+            delivery: meerkat_core::comms::PeerDeliveryOutcome::Queued,
+        })
+    }
+
     /// An in-process delivery `cmd` makes carries `governed_origin` to its
     /// receiver's queue unchanged; a delivery over a socket carries none.
     async fn send_with_governed_origin(
@@ -1244,9 +1298,12 @@ impl CoreCommsRuntime for CommsRuntime {
                 handling_mode,
                 objective_id,
                 in_reply_to,
-            } => self
-                .send_peer_command(
+            } => {
+                let envelope_id = Uuid::new_v4();
+                self.record_peer_message_sent(envelope_id, &to);
+                self.send_peer_command_with_id(
                     &to,
+                    envelope_id,
                     crate::types::MessageKind::Message {
                         body,
                         blocks,
@@ -1262,7 +1319,8 @@ impl CoreCommsRuntime for CommsRuntime {
                 .map(|outcome| SendReceipt::PeerMessageSent {
                     envelope_id: outcome.envelope_id,
                     delivery: outcome.delivery,
-                }),
+                })
+            }
             CommsCommand::IncarnationFencedPeerMessage {
                 to,
                 body,
@@ -1271,9 +1329,12 @@ impl CoreCommsRuntime for CommsRuntime {
                 handling_mode,
                 objective_id,
                 expected_recipient,
-            } => self
-                .send_peer_command(
+            } => {
+                let envelope_id = Uuid::new_v4();
+                self.record_peer_message_sent(envelope_id, &to);
+                self.send_peer_command_with_id(
                     &to,
+                    envelope_id,
                     crate::types::MessageKind::IncarnationFencedMessage {
                         body,
                         blocks,
@@ -1289,7 +1350,8 @@ impl CoreCommsRuntime for CommsRuntime {
                 .map(|outcome| SendReceipt::PeerMessageSent {
                     envelope_id: outcome.envelope_id,
                     delivery: outcome.delivery,
-                }),
+                })
+            }
             CommsCommand::PeerLifecycle { to, kind, params } => self
                 .send_peer_command(
                     &to,
@@ -2525,6 +2587,26 @@ impl CommsRuntime {
         &self,
     ) -> Option<Arc<dyn meerkat_core::handles::InteractionStreamHandle>> {
         self.interaction_stream_handle.read().clone()
+    }
+
+    /// Record with the session's machine the peer a plain message is sent
+    /// to, before its frame can leave: the record admits that peer's answer
+    /// if the message ends there before a run finished with it. A runtime without machine
+    /// authority, and a machine that does not take the record (an
+    /// unregistered session), send the message as before: the send never
+    /// waits on the record and is never refused for it.
+    fn record_peer_message_sent(&self, envelope_id: Uuid, to: &PeerRoute) {
+        let Some(peer_handle) = self.peer_interaction_handle() else {
+            return;
+        };
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(envelope_id);
+        if let Err(err) = peer_handle.message_sent(corr_id, to.peer_id) {
+            tracing::debug!(
+                error = %err,
+                corr_id = %corr_id,
+                "PeerInteractionHandle::message_sent not recorded; an answer for this send will be refused"
+            );
+        }
     }
 
     fn require_peer_interaction_authority(
@@ -6058,6 +6140,14 @@ mod tests {
             Mutex<HashMap<meerkat_core::PeerCorrelationId, meerkat_core::types::HandlingMode>>,
         inbound_requesters:
             Mutex<HashMap<meerkat_core::PeerCorrelationId, meerkat_core::comms::PeerId>>,
+        /// The answers owed for peer inputs that ended, and the claims made
+        /// of them, in order.
+        end_answers_owed:
+            Mutex<HashMap<meerkat_core::PeerCorrelationId, meerkat_core::OwedPeerEndAnswer>>,
+        end_answers_claimed:
+            Mutex<Vec<(meerkat_core::PeerCorrelationId, meerkat_core::comms::PeerId)>>,
+        /// The plain messages recorded as sent, in order.
+        messages_sent: Mutex<Vec<(meerkat_core::PeerCorrelationId, meerkat_core::comms::PeerId)>>,
         cleanup_observer:
             Mutex<Option<Arc<dyn meerkat_core::handles::PeerInteractionCleanupObserver>>>,
     }
@@ -6257,6 +6347,40 @@ mod tests {
             corr_id: meerkat_core::PeerCorrelationId,
         ) -> Option<meerkat_core::types::HandlingMode> {
             self.inbound_modes.lock().get(&corr_id).copied()
+        }
+
+        fn message_sent(
+            &self,
+            corr_id: meerkat_core::PeerCorrelationId,
+            addressee: meerkat_core::comms::PeerId,
+        ) -> Result<(), meerkat_core::handles::DslTransitionError> {
+            self.messages_sent.lock().push((corr_id, addressee));
+            Ok(())
+        }
+
+        fn end_answer_owed(
+            &self,
+            corr_id: meerkat_core::PeerCorrelationId,
+        ) -> Option<meerkat_core::OwedPeerEndAnswer> {
+            self.end_answers_owed.lock().get(&corr_id).copied()
+        }
+
+        fn end_answer_claimed(
+            &self,
+            corr_id: meerkat_core::PeerCorrelationId,
+            addressee: meerkat_core::comms::PeerId,
+        ) -> Result<(), meerkat_core::handles::DslTransitionError> {
+            let mut owed = self.end_answers_owed.lock();
+            if owed.get(&corr_id).map(|owed| owed.addressee) != Some(addressee) {
+                return Err(Self::guard_rejected(
+                    "PeerInteractionHandle::end_answer_claimed",
+                    corr_id,
+                ));
+            }
+            owed.remove(&corr_id);
+            self.inbound_modes.lock().remove(&corr_id);
+            self.end_answers_claimed.lock().push((corr_id, addressee));
+            Ok(())
         }
 
         fn install_cleanup_observer(
@@ -13248,6 +13372,334 @@ mod tests {
                     }
                 }
                 drop(claim);
+                send.abort();
+                let _ = send.await;
+            }
+        }
+    }
+
+    /// A runtime at which an accepted peer input ended as `outcome`, wired
+    /// both ways to the peer that sent the input. The ending runtime's
+    /// machine double holds one answer as owed to that peer for
+    /// `interaction`.
+    #[cfg(feature = "workspace-tests")]
+    async fn ended_input_pair(
+        prefix: &str,
+        outcome: meerkat_core::PeerInputEndOutcome,
+    ) -> (
+        Arc<CommsRuntime>,
+        Arc<TestPeerInteractionHandle>,
+        Arc<CommsRuntime>,
+        String,
+        InteractionId,
+    ) {
+        let (ender, peer, peer_name) = trusted_inproc_pair(prefix).await;
+        let handle = Arc::new(TestPeerInteractionHandle::default());
+        ender.install_peer_request_response_authority(PeerRequestResponseAuthority::new(
+            handle.clone(),
+            Arc::new(TestInteractionStreamHandle::default()),
+        ));
+        let interaction = InteractionId(Uuid::new_v4());
+        handle.end_answers_owed.lock().insert(
+            meerkat_core::PeerCorrelationId::from_uuid(interaction.0),
+            meerkat_core::OwedPeerEndAnswer {
+                addressee: peer.public_key().to_peer_id(),
+                outcome,
+            },
+        );
+        (ender, handle, peer, peer_name, interaction)
+    }
+
+    /// The answer for an accepted peer input that ended without a run is one
+    /// terminal reply "failed" in reply to the input's interaction, sent to
+    /// the peer the machine holds it as owed to, and its result says that
+    /// nothing took the input.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn the_answer_for_an_input_that_ended_without_a_run_is_one_failed_terminal_reply() {
+        the_end_answer_is_one_failed_terminal_reply_to_the_owed_peer(
+            meerkat_core::PeerInputEndOutcome::EndedWithoutRun,
+            serde_json::json!({
+                "outcome": "ended_without_run",
+                "detail": "The receiver accepted this input and then ended it before any run took it. It was not processed.",
+            }),
+        )
+        .await;
+    }
+
+    /// The answer for an accepted peer input that was taken up and ended
+    /// unfinished is the same one reply with a result of its own: it never
+    /// says that the input was not processed.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn the_answer_for_an_input_that_ended_unfinished_is_one_failed_terminal_reply() {
+        the_end_answer_is_one_failed_terminal_reply_to_the_owed_peer(
+            meerkat_core::PeerInputEndOutcome::EndedUnfinished,
+            serde_json::json!({
+                "outcome": "ended_unfinished",
+                "detail": "The receiver accepted this input and took it up, and it ended before a run finished with it. It may have been processed in part; the receiver's runtime will not take it up again.",
+            }),
+        )
+        .await;
+    }
+
+    /// One answer, to the owed peer, with `expected_result`. The entry is
+    /// claimed before the frame leaves, and a second call finds nothing owed
+    /// and sends nothing.
+    #[cfg(feature = "workspace-tests")]
+    async fn the_end_answer_is_one_failed_terminal_reply_to_the_owed_peer(
+        outcome: meerkat_core::PeerInputEndOutcome,
+        expected_result: serde_json::Value,
+    ) {
+        let (ender, handle, peer, _peer_name, interaction) =
+            ended_input_pair("end-answer", outcome).await;
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction.0);
+
+        let sending = Arc::clone(&ender);
+        let mut send = tokio::spawn(async move {
+            CoreCommsRuntime::send_peer_input_end_answer(sending.as_ref(), interaction).await
+        });
+        let claim = timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(claim) = try_claim_queued(peer.as_ref()).await {
+                    break claim;
+                }
+                if send.is_finished() {
+                    if let Some(claim) = try_claim_queued(peer.as_ref()).await {
+                        break claim;
+                    }
+                    let result = (&mut send).await;
+                    panic!("the send ended before the peer held a claim: {result:?}");
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the peer holds the answer's claim");
+        let candidate = claim
+            .candidate()
+            .cloned()
+            .expect("the answer is a classified candidate");
+        assert_eq!(
+            (
+                candidate.class(),
+                candidate.from_peer_id(),
+                candidate.response_terminality,
+            ),
+            (
+                meerkat_core::PeerInputClass::ResponseTerminal,
+                Some(ender.public_key().to_peer_id()),
+                Some(meerkat_core::TerminalityClass::Terminal {
+                    disposition: meerkat_core::interaction::TerminalDisposition::Failed,
+                }),
+            ),
+            "(the answer's class, its verified signer, its terminality)"
+        );
+        match &candidate.interaction.content {
+            meerkat_core::interaction::InteractionContent::Response {
+                in_reply_to,
+                status,
+                result,
+                blocks,
+            } => assert_eq!(
+                (*in_reply_to, *status, result.clone(), blocks.is_none()),
+                (
+                    interaction,
+                    meerkat_core::ResponseStatus::Failed,
+                    expected_result,
+                    true,
+                ),
+                "(in reply to, status, result, no blocks)"
+            ),
+            other => panic!("the answer is a response, not {other:?}"),
+        }
+        drop(claim);
+        send.abort();
+        let _ = send.await;
+
+        assert_eq!(
+            (
+                handle.end_answers_claimed.lock().clone(),
+                meerkat_core::handles::PeerInteractionHandle::end_answer_owed(
+                    handle.as_ref(),
+                    corr_id
+                ),
+            ),
+            (vec![(corr_id, peer.public_key().to_peer_id())], None),
+            "(the claims made, what is still owed)"
+        );
+        let again = CoreCommsRuntime::send_peer_input_end_answer(ender.as_ref(), interaction).await;
+        assert!(
+            matches!(again, Err(SendError::Validation(ref message)) if message.contains("no answer is owed")),
+            "a second call sends nothing: {again:?}"
+        );
+        assert_eq!(
+            CoreCommsRuntime::peer_ingress_queue_snapshot(peer.as_ref())
+                .await
+                .expect("classified queue snapshot")
+                .total_count,
+            1,
+            "the peer received one frame (the claim above was released, not committed)"
+        );
+    }
+
+    /// Nothing is sent after the wire is gone: once the ending runtime no
+    /// longer trusts the peer, the answer is refused by the transport's own
+    /// routing, the peer receives nothing, and the owed entry, claimed before
+    /// the send, is not kept for a later attempt.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn no_end_answer_is_sent_once_the_wire_to_the_peer_is_gone() {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let ender_name = format!("unrun-unwired-ender-{suffix}");
+        let peer_name = format!("unrun-unwired-peer-{suffix}");
+        let ender = Arc::new(CommsRuntime::inproc_only(&ender_name).expect("ender runtime"));
+        let peer = Arc::new(CommsRuntime::inproc_only(&peer_name).expect("peer runtime"));
+        let _finalizer = install_test_peer_ingress_runtime(peer.as_ref());
+        let peer_descriptor = trusted_descriptor(
+            &peer_name,
+            peer.public_key(),
+            &format!("inproc://{peer_name}"),
+        );
+        let ender_trust =
+            add_trusted_peer_with_generated_authority(ender.as_ref(), peer_descriptor.clone())
+                .await;
+        add_trusted_peer_with_generated_authority(
+            peer.as_ref(),
+            trusted_descriptor(
+                &ender_name,
+                ender.public_key(),
+                &format!("inproc://{ender_name}"),
+            ),
+        )
+        .await;
+        let handle = Arc::new(TestPeerInteractionHandle::default());
+        ender.install_peer_request_response_authority(PeerRequestResponseAuthority::new(
+            handle.clone(),
+            Arc::new(TestInteractionStreamHandle::default()),
+        ));
+        let interaction = InteractionId(Uuid::new_v4());
+        let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction.0);
+        handle.end_answers_owed.lock().insert(
+            corr_id,
+            meerkat_core::OwedPeerEndAnswer {
+                addressee: peer.public_key().to_peer_id(),
+                outcome: meerkat_core::PeerInputEndOutcome::EndedWithoutRun,
+            },
+        );
+
+        // The unwire: the ending runtime's trust of the peer is removed by
+        // the authority that added it.
+        let unwire = test_projection_remove_authority_with_dsl(ender_trust, &peer_descriptor);
+        let removed = CoreCommsRuntime::apply_trust_mutation(
+            ender.as_ref(),
+            CommsTrustMutation::RemoveTrustedPeer {
+                authority: unwire.authority,
+                peer_id: peer_descriptor.peer_id.to_string(),
+            },
+        )
+        .await
+        .expect("the trust is removed");
+        assert!(
+            matches!(removed, CommsTrustMutationResult::Removed { removed: true }),
+            "the peer was trusted before the unwire: {removed:?}"
+        );
+
+        let refused =
+            CoreCommsRuntime::send_peer_input_end_answer(ender.as_ref(), interaction).await;
+        assert!(
+            matches!(refused, Err(SendError::PeerNotFound(_))),
+            "the transport refuses a peer that is no longer trusted: {refused:?}"
+        );
+        assert!(
+            try_claim_queued(peer.as_ref()).await.is_none(),
+            "the peer received nothing"
+        );
+        assert_eq!(
+            (
+                handle.end_answers_claimed.lock().len(),
+                meerkat_core::handles::PeerInteractionHandle::end_answer_owed(
+                    handle.as_ref(),
+                    corr_id
+                ),
+            ),
+            (1, None),
+            "(claims made, what is still owed): the entry was claimed and is not owed again"
+        );
+        let again = CoreCommsRuntime::send_peer_input_end_answer(ender.as_ref(), interaction).await;
+        assert!(
+            matches!(again, Err(SendError::Validation(ref message)) if message.contains("no answer is owed")),
+            "nothing is sent later: {again:?}"
+        );
+    }
+
+    /// A plain message's addressee is recorded with the machine under the
+    /// envelope id the send's receipt carries, before the frame leaves; a
+    /// fenced message likewise. A runtime with no machine authority sends as
+    /// before.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_plain_message_send_records_its_addressee_under_its_envelope_id() {
+        for with_authority in [true, false] {
+            let (sender, receiver, receiver_name) = trusted_inproc_pair("message-record").await;
+            let handle = Arc::new(TestPeerInteractionHandle::default());
+            if with_authority {
+                sender.install_peer_request_response_authority(PeerRequestResponseAuthority::new(
+                    handle.clone(),
+                    Arc::new(TestInteractionStreamHandle::default()),
+                ));
+            }
+            let sends = enqueue_fenced_then_plain(
+                Arc::clone(&sender),
+                Arc::clone(&receiver),
+                &receiver_name,
+            )
+            .await;
+            // Both frames are queued at the receiver; the record was made
+            // before either left.
+            timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = CoreCommsRuntime::peer_ingress_queue_snapshot(receiver.as_ref())
+                        .await
+                        .expect("classified queue snapshot");
+                    if snapshot.total_count == 2 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both messages are queued at the receiver");
+            let recorded = handle.messages_sent.lock().clone();
+            let addressee = receiver.public_key().to_peer_id();
+            if with_authority {
+                assert_eq!(
+                    recorded.iter().map(|(_, peer)| *peer).collect::<Vec<_>>(),
+                    vec![addressee, addressee],
+                    "each of the two sends recorded its addressee"
+                );
+                // The fenced message was queued first, so it is the
+                // receiver's FIFO head and the first record.
+                let head = try_claim_queued(receiver.as_ref())
+                    .await
+                    .expect("the receiver's FIFO head");
+                let head_id = head
+                    .candidate()
+                    .map(|candidate| candidate.interaction.id.0)
+                    .expect("a classified message");
+                drop(head);
+                assert_eq!(
+                    recorded.first().map(|(corr_id, _)| *corr_id),
+                    Some(meerkat_core::PeerCorrelationId::from_uuid(head_id)),
+                    "the record is under the id the receiver's envelope carries"
+                );
+            } else {
+                assert!(
+                    recorded.is_empty(),
+                    "a runtime without authority records nothing"
+                );
+            }
+            for send in sends {
                 send.abort();
                 let _ = send.await;
             }

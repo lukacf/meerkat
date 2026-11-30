@@ -638,10 +638,11 @@ function decodePng(buffer) {
 /// pages must be pixel-identical: with the console's web fonts blocked
 /// (openFilled) and text rastered as below, two identical pages measure 0
 /// pixels. Every equivalence run measures that noise floor again
-/// (noiseFloor), so a renderer that stops being pixel-stable fails there,
-/// by name, rather than in the windowed comparison. With network fonts, LCD
-/// text and subpixel glyph positions, identical pages differed by about ten
-/// pixels at one level, and by hundreds when a font swap raced the capture.
+/// (noiseFloor), so two identical pages that stop measuring 0 fail there,
+/// as the noise floor, rather than in the windowed comparison. With network
+/// fonts, LCD text and subpixel glyph positions, identical pages differed by
+/// about ten pixels at one level, and by hundreds when a font swap raced the
+/// capture.
 const PIXEL_STABLE_TEXT = ["--disable-lcd-text", "--disable-font-subpixel-positioning"];
 function differingPixels(left, right) {
   const a = decodePng(left), b = decodePng(right);

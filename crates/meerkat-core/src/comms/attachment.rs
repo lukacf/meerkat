@@ -224,6 +224,7 @@ fn is_blob_id_char(c: char) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

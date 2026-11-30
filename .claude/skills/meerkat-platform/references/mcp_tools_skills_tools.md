@@ -58,9 +58,17 @@ and provider-native web search stays unless `--no-web-search`.
 
 Shell:
 
-- Arguments: `command`; `working_dir` (relative to the project root, must stay
-  inside it); `timeout_secs` (at least 1); `background` (offered only where
-  durable background jobs exist).
+- Arguments: `command`; `stdin` (text written to the command's standard input,
+  then closed: a script for `sh -s` or `python3 -`; at most 1 MiB; passed on
+  by sh, bash, zsh and Nushell, under Nushell also as `$in`; refused with any
+  other shell program; `monitor_start` refuses it);
+  `working_dir` (relative to the project root, must stay inside it);
+  `timeout_secs` (at least 1); `background` (offered only where durable
+  background jobs exist).
+- The file tools (`apply_patch`, `view_image`, `blob_save_file`,
+  `blob_load_file`) resolve paths against the same project root, so without
+  `working_dir` a relative path names the same file for them and for the
+  command.
 - A call without `timeout_secs` gets `[shell] timeout_secs` (default 30 s; 0
   keeps 30 s) since 0.9.1. In 0.9.0 `[shell] timeout_secs` was read but not
   applied, so every such call got 30 s.
@@ -71,7 +79,8 @@ Shell:
 - Output is one text block: a status line (`exit code N (Xs)` or the
   timeout), stdout, then `[stderr]` when non-empty. Stdout over the cap keeps
   head and tail around a marker with a `sed -n 'A,Bp'` range; stderr gets half
-  the cap. Commands read stdin from `/dev/null`. `shell_job_status` is also
+  the cap. Without `stdin` a command reads its standard input from
+  `/dev/null`; it never reads the host's. `shell_job_status` is also
   one compact text block (job state in the text). Since 0.8.43 neither has
   JSON fields such as `exit_code` or `stdout`.
 - `background: true` submits a durable realm job and returns a receipt; the

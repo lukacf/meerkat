@@ -29393,37 +29393,49 @@ function readConsoleQuoteSelection(root4, selection) {
   return { kind: "selected", quote: { text: text16, messageId, sourceText: start2.dataset.quoteSource } };
 }
 
+// ../packages/console-components/src/conversation/selection-change.ts
+function selectionChangeIsInTextField(event) {
+  const target = event?.target;
+  return target?.nodeName === "TEXTAREA" || target?.nodeName === "INPUT";
+}
+
 // ../packages/console-components/src/conversation/quote-selection-action.tsx
 var import_jsx_runtime8 = require("react/jsx-runtime");
 function QuoteSelectionAction({ viewportRef, onQuote, onError, disabled = false }) {
   const anchorRef = (0, import_react4.useRef)(null);
   const [position3, setPosition] = (0, import_react4.useState)(null);
+  const shownRef = (0, import_react4.useRef)(false);
+  const place = (next) => {
+    shownRef.current = next !== null;
+    setPosition(next);
+  };
   (0, import_react4.useEffect)(() => {
     const viewport = viewportRef.current;
     if (!viewport || disabled) {
-      setPosition(null);
+      place(null);
       return;
     }
-    const update = () => {
+    const update = (event) => {
+      if (!shownRef.current && selectionChangeIsInTextField(event)) return;
       const selection = window.getSelection();
       if (readConsoleQuoteSelection(viewport, selection).kind === "empty") {
-        setPosition(null);
+        place(null);
         return;
       }
       const range = selection.getRangeAt(0);
       const bounds = viewport.getBoundingClientRect();
       const rect = range.getBoundingClientRect?.() ?? bounds;
       if (rect.bottom < bounds.top || rect.top > bounds.bottom) {
-        setPosition(null);
+        place(null);
         return;
       }
       const anchor = anchorRef.current.getBoundingClientRect();
       const left = Math.max(bounds.left + 8, Math.min(rect.left, bounds.right - 42));
       const top = rect.top - 40 >= bounds.top + 4 ? rect.top - 40 : Math.min(rect.bottom + 6, bounds.bottom - 38);
-      setPosition({ left: left - anchor.left, top: top - anchor.top });
+      place({ left: left - anchor.left, top: top - anchor.top });
     };
     const dismiss = (event) => {
-      if (event.key === "Escape") setPosition(null);
+      if (event.key === "Escape") place(null);
     };
     document.addEventListener("selectionchange", update);
     document.addEventListener("keydown", dismiss);
@@ -29451,7 +29463,7 @@ function QuoteSelectionAction({ viewportRef, onQuote, onError, disabled = false 
         const selection = window.getSelection();
         const result = readConsoleQuoteSelection(viewport, selection);
         onError(result.kind === "rejected" ? result.message : null);
-        setPosition(null);
+        place(null);
         if (result.kind === "selected") {
           onQuote(result.quote);
           selection?.removeAllRanges();
@@ -34894,7 +34906,8 @@ function useConversationScrollController(options) {
       noteGesture(delta);
       if (isConversationScrollTarget(event.target, viewport, delta) && canLeaveLiveEdge(delta)) readHistory();
     };
-    const onSelection = () => {
+    const onSelection = (event) => {
+      if (selectionChangeIsInTextField(event)) return;
       const selection = viewport.ownerDocument.getSelection();
       if (selection && !selection.isCollapsed && selection.anchorNode && viewport.contains(selection.anchorNode)) readHistory();
     };
@@ -92148,7 +92161,8 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       if (!turn || !body.contains(turn)) return -1;
       return turnsRef.current.findIndex((candidate) => candidate.id === turn.dataset.conversationTurnId);
     };
-    const onSelection = () => {
+    const onSelection = (event) => {
+      if (pins.current.selection.size === 0 && selectionChangeIsInTextField(event)) return;
       const selection = body.ownerDocument.getSelection();
       const next = /* @__PURE__ */ new Set();
       if (selection && !selection.isCollapsed) {
@@ -95842,7 +95856,7 @@ function useQuestionSets(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9367bb5a8786".trim() : "";
+  const named = true ? "83ee4fee553f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

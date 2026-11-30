@@ -131,6 +131,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   decision that was approved and carried out is such a change. The RPC
   reference states these limits under "Requests, operations and retries".
 
+- `JsonFileSessionStore` no longer evicts an aged write lock whose owner
+  is alive under another user. Stale lock recovery asked `kill -0 <owner>`
+  and read every non-zero exit of it as "the owner is gone", so "operation
+  not permitted", the answer for a live process the caller may not signal,
+  counted as a dead owner and the lock was removed. On Linux and macOS the
+  store now asks the kernel itself and counts an owner as gone only on "no
+  such process": a process it may not signal, and any other failure of the
+  probe, counts as alive, and the writer is answered `LockHeld`. On those
+  systems the probe no longer starts the `kill` program. Other systems
+  keep the `kill` probe's behaviour.
+
+  The lock records its owner's process id and nothing else of the owner,
+  so "alive" means that a process with that id exists. For a deployment:
+
+  - An aged lock held by a live process of another user now stays until
+    that process exits.
+  - An aged lock whose owner has exited, and whose process id a live
+    process of another user has since been given, now stays as well, until
+    that process exits. It was recovered before, because that process read
+    as gone. After a restart of the host the low ids go to system
+    processes, so this can meet a store that does not run as root, also
+    one that shares its sessions file with nobody. A process of the
+    store's own user that was given the id already kept the lock held,
+    and still does.
+  - A lock whose owner's id belongs to no process is recovered as before.
+
+  A lock that stays although its owner is gone is cleared by deleting the
+  lock file (the data file's path with the extension `lock`, or the
+  `with_lock_path` path) while no writer is running.
+
 - The stdio gateway (`rpc_gateway`) answers Meerkat's question about the
   form a build records a named auth binding in. A build records a binding
   stamped with the realm that declares it, so a member whose realm inherits
@@ -148,6 +178,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+
+- Console: a key typed into the composer while a reply streams no longer
+  reads the document's selection, in a browser that announces a text
+  field's selection change at the field itself (Chromium does). A typed
+  key moves the caret, and three listeners of the transcript (the scroll
+  position, the window of mounted turns and the quote button) read the
+  selection for every such change; just after a streamed token had changed
+  the page, that read made the browser lay the page out at once, inside
+  the key's own event. They now leave a text field's own selection change
+  unread, unless they hold something it could release (a pinned selection,
+  a shown quote button). A selection made in the transcript is read as
+  before, and so is every change in a browser that announces all of them
+  at the document. What differs is seen only in a browser that keeps the
+  page's selection while a text field has focus: there a typed key no
+  longer puts the transcript back into reading mode, no longer brings back
+  a quote button that was dismissed, and no longer picks up a selection
+  kept from before a listener started (windowing turned on, the quote
+  action enabled again), which now waits for the next change of the
+  document's selection. The browser typing bench
+  (`npm run perf:typing:browser`) prints what it judged: the number of
+  layouts that ran inside script, the tokens streamed and their quotient
+  with four decimals, where it printed the quotient with two and said that
+  a streamed token read geometry.
 
 ### Security
 

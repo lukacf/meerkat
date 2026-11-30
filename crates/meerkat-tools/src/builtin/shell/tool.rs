@@ -48,6 +48,10 @@ impl std::fmt::Debug for ForegroundProcessGroupTestConfig {
 
 const DETACHED_SUBMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most text one call can give a command on its standard input. More is
+/// refused before anything runs; a longer text belongs in a file.
+const MAX_STDIN_BYTES: usize = 1024 * 1024;
+
 /// Shell tool for executing shell commands
 ///
 /// This tool executes commands using a configured shell (default: Nushell).
@@ -193,6 +197,18 @@ impl ShellTool {
         Ok(timeout_secs)
     }
 
+    /// The text a call gave for the command's standard input, within the cap.
+    fn validated_stdin(input: &ShellInput) -> Result<Option<&str>, String> {
+        match input.stdin.as_deref() {
+            Some(text) if text.len() > MAX_STDIN_BYTES => Err(format!(
+                "stdin holds {} bytes; a call can give at most {MAX_STDIN_BYTES}. \
+                 Write the text to a file and have the command read that file.",
+                text.len()
+            )),
+            text => Ok(text),
+        }
+    }
+
     /// Find the shell executable path.
     ///
     /// Tries the following in order:
@@ -240,7 +256,7 @@ impl ShellTool {
         working_dir: Option<&Path>,
         timeout_secs: u64,
     ) -> Result<ShellOutput, ShellError> {
-        self.execute_command_for_call(command, working_dir, timeout_secs, None, None, None)
+        self.execute_command_for_call(command, working_dir, timeout_secs, None, None, None, None)
             .await
     }
 
@@ -249,6 +265,11 @@ impl ShellTool {
     /// When durable process custody is bound, the process is spawned behind a
     /// spawn gate that is released only after its identity is durably
     /// recorded, and the record is settled only after group exit is observed.
+    ///
+    /// `stdin` is the text the call gave for the command's standard input:
+    /// the command reads it and then end of input. Without it the command
+    /// reads end of input at once.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_command_for_call(
         &self,
         command: &str,
@@ -256,6 +277,7 @@ impl ShellTool {
         timeout_secs: u64,
         tool_call_id: Option<&str>,
         run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<ShellOutput, ShellError> {
         // Enforce concurrency limit via job manager
@@ -296,12 +318,10 @@ impl ShellTool {
             confinement,
             super::custody_spawn::ShellLaunch {
                 program: shell_path.as_os_str(),
-                args: &[
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from(command),
-                ],
+                args: &super::custody_spawn::shell_arguments(&shell_path, command, stdin.is_some()),
                 directory: &effective_dir,
                 environment: &environment,
+                stdin: stdin.map(str::as_bytes),
             },
             entry,
             |child| self.foreground_process_group(child),
@@ -312,6 +332,7 @@ impl ShellTool {
             mut child,
             mut process_group,
             hold: custody,
+            stdin_feed,
         } = spawned;
 
         let stdout = child.take_stdout();
@@ -338,6 +359,9 @@ impl ShellTool {
 
         let wait_result = timeout(timeout_duration, child.wait()).await;
         let duration_secs = start.elapsed().as_secs_f64();
+        // The wait is over: nothing reads the call's standard-input text any
+        // more, so a write still under way stops here.
+        drop(stdin_feed);
 
         let mut wait_error: Option<std::io::Error> = None;
         let (exit_code, timed_out, containment_result) = match wait_result {
@@ -426,12 +450,27 @@ impl ShellTool {
         let timeout_secs = self
             .validated_timeout_secs(&input)
             .map_err(BuiltinToolError::invalid_args)?;
+        let stdin = Self::validated_stdin(&input).map_err(BuiltinToolError::invalid_args)?;
+        if stdin.is_some() {
+            // The text is passed on only by the shell programs shown to do
+            // so; any other program refuses it and runs nothing.
+            let shell_path = self
+                .resolved_shell_path()
+                .await
+                .map_err(BuiltinToolError::from)?;
+            if !super::custody_spawn::takes_stdin(&shell_path) {
+                return Err(BuiltinToolError::invalid_args(
+                    super::custody_spawn::stdin_not_taken(&shell_path),
+                ));
+            }
+        }
 
         info!(
             tool_call_id = tool_call_id.unwrap_or_default(),
             background = input.background,
             timeout_secs,
             has_working_dir = input.working_dir.is_some(),
+            has_stdin = stdin.is_some(),
             "Executing shell command"
         );
         let _invocation = self
@@ -458,26 +497,29 @@ impl ShellTool {
                     "background shell execution requires canonical session, operation, and durable storage binding",
                 ));
             }
-            let job_id = match tool_call_id {
-                Some(tool_call_id) => {
-                    self.job_manager
-                        .spawn_job_for_call_in_run_entering(
-                            &input.command,
-                            working_dir.as_deref(),
-                            timeout_secs,
-                            tool_call_id,
-                            run_id,
-                            entry,
-                        )
-                        .await
-                }
+            // A direct caller without a provider call id gets a key of its
+            // own, as `JobManager::spawn_job` gives one.
+            let own_call_key;
+            let call_key = match tool_call_id {
+                Some(tool_call_id) => tool_call_id,
                 None => {
-                    self.job_manager
-                        .spawn_job(&input.command, working_dir.as_deref(), timeout_secs)
-                        .await
+                    own_call_key = meerkat_core::time_compat::new_uuid_v7().to_string();
+                    own_call_key.as_str()
                 }
-            }
-            .map_err(BuiltinToolError::from)?;
+            };
+            let job_id = self
+                .job_manager
+                .spawn_job_for_call_in_run_entering(
+                    &input.command,
+                    working_dir.as_deref(),
+                    timeout_secs,
+                    call_key,
+                    if tool_call_id.is_some() { run_id } else { None },
+                    stdin,
+                    if tool_call_id.is_some() { entry } else { None },
+                )
+                .await
+                .map_err(BuiltinToolError::from)?;
 
             return Ok(ToolOutput::Json(serde_json::json!({
                 "job_id": job_id.to_string(),
@@ -495,6 +537,7 @@ impl ShellTool {
                 timeout_secs,
                 tool_call_id,
                 run_id,
+                stdin,
                 entry,
             )
             .await
@@ -582,8 +625,15 @@ struct ShellInput {
     /// The command to execute
     #[schemars(description = "The command to execute (POSIX-style parsing for policy checks)")]
     command: String,
+    /// Text for the command's standard input (optional)
+    #[schemars(
+        description = "Text written to the command's standard input, which is then closed: a script for `sh -s` or `python3 -`, or data for a filter. Without it the command reads end of input at once. At most 1 MiB. Under Nushell the text is also the command's `$in`."
+    )]
+    stdin: Option<String>,
     /// Working directory (optional)
-    #[schemars(description = "Working directory (relative to project root)")]
+    #[schemars(
+        description = "Working directory, relative to the project root. A relative path in the command is resolved from it. Without it the command runs in the project root, where a relative path names the same file as for the file tools."
+    )]
     working_dir: Option<String>,
     /// Timeout in seconds (optional, uses config default)
     #[schemars(

@@ -399,6 +399,33 @@ unwire and send across mobs (`meta/cross_mob/wire`, `meta/cross_mob/unwire`,
 `meta/cross_mob/unwire_local`) act on the member of the mob the request
 names.
 
+**A report from another mob.** A message `meta/cross_mob/send` (or a peer
+gateway's control listener) delivers to a member arrives with the receiving
+host's own word on where it came from. The member's model reads a host row
+right before the message, `Report from another mob` or `Report from an
+unverified source`, in the injected-context transcript role, which no
+sender's content takes. Every reader of the member's events gets one agent
+event, `cross_mob_report_received`, with `payload.source`: `{"kind": "mob"}`
+or `{"kind": "unknown", "cause": ...}`. The report names its source's kind,
+not its id: neither the row nor the event names the sending mob or member,
+and both are the same bytes whichever mob sent the message. The host
+establishes the source from its own facts and reads nothing a request says
+about it: a send between two mobs of one process is a mob's, and a peer
+gateway's delivery is a mob's when exactly one contact of the receiving
+host's contact directory pins the key the caller's request verified under.
+Otherwise the source is unknown, with the cause `caller_not_verified` (the
+listener verified no caller key), `key_not_pinned`,
+`key_pinned_by_many_contacts` or `contact_names_no_mob`, and the message is
+delivered all the same. The sender's answer does not change and does not say
+which it was. A member that runs autonomously takes no host row (its
+delivery has no place for one); its readers still get the event. The event
+is a notice: a host that drains no events can drop it.
+
+A member that is no durable identity takes an image through these two doors
+only when its model does, as for `meta/send_message`: `meta/cross_mob/send`
+refuses with `-32602` and the direct send's words, and a peer gateway's
+listener with the control error code `mob_error` and the same words.
+
 What six of these methods record for the Console is kept per mob too:
 `meta/interact` and `meta/send_message` reserve an interaction and record
 the input, and `meta/respawn`, `meta/retire`, `meta/reset` and

@@ -444,6 +444,8 @@ pub struct UnifiedRuntimeCore {
     /// running publication of its bootstrap completion.
     close_gate: Arc<bootstrap_completion::RuntimeCloseGate>,
     mob_event_ingress: tokio::sync::Mutex<Option<MobEventIngress>>,
+    /// Where the host hands the forwarder its own events about a member.
+    host_member_events: HostMemberEvents,
     /// Optional observer for bootstrap phase transitions (set once).
     bootstrap_phase_observer: std::sync::OnceLock<UnifiedRuntimeBootstrapPhaseObserver>,
     event_log: Option<event_log::EventLogHandle>,
@@ -465,6 +467,10 @@ pub struct UnifiedRuntimeCore {
 
     // Cross-mob communication
     contact_directory: Option<crate::contact_directory::ContactDirectory>,
+    /// The contact directory as the control listener reads it: a host sets
+    /// its directory after the listener exists, so the listener reads this
+    /// slot when a delivery arrives.
+    control_contacts: crate::runtime::cross_mob_control::ContactDirectorySlot,
     peer_mob_handles: tokio::sync::RwLock<BTreeMap<String, cross_mob::PeerMobAuthority>>,
     /// Serve task of the cross-mob control listener, when one was started
     /// via [`UnifiedRuntime::start_control_listener`]. Aborted on shutdown
@@ -615,6 +621,74 @@ struct ForwardedMemberEvent {
     /// event that came from no member stream of a mob the forwarder holds
     /// (a test's ingress), and unread for an event of the launch selection.
     mob_incarnation: Option<meerkat_core::service::MobIncarnationId>,
+}
+
+/// An event the host itself writes for one member of a mob it serves, for
+/// every reader of that member's events: it takes the forwarder's way, so
+/// it is selected, logged and projected as the member's own events are.
+pub(crate) struct HostMemberEvent {
+    /// The mob the member is of.
+    pub(crate) mob_id: MobId,
+    /// That mob's incarnation as the host held it when it wrote the event.
+    pub(crate) mob_incarnation: meerkat_core::service::MobIncarnationId,
+    /// The member the event is about.
+    pub(crate) runtime_id: AgentRuntimeId,
+    pub(crate) event_type: &'static str,
+    pub(crate) payload: Value,
+}
+
+/// Where the host hands its own member events to the forwarder.
+#[derive(Clone)]
+pub(crate) struct HostMemberEvents(Sender<HostMemberEvent>);
+
+impl HostMemberEvents {
+    /// How many host events wait for the forwarder at most.
+    const QUEUE: usize = 64;
+
+    /// Hand `event` to the forwarder. It never waits: on a host that drains
+    /// no events the queue fills, and an event that finds it full is
+    /// dropped and said so in the host's log. The event is a notice; the
+    /// fact it tells is delivered on its own way.
+    pub(crate) fn publish(&self, event: HostMemberEvent) {
+        if let Err(error) = self.0.try_send(event) {
+            let event = match &error {
+                tokio::sync::mpsc::error::TrySendError::Full(event)
+                | tokio::sync::mpsc::error::TrySendError::Closed(event) => event,
+            };
+            tracing::warn!(
+                event_type = event.event_type,
+                closed = matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(_)),
+                "a host member event was not forwarded: the forwarder's queue is full or closed"
+            );
+        }
+    }
+}
+
+/// The forwarded form of a host member event, filed with `selection`, the
+/// selection of its mob's events.
+fn forwarded_host_member_event(
+    event: HostMemberEvent,
+    selection: EventSelection,
+) -> ForwardedMemberEvent {
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default();
+    ForwardedMemberEvent {
+        envelope: EventEnvelope {
+            event_id: format!("evt-host-{}", uuid::Uuid::new_v4().simple()),
+            source: "host".to_string(),
+            timestamp_ms,
+            event: UnifiedEvent::Agent {
+                agent_id: crate::member_comms_id::runtime_event_alias(&event.runtime_id),
+                event_type: event.event_type.to_string(),
+                payload: Some(event.payload),
+            },
+        },
+        alert: None,
+        selection,
+        mob_incarnation: Some(event.mob_incarnation),
+    }
 }
 
 /// Provider-free input to the real runtime drain for composition tests.
@@ -940,15 +1014,16 @@ impl UnifiedRuntime {
         let identity_completion_ledger = Arc::new(HealthCompletionLedger::default());
         // The forwarder of member events is the process's; the monitor of
         // the identity streams watches this mob's plane and is its entry's.
-        let (mob_event_ingress, identity_stream_health_task) = Self::create_event_ingress(
-            mob_runtime.handle(),
-            mob_runtime.agent_mob_mcp_state(),
-            mob_events_store.clone(),
-            identity_plane.clone(),
-            Arc::clone(&identity_completion_ledger),
-            identity_binding_wake.subscribe(),
-            Arc::downgrade(&other_mobs),
-        );
+        let (mob_event_ingress, identity_stream_health_task, host_member_events) =
+            Self::create_event_ingress(
+                mob_runtime.handle(),
+                mob_runtime.agent_mob_mcp_state(),
+                mob_events_store.clone(),
+                identity_plane.clone(),
+                Arc::clone(&identity_completion_ledger),
+                identity_binding_wake.subscribe(),
+                Arc::downgrade(&other_mobs),
+            );
         let mob_event_ingress = Some(mob_event_ingress);
         let mob_events_task = Self::spawn_mob_events_subscriber(
             mob_runtime.handle(),
@@ -1083,6 +1158,7 @@ impl UnifiedRuntime {
                 shutting_down: AtomicBool::new(false),
                 close_gate: bootstrap_completion::RuntimeCloseGate::new(),
                 mob_event_ingress: tokio::sync::Mutex::new(mob_event_ingress),
+                host_member_events,
                 bootstrap_phase_observer: std::sync::OnceLock::new(),
                 event_log: None,
                 console_log_store,
@@ -1094,6 +1170,7 @@ impl UnifiedRuntime {
                 agent_memory_observer_task: tokio::sync::Mutex::new(None),
                 agent_memory_steward_task: tokio::sync::Mutex::new(None),
                 contact_directory: None,
+                control_contacts: Default::default(),
                 peer_mob_handles: tokio::sync::RwLock::new(BTreeMap::new()),
                 cross_mob_control_task: tokio::sync::Mutex::new(None),
                 cross_mob_control_advertised: std::sync::RwLock::new(None),
@@ -2880,9 +2957,10 @@ impl UnifiedRuntime {
         completion_ledger: Arc<HealthCompletionLedger>,
         identity_binding_changes: tokio::sync::watch::Receiver<u64>,
         hosted_mobs: std::sync::Weak<mob_entries::MobEntries>,
-    ) -> (MobEventIngress, JoinHandle<()>) {
+    ) -> (MobEventIngress, JoinHandle<()>, HostMemberEvents) {
         // Keep forwarding bounded to avoid unbounded memory growth under sustained ingress.
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
+        let (host_event_tx, host_event_rx) = tokio::sync::mpsc::channel(HostMemberEvents::QUEUE);
         // Identity lifecycle repair must remain live even when an embedding
         // application does not drain the bounded console/event channel.
         // A dedicated subscription monitor drains its streams independently
@@ -2901,11 +2979,19 @@ impl UnifiedRuntime {
             event_tx,
             mob_events,
             hosted_mobs,
+            host_event_rx,
         ));
         (
             MobEventIngress::Forwarder(MobEventForwarder { event_rx, task }),
             identity_stream_health_task,
+            HostMemberEvents(host_event_tx),
         )
+    }
+
+    /// Where the host hands the forwarder its own events about a member of a
+    /// mob it serves.
+    pub(crate) fn host_member_events(&self) -> HostMemberEvents {
+        self.host_member_events.clone()
     }
 
     /// Test seam: replace the live ingress with a caller-owned channel so
@@ -4853,6 +4939,7 @@ async fn run_resilient_mob_agent_event_forwarder(
     event_tx: Sender<ForwardedMemberEvent>,
     mob_events: MobEventsStore,
     hosted_mobs: std::sync::Weak<mob_entries::MobEntries>,
+    mut host_events: Receiver<HostMemberEvent>,
 ) {
     let mut streams: SelectAll<TaggedAgentEventStream> = SelectAll::new();
     let mut tracked = AttachedStreams::default();
@@ -4927,6 +5014,18 @@ async fn run_resilient_mob_agent_event_forwarder(
                         selections.read(&handle, &handles, agent_mob_mcp_state.as_deref()).await;
                         cadence.rebind(&handles);
                     }
+                }
+            }
+            // The host's own event about a member takes the way the member's
+            // events take, with its mob's selection.
+            Some(event) = host_events.recv() => {
+                let selection = selections.of(event.mob_id.as_str());
+                if event_tx
+                    .send(forwarded_host_member_event(event, selection))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
             () = cadence.wait(earliest_reconcile_deadline(&subscribe_failures, &tracked)) => {

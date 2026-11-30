@@ -1308,7 +1308,7 @@ mod tests {
         println!("ROW the idle unload pass under the launch's lease unloaded: {unloaded:?}");
         assert_eq!(
             unloaded,
-            [helper.clone()],
+            std::slice::from_ref(&helper),
             "the pass takes the helper mob alone"
         );
 

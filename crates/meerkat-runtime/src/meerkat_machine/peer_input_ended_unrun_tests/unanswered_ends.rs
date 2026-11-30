@@ -48,30 +48,25 @@
 //!   record);
 //! - a stop whose cleanup fails runs no pass, and what is still owed then
 //!   is sent only at a retry of the stop or at the registration's next end,
-//!   if one comes;
+//!   if one comes (the rows in `failing_ends` run the two failures of its
+//!   sweep on a store-backed session, where the registration then needs a
+//!   durability reload and nothing is sent);
 //! - an unregister that fails after it has stopped the session's comms
-//!   drain has no runtime left to send through, also at its retry;
-//! - a sweep of a retired runtime whose durable step fails or ends before
-//!   it answers, or whose publication cannot be prepared, runs no pass, and
-//!   one refused before it starts (the runtime is not retired, its
-//!   registration is gone, or the session is degraded) ends no input and
-//!   runs no pass;
-//! - a destroy whose step fails after its durable commit (the archival of
-//!   the inputs it ended fails, the session's own transition is not
-//!   applied, or the publication of those inputs cannot be prepared or
-//!   fails), or whose task ends before it answers, returns before its
-//!   pass: what is owed then stays owed, unsent, unless a later end of the
-//!   same registration runs its pass. The destroy's sweep runs before its
-//!   commit, so on a failed archival what the sweep made owed is owed in
-//!   memory; a store-backed runtime that tracks its durability is then
-//!   marked as needing a durability reload, and its registration is
-//!   discarded at that reload with what it owed, as in the degraded reload
-//!   above;
-//! - the pass of a destroy and of the sweep of a retired runtime runs in
-//!   the future that called it, once the publication of the inputs it
-//!   ended has returned: a caller dropped before the pass leaves what was
-//!   ended committed and no pass run. The pass of a retire, of a stop and
-//!   of an unregister runs in work the runtime owns;
+//!   drain has no runtime left to send through, also at its retry (the
+//!   same two failures of its sweep are rowed in `failing_ends`);
+//! - a sweep of a retired runtime that is refused before it starts (the
+//!   runtime is not retired, its registration is gone, or the session is
+//!   degraded) ends no input and runs no pass;
+//! - a destroy or a sweep of a retired runtime whose publication of the
+//!   inputs it ended cannot be prepared or fails has committed, so its pass
+//!   runs (the rows in `pass_owned_by_the_end` and `failing_ends` run the
+//!   other failures after the commit: the archival, the session's own
+//!   transition, a dropped caller, a task that ends);
+//! - an answer that the pass of a committed end does not send, on a
+//!   registration that needs a durability reload, is discarded with that
+//!   registration at the reload: no store holds which answers were sent,
+//!   so the registration loaded in its place cannot owe them again (the
+//!   degraded reload above shows that a discard hands nothing off);
 //! - a claimed answer's send is tried once, and no timer sends what stays
 //!   owed (the bounded-pass row shows that a claimed answer is not sent
 //!   again and that the next end sends what stayed owed, not that nothing
@@ -88,20 +83,23 @@
 //!   each round and every other input stopped. A seat session that no
 //!   build created has no registration, and a mob without a runtime
 //!   adapter unregisters none: nothing is ended or sent then. The mob
-//!   crate's rows run the other form only, a successor seated on a new
-//!   session;
+//!   crate's rows run the other form, a successor seated on a new session,
+//!   and the refusal of this one on a service that keeps no durable
+//!   sessions (nothing is ended or sent); no row runs a kept-session
+//!   respawn that the mob carries out;
 //! - a run that a store fence gap suspended resumes in the same process
 //!   with the peers' records standing, and its inputs' waiters were
-//!   answered at the suspension. When the resumed run then fails, the
-//!   runtime settles it in the process, which is no end of the session: an
-//!   input the run had only staged is owed an answer as unfinished, sent
-//!   at the session's next end, if one comes, and one a committed round
-//!   had applied keeps its record. No row drives a peer input through a
-//!   suspended or a resumed run;
-//! - a message whose input ended superseded or coalesced owes nothing and
-//!   its sender's record ends, as for one a run finished with (the row for
-//!   that arm of the machine, in the comms drain's rows, ends its input
-//!   consumed);
+//!   answered at the suspension. The rows in `suspended_run` take a peer
+//!   input through the machine's own steps of a suspension, a resume and a
+//!   failure of the resumed run; that the runtime loop takes those steps
+//!   at a fence gap, waits for the fence and answers the waiters at the
+//!   suspension rests on the loop's own rows and on the source;
+//! - a plain message or a request never ends superseded or coalesced
+//!   today: no admission supersedes, and only a peer response's progress
+//!   coalesces (the row in `superseded_end` shows that a later input under
+//!   the same supersession key displaces nothing). The machine's arm for a
+//!   message that ended names both phases beside the consumed one, whose
+//!   row is in the comms drain's rows;
 //! - whether a send that the pass's bound cuts reached the peer.
 
 use super::*;

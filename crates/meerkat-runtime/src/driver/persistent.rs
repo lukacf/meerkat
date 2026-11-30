@@ -88,6 +88,13 @@ pub struct PersistentRuntimeDriver {
     /// a later step failed.
     #[cfg(test)]
     pub(crate) force_queued_abandon_archive_failure_for_test: bool,
+    /// Test-only failure: the next archival of terminal inputs that follows
+    /// a durable commit of this driver fails
+    /// ([`Self::archive_archivable_terminal_inputs_with_staged_audit`]).
+    /// Tests use it to pin what an end does when a step after its commit
+    /// fails.
+    #[cfg(test)]
+    pub(crate) force_lifecycle_archive_failure_for_test: bool,
     /// Test-only staging: the next [`Self::abandon_queued_input`] first steps
     /// its input out of the queue (applied, with no run), so the machine
     /// answers that the input is not queued to a caller that read it as
@@ -638,6 +645,8 @@ impl PersistentRuntimeDriver {
             #[cfg(test)]
             force_queued_abandon_archive_failure_for_test: false,
             #[cfg(test)]
+            force_lifecycle_archive_failure_for_test: false,
+            #[cfg(test)]
             step_input_out_of_queue_before_next_abandon_for_test: false,
             #[cfg(test)]
             admission_commit_gate_for_test: None,
@@ -697,6 +706,8 @@ impl PersistentRuntimeDriver {
             force_input_snapshot_failure_for_test: false,
             #[cfg(test)]
             force_queued_abandon_archive_failure_for_test: false,
+            #[cfg(test)]
+            force_lifecycle_archive_failure_for_test: false,
             #[cfg(test)]
             step_input_out_of_queue_before_next_abandon_for_test: false,
             #[cfg(test)]
@@ -759,6 +770,33 @@ impl PersistentRuntimeDriver {
         let reason = reason.into();
         if let Some(health) = self.durability_health.as_ref() {
             health.mark_reload_required(operation, reason.clone());
+            RuntimeDriverError::RecoveryRepairBlocked {
+                evidence_digest: None,
+                reason: format!(
+                    "durable state may differ from the live runtime after `{operation}`; \
+                     registration-authorized cold reload is required: {reason}"
+                ),
+            }
+        } else {
+            RuntimeDriverError::Internal(reason)
+        }
+    }
+
+    /// [`Self::mark_durability_reload_required`] for a failure that followed
+    /// the durable commit of an end of the session (the archival of the
+    /// inputs a destroy or a sweep ended). The end is in the store, so a
+    /// shell that was a verified image until then degrades to the state that
+    /// still lets the answers it owes for peer inputs be claimed and sent
+    /// (`DurabilityHealthState::ReloadRequiredAfterCommittedEnd`);
+    /// one that was degraded already stays as it was.
+    fn committed_end_failure(
+        &self,
+        operation: &'static str,
+        reason: impl Into<String>,
+    ) -> RuntimeDriverError {
+        let reason = reason.into();
+        if let Some(health) = self.durability_health.as_ref() {
+            health.mark_reload_required_after_committed_end(operation, reason.clone());
             RuntimeDriverError::RecoveryRepairBlocked {
                 evidence_digest: None,
                 reason: format!(
@@ -1267,6 +1305,12 @@ impl PersistentRuntimeDriver {
         &mut self,
         input_ids: &[InputId],
     ) -> Result<(), RuntimeDriverError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.force_lifecycle_archive_failure_for_test) {
+            return Err(RuntimeDriverError::Internal(
+                "forced terminal-input archive failure after the durable commit".to_string(),
+            ));
+        }
         let archivable = self.inner.archivable_terminal_input_ids_in(input_ids)?;
         self.archive_terminal_inputs_with_staged_audit(&archivable)
             .await
@@ -3013,7 +3057,20 @@ impl PersistentRuntimeDriver {
         &mut self,
         reason: InputAbandonReason,
     ) -> Result<usize, RuntimeDriverError> {
-        self.abandon_pending_inputs_with_terminal_rows(reason, &[])
+        self.abandon_pending_inputs_committing(reason, &[], None)
+            .await
+    }
+
+    /// [`Self::abandon_pending_inputs`] for an end that owes a pass for the
+    /// answers its sweep makes owed for peer inputs: `peer_end_answers` is
+    /// owed once the abandonment is durably committed, before the archival
+    /// that follows it.
+    pub(crate) async fn abandon_pending_inputs_owing_peer_end_answers(
+        &mut self,
+        reason: InputAbandonReason,
+        peer_end_answers: &mut crate::meerkat_machine::OwedPeerEndAnswerPass,
+    ) -> Result<usize, RuntimeDriverError> {
+        self.abandon_pending_inputs_committing(reason, &[], Some(peer_end_answers))
             .await
     }
 
@@ -3026,6 +3083,16 @@ impl PersistentRuntimeDriver {
         &mut self,
         reason: InputAbandonReason,
         terminal_rows: &[InputId],
+    ) -> Result<usize, RuntimeDriverError> {
+        self.abandon_pending_inputs_committing(reason, terminal_rows, None)
+            .await
+    }
+
+    async fn abandon_pending_inputs_committing(
+        &mut self,
+        reason: InputAbandonReason,
+        terminal_rows: &[InputId],
+        peer_end_answers: Option<&mut crate::meerkat_machine::OwedPeerEndAnswerPass>,
     ) -> Result<usize, RuntimeDriverError> {
         self.require_durability_ready()?;
         let mut changed_input_ids = self.inner.active_input_ids();
@@ -3061,15 +3128,18 @@ impl PersistentRuntimeDriver {
                 format!("pending input abandon persist failed: {err}"),
             ));
         }
+        // The abandonment is durably committed from here, whatever the
+        // archival below does.
+        if let Some(peer_end_answers) = peer_end_answers {
+            peer_end_answers.owe();
+        }
         if let Err(error) = self
             .archive_archivable_terminal_inputs_with_staged_audit(&changed_input_ids)
             .await
         {
-            return Err(self.post_transition_failure(
-                None,
-                "abandon_pending_inputs_archive",
-                error.to_string(),
-            ));
+            return Err(
+                self.committed_end_failure("abandon_pending_inputs_archive", error.to_string())
+            );
         }
         Ok(abandoned)
     }
@@ -3472,6 +3542,7 @@ impl PersistentRuntimeDriver {
         &mut self,
         changed_input_ids: Vec<InputId>,
         runless_terminal: &mut crate::meerkat_machine::RunlessTerminalAnnouncement,
+        peer_end_answers: &mut crate::meerkat_machine::OwedPeerEndAnswerPass,
     ) -> Result<(), RuntimeDriverError> {
         self.require_durability_ready()?;
         let target_state = match self.runtime_state_for_persistence() {
@@ -3486,8 +3557,12 @@ impl PersistentRuntimeDriver {
         };
         self.commit_lifecycle_with_rollback(None, &changed_input_ids, target_state, "destroy")
             .await?;
-        // The destroyed inputs are durably terminal from here, whatever the
-        // archival below does.
+        // The destroy is durably committed from here, whatever the archival
+        // below does: the answers its sweep made owed for peer inputs are
+        // to be sent, also for a record the sweep ended with no input left
+        // to abandon.
+        peer_end_answers.owe();
+        // The destroyed inputs are durably terminal from here as well.
         if !changed_input_ids.is_empty() {
             runless_terminal.owe();
         }
@@ -3495,11 +3570,7 @@ impl PersistentRuntimeDriver {
             .archive_archivable_terminal_inputs_with_staged_audit(&changed_input_ids)
             .await
         {
-            return Err(self.post_transition_failure(
-                None,
-                "destroy_terminal_archive",
-                error.to_string(),
-            ));
+            return Err(self.committed_end_failure("destroy_terminal_archive", error.to_string()));
         }
         self.inner.sync_control_projection_from_dsl_authority();
         Ok(())
@@ -4970,9 +5041,14 @@ mod tests {
                     .expect("the destroy prepares");
                 let mut runless_terminal =
                     crate::meerkat_machine::RunlessTerminalAnnouncement::default();
-                next.commit_prepared_destroy_lifecycle(changed_input_ids, &mut runless_terminal)
-                    .await
-                    .expect("the destroy commits");
+                let mut peer_end_answers = crate::meerkat_machine::OwedPeerEndAnswerPass::default();
+                next.commit_prepared_destroy_lifecycle(
+                    changed_input_ids,
+                    &mut runless_terminal,
+                    &mut peer_end_answers,
+                )
+                .await
+                .expect("the destroy commits");
                 InputAbandonReason::Destroyed
             } else {
                 next.abandon_pending_inputs(InputAbandonReason::Retired)

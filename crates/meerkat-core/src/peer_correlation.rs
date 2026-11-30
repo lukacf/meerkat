@@ -236,18 +236,21 @@ pub enum InboundIdClaim {
 /// drain serves:
 ///
 /// - a retire of the runtime, also one whose later step fails;
-/// - the sweep of a retired runtime's pending inputs, once its durable step
-///   has succeeded and its publication has been prepared;
-/// - a destroy of the runtime, once every step of it has succeeded;
+/// - the sweep of a retired runtime's pending inputs, once its durable
+///   commit has landed, also when a later step of it fails;
+/// - a destroy of the runtime, once its durable commit has landed, also
+///   when a later step of it fails;
 /// - a stop of the runtime that leaves its registration standing;
 /// - an unregister of the registration, whose teardown stops the runtime,
 ///   also the one the runtime starts itself when an executor reports that
 ///   its session requires teardown and the loop exits.
 ///
-/// The pass of a retire, of a stop and of an unregister runs in work the
-/// runtime owns. The pass of a destroy and of the sweep runs in the future
-/// that called it, once the publication of the inputs it ended has
-/// returned.
+/// Each pass runs in work the runtime owns: a caller that goes away does
+/// not stop it. The pass of a destroy and of the sweep is owed where their
+/// durable commit lands and runs once. It runs when a step after that
+/// commit fails, when the caller is dropped while the destroy or the sweep
+/// is in flight or while the pass is sending, and when the destroy's own
+/// task ends before it answers.
 ///
 /// A mob's retirement of a member ends the member's session through these
 /// entry points, and so does a respawn that seats the successor on a new
@@ -307,33 +310,43 @@ pub enum InboundIdClaim {
 ///   to observe a later end: when it ends while its session lives on, its
 ///   answer is owed and is sent at the session's next end, if one comes.
 ///   The same holds for an input whose run a store fence gap suspended. Its
-///   waiter was answered at the suspension, and the run resumes in the same
-///   process with the peer's record standing: when the input then ends
-///   while its session lives on, for one because the resumed run failed,
-///   its answer is owed and is sent at the session's next end, if one
-///   comes.
+///   waiter was answered at the suspension, which is no end, and the run
+///   resumes in the same process with the peer's record standing. A run
+///   suspended before a round of it committed starts again from its inputs,
+///   and a failure of it sends the input back to its lane as an ordinary
+///   run's does. A run suspended after a committed round resumes from
+///   there, and when it fails its inputs end with it: the answer for one
+///   the run had only staged is owed then and is sent at the session's next
+///   end, if one comes, and one a committed round had applied keeps its
+///   record until the session ends.
 /// - A session whose comms drain serves no runtime runs no pass: what is
 ///   owed stays owed, unsent.
 /// - A stop whose cleanup fails runs no pass: what is still owed then is
 ///   sent at a retry of the stop or at the registration's next end, if one
 ///   comes. An unregister that fails after it has stopped the session's
-///   comms drain has no runtime left to send through, also at its retry.
-/// - A sweep of a retired runtime whose durable step fails or ends before
-///   it answers, or whose publication cannot be prepared, runs no pass:
-///   what is owed then is sent at the registration's next end, if one
-///   comes. A sweep that is refused before it starts (the runtime is not
-///   retired, its registration is gone, or the session is degraded) ends
-///   no input and runs no pass.
-/// - A destroy whose step fails after its durable commit (the archival of
-///   the inputs it ended fails, the session's own transition is not
-///   applied, or the publication of those inputs cannot be prepared or
-///   fails), or whose task ends before it answers, runs no pass: what is
-///   owed then stays owed, unsent, unless a later end of the same
-///   registration runs its pass.
-/// - A destroy or a sweep of a retired runtime whose calling future is
-///   dropped before the pass leaves what it ended committed and runs no
-///   pass: what is owed then stays owed, unsent, unless a later end of the
-///   same registration runs its pass.
+///   comms drain has no runtime left to send through, also at its retry. On
+///   a session that commits to a store, a stop or an unregister whose sweep
+///   fails at its commit, or at the archival after it, leaves a
+///   registration that needs a durability reload: nothing is sent, and what
+///   it owed is discarded at the reload.
+/// - A destroy or a sweep of a retired runtime whose durable commit does
+///   not land runs no pass, and nothing is sent for the inputs it would
+///   have ended: the store holds them as they were, and a registration
+///   loaded from it may still run them. A session that commits to a store
+///   then needs a durability reload and applies no claim. A sweep that is
+///   refused before it starts (the runtime is not retired, its registration
+///   is gone, or the session is degraded) ends no input and runs no pass.
+/// - A destroy or a sweep whose step fails after its durable commit (the
+///   archival of the inputs it ended fails, the session's own transition is
+///   not applied, or the publication of those inputs cannot be prepared or
+///   fails) has failed, and its pass still runs. Where the archival failed,
+///   a session that commits to a store needs a durability reload; having
+///   degraded only after a committed end, it still applies the claim of an
+///   answer it owes, and no other input, so the pass sends. An answer that
+///   pass does not send (its transport refuses it, or the pass's bound is
+///   reached first) is discarded with the registration at the reload: no
+///   store holds which answers were sent, so the registration loaded in its
+///   place cannot owe them again.
 ///
 /// A sender that reads nothing has learned nothing about its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -43,6 +43,33 @@ pub(crate) enum DurabilityHealthState {
     /// The live shell may no longer be used; registration must cold-load a new
     /// image before execution can resume.
     ReloadRequired(DurabilityReloadRequired),
+    /// [`Self::ReloadRequired`], reached from Ready by a failure that
+    /// followed the durable commit of an end of the session (the archival
+    /// of the inputs a destroy or a sweep ended failed after its commit
+    /// landed). The session was a verified image until that end committed,
+    /// so every answer its machine holds as owed for a peer input comes
+    /// from an end the store holds, and the shell makes no new one. The
+    /// claim of such an answer may therefore still be applied
+    /// ([`DurabilityHealthHandle::require_ready_or_committed_end`]); every
+    /// other input, and every execution, is refused as under
+    /// [`Self::ReloadRequired`]. The state is kept until the reload, like
+    /// any first cause: a later mark does not replace it. The shared gate
+    /// refuses every later ordinary mutation of the session in this state
+    /// as in the other, which is what keeps the degraded shell from making
+    /// a new answer owed.
+    ReloadRequiredAfterCommittedEnd(DurabilityReloadRequired),
+}
+
+impl DurabilityHealthState {
+    /// The cause, in either state that requires a reload.
+    fn reload_required(&self) -> Option<&DurabilityReloadRequired> {
+        match self {
+            Self::Ready => None,
+            Self::ReloadRequired(required) | Self::ReloadRequiredAfterCommittedEnd(required) => {
+                Some(required)
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -82,8 +109,26 @@ impl DurabilityHealthHandle {
                 "persistent health owner is not a verified image",
             )
         })?;
+        match record.state.reload_required() {
+            None => Ok(()),
+            Some(required) => Err(required.clone()),
+        }
+    }
+
+    /// [`Self::require_ready`] for the one input a session that degraded
+    /// only after a committed end may still apply: the claim of an answer
+    /// its machine holds as owed for a peer input. Refused in every other
+    /// degraded state.
+    pub(crate) fn require_ready_or_committed_end(&self) -> Result<(), DurabilityReloadRequired> {
+        let record = self.inner.lock().map_err(|_| {
+            DurabilityReloadRequired::new(
+                "durability_health_poison",
+                "persistent health owner is not a verified image",
+            )
+        })?;
         match &record.state {
-            DurabilityHealthState::Ready => Ok(()),
+            DurabilityHealthState::Ready
+            | DurabilityHealthState::ReloadRequiredAfterCommittedEnd(_) => Ok(()),
             DurabilityHealthState::ReloadRequired(required) => Err(required.clone()),
         }
     }
@@ -93,6 +138,12 @@ impl DurabilityHealthHandle {
     ///
     /// Returns `true` only for the caller that performed the Ready (or
     /// provisional cold-install) -> ReloadRequired transition.
+    ///
+    /// A session that stands degraded after a committed end
+    /// ([`DurabilityHealthState::ReloadRequiredAfterCommittedEnd`]) stays in
+    /// that state: its cause is the first failure too. The end's own error
+    /// path marks again when it rolls back what it had prepared, and that
+    /// is the same failure, not another.
     pub(crate) fn mark_reload_required(
         &self,
         operation: &'static str,
@@ -102,9 +153,7 @@ impl DurabilityHealthHandle {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !record.cold_install_open
-            && matches!(&record.state, DurabilityHealthState::ReloadRequired(_))
-        {
+        if !record.cold_install_open && record.state.reload_required().is_some() {
             return false;
         }
         record.state =
@@ -115,6 +164,31 @@ impl DurabilityHealthHandle {
         // the level or on its receiver, never in neither.
         record.degraded.send_replace(true);
         true
+    }
+
+    /// [`Self::mark_reload_required`] for a failure that followed the
+    /// durable commit of an end of the session. Only a session that is
+    /// Ready takes [`DurabilityHealthState::ReloadRequiredAfterCommittedEnd`];
+    /// in any other state this is an ordinary mark.
+    pub(crate) fn mark_reload_required_after_committed_end(
+        &self,
+        operation: &'static str,
+        reason: impl Into<String>,
+    ) -> bool {
+        {
+            let mut record = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !record.cold_install_open && record.state == DurabilityHealthState::Ready {
+                record.state = DurabilityHealthState::ReloadRequiredAfterCommittedEnd(
+                    DurabilityReloadRequired::new(operation, reason),
+                );
+                record.degraded.send_replace(true);
+                return true;
+            }
+        }
+        self.mark_reload_required(operation, reason)
     }
 
     /// Subscribe to this session's real degradation. The level and the
@@ -134,7 +208,7 @@ impl DurabilityHealthHandle {
             }
         };
         if *record.degraded.borrow()
-            && let DurabilityHealthState::ReloadRequired(required) = &record.state
+            && let Some(required) = record.state.reload_required()
         {
             return DurabilityDegradation::Fired(required.clone());
         }
@@ -177,8 +251,8 @@ impl DurabilityHealthHandle {
                 ));
             }
         };
-        match (&record.state, *record.degraded.borrow()) {
-            (DurabilityHealthState::ReloadRequired(required), true) => Some(required.clone()),
+        match (record.state.reload_required(), *record.degraded.borrow()) {
+            (Some(required), true) => Some(required.clone()),
             _ => None,
         }
     }
@@ -339,9 +413,9 @@ impl DurabilityRehydrationAuthority {
             )
         })?;
         if !record.cold_install_open {
-            return match &record.state {
-                DurabilityHealthState::Ready => Ok(()),
-                DurabilityHealthState::ReloadRequired(required) => Err(required.clone()),
+            return match record.state.reload_required() {
+                None => Ok(()),
+                Some(required) => Err(required.clone()),
             };
         }
         record.state = DurabilityHealthState::Ready;
@@ -418,6 +492,69 @@ mod tests {
         let required = health.require_ready().unwrap_err();
         assert_eq!(required.operation(), "atomic_apply");
         assert_eq!(required.reason(), "outcome unknown");
+    }
+
+    /// A failure that followed a committed end takes a Ready session to the
+    /// state that still admits the claim of an owed answer, and only a
+    /// Ready one: every execution is refused there, a later mark leaves the
+    /// state and its first cause standing, and a session that was degraded
+    /// or still in its cold install takes an ordinary mark.
+    #[test]
+    fn a_failure_after_a_committed_end_keeps_only_the_claim_and_only_from_ready() {
+        let ready = || {
+            let (health, rehydration) = begin_registration_cold_install();
+            rehydration.mark_ready().unwrap();
+            health
+        };
+
+        let health = ready();
+        assert!(health.mark_reload_required_after_committed_end("end_archive", "archival failed"));
+        assert!(matches!(
+            health.state(),
+            DurabilityHealthState::ReloadRequiredAfterCommittedEnd(_)
+        ));
+        assert_eq!(
+            (
+                health
+                    .require_ready()
+                    .map_err(|required| required.operation().to_string()),
+                health.require_ready_or_committed_end(),
+            ),
+            (Err("end_archive".to_string()), Ok(())),
+            "(every execution and input, the claim of an owed answer)"
+        );
+        assert!(
+            !health.mark_reload_required("preparation_rollback", "rolled back"),
+            "a later mark is not the first"
+        );
+        assert_eq!(
+            (health.state(), health.require_ready_or_committed_end(),),
+            (
+                DurabilityHealthState::ReloadRequiredAfterCommittedEnd(
+                    DurabilityReloadRequired::new("end_archive", "archival failed")
+                ),
+                Ok(()),
+            ),
+            "after a later mark: (the state with the first cause, the claim)"
+        );
+
+        let health = ready();
+        assert!(health.mark_reload_required("lifecycle_commit", "persist failed"));
+        assert!(!health.mark_reload_required_after_committed_end("end_archive", "archival failed"));
+        assert_eq!(
+            health
+                .require_ready_or_committed_end()
+                .map_err(|required| required.operation().to_string()),
+            Err("lifecycle_commit".to_string()),
+            "a session degraded by a commit that did not land admits no claim"
+        );
+
+        let (health, _rehydration) = begin_registration_cold_install();
+        assert!(health.mark_reload_required_after_committed_end("end_archive", "archival failed"));
+        assert!(
+            matches!(health.state(), DurabilityHealthState::ReloadRequired(_)),
+            "a session still in its cold install takes an ordinary mark"
+        );
     }
 
     #[test]

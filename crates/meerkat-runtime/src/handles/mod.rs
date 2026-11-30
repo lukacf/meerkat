@@ -206,6 +206,33 @@ impl HandleDslAuthority {
         }
     }
 
+    /// The durability gate for `input`. Every input needs a session whose
+    /// durable state and live shell are one verified image, with one
+    /// exception: the claim of an answer the machine holds as owed for a
+    /// peer input (`PeerEndAnswerClaimed`). A session that degraded only
+    /// after the durable commit of an end still applies it: every owed
+    /// entry it holds comes from an end the store holds, and the claim
+    /// removes one such entry and changes nothing else. In every other
+    /// degraded state the claim is refused like any input.
+    fn ensure_durability_ready_for(
+        &self,
+        input: &mm_dsl::MeerkatMachineInput,
+        context: &'static str,
+    ) -> Result<(), DslTransitionError> {
+        let Some(health) = self.durability_health.as_ref() else {
+            return Ok(());
+        };
+        let judged = if matches!(
+            input,
+            mm_dsl::MeerkatMachineInput::PeerEndAnswerClaimed { .. }
+        ) {
+            health.require_ready_or_committed_end()
+        } else {
+            health.require_ready()
+        };
+        judged.map_err(|required| DslTransitionError::guard_rejected(context, required.to_string()))
+    }
+
     /// Apply a DSL input under the shared authority's mutex.
     ///
     /// This is the shared authority entrypoint used by every intra-machine
@@ -265,13 +292,13 @@ impl HandleDslAuthority {
     ) -> Result<(mm_dsl::MeerkatMachineTransition, S), DslTransitionError> {
         MeerkatMachineFieldlessRuntimeInternalInput::reject_raw_dsl_input(&input)
             .map_err(|reason| DslTransitionError::no_matching(context, reason))?;
-        self.ensure_durability_ready(context)?;
+        self.ensure_durability_ready_for(&input, context)?;
         self.teardown_gate.ensure_open(context)?;
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ensure_durability_ready(context)?;
+        self.ensure_durability_ready_for(&input, context)?;
         self.teardown_gate.ensure_open(context)?;
         let transition = mm_dsl::MeerkatMachineMutator::apply(&mut *guard, input)
             .map_err(|err| map_kernel_error(err, context))?;
@@ -329,13 +356,13 @@ impl HandleDslAuthority {
     ) -> Result<S, DslTransitionError> {
         MeerkatMachineFieldlessRuntimeInternalInput::reject_raw_dsl_input(&input)
             .map_err(|reason| DslTransitionError::no_matching(context, reason))?;
-        self.ensure_durability_ready(context)?;
+        self.ensure_durability_ready_for(&input, context)?;
         self.teardown_gate.ensure_open(context)?;
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ensure_durability_ready(context)?;
+        self.ensure_durability_ready_for(&input, context)?;
         self.teardown_gate.ensure_open(context)?;
         let effects = mm_dsl::MeerkatMachineMutator::apply(&mut *guard, input)
             .map(|transition| transition.into_effects())

@@ -10,9 +10,15 @@
 //! incarnation's records: it answers nothing for them, its model is shown
 //! nothing of them, and a send to it is a new send.
 //!
-//! The rows run that form only. The other form, a successor that keeps the
-//! member's session (an identity entry's member, `start_member_respawn`),
-//! is not run here, and what follows of it rests on the source alone. It
+//! The rows run that form. Of the other form, a successor that keeps the
+//! member's session (`respawn_member`, `start_member_respawn`), one row
+//! runs its refusal: this module's service keeps no durable sessions, so
+//! the mob refuses such a respawn before it touches the member, and nothing
+//! is ended or sent
+//! ([`a_same_session_respawn_refused_without_durable_sessions_ends_and_sends_nothing`]).
+//! The respawn the mob carries out on a service that keeps durable sessions
+//! is not run here with real comms, and what follows of it rests on the
+//! source alone. It
 //! goes through the same `start_retirement`, whose kept-session branch
 //! retires and destroys no session: the member's run starts are held and
 //! its current run is cancelled (`retirement_runtime_quiesce`), then the
@@ -237,5 +243,94 @@ async fn a_message_a_members_run_held_when_the_mob_respawns_it_is_reported_once_
         ),
         (true, false),
         "(the successor has a session of its own, its model saw the message)"
+    );
+}
+
+/// A RESPAWN THAT WOULD KEEP THE MEMBER'S SESSION, ON A SERVICE THAT KEEPS
+/// NO DURABLE SESSIONS. A plain message a member sent a peer whose run
+/// starts are held is accepted and queued; the mob is asked to respawn the
+/// peer on its own session (`respawn_member`). This service keeps no durable
+/// sessions, so a kept session would end with its runtime, and the mob
+/// refuses the respawn, typed, before it touches the member.
+///
+/// - Nothing is ended and nothing is sent: the member keeps its session, the
+///   sender is shown nothing about its message, and the receiver's model
+///   never saw it.
+/// - The message is still queued: the retirement that follows ends it
+///   without a run, and the sender is then shown the one notice a
+///   retirement gives.
+///
+/// The form the mob does carry out, on a service that keeps durable
+/// sessions, is not run here (the module's header says what it rests on).
+#[tokio::test]
+async fn a_same_session_respawn_refused_without_durable_sessions_ends_and_sends_nothing() {
+    let _serial = lock_real_comms_tests();
+    let trio = wired_trio().await;
+    hold_the_receivers_run_starts(&trio).await;
+    let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
+    let envelope_id = sent_id(
+        send_to_the_receiver(&trio, Sent::Message)
+            .await
+            .expect("the receiver accepts the message"),
+    );
+
+    let respawned = tokio::time::timeout(
+        Duration::from_mins(1),
+        trio.handle.respawn_member(
+            AgentIdentity::from(RECEIVER),
+            crate::runtime::MemberRespawn::new(),
+        ),
+    )
+    .await
+    .expect("the respawn returns")
+    .map(|receipt| receipt.identity.to_string())
+    .map_err(|error| error.to_string());
+    assert!(
+        matches!(
+            &respawned,
+            Err(error) if error.contains(
+                "a same-session successor keeps the member's session, which a service that \
+                 keeps no durable sessions ends with its runtime"
+            )
+        ),
+        "the respawn is refused for the service's sessions: {respawned:?}"
+    );
+    let session = the_receivers_current_session(&trio).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        (
+            session == trio.sid_receiver,
+            outcomes_shown_to_the_sender(&trio, sender_baseline).await,
+            the_receiver_was_shown_the_input(&trio).await,
+        ),
+        (true, Vec::new(), false),
+        "after the refused respawn: (the member keeps its session, what the sender was shown \
+         about the message, the receiver's model saw the message)"
+    );
+
+    retire_the_receiver(&trio)
+        .await
+        .expect("the receiver is retired");
+    let notice = message_notice();
+    assert!(
+        the_sender_is_shown(&trio, sender_baseline, &notice).await,
+        "the sender was not shown the notice at the retirement; it was shown: {:?}",
+        shown_since(&trio, &trio.sid_sender, sender_baseline).await,
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let all_shown = shown_since(&trio, &trio.sid_sender, sender_baseline).await;
+    assert_eq!(
+        (
+            outcomes_shown_to_the_sender(&trio, sender_baseline).await,
+            all_shown
+                .iter()
+                .any(|text| text.contains(&envelope_id.to_string())),
+            the_receiver_was_shown_the_input(&trio).await,
+        ),
+        // The notice is its run's provider-visible prompt and that run's one
+        // runtime-authored append: the same text, each once.
+        (vec![notice.clone(), notice], false, false),
+        "after the retirement: (what the sender was shown about the message, the sender was \
+         shown the send's id, the receiver's model saw the message)"
     );
 }

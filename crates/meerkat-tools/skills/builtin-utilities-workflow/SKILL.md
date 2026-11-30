@@ -13,6 +13,14 @@ turn. They are not a durable planning system by themselves.
 
 - Use `datetime` when relative dates, local time, deadlines, or schedule inputs
   need grounding.
+- Use `no_action` when something woke you (a peer's message, a schedule, a
+  work item), you have looked at it, and the right thing is to do nothing.
+  Give the one reason that fits: `nothing_to_do`, `already_done`,
+  `not_addressed_to_me`, `waiting_on_another` or `superseded`. The call ends
+  your turn at once and you are not asked again, so put anything you want on
+  record in the same reply. Do not answer in prose instead: a caller can read
+  the declared reason as typed data, and cannot read it out of prose. Do not
+  call it when you did act or still owe an answer.
 - Use `apply_patch` for intentional source edits and keep patches scoped.
 - `apply_patch` and `blob_save_file` never write the engine's own directory
   (`.rkat/` at the project root or in any directory under it) or the other

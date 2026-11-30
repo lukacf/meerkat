@@ -2352,6 +2352,53 @@ mod tests {
         )
     }
 
+    /// The party that sent an interaction reads what the agent declared: the
+    /// interaction's terminal event of a completed run carries the run's
+    /// no-action declaration, typed, and still is a completion. A run that
+    /// declared nothing gives an event without the member.
+    #[test]
+    fn the_interaction_terminal_of_a_declared_turn_carries_the_reason() {
+        let interaction_id = meerkat_core::interaction::InteractionId(uuid::Uuid::new_v4());
+        for reason in meerkat_core::NoActionReason::ALL {
+            let mut result = make_run_result();
+            result.no_action = Some(meerkat_core::NoActionDeclaration::new(reason));
+            let event = interaction_terminal_event(
+                interaction_id,
+                CompletionOutcome::Completed(Box::new(result)),
+            );
+            let meerkat_core::event::AgentEvent::InteractionComplete {
+                interaction_id: actual_id,
+                result,
+                structured_output,
+                no_action,
+            } = &event
+            else {
+                panic!("a declared turn's interaction terminal is a completion: {event:?}");
+            };
+            assert_eq!(*actual_id, interaction_id);
+            assert_eq!(result, "hello");
+            assert!(structured_output.is_none());
+            assert_eq!(
+                *no_action,
+                Some(meerkat_core::NoActionDeclaration::new(reason))
+            );
+            let wire = serde_json::to_value(&event).unwrap();
+            assert_eq!(wire["type"], "interaction_complete");
+            assert_eq!(wire["no_action"]["reason"], reason.as_str());
+        }
+
+        let undeclared = interaction_terminal_event(
+            interaction_id,
+            CompletionOutcome::Completed(Box::new(make_run_result())),
+        );
+        let wire = serde_json::to_value(&undeclared).unwrap();
+        assert_eq!(wire["type"], "interaction_complete");
+        assert!(
+            wire.get("no_action").is_none(),
+            "a turn that declared nothing has no member: {wire}"
+        );
+    }
+
     #[test]
     fn callback_batch_terminal_event_preserves_complete_typed_pending_set() {
         let interaction_id = meerkat_core::interaction::InteractionId(uuid::Uuid::new_v4());

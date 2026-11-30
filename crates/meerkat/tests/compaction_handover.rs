@@ -34,7 +34,7 @@ mod tests {
     };
     use meerkat_client::types::LlmStream;
     use meerkat_client::{LlmClient, LlmDoneOutcome, LlmError, LlmEvent, LlmRequest};
-    use meerkat_core::types::{AssistantBlock, TranscriptUserRole};
+    use meerkat_core::types::{AssistantBlock, SystemNoticeBlock, TranscriptUserRole};
     use meerkat_core::{Message, SessionBuildOptions};
     use meerkat_runtime::completion::CompletionOutcome;
     use meerkat_runtime::{CompactionRequestReceipt, Input, MeerkatMachine, PromptInput};
@@ -91,6 +91,8 @@ mod tests {
     struct ScriptedClient {
         contexts: Mutex<Vec<Vec<Message>>>,
         compactions: Mutex<usize>,
+        /// The input tokens every answer reports from now on.
+        input_tokens: Mutex<u64>,
     }
 
     impl ScriptedClient {
@@ -98,6 +100,7 @@ mod tests {
             Self {
                 contexts: Mutex::new(Vec::new()),
                 compactions: Mutex::new(0),
+                input_tokens: Mutex::new(0),
             }
         }
 
@@ -109,6 +112,10 @@ mod tests {
                 .last()
                 .cloned()
                 .expect("a model request was served")
+        }
+
+        fn report_input_tokens(&self, input_tokens: u64) {
+            *self.input_tokens.lock().expect("input tokens") = input_tokens;
         }
 
         fn compactions(&self) -> usize {
@@ -148,7 +155,10 @@ mod tests {
                 usage: meerkat_core::TurnUsage::host_declared(
                     meerkat_core::Provider::OpenAI,
                     &request.model,
-                    meerkat_core::Usage::default(),
+                    meerkat_core::Usage {
+                        input_tokens: *self.input_tokens.lock().expect("input tokens"),
+                        ..meerkat_core::Usage::default()
+                    },
                 ),
             };
             let text = |text: &str| {
@@ -232,6 +242,12 @@ mod tests {
         }
 
         async fn create(&self) -> SessionId {
+            self.create_with(None).await
+        }
+
+        /// A session whose compaction trigger is `threshold` tokens, or
+        /// the default policy's.
+        async fn create_with(&self, threshold: Option<u64>) -> SessionId {
             let session = Session::new();
             let id = session.id().clone();
             let request = CreateSessionRequest {
@@ -244,6 +260,7 @@ mod tests {
                 initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
                 deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
                 build: Some(SessionBuildOptions {
+                    auto_compact_threshold_override: threshold.and_then(std::num::NonZeroU64::new),
                     override_memory: meerkat_core::ToolCategoryOverride::Enable,
                     ..SessionBuildOptions::default()
                 }),
@@ -441,6 +458,114 @@ mod tests {
                     ));
                 }
             }
+        }
+
+        assert!(unmet.is_empty(), "{unmet:#?}");
+        host.stand_down().await;
+    }
+
+    /// The compaction trigger of the near-compaction row's session, and the
+    /// input tokens its model reports once its context is close to it: over
+    /// three quarters of the trigger and under the trigger.
+    const TRIGGER_TOKENS: u64 = 200_000;
+    const NEAR_TOKENS: u64 = 170_000;
+
+    /// The near-compaction notices `messages` hold: the payload of each.
+    fn near_notices(messages: &[Message]) -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice) => Some(notice),
+                _ => None,
+            })
+            .flat_map(|notice| notice.blocks.iter())
+            .filter_map(|block| match block {
+                SystemNoticeBlock::RuntimeNotice {
+                    category, payload, ..
+                } if category == "compaction_near" => {
+                    Some(payload.clone().unwrap_or(serde_json::Value::Null))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The boundary each of `notices` was given at.
+    fn boundaries(notices: &[serde_json::Value]) -> Vec<u64> {
+        notices
+            .iter()
+            .filter_map(|notice| notice["session_boundary_index"].as_u64())
+            .collect()
+    }
+
+    /// A turn whose context has grown close to a compaction is told so, once:
+    /// its context holds one notice that names the handover tool, the next
+    /// turn gets no second one, and after a compaction the next turn that is
+    /// close again is told again. Being close compacts nothing. Every unmet
+    /// fact is reported, so one run shows all of them.
+    #[tokio::test]
+    async fn a_turn_whose_context_nears_a_compaction_is_told_once_to_write_its_handover() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(ScriptedClient::new());
+        let host = Host::open(temp.path(), Arc::clone(&client)).await;
+        let id = host.create_with(Some(TRIGGER_TOKENS)).await;
+
+        // Far from the trigger: nobody is told anything.
+        host.run_prompt(&id, "first turn").await;
+        host.run_prompt(&id, "second turn").await;
+        assert_eq!(
+            near_notices(&client.newest_context()),
+            Vec::<serde_json::Value>::new(),
+            "a context far from the trigger holds no notice"
+        );
+
+        // From now on every answer reports a context close to the trigger.
+        // The turn that follows the first such answer is the one that is told.
+        client.report_input_tokens(NEAR_TOKENS);
+        host.run_prompt(&id, "third turn").await;
+        host.run_prompt(&id, "fourth turn").await;
+        let mut unmet: Vec<String> = Vec::new();
+        let told = near_notices(&client.newest_context());
+        if told.len() != 1 {
+            unmet.push(format!(
+                "the turn whose context nears the trigger holds {} notices, not one",
+                told.len()
+            ));
+        }
+        if told
+            .iter()
+            .any(|notice| notice["handover_tool"] != HANDOVER_TOOL)
+            || told.is_empty()
+        {
+            unmet.push(format!("no notice names the handover tool: {told:?}"));
+        }
+        let first_boundary = boundaries(&told).into_iter().max();
+
+        host.run_prompt(&id, "fifth turn").await;
+        let still = near_notices(&client.newest_context());
+        if still.len() != told.len() {
+            unmet.push(format!(
+                "the next turn holds {} notices where the turn before held {}",
+                still.len(),
+                told.len()
+            ));
+        }
+        assert_eq!(client.compactions(), 0, "being close compacts nothing");
+
+        // A compaction ends the cycle: the next turn that is close is told again.
+        host.compact_then_run(&id, "sixth turn").await;
+        assert_eq!(client.compactions(), 1);
+        host.run_prompt(&id, "seventh turn").await;
+        let again = boundaries(&near_notices(&client.newest_context()));
+        let told_again = match first_boundary {
+            Some(first) => again.iter().any(|boundary| *boundary > first),
+            None => !again.is_empty(),
+        };
+        if !told_again {
+            unmet.push(format!(
+                "after the compaction the turn that is close again is not told: boundaries \
+                 {again:?} after {first_boundary:?}"
+            ));
         }
 
         assert!(unmet.is_empty(), "{unmet:#?}");

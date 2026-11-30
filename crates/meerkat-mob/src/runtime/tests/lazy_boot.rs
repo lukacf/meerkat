@@ -3964,6 +3964,13 @@ async fn a_dormant_members_status_reads_idle_and_healthy_with_its_durable_previe
     );
 
     let snapshots_before = mob.service.execution_snapshot_calls();
+    // The machine's recorded progress of a Dormant member needs no status
+    // read: it is that fact, and it enters no actor queue.
+    let recorded_unread = handle
+        .member_recorded_progress(&target)
+        .expect("a dormant member's recorded progress");
+    assert_eq!(recorded_unread.run_state, MemberRunState::Idle);
+    assert_eq!(recorded_unread.health, MemberHealthClass::Healthy);
     for read in 1..=2_u64 {
         let status = handle
             .member_status(&target)
@@ -3976,6 +3983,11 @@ async fn a_dormant_members_status_reads_idle_and_healthy_with_its_durable_previe
         assert_eq!(progress.run_state, MemberRunState::Idle, "{status:?}");
         assert_eq!(progress.health, MemberHealthClass::Healthy, "{status:?}");
         assert_eq!(progress.in_flight_work, 0, "{status:?}");
+        assert_eq!(
+            handle.member_recorded_progress(&target).as_ref(),
+            Some(progress),
+            "the recorded progress of a dormant member is its status read's"
+        );
         assert_eq!(
             status.output_preview.as_deref(),
             Some("the last durable answer"),

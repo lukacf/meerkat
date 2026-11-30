@@ -4226,6 +4226,18 @@ pub const MEMBER_ADMISSION_LANE_CAPACITY: usize = 256;
 #[cfg(test)]
 pub const MEMBER_ADMISSION_LANE_CAPACITY: usize = 8;
 
+/// The limits in force on a mob's per-member admission lanes, for a reader
+/// that shows a lane's depth beside its bound
+/// ([`MobHandle::member_admission_limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MemberAdmissionLimits {
+    /// The most deliveries one member's lane parks
+    /// ([`MEMBER_ADMISSION_LANE_CAPACITY`]); a delivery past it is refused
+    /// with [`MobError::MemberAdmissionBacklogFull`].
+    pub lane_capacity: usize,
+}
+
 /// Observation bound for [`MobHandle::reload_member_registration`], including
 /// lane queueing, durable authority probe, discard, revival and readiness.
 /// [`MobError::MemberReloadTimedOut`] names the unfinished stage; started
@@ -18761,6 +18773,84 @@ impl MobHandle {
     /// [`MemberAdmissionBacklogSnapshot`].
     pub fn member_admission_backlog(&self) -> MemberAdmissionBacklogSnapshot {
         self.member_admission_backlog.snapshot()
+    }
+
+    /// The limits in force on this mob's per-member admission lanes.
+    #[must_use]
+    pub const fn member_admission_limits(&self) -> MemberAdmissionLimits {
+        MemberAdmissionLimits {
+            lane_capacity: MEMBER_ADMISSION_LANE_CAPACITY,
+        }
+    }
+
+    /// The member's progress as MobMachine last recorded it, read from the
+    /// published machine state: it enters no actor queue, reads no session
+    /// and wakes no member, so it answers for every member of a large mob at
+    /// the cost of one borrow.
+    ///
+    /// MobMachine records a member's progress when the member's status is
+    /// read ([`Self::member_status`]), so this is as fresh as the last such
+    /// read; `last_progress_at_ms` says when the member last advanced. `None`
+    /// when the machine holds no observation of the member: it was never
+    /// read, or the mob holds no member under the name. A member the machine
+    /// holds Dormant has no run open here and reads as [`Self::member_status`]
+    /// reads it, with no observation needed.
+    ///
+    /// Observation only: nothing that decides routing, admission or
+    /// membership reads this.
+    #[must_use]
+    pub fn member_recorded_progress(
+        &self,
+        member: &AgentIdentity,
+    ) -> Option<MemberProgressSnapshot> {
+        let dsl_identity = mob_dsl::AgentIdentity::from_domain(member);
+        // Watch-borrow discipline: the guard stays inside this sync fn and
+        // never crosses an await.
+        let state = self.machine_state_watch_rx.borrow();
+        if super::boot_plan::member_is_dormant(&state, &dsl_identity) {
+            return Some(super::actor::dormant_member_progress(&state, &dsl_identity));
+        }
+        state.member_last_observed_at_ms.get(&dsl_identity)?;
+        let run_state = if state
+            .member_run_open
+            .get(&dsl_identity)
+            .copied()
+            .unwrap_or(false)
+        {
+            MemberRunState::RunOpen
+        } else {
+            MemberRunState::Idle
+        };
+        let last_progress_event = match state.member_last_progress_event.get(&dsl_identity) {
+            Some(mob_dsl::MemberProgressEventKind::ExecutionAdvanced) => {
+                MemberProgressEvent::ExecutionAdvanced
+            }
+            Some(mob_dsl::MemberProgressEventKind::BecameIdle) => MemberProgressEvent::BecameIdle,
+            Some(mob_dsl::MemberProgressEventKind::Unchanged) | None => {
+                MemberProgressEvent::Unchanged
+            }
+        };
+        let health = match state.member_health_class.get(&dsl_identity) {
+            Some(mob_dsl::MemberHealthClass::Healthy) => MemberHealthClass::Healthy,
+            Some(mob_dsl::MemberHealthClass::Degraded) => MemberHealthClass::Degraded,
+            Some(mob_dsl::MemberHealthClass::Wedged) => MemberHealthClass::Wedged,
+            Some(mob_dsl::MemberHealthClass::Unknown) | None => MemberHealthClass::Unknown,
+        };
+        Some(MemberProgressSnapshot {
+            run_state,
+            in_flight_work: state
+                .member_in_flight_work
+                .get(&dsl_identity)
+                .copied()
+                .unwrap_or(0),
+            last_progress_at_ms: state
+                .member_last_progress_at_ms
+                .get(&dsl_identity)
+                .copied()
+                .unwrap_or(0),
+            last_progress_event,
+            health,
+        })
     }
 
     /// Always refused: per-unit cancellation is unsupported and nothing is cancelled.

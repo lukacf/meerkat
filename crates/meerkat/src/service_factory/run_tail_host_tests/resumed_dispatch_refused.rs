@@ -64,15 +64,27 @@ struct RecordingPublication {
 fn record_published(published: &std::sync::Mutex<Vec<String>>, events: &[AgentEvent]) {
     let mut published = published.lock().unwrap();
     for event in events {
-        published.push(
-            match event {
-                AgentEvent::InteractionFailed { .. } => "interaction_failed",
-                AgentEvent::InteractionComplete { .. } => "interaction_complete",
-                _ => "another event",
+        published.push(match event {
+            AgentEvent::InteractionFailed {
+                interaction_id,
+                reason,
+            } => format!("interaction_failed for {interaction_id} because {reason}"),
+            AgentEvent::InteractionComplete { interaction_id, .. } => {
+                format!("interaction_complete for {interaction_id}")
             }
-            .to_string(),
-        );
+            _ => "another event".to_string(),
+        });
     }
+}
+
+/// The one terminal the runtime owes a directed input that ended with a
+/// failed resumed run: the interaction's failure, naming the interaction
+/// and carrying the refusal's own words.
+fn the_failed_terminal_of(directed: &meerkat_core::lifecycle::InputId) -> String {
+    format!(
+        "interaction_failed for {directed} because the resumed dispatch is refused ahead of the \
+         session service"
+    )
 }
 
 #[async_trait::async_trait]
@@ -1276,6 +1288,8 @@ async fn a_run_without_a_round_commit_refused_after_a_stop_ends_at_the_attempt_c
                 "current_state": "abandoned",
                 "terminal_outcome": "abandoned",
                 "attempt_count": 3,
+                "recovery_count": 0,
+                "last_boundary_sequence": null,
                 "names_the_run": null,
                 "history": [
                     "accepted -> queued (QueueAccepted)",
@@ -1382,6 +1396,8 @@ async fn public_reading_of(
             "current_state": status["current_state"],
             "terminal_outcome": status["terminal_outcome"],
             "attempt_count": status["attempt_count"],
+            "recovery_count": status["recovery_count"],
+            "last_boundary_sequence": status["last_boundary_sequence"],
             "names_the_run": run.map(|run| status["last_run_id"] == serde_json::json!(run.to_string())),
             "history": history,
         },
@@ -1431,6 +1447,8 @@ fn the_public_readings_of_the_settled_session() -> serde_json::Value {
                 "current_state": "abandoned",
                 "terminal_outcome": "abandoned",
                 "attempt_count": 1,
+                "recovery_count": 0,
+                "last_boundary_sequence": null,
                 "names_the_run": true,
                 "history": [
                     "accepted -> queued (QueueAccepted)",
@@ -1448,6 +1466,8 @@ fn the_public_readings_of_the_settled_session() -> serde_json::Value {
                 "current_state": "consumed",
                 "terminal_outcome": "completed",
                 "attempt_count": 1,
+                "recovery_count": 0,
+                "last_boundary_sequence": 1,
                 "names_the_run": null,
                 "history": [
                     "accepted -> queued (QueueAccepted)",
@@ -1612,6 +1632,8 @@ async fn the_status_of_an_input_an_ordinary_stop_ended(head_canonical: bool) {
                 "current_state": "abandoned",
                 "terminal_outcome": "abandoned",
                 "attempt_count": 0,
+                "recovery_count": 0,
+                "last_boundary_sequence": null,
                 "names_the_run": null,
                 "history": [
                     "accepted -> queued (QueueAccepted)",
@@ -1687,6 +1709,8 @@ async fn the_status_of_an_input_whose_first_ordinary_dispatch_failed_and_that_th
                 "current_state": "consumed",
                 "terminal_outcome": "completed",
                 "attempt_count": 2,
+                "recovery_count": 0,
+                "last_boundary_sequence": 1,
                 "names_the_run": null,
                 "history": [
                     "accepted -> queued (QueueAccepted)",
@@ -1856,7 +1880,8 @@ async fn wait_for_a_publication(published: &Arc<std::sync::Mutex<Vec<String>>>) 
 /// publication capability here is the step's stand-in, which records what
 /// the runtime hands it and answers with a receipt; no peer and no tracked
 /// turn of a mob listens, and a mob member's own executor is not in the
-/// row. Nor does it show a flow step's input.
+/// row. Nor does it show a flow step's input, or a cut between the
+/// hand-over of the terminal and the recording of its receipt.
 async fn a_refused_resumed_dispatch_of_a_directed_input_publishes_its_failed_terminal_once(
     head_canonical: bool,
 ) {
@@ -1898,7 +1923,7 @@ async fn a_refused_resumed_dispatch_of_a_directed_input_publishes_its_failed_ter
             resumed_dispatches.load(Ordering::SeqCst),
             client.requests.load(Ordering::SeqCst),
         ),
-        (vec!["interaction_failed".to_string()], 1, 1),
+        (vec![the_failed_terminal_of(&directed)], 1, 1),
         "counted once the later prompt has ended: the directed input's failed terminal was \
          handed to the publication once, the run was dispatched as a resumed run once, and only \
          the later prompt called the model"
@@ -2009,7 +2034,7 @@ async fn a_restart_at_the_settlement_boundary_publishes_the_directed_terminal_on
             resumed_dispatches.load(Ordering::SeqCst),
             client.requests.load(Ordering::SeqCst),
         ),
-        (vec!["interaction_failed".to_string()], 0, 1),
+        (vec![the_failed_terminal_of(&directed)], 0, 1),
         "counted once the later prompt has ended: the next host handed the directed input's \
          failed terminal to the publication once, resumed nothing, and only the later prompt \
          called the model"

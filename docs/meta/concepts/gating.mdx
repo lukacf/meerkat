@@ -4,7 +4,7 @@ description: "Runtime-owned R0-R3 policy evaluation, pending approvals, safe-dra
 icon: "shield-check"
 ---
 
-*Mirrored from Meerkat Meta main at [0c705d060915](https://github.com/lukacf/meerkat/commit/0c705d0609159b4a4c20a9e5ed124a7605dde97a) on 2026-11-30; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [9f837627a3ce](https://github.com/lukacf/meerkat/commit/9f837627a3ce4d19c3f5fbccafb1047ec2ef1fd0) on 2026-11-30; Meta version 0.9.19 at that commit.*
 
 Gating is a policy service owned by the Meta runtime. A caller submits an action, actor, and risk tier. The runtime evaluates that request, records the result, and may create a pending approval entry.
 
@@ -209,9 +209,13 @@ sets are read with [`meta/gating/questions`](/meta/api/rpc#meta%2Fgating%2Fquest
   the decision notice handler and call `meta/decisions/list` to receive
   notices for open sets. Waiting for the handler alone will not discover
   a new question. A list writes a `held` notice for each open decision of
-  the page this connection has not noticed yet, so register the handler
-  before the first list on a connection: a `held` notice missed there is not
-  sent again on that connection; a list on a new connection notices the
+  the page this connection has not noticed yet (a decision that waits for
+  a person and that the stdio operator may decide gets a `presented` notice
+  instead, also where it was noticed `held` before), so register the handler
+  before the first list on a
+  connection: a `held` notice missed there is not sent again on that
+  connection, and neither is a `presented` notice once its presentation is
+  recorded; a list on a new connection notices the
   decision again. In the **development version**, the stdio gateway writes a
   `meta/decisions/notice` with `event` `held` and `kind`
   `ask_user.questions` when a set is held, and once for each set still open

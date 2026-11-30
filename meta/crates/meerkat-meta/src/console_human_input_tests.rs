@@ -2767,3 +2767,63 @@ async fn a_self_hosted_vision_model_takes_an_image_through_meta_send_message() {
     unified.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
 }
+
+/// `meta/cross_mob/send` to a member of another mob of the same process
+/// checks images as `meta/send_message` to that member does: the worker
+/// whose model takes no image is refused the image turn, with the direct
+/// send's words, and the `vision = true` worker takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_mob_send_checks_images_as_a_direct_send_to_the_member_does() {
+    let sender_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let receiver_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut sender = self_hosted_vision_workers(sender_state.path()).await;
+    let mut receiver = self_hosted_vision_workers(receiver_state.path()).await;
+    let (sender_mob, receiver_mob) = (sender.mob_id(), receiver.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{sender_mob}\" = \"inproc\"\n\"{receiver_mob}\" = \"inproc\""
+    ))
+    .unwrap();
+    sender.set_contact_directory(directory.clone());
+    receiver.set_contact_directory(directory);
+    sender.register_peer_runtime(&receiver).await;
+    let send = |member_id: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/cross_mob/send",
+            "params": {
+                "from_member_id": "seeing-worker",
+                "remote_member_id": member_id,
+                "remote_mob_id": receiver_mob,
+                "content": serde_json::to_value(image_turn()).unwrap(),
+            },
+        })
+        .to_string()
+    };
+
+    let blind: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(&sender, &send("blind-worker"), WAIT, None, None)
+            .await,
+    )
+    .unwrap();
+    let seeing: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(&sender, &send("seeing-worker"), WAIT, None, None)
+            .await,
+    )
+    .unwrap();
+    assert!(
+        blind["error"]["message"].as_str().is_some_and(
+            |message| message.contains("target member model cannot accept image input")
+        ),
+        "a member whose model takes no image is refused it across mobs too: {blind:#}"
+    );
+    assert!(
+        seeing["error"].is_null() && seeing["result"]["accepted"] == json!(true),
+        "a vision = true self-hosted model takes the image across mobs: {seeing:#}"
+    );
+    for unified in [sender, receiver] {
+        let stopped = unified.mob_handle().stop().await;
+        unified.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}

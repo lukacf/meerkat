@@ -187,15 +187,27 @@ async fn settled(
 ///
 /// A caller who is not entitled to every member is answered the same, byte
 /// for byte, whatever the senders it may not see do: one of them sending
-/// once, sending more than every bound of the queue, and three hundred more
-/// of them handing off after the sender it does see (which costs that sender
-/// its delivered rows in the queue, whose bound is on how many senders keep
-/// rows). Such a caller is shown what is queued of the sender it sees and
-/// that sender's own counts; the delivered rows and the ended inputs read
-/// hidden, and the answer says on every read that it may be incomplete.
+/// once, sending more rows than the queue keeps for one sender, and a
+/// hundred and fifty more of them handing off after the sender it does see,
+/// over real comms and a real runtime, their inputs waiting and running
+/// while the caller reads. Such a caller is shown what is queued of the
+/// sender it sees and that sender's own counts; the delivered rows and the
+/// ended inputs read hidden, and the answer says on every read that it may
+/// be incomplete.
 ///
 /// A caller entitled to every member reads the history as the queue and the
 /// ledger hold it.
+///
+/// This row does not reach the queue's bound on how many senders keep
+/// delivered rows: its crowd is smaller than that bound, so every sender
+/// here keeps its rows. Two rows do cross it: the join's own row
+/// `a_hidden_senders_rows_beyond_every_bound_change_nothing_a_caller_is_shown`
+/// (three hundred senders the caller may not see; the answer stays the same
+/// when the sender the caller sees loses its rows) and the queue record's
+/// row
+/// `at_the_bound_of_senders_with_rows_the_oldest_senders_rows_go_and_its_counts_stay`
+/// (one sender more than the bound; which sender loses its rows, and that
+/// its counts stay).
 #[tokio::test]
 async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a_hidden_one() {
     let _serial = lock_real_comms_tests();
@@ -306,13 +318,12 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
     );
     assert_eq!(format!("{heavy:?}"), format!("{before:?}"));
 
-    // The crowd: three hundred more senders the caller may not see each hand
-    // off one request, after the sender it does see. That is more senders
-    // than the queue lets keep rows, and the sender whose last hand-off is
-    // the oldest is the one the caller sees: the queue's owner drops its
-    // rows and keeps its counts.
-    let crowd = 300;
-    assert!(crowd + 2 > meerkat_core::PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED);
+    // The crowd: a hundred and fifty more senders the caller may not see
+    // each hand off one request, after the sender it does see. That is
+    // fewer senders than the queue lets keep rows, so the queue's owner
+    // still holds the row and the count of the sender the caller sees.
+    let crowd = 150;
+    assert!(crowd + 2 < meerkat_core::PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED);
     for index in 0..crowd {
         let name = format!("k-{index:03}");
         let session = spawn_member(&handle, &name, "lead", &[("kept_for", "vault")]).await;
@@ -330,8 +341,13 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
         .find(|entry| entry.canonical_peer_id == seen_peer)
         .expect("the queue counts the seen sender");
     assert!(
-        seen_entry.recent.is_empty() && seen_entry.total() == 1,
-        "the queue's bound took the seen sender's rows and left its count: {seen_entry:?}"
+        seen_entry.recent.len() == 1 && seen_entry.total() == 1,
+        "the queue keeps the seen sender's row and its count: {seen_entry:?}"
+    );
+    assert_eq!(
+        queue.delivered_by_sender.len(),
+        2 + crowd,
+        "the queue counts every sender"
     );
     settled(&service, &receiver_session, seen_peer).await;
     let crowded = handle
@@ -380,8 +396,9 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
     );
 
     // A caller entitled to every member reads the history as it is held:
-    // every sender's count, and the delivered rows of the senders that still
-    // keep rows (not the seen sender's).
+    // every sender's count, and the delivered rows the queue keeps: the seen
+    // sender's one, the kept sender's newest (as many as the queue keeps for
+    // one sender) and one for each sender of the crowd.
     let all = handle
         .member_inbox(Some(&all_caller), &receiver, 16)
         .await
@@ -399,12 +416,12 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
     let requests = delivered_requests(&all);
     assert_eq!(
         requests.len(),
-        meerkat_core::PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED,
-        "one row for each sender that still keeps rows"
+        1 + meerkat_core::PEER_INGRESS_RECENT_DELIVERED_PER_SENDER + crowd,
+        "the rows the queue keeps, sender by sender"
     );
     assert!(
-        !requests.contains(&(MemberInboxSender::Member(seen.clone()), Some(seen_envelope))),
-        "the seen sender's row is gone from the queue"
+        requests.contains(&(MemberInboxSender::Member(seen.clone()), Some(seen_envelope))),
+        "the seen sender's row is read as the queue holds it"
     );
     assert!(
         !waiting_senders(&all).contains(&Some(MemberInboxSender::Member(seen.clone()))),

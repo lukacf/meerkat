@@ -395,6 +395,22 @@ test-realtime-fixtures = [
 ]
 # Non-shipping deterministic fault points for the console send process tests.
 console-test-faults = []
+# Non-shipping, test builds only: a unit-test build in parts. The crate's
+# library test binary is one compile of the whole crate with every unit test,
+# and that compile's memory grows with the crate. `unit-split` with one
+# `unit-part-N` compiles the unit-test modules of part N (and the test code
+# every part needs) and leaves the other parts' modules out, so the parts
+# together compile and run every unit test, each in a smaller compile. A
+# module of part N carries, under its `#[cfg(test)]`,
+#   #[cfg(any(not(feature = "unit-split"), feature = "unit-part-N"))]
+# so a build without `unit-split` (plain `cargo test`) and a build with every
+# feature both compile every test. They add no code to any build, and only
+# CI's unit rows name them (scripts/unit-test-parts.py assigns the modules;
+# CONTRIBUTING.md, "Unit-test modules and parts").
+unit-split = []
+unit-part-1 = []
+unit-part-2 = []
+unit-part-3 = []
 # Calibration-harness seam for the memory Distiller (§8.4/§11); same contract
 # as the other calibration bins, fixture in / structured ops out.
 # `scripts/memory-evals --mode live` drives these binaries per fixture. Each is

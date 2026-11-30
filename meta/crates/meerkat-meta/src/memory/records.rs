@@ -652,6 +652,7 @@ pub fn age_days(updated_at_ms: u64, now_ms: u64) -> u64 {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

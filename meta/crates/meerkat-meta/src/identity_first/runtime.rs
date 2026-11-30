@@ -62,6 +62,7 @@ use crate::memory::records::{
 
 mod build_preparation;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod core_views_tests;
 mod created;
 mod declare;
@@ -71,8 +72,10 @@ mod instruction_append;
 mod lifecycle_projection;
 mod records;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod roster_pass_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod seat_tests;
 mod tool_grant_seat;
 use build_preparation::{admission_door_refusal_of, door_refusal_of};
@@ -17173,6 +17176,7 @@ mod seat_double {
 /// identity management) from it, so a unit test drives the identity runtime
 /// against the facts Core would hold without standing up a mob.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod reset_reprofile_tests {
     use super::*;
     use std::sync::Arc;
@@ -19066,6 +19070,7 @@ mod reset_reprofile_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod turn_ticket_tests {
     use super::*;
@@ -19266,6 +19271,7 @@ mod turn_ticket_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod completion_wait_tests {
     use super::*;
     use crate::identity_first::{ContinuityStoreError, LocalContinuityStore, LocalLeaseProvider};
@@ -19425,6 +19431,7 @@ mod completion_wait_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod retire_held_name_tests {
     use super::*;
     use crate::identity_first::core_test_bridge::{CoreReadsBridge, bind_live, register_live};
@@ -19500,6 +19507,7 @@ mod retire_held_name_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod foreground_shutdown_tests {
     use super::*;
     use crate::identity_first::{ContinuityStoreError, LocalContinuityStore, LocalLeaseProvider};
@@ -19581,6 +19589,7 @@ mod foreground_shutdown_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod bootstrap_failure_attribution_tests {
     use super::*;
     use crate::identity_first::{ContinuityStoreError, LocalContinuityStore, LocalLeaseProvider};
@@ -19812,6 +19821,7 @@ mod bootstrap_failure_attribution_tests {
 /// build, and a binding change during wiring replans instead of committing a
 /// stale plan.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod admission_first_topology_tests {
     use super::*;
     use std::sync::Mutex as StdTestMutex;
@@ -21560,6 +21570,7 @@ model = "gpt-5.5"
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod wake_refusal_classifier_tests {
     //! Per reason: each of Core's answers to
@@ -22202,6 +22213,7 @@ mod wake_refusal_classifier_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod wake_per_reason_tests {
     //! A host that refuses a member's creation itself (its realm backend is
@@ -23254,6 +23266,7 @@ mod wake_per_reason_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod respawn_window_tests {
     //! The respawn window: Core retires the member and then seats it again
@@ -23569,6 +23582,7 @@ mod respawn_window_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod history_read_fault_tests {
     //! No default-healthy status: a view of an identity reads Core's
@@ -24147,6 +24161,7 @@ pub(crate) enum ForegroundOwnerSource {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod candidate_deferral_tests {
     use super::super::local_lease::LocalLeaseProvider;

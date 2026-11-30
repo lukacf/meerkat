@@ -1094,6 +1094,7 @@ pub(crate) fn canonical_correlation_id(correlation_id: &str) -> std::borrow::Cow
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

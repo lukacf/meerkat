@@ -3081,11 +3081,18 @@ enum RecoveredTurnRetention {
     /// Pending reconciler attaches a watcher again and reads it then.
     ReceiptNotFinalized,
     /// The input ended through a transition that stages no receipt and
-    /// publishes no interaction terminal, by design (a member-host revival
-    /// that silently cancels its predecessor's inputs, a supersession, a
-    /// coalescence). No public completion exists for it, so there is nothing
-    /// to record: the controlling side's timeout is that turn's outcome.
+    /// publishes no interaction terminal, by design: among them a member-host
+    /// revival that silently cancels its predecessor's inputs, a
+    /// supersession and a coalescence (the runtime's receipt read names
+    /// every such transition and answers each with
+    /// `RuntimeDriverError::InputTerminalWithoutReceipt`). No public
+    /// completion exists for it, so there is nothing to record: the
+    /// controlling side's timeout is that turn's outcome.
     TerminalWithoutReceipt,
+    /// The receipt reads completed (a result, a completion without one, a
+    /// pending callback) beside a terminal that is not consumed. Two stored
+    /// facts contradict each other, and no completion is reported from them.
+    ReceiptContradictsTerminal,
     /// The receipt could not be read.
     ReceiptUnreadable { error: String },
 }
@@ -6401,6 +6408,84 @@ mod tests {
             recovered_completion_read(None, Ok(None), false),
             Err(RecoveredTurnRetention::NotTerminal)
         ));
+    }
+
+    /// A receipt of the completed family beside a terminal that is not
+    /// consumed: two stored facts that contradict each other. The recovery
+    /// path reports no completion from them and keeps the turn Pending,
+    /// whatever the durable log holds. A failure receipt beside the same
+    /// terminal is released as before. RED before the decision refused the
+    /// contradiction: the receipt was released as a completion expectation.
+    #[test]
+    fn a_recovered_abandoned_input_with_a_completed_receipt_reports_no_completion() {
+        use meerkat_runtime::completion::CompletionOutcome;
+        use meerkat_runtime::input_state::{InputAbandonReason, InputTerminalOutcome};
+
+        let completed = match completed_expectation("the step's answer") {
+            CompletionTerminalExpectation::Completed { result } => result,
+            other @ CompletionTerminalExpectation::Failed { .. } => {
+                panic!("the fixture expectation is a completion: {other:?}")
+            }
+        };
+        let completed_family = || {
+            vec![
+                CompletionOutcome::Completed(completed.clone()),
+                CompletionOutcome::CompletedWithoutResult,
+                CompletionOutcome::CallbackPending {
+                    tool_use_id: "call-1".to_string(),
+                    tool_name: "ask_user".to_string(),
+                    args: serde_json::json!({}),
+                    dedupe_key: None,
+                },
+                CompletionOutcome::CallbackBatchPending {
+                    pending_tool_calls: Vec::new(),
+                },
+            ]
+        };
+        for reason in [
+            InputAbandonReason::ResumedRunFailed,
+            InputAbandonReason::NeverExecuted,
+            InputAbandonReason::Cancelled,
+        ] {
+            let terminal = InputTerminalOutcome::Abandoned {
+                reason: reason.clone(),
+            };
+            for receipt in completed_family() {
+                let class = receipt.class();
+                let read = recovered_completion_read(Some(&terminal), Ok(Some(receipt)), false);
+                assert!(
+                    matches!(
+                        read,
+                        Err(RecoveredTurnRetention::ReceiptContradictsTerminal)
+                    ),
+                    "{reason:?} beside a {class:?} receipt reports no completion: {read:?}"
+                );
+            }
+            assert!(
+                matches!(
+                    recovered_completion_read(
+                        Some(&terminal),
+                        Ok(Some(failed_run_receipt(FAILED_RUN_DETAIL))),
+                        false,
+                    ),
+                    Ok(DirectedCompletionRead::Released(
+                        CompletionTerminalExpectation::Failed { .. }
+                    ))
+                ),
+                "{reason:?} beside a failure receipt is released as the failure"
+            );
+        }
+        // A consumed input's completed receipt is its completion, as before.
+        for receipt in completed_family() {
+            assert!(matches!(
+                recovered_completion_read(
+                    Some(&InputTerminalOutcome::Consumed),
+                    Ok(Some(receipt)),
+                    false
+                ),
+                Ok(DirectedCompletionRead::Released(_))
+            ));
+        }
     }
 
     /// PIN, green before and after: the consumed input's recovery is what it

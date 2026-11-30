@@ -167,23 +167,26 @@ async fn console_memory_write_records_person() -> TestResult {
     Ok(())
 }
 
-/// A console update that holds the id of a revision a later one superseded
-/// edits the record's active revision: it answers the record's id and names
-/// the revision it superseded, the record stays one record, and the new
-/// revision names the person who wrote it. Every unmet fact is reported.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn console_memory_update_by_an_earlier_id_edits_the_record() -> TestResult {
-    use crate::identity_first::AgentMemoryProvider as _;
-
-    const IDENTITY: &str = "identity:memory-person";
-    const TITLE: &str = "Deploy window";
-
-    let (_temp_dir, runtime) =
-        super::tests::build_empty_console_test_runtime("console-memory-earlier-id").await?;
+/// A console runtime with one registered identity whose agent memory is a
+/// SQLite store: the runtime, the identity runtime and the store. The
+/// temporary directories are returned so that they outlive the row.
+async fn console_memory_rig(
+    name: &str,
+    identity: &str,
+) -> Result<
+    (
+        (impl Sized, tempfile::TempDir),
+        MobRuntime,
+        Arc<IdentityRuntime>,
+        Arc<SqliteAgentMemoryStore>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let (temp_dir, runtime) = super::tests::build_empty_console_test_runtime(name).await?;
     let identity_runtime = Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
         continuity_store: Arc::new(LocalContinuityStore::in_memory()?),
         lease_provider: Arc::new(LocalLeaseProvider::new()),
-        runtime_instance_id: "console-memory-earlier-id".to_string(),
+        runtime_instance_id: name.to_string(),
         has_runtime_store: true,
         durability_policy: DurabilityPolicy::SyncWriteThrough,
         bridge: None,
@@ -191,7 +194,7 @@ async fn console_memory_update_by_an_earlier_id_edits_the_record() -> TestResult
     }));
     identity_runtime
         .register(DurableAgentSpec {
-            identity: AgentIdentity::parse(IDENTITY)?,
+            identity: AgentIdentity::parse(identity)?,
             profile: ProfileName::from("default"),
             addressability: AgentAddressability::Addressable,
             display_name: None,
@@ -213,6 +216,30 @@ async fn console_memory_update_by_an_earlier_id_edits_the_record() -> TestResult
             AgentMemoryConfig::default(),
         )))
         .await;
+    Ok((
+        (temp_dir, memory_dir),
+        runtime,
+        identity_runtime,
+        memory_store,
+    ))
+}
+
+/// The Console's `meta/agent_memory/update` reaches a record by its
+/// `record_id`: it edits the record's active revision, whichever revision's
+/// id the request holds, answers the new revision as `memory_id`, the
+/// replaced one as `supersedes` and the record as `record_id`, and the new
+/// revision names the person who wrote it. The same id sent as `memory_id`
+/// names a superseded revision and is refused, as it always was. Every unmet
+/// fact is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_memory_update_by_record_id_edits_the_record() -> TestResult {
+    use crate::identity_first::AgentMemoryProvider as _;
+
+    const IDENTITY: &str = "identity:memory-person";
+    const TITLE: &str = "Deploy window";
+
+    let (_dirs, runtime, identity_runtime, memory_store) =
+        console_memory_rig("console-memory-record-id", IDENTITY).await?;
 
     let remembered = console_change_by(
         &runtime,
@@ -227,8 +254,8 @@ async fn console_memory_update_by_an_earlier_id_edits_the_record() -> TestResult
         .as_str()
         .ok_or("the remember answers its memory id")?
         .to_string();
-    // A whole replacement in the store: `record_id` now names a revision
-    // that `active` superseded.
+    // A whole replacement in the store: `record_id`, the record's first
+    // revision, is superseded and `active` is the record's active revision.
     let active = memory_store
         .supersede(
             &crate::memory::records::MemoryScope::Identity {
@@ -250,7 +277,13 @@ async fn console_memory_update_by_an_earlier_id_edits_the_record() -> TestResult
     assert_ne!(active, record_id);
 
     let mut unmet: Vec<String> = Vec::new();
-    let updated = console_change_by(
+    if remembered["result"]["record_id"] != json!(record_id) {
+        unmet.push(format!(
+            "the remember does not answer the record's id beside `memory_id`: {remembered}"
+        ));
+    }
+
+    let as_released = console_change_by(
         &runtime,
         &identity_runtime,
         BOB,
@@ -263,13 +296,32 @@ async fn console_memory_update_by_an_earlier_id_edits_the_record() -> TestResult
         }),
     )
     .await;
+    if as_released["error"]["code"] != json!(-32602) {
+        unmet.push(format!(
+            "an update whose `memory_id` names a superseded revision is not refused: {as_released}"
+        ));
+    }
+
+    let updated = console_change_by(
+        &runtime,
+        &identity_runtime,
+        BOB,
+        "meta/agent_memory/update",
+        json!({
+            "identity": IDENTITY,
+            "record_id": record_id,
+            "title": TITLE,
+            "body": "Deploys run on Thursdays.",
+        }),
+    )
+    .await;
     if !updated["error"].is_null() {
         unmet.push(format!(
-            "an update that holds an earlier revision's id is refused: {}",
+            "an update by `record_id` is refused: {}",
             updated["error"]
         ));
     } else {
-        if updated["result"]["memory_id"] != json!(record_id) {
+        if updated["result"]["record_id"] != json!(record_id) {
             unmet.push(format!(
                 "the update does not answer the record's id {record_id}: {updated}"
             ));
@@ -285,26 +337,180 @@ async fn console_memory_update_by_an_earlier_id_edits_the_record() -> TestResult
         .await?
         .records;
     match actives.as_slice() {
-        [revision] => {
-            if updated["error"].is_null() {
-                if revision.body != "Deploys run on Thursdays." {
-                    unmet.push(format!(
-                        "after the update the record's body is {:?}",
-                        revision.body
-                    ));
-                }
-                let author = serde_json::to_value(&revision.provenance.author)?;
-                if author != json!({ "author": "operator", "principal": BOB }) {
-                    unmet.push(format!(
-                        "the new revision does not name the person who wrote it: {author}"
-                    ));
+        [revision] if updated["error"].is_null() => {
+            if updated["result"]["memory_id"] != json!(revision.id) {
+                unmet.push(format!(
+                    "the update's `memory_id` is not the revision it wrote: {updated}"
+                ));
+            }
+            if revision.body != "Deploys run on Thursdays." {
+                unmet.push(format!(
+                    "after the update the record's body is {:?}",
+                    revision.body
+                ));
+            }
+            let author = serde_json::to_value(&revision.provenance.author)?;
+            if author != json!({ "author": "operator", "principal": BOB }) {
+                unmet.push(format!(
+                    "the new revision does not name the person who wrote it: {author}"
+                ));
+            }
+        }
+        [_] => {}
+        _ => unmet.push(format!(
+            "after the updates the store holds {} active revisions, not one",
+            actives.len()
+        )),
+    }
+
+    let _ = runtime.handle().stop().await;
+    assert!(unmet.is_empty(), "{unmet:#?}");
+    Ok(())
+}
+
+/// The Console answers a request as a caller of the released methods sends
+/// it, with `memory_id` alone, as released in every member the answer had;
+/// `record_id` is the one member added. An update answers a new revision's
+/// id and the id the request named; a forget of the revision the update
+/// replaced answers `deleted: true` and leaves the record recalled; a forget
+/// of the active revision forgets the record. Every unmet fact is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_memory_answers_a_released_request_as_released() -> TestResult {
+    const IDENTITY: &str = "identity:memory-person";
+    const TITLE: &str = "Deploy window";
+
+    let (_dirs, runtime, identity_runtime, _memory_store) =
+        console_memory_rig("console-memory-released", IDENTITY).await?;
+    let without_record_id = |mut answer: Value| {
+        if let Some(members) = answer.as_object_mut() {
+            members.remove("record_id");
+            if let Some(records) = members.get_mut("records").and_then(Value::as_array_mut) {
+                for record in records {
+                    if let Some(members) = record.as_object_mut() {
+                        members.remove("record_id");
+                    }
                 }
             }
         }
-        _ => unmet.push(format!(
-            "after the update the store holds {} active revisions, not one",
-            actives.len()
-        )),
+        answer
+    };
+    let recall = json!({"identity": IDENTITY, "selection": "always"});
+
+    let mut unmet: Vec<String> = Vec::new();
+    let remembered = console_change_by(
+        &runtime,
+        &identity_runtime,
+        BOB,
+        "meta/agent_memory/remember",
+        json!({"identity": IDENTITY, "title": TITLE, "body": "Deploys run on Tuesdays."}),
+    )
+    .await;
+    let first = remembered["result"]["memory_id"]
+        .as_str()
+        .ok_or("the remember answers its memory id")?
+        .to_string();
+    let mut members: Vec<String> = without_record_id(remembered["result"].clone())
+        .as_object()
+        .map(|members| members.keys().cloned().collect())
+        .unwrap_or_default();
+    members.sort_unstable();
+    if members
+        != [
+            "body",
+            "created_at_ms",
+            "memory_id",
+            "tags",
+            "title",
+            "updated_at_ms",
+        ]
+    {
+        unmet.push(format!(
+            "the remember's answer does not hold the released members: {remembered}"
+        ));
+    }
+
+    let updated = console_change_by(
+        &runtime,
+        &identity_runtime,
+        BOB,
+        "meta/agent_memory/update",
+        json!({
+            "identity": IDENTITY,
+            "memory_id": first,
+            "title": TITLE,
+            "body": "Deploys run on Wednesdays.",
+        }),
+    )
+    .await;
+    let second = updated["result"]["memory_id"]
+        .as_str()
+        .ok_or("the update answers the new memory id")?
+        .to_string();
+    if second == first
+        || without_record_id(updated["result"].clone())
+            != json!({"memory_id": second, "supersedes": first})
+    {
+        unmet.push(format!(
+            "the update's answer is not a new `memory_id` and the named `supersedes`: {updated}"
+        ));
+    }
+
+    let of_the_earlier = console_change_by(
+        &runtime,
+        &identity_runtime,
+        BOB,
+        "meta/agent_memory/forget",
+        json!({"identity": IDENTITY, "memory_id": first}),
+    )
+    .await;
+    if without_record_id(of_the_earlier["result"].clone())
+        != json!({"memory_id": first, "deleted": true})
+    {
+        unmet.push(format!(
+            "a forget of a superseded revision does not answer as released: {of_the_earlier}"
+        ));
+    }
+    let recalled = console_change_by(
+        &runtime,
+        &identity_runtime,
+        BOB,
+        "meta/agent_memory/recall",
+        recall.clone(),
+    )
+    .await;
+    if recalled["result"]["records"][0]["memory_id"] != json!(second) {
+        unmet.push(format!(
+            "after a forget of a superseded revision the record is not recalled: {recalled}"
+        ));
+    }
+
+    let of_the_active = console_change_by(
+        &runtime,
+        &identity_runtime,
+        BOB,
+        "meta/agent_memory/forget",
+        json!({"identity": IDENTITY, "memory_id": second}),
+    )
+    .await;
+    if without_record_id(of_the_active["result"].clone())
+        != json!({"memory_id": second, "deleted": true})
+    {
+        unmet.push(format!(
+            "a forget of the active revision does not answer as released: {of_the_active}"
+        ));
+    }
+    let recalled = console_change_by(
+        &runtime,
+        &identity_runtime,
+        BOB,
+        "meta/agent_memory/recall",
+        recall,
+    )
+    .await;
+    if recalled["result"] != json!({"records": []}) {
+        unmet.push(format!(
+            "after a forget of the active revision the recall is not empty: {recalled}"
+        ));
     }
 
     let _ = runtime.handle().stop().await;

@@ -13948,167 +13948,123 @@ shell = true
         Ok((runtime, identity_ctx, provider))
     }
 
-    /// `meta/agent_memory/update` and `meta/agent_memory/forget` with the id
-    /// of a revision a later one superseded reach the record's active
-    /// revision: the update supersedes that revision and names it, the record
-    /// stays one record, and the forget forgets it. Every unmet fact is
-    /// reported, so one run shows all of them.
-    #[tokio::test]
-    async fn unified_rpc_agent_memory_update_and_forget_by_an_earlier_id_reach_the_active_revision()
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        const IDENTITY: &str = "identity:desk";
-        const REALM: &str = "team";
-        const TITLE: &str = "Standup time";
-        const THIRD_BODY: &str = "Standup is at ten.";
+    /// `answer` without the member `record_id`, in itself and in each of its
+    /// `records`: the members an answer held before `record_id` was added.
+    fn without_record_id(mut answer: Value) -> Value {
+        if let Some(members) = answer.as_object_mut() {
+            members.remove("record_id");
+            if let Some(records) = members.get_mut("records").and_then(Value::as_array_mut) {
+                for record in records {
+                    if let Some(members) = record.as_object_mut() {
+                        members.remove("record_id");
+                    }
+                }
+            }
+        }
+        answer
+    }
 
-        let temp_dir = tempfile::tempdir()?;
-        let (runtime, identity_ctx, provider) =
-            agent_memory_rig(&temp_dir, "rpc-agent-memory-earlier-id-test", IDENTITY).await?;
-        let update = |memory_id: &str, body: &str| {
-            json!({
-                "identity": IDENTITY,
-                "realm": REALM,
-                "memory_id": memory_id,
-                "title": TITLE,
-                "body": body,
-            })
-        };
-        let recall = || json!({"identity": IDENTITY, "realm": REALM, "selection": "always"});
+    /// The names of the members of `answer`, sorted.
+    fn member_names(answer: &Value) -> Vec<&str> {
+        let mut names: Vec<&str> = answer
+            .as_object()
+            .map(|members| members.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        names.sort_unstable();
+        names
+    }
 
-        let remembered = agent_memory_call(
-            &runtime,
-            &identity_ctx,
-            "meta/agent_memory/remember",
-            json!({
-                "identity": IDENTITY,
-                "realm": REALM,
-                "title": TITLE,
-                "body": "Standup is at nine.",
-            }),
-        )
-        .await?;
-        let first = remembered["result"]["memory_id"]
-            .as_str()
-            .ok_or_else(|| format!("the remember answers an id: {remembered:#?}"))?
-            .to_string();
-        // A whole replacement in the store: `second` is the revision's own id,
-        // the id a caller holds that kept what an update answered it before a
-        // record kept one id.
-        let second = provider
+    /// A whole replacement of the revision `prior` in the store, keeping the
+    /// kind `preference` and `description`: the id of the new revision, the
+    /// id an update over stdio answers as `memory_id`.
+    async fn replaced_in_the_store(
+        provider: &Arc<dyn crate::identity_first::AgentMemoryProvider>,
+        realm: &str,
+        identity: &str,
+        prior: &str,
+        (title, description, body): (&str, &str, &str),
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(provider
             .supersede(
                 &crate::memory::records::MemoryScope::Identity {
-                    realm: REALM.to_string(),
-                    identity: IDENTITY.to_string(),
+                    realm: realm.to_string(),
+                    identity: identity.to_string(),
                 },
-                &first,
+                prior,
                 crate::memory::records::NewMemoryRecord {
-                    kind: crate::memory::records::MemoryKind::Fact,
-                    title: TITLE.to_string(),
-                    description: String::new(),
-                    body: "Standup is at half past nine.".to_string(),
+                    kind: crate::memory::records::MemoryKind::Preference,
+                    title: title.to_string(),
+                    description: description.to_string(),
+                    body: body.to_string(),
                     tags: Vec::new(),
                     evidence: Vec::new(),
                     verification: None,
                 },
             )
-            .await?;
-        assert_ne!(second, first);
-
-        // `first` now names a revision that `second` superseded.
-        let mut unmet: Vec<String> = Vec::new();
-
-        let by_the_earlier_id = agent_memory_call(
-            &runtime,
-            &identity_ctx,
-            "meta/agent_memory/update",
-            update(&first, THIRD_BODY),
-        )
-        .await?;
-        let taken = by_the_earlier_id["error"].is_null();
-        if !taken {
-            unmet.push(format!(
-                "an update that holds an earlier revision's id is refused: {}",
-                by_the_earlier_id["error"]
-            ));
-        } else if by_the_earlier_id["result"]["supersedes"] != json!(second) {
-            unmet.push(format!(
-                "that update names {} as the revision it superseded, not the active one {second}",
-                by_the_earlier_id["result"]["supersedes"]
-            ));
-        }
-        let recalled = agent_memory_call(
-            &runtime,
-            &identity_ctx,
-            "meta/agent_memory/recall",
-            recall(),
-        )
-        .await?;
-        let records = recalled["result"]["records"]
-            .as_array()
-            .ok_or_else(|| format!("the recall answers records: {recalled:#?}"))?;
-        if records.len() != 1 {
-            unmet.push(format!(
-                "after that update the recall answers {} records, not one: {records:?}",
-                records.len()
-            ));
-        } else if taken && records[0]["body"] != THIRD_BODY {
-            unmet.push(format!(
-                "after that update the record's body is {}",
-                records[0]["body"]
-            ));
-        }
-
-        let forgotten = agent_memory_call(
-            &runtime,
-            &identity_ctx,
-            "meta/agent_memory/forget",
-            json!({"identity": IDENTITY, "realm": REALM, "memory_id": first}),
-        )
-        .await?;
-        if forgotten["result"]["deleted"] != json!(true) {
-            unmet.push(format!(
-                "a forget that holds an earlier revision's id forgets nothing: {forgotten:#?}"
-            ));
-        }
-        let recalled = agent_memory_call(
-            &runtime,
-            &identity_ctx,
-            "meta/agent_memory/recall",
-            recall(),
-        )
-        .await?;
-        let left = recalled["result"]["records"]
-            .as_array()
-            .ok_or_else(|| format!("the recall answers records: {recalled:#?}"))?;
-        if !left.is_empty() {
-            unmet.push(format!(
-                "after that forget the record is still recalled: {left:?}"
-            ));
-        }
-
-        assert!(unmet.is_empty(), "{unmet:#?}");
-        Ok(())
+            .await?)
     }
 
-    /// The operator methods name a record by one id. The id an agent's own
-    /// write gave the record is the id `meta/agent_memory/recall`, `manifest`,
-    /// `update`, `remember` and `forget` answer and take, however often the
-    /// record is updated; an update names the revision it superseded and
-    /// keeps the kind and the description the record holds. Every unmet fact
-    /// is reported, so one run shows all of them.
+    /// A record as the agent's own tool writes it, with the kind `preference`
+    /// and `description`: the id of its first revision, which is the record's
+    /// id.
+    async fn written_by_its_agent(
+        provider: &Arc<dyn crate::identity_first::AgentMemoryProvider>,
+        realm: &str,
+        identity: &str,
+        (title, description, body): (&str, &str, &str),
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(provider
+            .remember_authored(
+                &crate::memory::records::MemoryScope::Identity {
+                    realm: realm.to_string(),
+                    identity: identity.to_string(),
+                },
+                crate::memory::records::NewMemoryRecord {
+                    kind: crate::memory::records::MemoryKind::Preference,
+                    title: title.to_string(),
+                    description: description.to_string(),
+                    body: body.to_string(),
+                    tags: Vec::new(),
+                    evidence: Vec::new(),
+                    verification: None,
+                },
+                crate::memory::records::MemoryAuthor::Agent {
+                    identity: identity.to_string(),
+                },
+            )
+            .await?
+            .memory_id)
+    }
+
+    /// `meta/agent_memory/*` over stdio reach a record by its `record_id`,
+    /// the id that stays the same across updates, and answer it beside
+    /// `memory_id`. An update by `record_id` edits the record's active
+    /// revision, whichever revision's id the request holds, and answers the
+    /// new revision as `memory_id`, the replaced one as `supersedes` and the
+    /// record as `record_id`; a recall by `record_id` reads that one record;
+    /// a forget by `record_id` forgets the record. A request whose
+    /// `memory_id` and `record_id` name different records is refused, typed,
+    /// and changes nothing. Every unmet fact is reported, so one run shows
+    /// all of them.
+    ///
+    /// The Console's arms build their answers with the same functions
+    /// (`rpc/memory_methods.rs`, the answers of the agent memory methods)
+    /// over the same runtime functions (`identity_first/runtime.rs`
+    /// `revise_agent_memory_by`, `forget_agent_memory_target_by`,
+    /// `recall_agent_memory_record`, `agent_memory_record_ids`).
     #[tokio::test]
-    async fn unified_rpc_agent_memory_names_a_record_by_one_id_across_updates()
+    async fn unified_rpc_agent_memory_reaches_a_record_by_its_record_id()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         const IDENTITY: &str = "identity:desk";
         const REALM: &str = "team";
         const TITLE: &str = "Standup time";
+        const EDITED_TITLE: &str = "Daily standup time";
         const DESCRIPTION: &str = "when the daily standup starts";
-        const SECOND_BODY: &str = "Standup is at half past nine.";
         const THIRD_BODY: &str = "Standup is at ten.";
 
         let temp_dir = tempfile::tempdir()?;
         let (runtime, identity_ctx, provider) =
-            agent_memory_rig(&temp_dir, "rpc-agent-memory-one-id-test", IDENTITY).await?;
+            agent_memory_rig(&temp_dir, "rpc-agent-memory-record-id-test", IDENTITY).await?;
         let scoped = |extra: Value| {
             let mut params = json!({"identity": IDENTITY, "realm": REALM});
             if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
@@ -14117,66 +14073,102 @@ shell = true
             params
         };
 
-        // The record as the agent's own tool writes it: a kind and a
-        // description beside the title and the body.
-        let record_id = provider
-            .remember_authored(
-                &crate::memory::records::MemoryScope::Identity {
-                    realm: REALM.to_string(),
-                    identity: IDENTITY.to_string(),
-                },
-                crate::memory::records::NewMemoryRecord {
-                    kind: crate::memory::records::MemoryKind::Preference,
-                    title: TITLE.to_string(),
-                    description: DESCRIPTION.to_string(),
-                    body: "Standup is at nine.".to_string(),
-                    tags: Vec::new(),
-                    evidence: Vec::new(),
-                    verification: None,
-                },
-                crate::memory::records::MemoryAuthor::Agent {
-                    identity: IDENTITY.to_string(),
-                },
-            )
-            .await?
-            .memory_id;
+        let record_id = written_by_its_agent(
+            &provider,
+            REALM,
+            IDENTITY,
+            (TITLE, DESCRIPTION, "Standup is at nine."),
+        )
+        .await?;
+        // `second` is the record's active revision; `record_id`, its first
+        // revision, is superseded.
+        let second = replaced_in_the_store(
+            &provider,
+            REALM,
+            IDENTITY,
+            &record_id,
+            (TITLE, DESCRIPTION, "Standup is at half past nine."),
+        )
+        .await?;
+        assert_ne!(second, record_id);
+        // Another record, for the request that names two records.
+        let other = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/remember",
+            scoped(json!({"title": "Retro time", "body": "The retro is on Fridays."})),
+        )
+        .await?;
+        let other_id = other["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the remember answers an id: {other:#?}"))?
+            .to_string();
 
         let mut unmet: Vec<String> = Vec::new();
 
-        let first_update = agent_memory_call(
+        // An update by the record's id edits the active revision.
+        let updated = agent_memory_call(
             &runtime,
             &identity_ctx,
             "meta/agent_memory/update",
-            scoped(json!({"memory_id": record_id, "title": TITLE, "body": SECOND_BODY})),
+            scoped(json!({"record_id": record_id, "title": EDITED_TITLE, "body": THIRD_BODY})),
         )
         .await?;
-        if first_update["result"]["memory_id"] != json!(record_id) {
+        let third = updated["result"]["memory_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if !updated["error"].is_null() {
             unmet.push(format!(
-                "the first update does not answer the record's id {record_id}: {first_update}"
+                "an update by `record_id` is refused: {}",
+                updated["error"]
             ));
+        } else {
+            if third.is_empty() || third == record_id || third == second {
+                unmet.push(format!(
+                    "the update's `memory_id` is not a new revision's id: {updated}"
+                ));
+            }
+            if updated["result"]["supersedes"] != json!(second) {
+                unmet.push(format!(
+                    "the update does not name the active revision {second} as superseded: {updated}"
+                ));
+            }
+            if updated["result"]["record_id"] != json!(record_id) {
+                unmet.push(format!(
+                    "the update does not answer the record's id {record_id}: {updated}"
+                ));
+            }
         }
 
-        let recalled = agent_memory_call(
+        // A recall by the record's id reads that one record.
+        let read = agent_memory_call(
             &runtime,
             &identity_ctx,
             "meta/agent_memory/recall",
-            scoped(json!({"selection": "always"})),
+            scoped(json!({"record_id": record_id})),
         )
         .await?;
-        match recalled["result"]["records"].as_array().map(Vec::as_slice) {
+        match read["result"]["records"].as_array().map(Vec::as_slice) {
             Some([record]) => {
-                if record["memory_id"] != json!(record_id) {
+                if record["record_id"] != json!(record_id) {
                     unmet.push(format!(
-                        "after an update the recall names the record {}, not {record_id}",
-                        record["memory_id"]
+                        "a recall by `record_id` does not answer the record's id: {record}"
+                    ));
+                }
+                if record["body"] != json!(THIRD_BODY) || record["memory_id"] != json!(third) {
+                    unmet.push(format!(
+                        "a recall by `record_id` does not read the active revision: {record}"
                     ));
                 }
             }
             _ => unmet.push(format!(
-                "after an update the recall does not answer the one record: {recalled}"
+                "a recall by `record_id` does not answer the one record: {read}"
             )),
         }
 
+        // The manifest names the record beside the revision, and the update
+        // kept the kind and the description the record held.
         let listed = agent_memory_call(
             &runtime,
             &identity_ctx,
@@ -14184,12 +14176,14 @@ shell = true
             scoped(json!({"tier": "full"})),
         )
         .await?;
-        match listed["result"]["records"].as_array().map(Vec::as_slice) {
-            Some([row]) => {
-                if row["id"] != json!(record_id) {
+        let row = listed["result"]["records"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["title"] == json!(EDITED_TITLE)));
+        match row {
+            Some(row) => {
+                if row["record_id"] != json!(record_id) {
                     unmet.push(format!(
-                        "after an update the manifest names the record {}, not {record_id}",
-                        row["id"]
+                        "the manifest does not name the record's id beside the row: {row}"
                     ));
                 }
                 for (field, kept) in [("kind", "preference"), ("description", DESCRIPTION)] {
@@ -14201,77 +14195,372 @@ shell = true
                     }
                 }
             }
-            _ => unmet.push(format!(
-                "after an update the manifest does not list the one record: {listed}"
+            None => unmet.push(format!(
+                "the manifest lists no row with the edited title: {listed}"
             )),
         }
 
-        // A second update by the same id.
-        let second_update = agent_memory_call(
-            &runtime,
-            &identity_ctx,
-            "meta/agent_memory/update",
-            scoped(json!({"memory_id": record_id, "title": TITLE, "body": THIRD_BODY})),
-        )
-        .await?;
-        if second_update["result"]["memory_id"] != json!(record_id) {
-            unmet.push(format!(
-                "a second update by the record's id does not answer that id: {second_update}"
-            ));
-        } else if second_update["result"]["supersedes"]
-            .as_str()
-            .is_none_or(|superseded| superseded.is_empty() || superseded == record_id)
-        {
-            unmet.push(format!(
-                "a second update does not name the revision it superseded: {second_update}"
-            ));
-        }
-
-        // The same title and body again: the store holds them already.
+        // Remembering content the record holds answers its record id too.
         let remembered = agent_memory_call(
             &runtime,
             &identity_ctx,
             "meta/agent_memory/remember",
-            scoped(json!({"title": TITLE, "body": THIRD_BODY})),
+            scoped(json!({"title": EDITED_TITLE, "body": THIRD_BODY})),
         )
         .await?;
-        if remembered["result"]["memory_id"] != json!(record_id) {
+        if remembered["result"]["record_id"] != json!(record_id) {
             unmet.push(format!(
-                "remembering content the record already holds does not answer its id: {remembered}"
+                "remembering content the record holds does not answer its record id: {remembered}"
             ));
         }
 
-        let forgotten = agent_memory_call(
-            &runtime,
-            &identity_ctx,
-            "meta/agent_memory/forget",
-            scoped(json!({"memory_id": record_id})),
-        )
-        .await?;
-        if forgotten["result"]["deleted"] != json!(true)
-            || forgotten["result"]["memory_id"] != json!(record_id)
-        {
-            unmet.push(format!(
-                "a forget by the record's id does not answer it forgotten: {forgotten}"
-            ));
+        // A request that names two records is refused, typed, and changes
+        // nothing.
+        for (method, extra) in [
+            (
+                "meta/agent_memory/update",
+                json!({"title": "Refused", "body": "This update names two records."}),
+            ),
+            ("meta/agent_memory/forget", json!({})),
+        ] {
+            let mut params = scoped(json!({"memory_id": other_id, "record_id": record_id}));
+            if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                params.extend(extra.clone());
+            }
+            let refused = agent_memory_call(&runtime, &identity_ctx, method, params).await?;
+            if refused["error"]["code"] != json!(-32602)
+                || refused["error"]["data"]["kind"] != json!("memory_target_mismatch")
+            {
+                unmet.push(format!(
+                    "{method} with a `memory_id` and a `record_id` of different records is not \
+                     refused typed: {refused}"
+                ));
+            }
         }
-        let recalled = agent_memory_call(
+        let both = agent_memory_call(
             &runtime,
             &identity_ctx,
             "meta/agent_memory/recall",
             scoped(json!({"selection": "always"})),
         )
         .await?;
-        if recalled["result"]["records"]
-            .as_array()
-            .is_none_or(|records| !records.is_empty())
+        if both["result"]["records"].as_array().map(Vec::len) != Some(2) {
+            unmet.push(format!(
+                "after the refused requests the two records are not both recalled: {both}"
+            ));
+        }
+
+        // A forget by `record_id` forgets the record, whichever revision's id
+        // the request holds: here an earlier one.
+        let forgotten = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/forget",
+            scoped(json!({"record_id": second})),
+        )
+        .await?;
+        if forgotten["result"]["deleted"] != json!(true)
+            || forgotten["result"]["record_id"] != json!(record_id)
+            || forgotten["result"]["memory_id"] != json!(third)
         {
             unmet.push(format!(
-                "after the forget the record is still recalled: {recalled}"
+                "a forget by `record_id` does not answer the record forgotten: {forgotten}"
+            ));
+        }
+        let left = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            scoped(json!({"selection": "always"})),
+        )
+        .await?;
+        let titles: Vec<&str> = left["result"]["records"]
+            .as_array()
+            .map(|records| {
+                records
+                    .iter()
+                    .filter_map(|record| record["title"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if titles != ["Retro time"] {
+            unmet.push(format!(
+                "after the forget by `record_id` the recall answers {titles:?}"
             ));
         }
 
         assert!(unmet.is_empty(), "{unmet:#?}");
+        Ok(())
+    }
+
+    /// A request as a caller of the released methods sends it, with
+    /// `memory_id` alone, is answered as released in every member the answer
+    /// had; `record_id` is the one member added. An update answers a new
+    /// revision's id as `memory_id` and the id the request named as
+    /// `supersedes`; recall and manifest name that revision; an update that
+    /// names a revision a later one superseded is refused invalid params
+    /// with the same message; a forget of such a revision answers
+    /// `deleted: true` and leaves the record recalled; a forget of the
+    /// active revision forgets the record. Every unmet fact is reported.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_answers_a_released_request_as_released()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const REALM: &str = "team";
+        const TITLE: &str = "Standup time";
+        const RECORD_MEMBERS: [&str; 6] = [
+            "body",
+            "created_at_ms",
+            "memory_id",
+            "tags",
+            "title",
+            "updated_at_ms",
+        ];
+
+        let temp_dir = tempfile::tempdir()?;
+        let (runtime, identity_ctx, _provider) =
+            agent_memory_rig(&temp_dir, "rpc-agent-memory-released-test", IDENTITY).await?;
+        let recall = || json!({"identity": IDENTITY, "realm": REALM, "selection": "always"});
+        let update = |memory_id: &str, body: &str| {
+            json!({
+                "identity": IDENTITY,
+                "realm": REALM,
+                "memory_id": memory_id,
+                "title": TITLE,
+                "body": body,
+                "tags": ["team"],
+            })
+        };
+        let forget =
+            |memory_id: &str| json!({"identity": IDENTITY, "realm": REALM, "memory_id": memory_id});
+
+        let mut unmet: Vec<String> = Vec::new();
+
+        let remembered = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/remember",
+            json!({
+                "identity": IDENTITY,
+                "realm": REALM,
+                "title": TITLE,
+                "body": "Standup is at nine.",
+                "tags": ["team"],
+            }),
+        )
+        .await?;
+        let first = remembered["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the remember answers an id: {remembered:#?}"))?
+            .to_string();
+        let as_released = without_record_id(remembered["result"].clone());
+        if member_names(&as_released) != RECORD_MEMBERS
+            || as_released["title"] != json!(TITLE)
+            || as_released["body"] != json!("Standup is at nine.")
+            || as_released["tags"] != json!(["team"])
+        {
+            unmet.push(format!(
+                "the remember's answer is not the released record: {remembered}"
+            ));
+        }
+
+        let updated = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            update(&first, "Standup is at half past nine."),
+        )
+        .await?;
+        let second = updated["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the update answers an id: {updated:#?}"))?
+            .to_string();
+        if second == first
+            || without_record_id(updated["result"].clone())
+                != json!({"memory_id": second, "supersedes": first})
+        {
+            unmet.push(format!(
+                "the update's answer is not a new `memory_id` and the named `supersedes`: {updated}"
+            ));
+        }
+
+        let recalled = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            recall(),
+        )
+        .await?;
+        match without_record_id(recalled["result"].clone())["records"]
+            .as_array()
+            .map(Vec::as_slice)
+        {
+            Some([record])
+                if member_names(record) == RECORD_MEMBERS
+                    && record["memory_id"] == json!(second) => {}
+            _ => unmet.push(format!(
+                "the recall does not answer the one record under the new revision's id: {recalled}"
+            )),
+        }
+        let listed = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/manifest",
+            json!({"identity": IDENTITY, "realm": REALM, "tier": "full"}),
+        )
+        .await?;
+        match without_record_id(listed["result"].clone())["records"]
+            .as_array()
+            .map(Vec::as_slice)
+        {
+            Some([row])
+                if member_names(row) == ["age_days", "description", "id", "kind", "title"]
+                    && row["id"] == json!(second) => {}
+            _ => unmet.push(format!(
+                "the manifest does not list the one row under the new revision's id: {listed}"
+            )),
+        }
+
+        // `first` now names a revision that `second` superseded.
+        let refused = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            update(&first, "Standup is at ten."),
+        )
+        .await?;
+        if refused["error"]
+            != json!({
+                "code": -32602,
+                "message": format!(
+                    "agent memory update failed: invalid agent memory record: op 0: record \
+                     '{first}' is not active"
+                ),
+            })
+        {
+            unmet.push(format!(
+                "an update that names a superseded revision is not refused as released: {refused}"
+            ));
+        }
+        let of_the_earlier = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/forget",
+            forget(&first),
+        )
+        .await?;
+        if without_record_id(of_the_earlier["result"].clone())
+            != json!({"memory_id": first, "deleted": true})
+        {
+            unmet.push(format!(
+                "a forget of a superseded revision does not answer as released: {of_the_earlier}"
+            ));
+        }
+        let recalled = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            recall(),
+        )
+        .await?;
+        if recalled["result"]["records"][0]["memory_id"] != json!(second) {
+            unmet.push(format!(
+                "after a forget of a superseded revision the record is not recalled: {recalled}"
+            ));
+        }
+
+        let of_the_active = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/forget",
+            forget(&second),
+        )
+        .await?;
+        if without_record_id(of_the_active["result"].clone())
+            != json!({"memory_id": second, "deleted": true})
+        {
+            unmet.push(format!(
+                "a forget of the active revision does not answer as released: {of_the_active}"
+            ));
+        }
+        let recalled = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            recall(),
+        )
+        .await?;
+        if recalled["result"] != json!({"records": []}) {
+            unmet.push(format!(
+                "after a forget of the active revision the recall is not empty: {recalled}"
+            ));
+        }
+        let again = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/forget",
+            forget(&second),
+        )
+        .await?;
+        if again["result"] != json!({"memory_id": second, "deleted": false}) {
+            unmet.push(format!(
+                "a forget of a forgotten revision does not answer as released: {again}"
+            ));
+        }
+
+        assert!(unmet.is_empty(), "{unmet:#?}");
+        Ok(())
+    }
+
+    /// An update keeps what the request cannot name: the kind and the
+    /// description of the record it edits. It wrote the kind `fact` and no
+    /// description, whatever the record held.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_update_keeps_the_kind_and_the_description()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const REALM: &str = "team";
+        const DESCRIPTION: &str = "when the daily standup starts";
+
+        let temp_dir = tempfile::tempdir()?;
+        let (runtime, identity_ctx, provider) =
+            agent_memory_rig(&temp_dir, "rpc-agent-memory-kept-fields-test", IDENTITY).await?;
+        let memory_id = written_by_its_agent(
+            &provider,
+            REALM,
+            IDENTITY,
+            ("Standup time", DESCRIPTION, "Standup is at nine."),
+        )
+        .await?;
+
+        let updated = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            json!({
+                "identity": IDENTITY,
+                "realm": REALM,
+                "memory_id": memory_id,
+                "title": "Daily standup time",
+                "body": "Standup is at nine.",
+            }),
+        )
+        .await?;
+        assert!(updated["error"].is_null(), "{updated:#?}");
+        let listed = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/manifest",
+            json!({"identity": IDENTITY, "realm": REALM, "tier": "full"}),
+        )
+        .await?;
+        let rows = listed["result"]["records"]
+            .as_array()
+            .ok_or_else(|| format!("the manifest answers rows: {listed:#?}"))?;
+        assert_eq!(rows.len(), 1, "{listed:#?}");
+        assert_eq!(rows[0]["title"], json!("Daily standup time"), "{listed:#?}");
+        assert_eq!(rows[0]["kind"], json!("preference"), "{listed:#?}");
+        assert_eq!(rows[0]["description"], json!(DESCRIPTION), "{listed:#?}");
         Ok(())
     }
 

@@ -25,7 +25,7 @@ impl MemberToolAudience for HideKept {
         let kept_for =
             |labels: Option<&Labels>| labels.and_then(|labels| labels.get("kept_for")).cloned();
         match kept_for(target_labels) {
-            Some(keeper) => kept_for(caller_labels) != Some(keeper),
+            Some(group) => kept_for(caller_labels) != Some(group),
             None => false,
         }
     }
@@ -227,7 +227,7 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
         .await
         .expect("create mob");
 
-    // The receiver, a sender every caller sees, a sender kept for a keeper,
+    // The receiver, a sender every caller sees, a sender kept for one group,
     // a caller with no label and a caller entitled to every member.
     let receiver_session = spawn_member(&handle, "w-1", "worker", &[]).await;
     let seen_session = spawn_member(&handle, "l-1", "lead", &[]).await;

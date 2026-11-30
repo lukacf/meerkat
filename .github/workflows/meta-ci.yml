@@ -301,7 +301,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # One gateway build took 57 minutes; the suite runs after it.
+    timeout-minutes: 90
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.

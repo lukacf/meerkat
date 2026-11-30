@@ -1,0 +1,2104 @@
+//! A resumed run's failure is not replayed: the run is closed in the process.
+//!
+//! A run that resumes after a restart continues from its provisional tail,
+//! so a call of its committed rounds may already have run. When its dispatch
+//! is refused before it ran, or it fails in a way the runtime replays for an
+//! ordinary run, the run's inputs are not queued for another attempt. The
+//! loop settles the run where it stands: the run's inputs end with it in the
+//! commit of its terminal, its tail is closed as an interrupted run with
+//! every row it committed kept, and the runtime goes on serving. Work that is
+//! not the run's own (an input queued behind it, a steer that waited for it,
+//! a steer whose append the failed run discarded) runs once after it, and so
+//! does an input admitted later.
+//!
+//! Where that closure cannot be proved the loop settles no more than it can
+//! and asks for a reload, with nothing abandoned: the queued work stays as
+//! the store holds it for the next start. Two rows reach that: a steer the
+//! failed run's surviving image holds but its tail does not, and an input
+//! beside the run that names another run, which keeps the tail held for
+//! reconciliation.
+//!
+//! Routes that keep their own way, each with a row here: a failure that
+//! requires the runtime's teardown (the executor stops and the tail stays
+//! for the next start), a cancellation (settled as cancelled), and an
+//! ordinary run (replayed). The session service answers a stop itself for a
+//! failure inside its own apply; no row here goes through it. These rows are
+//! about the failures that reach the runtime loop as ordinary apply
+//! failures: a surface executor's step ahead of that apply, or an executor
+//! that fails the resumed run after it began.
+//!
+//! The rows reconstruct the restart as `waits_across_a_restart` does: the
+//! first runtime is abandoned with its run open, and a fresh runtime
+//! registers the session over the same store and resumes the same run. The
+//! tail that makes the run resumable is stood by the rig, and no executor of
+//! these rows writes a session document: the rows the close keeps are the
+//! rows of that stood tail, not a real round commit's.
+//!
+//! Not rowed here: the loop settles the run the same way when it fails a
+//! resumed run's turn state before it calls the executor. No fixture makes
+//! that step fail for a resumed run without a test hook in the loop.
+//! Not rowed here either: an input of the run that a committed round had
+//! already applied (the input of these rows is staged for the resumed
+//! dispatch); the close's terminals being adopted, and failing to be (no
+//! row has a steer in the tail's cursor); a tail the close leaves for a
+//! cause other than the hold beside another run's input; and the answer of
+//! a live waiter of the run's own input (the restart leaves it none). The
+//! session service's own stop for a failure inside its apply and the route
+//! of a lost store fence are untouched and keep their own rows.
+use super::waits_across_a_restart::{
+    Abandoned, Restarted, abandon_with_waiting_steers, restart_over, restart_with_waiting_steers,
+    settle_live_boundary_work,
+};
+use super::*;
+
+use meerkat_core::lifecycle::RuntimeExecutionKind;
+
+/// A stored phase and terminal.
+type StoredEnd = (
+    InputLifecycleState,
+    Option<crate::input_state::InputTerminalOutcome>,
+);
+
+/// The row the settlement of a failed resumed run leaves for the run's own
+/// input, read from the serialized form a reader of the stored row meets:
+/// abandoned with the reason `resumed_run_failed`. The run's committed
+/// rounds hold the input's content and may have carried it out, so the
+/// reason says neither that it ran nor that it did not; the input is never
+/// queued again.
+fn ended_with_the_run_row() -> StoredEnd {
+    let terminal = serde_json::from_value(serde_json::json!({
+        "outcome_type": "abandoned",
+        "reason": "resumed_run_failed",
+    }))
+    .expect("`resumed_run_failed` is a stored reason this binary reads");
+    (InputLifecycleState::Abandoned, Some(terminal))
+}
+
+/// A later input, admitted now, runs as a run of its own and is consumed.
+/// Its end is the later fact at which a row counts what was dispatched: a
+/// dispatch owed before it would have been taken before it.
+async fn a_later_input_runs(rig: &DurableSteerRig) -> InputId {
+    let applied_before = rig.script.apply_calls.load(Ordering::SeqCst);
+    let later = queued_prompt("admitted later");
+    let later_id = later.id().clone();
+    rig.admit(later).await;
+    rig.wait_for_apply_calls(applied_before + 1).await;
+    rig.script.step(RunnerStep::Finish);
+    rig.wait_for_phase(&later_id, InputLifecycleState::Consumed)
+        .await;
+    later_id
+}
+
+/// The durability health of the rig's current registration, read through
+/// its own driver.
+async fn registration_health(
+    rig: &DurableSteerRig,
+) -> crate::meerkat_machine::DurabilityHealthHandle {
+    let driver = {
+        let sessions = rig.adapter.sessions.read().await;
+        Arc::clone(
+            &sessions
+                .get(&rig.session_id)
+                .expect("registered session")
+                .driver,
+        )
+    };
+    let entry = driver.lock().await;
+    entry
+        .durability_health_handle()
+        .expect("a persistent registration has a durability health")
+}
+
+/// Wait, bounded, until the rig's registration is marked for a reload, and
+/// return the operation that asked for it. `None` when it stays ready.
+async fn reload_asked_by(rig: &DurableSteerRig) -> Option<String> {
+    let health = registration_health(rig).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Err(required) = health.require_ready() {
+            return Some(required.operation().to_string());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// An input offered to the rig's runtime after its loop asked for a reload
+/// is refused and stores no row.
+async fn assert_a_later_admission_is_refused(
+    rig: &DurableSteerRig,
+    store: &Arc<dyn crate::store::RuntimeStore>,
+) {
+    let late = queued_prompt("offered after the loop asked for a reload");
+    let late_id = late.id().clone();
+    let admitted = tokio::time::timeout(
+        Duration::from_secs(5),
+        rig.adapter
+            .accept_input_with_completion(&rig.session_id, late),
+    )
+    .await
+    .expect("the runtime answers the admission");
+    assert!(
+        matches!(
+            admitted,
+            Err(RuntimeDriverError::RecoveryRepairBlocked { .. })
+        ),
+        "the runtime refuses the admission until it reloads: {:?}",
+        admitted.map(|(outcome, _)| outcome.is_accepted())
+    );
+    assert!(
+        store
+            .load_input_state(
+                &MeerkatMachine::logical_runtime_id(&rig.session_id),
+                &late_id
+            )
+            .await
+            .expect("the refused input's row reads")
+            .is_none(),
+        "the refused input has no stored row"
+    );
+}
+
+/// The row a runtime stop leaves for an input it ended.
+fn stopped_row() -> StoredEnd {
+    (
+        InputLifecycleState::Abandoned,
+        Some(crate::input_state::InputTerminalOutcome::Abandoned {
+            reason: crate::input_state::InputAbandonReason::Stopped,
+        }),
+    )
+}
+
+/// The row of an input that ran and was consumed.
+fn consumed_row() -> StoredEnd {
+    (
+        InputLifecycleState::Consumed,
+        Some(crate::input_state::InputTerminalOutcome::Consumed),
+    )
+}
+
+/// The stored phase and terminal of `input_id`, read from the store itself.
+async fn stored_row(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+    input_id: &InputId,
+) -> StoredEnd {
+    let stored = store
+        .load_input_state(&MeerkatMachine::logical_runtime_id(session_id), input_id)
+        .await
+        .expect("the input's stored row reads")
+        .expect("the input keeps a stored row");
+    (stored.seed.phase, stored.seed.terminal_outcome)
+}
+
+/// [`stored_row`] once the row holds a terminal. A row that holds none
+/// within the bound is returned as it stands.
+async fn settled_row(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+    input_id: &InputId,
+) -> StoredEnd {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = stored_row(store, session_id, input_id).await;
+        if row.1.is_some() || tokio::time::Instant::now() >= deadline {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The completion type of `input_id`'s final receipt, waited for.
+async fn final_completion_type(rig: &DurableSteerRig, input_id: &InputId) -> serde_json::Value {
+    use crate::SessionServiceRuntimeExt as _;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let read = rig
+            .adapter
+            .input_terminal_completion(&rig.session_id, input_id)
+            .await;
+        match read {
+            Ok(Some(receipt)) => {
+                return serde_json::to_value(&receipt).expect("the receipt serializes")
+                    ["completion_type"]
+                    .clone();
+            }
+            other => assert!(
+                tokio::time::Instant::now() < deadline,
+                "the input's receipt becomes final: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The run whose provisional tail the store holds for the session.
+async fn standing_tail_run(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+) -> Option<RunId> {
+    store
+        .load_whole_blob_provisional_tail(&MeerkatMachine::logical_runtime_id(session_id))
+        .await
+        .expect("the provisional tail reads")
+        .map(|tail| tail.authority().run_id().clone())
+}
+
+/// The rows of the provisional tail the store holds for the session.
+async fn standing_tail_rows(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+) -> Vec<meerkat_core::types::Message> {
+    let tail = store
+        .load_whole_blob_provisional_tail(&MeerkatMachine::logical_runtime_id(session_id))
+        .await
+        .expect("the provisional tail reads")
+        .expect("the run's tail stands");
+    meerkat_core::Session::decode_whole_blob_document(tail.candidate_bytes())
+        .expect("the tail's document decodes")
+        .session()
+        .messages()
+        .to_vec()
+}
+
+/// The rows of the session's committed document.
+async fn committed_rows(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+) -> Vec<meerkat_core::types::Message> {
+    store
+        .load_committed_whole_blob_snapshot(&MeerkatMachine::logical_runtime_id(session_id))
+        .await
+        .expect("the committed document reads")
+        .expect("the session has a committed document")
+        .session()
+        .messages()
+        .to_vec()
+}
+
+/// Wait, bounded, until the store holds no provisional tail for the
+/// session. `false` when one still stands at the bound.
+async fn tail_closed(store: &Arc<dyn crate::store::RuntimeStore>, session_id: &SessionId) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while standing_tail_run(store, session_id).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// The committed document is the run's kept rows closed once: every row of
+/// `kept_rows`, then one interrupted notice, and nothing else.
+fn assert_closed_once_with_its_rows_kept(
+    committed: &[meerkat_core::types::Message],
+    kept_rows: &[meerkat_core::types::Message],
+) {
+    assert_eq!(
+        &committed[..kept_rows.len().min(committed.len())],
+        kept_rows,
+        "every row the run committed is kept"
+    );
+    assert_eq!(
+        committed.len(),
+        kept_rows.len() + 1,
+        "the close appends one row: {committed:?}"
+    );
+    assert!(
+        matches!(
+            committed.last(),
+            Some(meerkat_core::types::Message::SystemNotice(_))
+        ),
+        "the interrupted notice closes the run: {:?}",
+        committed.last()
+    );
+}
+
+/// Whether the runtime asked the rig's executor to stop, within a short
+/// bound.
+async fn rig_executor_stopped(rig: &DurableSteerRig) -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        rig.script.runtime_stopped.notified(),
+    )
+    .await
+    .is_ok()
+}
+
+/// The runs the scripted runner was asked to apply, each with the kind its
+/// primitive carried and its inputs.
+fn scripted_dispatches(rig: &DurableSteerRig) -> Vec<Dispatch> {
+    let runs = rig.script.applied_runs.lock().unwrap().clone();
+    runs.into_iter()
+        .zip(rig.script.primitive_metadata())
+        .map(|(run_id, (inputs, metadata))| {
+            (
+                run_id,
+                metadata.and_then(|metadata| metadata.execution_kind),
+                inputs,
+            )
+        })
+        .collect()
+}
+
+/// One dispatch an executor received: the run, the kind its primitive
+/// carried, and its inputs.
+type Dispatch = (RunId, Option<RuntimeExecutionKind>, Vec<InputId>);
+
+/// The dispatches without their run ids.
+fn kinds_and_inputs(dispatches: &[Dispatch]) -> Vec<(Option<RuntimeExecutionKind>, Vec<InputId>)> {
+    dispatches
+        .iter()
+        .map(|(_, kind, inputs)| (*kind, inputs.clone()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The failed resumed run is closed in the process
+// ---------------------------------------------------------------------------
+
+/// A resumed run that fails as an ordinary run's turn fails (the executor
+/// answers a runtime-turn apply failure after the run began) is closed in
+/// the process: its tail leaves the store, the committed document holds
+/// every row the run committed and one interrupted notice, its input ends
+/// with it and is never dispatched again, and the runtime is not stopped: an
+/// input admitted afterwards runs once as a new ordinary run that carries
+/// only itself. RED without the settlement: the tail stands, on main
+/// beside the input's second dispatch as a new run.
+async fn a_failed_resumed_run_is_closed_in_the_process(store: Arc<dyn crate::store::RuntimeStore>) {
+    let restarted = restart_with_waiting_steers(store, &[], true).await;
+    let rig = &restarted.rig;
+    let kept_rows = standing_tail_rows(&restarted.store, &rig.session_id).await;
+
+    rig.script.step(RunnerStep::FailKeepingImage);
+
+    assert!(
+        tail_closed(&restarted.store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the run's input ends with the run: it is never queued for another attempt"
+    );
+    assert_closed_once_with_its_rows_kept(
+        &committed_rows(&restarted.store, &rig.session_id).await,
+        &kept_rows,
+    );
+    assert!(
+        !rig_executor_stopped(rig).await,
+        "the runtime is not stopped"
+    );
+    assert_eq!(
+        scripted_dispatches(rig),
+        vec![(
+            restarted.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun),
+            vec![restarted.batch.clone()],
+        )],
+        "the resumed run is dispatched once, and its input is never dispatched as another run"
+    );
+
+    let later_id = a_later_input_runs(rig).await;
+    let dispatches = scripted_dispatches(rig);
+    assert_eq!(
+        kinds_and_inputs(&dispatches),
+        vec![
+            (
+                Some(RuntimeExecutionKind::ResumeRun),
+                vec![restarted.batch.clone()]
+            ),
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![later_id.clone()]
+            ),
+        ],
+        "counted once the later input has ended: the resumed run once, then the later input \
+         alone as an ordinary run, and nothing else"
+    );
+    assert_ne!(
+        dispatches[1].0, restarted.crashed_run,
+        "the later input's run is a new run"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
+    );
+    assert_eq!(
+        standing_tail_run(&restarted.store, &rig.session_id).await,
+        None,
+        "no tail stands after the later run"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_run_that_fails_is_closed_in_the_process_and_is_not_dispatched_again() {
+    a_failed_resumed_run_is_closed_in_the_process(Arc::new(
+        crate::store::InMemoryRuntimeStore::new(),
+    ))
+    .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn sqlite_a_resumed_run_that_fails_is_closed_in_the_process_and_is_not_dispatched_again() {
+    let directory = tempfile::tempdir().unwrap();
+    a_failed_resumed_run_is_closed_in_the_process(Arc::new(
+        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+    ))
+    .await;
+}
+
+/// How [`AnsweringExecutor`] answers a dispatch stamped `ResumeRun`.
+#[derive(Debug, Clone, Copy)]
+enum ResumedDispatchAnswer {
+    /// Refused before anything ran, as a surface executor's step ahead of
+    /// the session service's apply refuses a primitive.
+    RefusedBeforeItRan,
+    /// The request is refused with nothing applied: a failure whose typed
+    /// reason is a refused reasoning effort level, which the machine records
+    /// as a refused request.
+    RequestRefused,
+    /// The session is unavailable: a failure that requires the runtime's
+    /// teardown.
+    SessionUnavailable,
+}
+
+/// A refused reasoning effort level, the typed reason of a request refused
+/// with nothing applied.
+fn refused_reasoning_effort() -> meerkat_core::ReasoningEffortRefusal {
+    serde_json::from_value(serde_json::json!({
+        "requested": "max", "provider": "anthropic", "model": "claude-opus-4-5",
+        "route": {"backend": "anthropic_api", "api": "messages"},
+        "reason": "unsupported_level", "supported": ["low", "medium", "high"],
+        "facts": "catalog",
+    }))
+    .expect("a reasoning effort refusal")
+}
+
+/// Answers every dispatch stamped `ResumeRun` with `answer` before it runs
+/// anything, and completes any other run, so an input dispatched again as an
+/// ordinary run would be seen applied.
+struct AnsweringExecutor {
+    answer: ResumedDispatchAnswer,
+    dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
+    stopped: Arc<Notify>,
+    /// The reason of each stop the runtime asked of this executor.
+    stop_reasons: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl CoreExecutor for AnsweringExecutor {
+    async fn apply(
+        &mut self,
+        run_id: RunId,
+        primitive: RunPrimitive,
+    ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        let kind = primitive
+            .turn_metadata()
+            .and_then(|metadata| metadata.execution_kind);
+        let inputs = primitive.contributing_input_ids().to_vec();
+        self.dispatches
+            .lock()
+            .unwrap()
+            .push((run_id.clone(), kind, inputs.clone()));
+        if kind == Some(RuntimeExecutionKind::ResumeRun) {
+            return Err(match self.answer {
+                ResumedDispatchAnswer::RefusedBeforeItRan => {
+                    CoreExecutorError::apply_failed_primitive_rejected(
+                        "the resumed dispatch is refused before it runs",
+                    )
+                }
+                ResumedDispatchAnswer::RequestRefused => {
+                    let refusal = refused_reasoning_effort();
+                    CoreExecutorError::apply_failed(
+                        meerkat_core::lifecycle::core_executor::CoreApplyFailureCause::runtime_turn(
+                            refusal.to_string(),
+                        )
+                        .with_reason(
+                            meerkat_core::event::AgentErrorReason::ReasoningEffortRefused {
+                                refusal: Box::new(refusal),
+                            },
+                        ),
+                    )
+                }
+                ResumedDispatchAnswer::SessionUnavailable => {
+                    CoreExecutorError::session_unavailable_requires_teardown(
+                        "the session is unavailable to the resumed dispatch",
+                    )
+                }
+            });
+        }
+        Ok(CoreApplyOutput::with_untyped_snapshot(
+            RunBoundaryReceiptDraft {
+                run_id,
+                boundary: primitive.apply_boundary(),
+                contributing_input_ids: inputs,
+                conversation_digest: None,
+                message_count: 0,
+            },
+            None,
+            None,
+        ))
+    }
+
+    async fn cancel_after_boundary(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+
+    async fn stop_runtime_executor(&mut self, reason: String) -> Result<(), CoreExecutorError> {
+        self.stop_reasons.lock().unwrap().push(reason);
+        self.stopped.notify_one();
+        Ok(())
+    }
+}
+
+/// A restart whose fresh runtime serves the session with an
+/// [`AnsweringExecutor`].
+struct AnsweredRestart {
+    store: Arc<dyn crate::store::RuntimeStore>,
+    session_id: SessionId,
+    batch: InputId,
+    crashed_run: RunId,
+    /// The rows of the crashed run's tail, read before the fresh runtime
+    /// registered.
+    kept_rows: Vec<meerkat_core::types::Message>,
+    dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
+    stopped: Arc<Notify>,
+    stop_reasons: Arc<std::sync::Mutex<Vec<String>>>,
+    machine: Arc<MeerkatMachine>,
+}
+
+/// A persistent run with a round commit is abandoned with its process, a
+/// fresh runtime registers the session over the same store, and its executor
+/// answers the resumed dispatch with `answer`.
+async fn restart_answering_the_resumed_dispatch(
+    store: Arc<dyn crate::store::RuntimeStore>,
+    answer: ResumedDispatchAnswer,
+) -> AnsweredRestart {
+    let Abandoned {
+        session_id,
+        batch,
+        crashed_run,
+        ..
+    } = abandon_with_waiting_steers(&store, &[], true).await;
+    let kept_rows = standing_tail_rows(&store, &session_id).await;
+    let machine = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let _bindings = machine
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stopped = Arc::new(Notify::new());
+    let stop_reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
+    machine
+        .ensure_session_with_executor(
+            session_id.clone(),
+            Box::new(AnsweringExecutor {
+                answer,
+                dispatches: Arc::clone(&dispatches),
+                stopped: Arc::clone(&stopped),
+                stop_reasons: Arc::clone(&stop_reasons),
+            }),
+        )
+        .await
+        .expect("install the answering executor");
+    AnsweredRestart {
+        store,
+        session_id,
+        batch,
+        crashed_run,
+        kept_rows,
+        dispatches,
+        stopped,
+        stop_reasons,
+        machine,
+    }
+}
+
+/// A resumed dispatch the executor refuses before anything ran is closed in
+/// the process too: the tail leaves the store with the run's rows kept and
+/// one notice, the run's input ends with it and is not dispatched again, the
+/// executor is asked for no stop, and an input admitted afterwards runs once
+/// as a new ordinary run that carries only itself. `answer` is the refusal:
+/// a rejected primitive, as a surface step ahead of the session service's
+/// apply answers, or a request refused with nothing applied. RED without
+/// the settlement: the tail stands (on main, for the rejected primitive,
+/// beside the input's second dispatch as a new run, and for the refused
+/// request beside a kept runtime).
+async fn a_refused_resumed_dispatch_is_closed_in_the_process(
+    store: Arc<dyn crate::store::RuntimeStore>,
+    answer: ResumedDispatchAnswer,
+) {
+    let restart = restart_answering_the_resumed_dispatch(store, answer).await;
+
+    assert!(
+        tail_closed(&restart.store, &restart.session_id).await,
+        "the refused resumed run's tail is closed in this process"
+    );
+    assert_eq!(
+        settled_row(&restart.store, &restart.session_id, &restart.batch).await,
+        ended_with_the_run_row(),
+        "the run's input ends with the run: it is never queued for another attempt"
+    );
+    assert_closed_once_with_its_rows_kept(
+        &committed_rows(&restart.store, &restart.session_id).await,
+        &restart.kept_rows,
+    );
+
+    let later = queued_prompt("admitted after the refused resumed run was closed");
+    let later_id = later.id().clone();
+    let (outcome, _completion) = restart
+        .machine
+        .accept_input_with_completion(&restart.session_id, later)
+        .await
+        .expect("the runtime admits the later input");
+    assert!(outcome.is_accepted());
+    assert_eq!(
+        settled_row(&restart.store, &restart.session_id, &later_id).await,
+        consumed_row(),
+        "the later input runs and is consumed"
+    );
+    let dispatches = restart.dispatches.lock().unwrap().clone();
+    assert_eq!(
+        dispatches[0],
+        (
+            restart.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun),
+            vec![restart.batch.clone()],
+        ),
+        "the refused resumed run is dispatched once"
+    );
+    assert_eq!(
+        kinds_and_inputs(&dispatches[1..]),
+        vec![(
+            Some(RuntimeExecutionKind::ContentTurn),
+            vec![later_id.clone()]
+        )],
+        "one ordinary run follows, carrying only the later input: the refused run's input is \
+         never dispatched as another run"
+    );
+    assert_eq!(
+        restart.stop_reasons.lock().unwrap().clone(),
+        Vec::<String>::new(),
+        "the executor is asked for no stop"
+    );
+    assert_eq!(
+        standing_tail_run(&restart.store, &restart.session_id).await,
+        None,
+        "no tail stands after the later run"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_dispatch_refused_before_it_ran_is_closed_in_the_process() {
+    a_refused_resumed_dispatch_is_closed_in_the_process(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        ResumedDispatchAnswer::RefusedBeforeItRan,
+    )
+    .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn sqlite_a_resumed_dispatch_refused_before_it_ran_is_closed_in_the_process() {
+    let directory = tempfile::tempdir().unwrap();
+    a_refused_resumed_dispatch_is_closed_in_the_process(
+        Arc::new(
+            crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+        ),
+        ResumedDispatchAnswer::RefusedBeforeItRan,
+    )
+    .await;
+}
+
+/// The refusal with nothing applied: see
+/// [`a_refused_resumed_dispatch_is_closed_in_the_process`].
+#[tokio::test]
+async fn a_resumed_dispatch_refused_with_nothing_applied_is_closed_in_the_process() {
+    a_refused_resumed_dispatch_is_closed_in_the_process(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        ResumedDispatchAnswer::RequestRefused,
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Work that is not the failed run's own runs once after it
+// ---------------------------------------------------------------------------
+
+/// An input queued behind a resumed run that fails runs once after it: the
+/// run is closed first, then the queued input is dispatched as a new
+/// ordinary run that carries only itself, and completes. The failed run's
+/// own input is not in that run and stays ended. RED without the
+/// settlement: on main the second dispatch carries the failed run's input
+/// again beside its standing tail.
+async fn an_input_queued_behind_runs_once_after_the_failed_resumed_run(
+    store: Arc<dyn crate::store::RuntimeStore>,
+) {
+    let restarted = restart_with_waiting_steers(store, &[], true).await;
+    let rig = &restarted.rig;
+    let kept_rows = standing_tail_rows(&restarted.store, &rig.session_id).await;
+    let behind = queued_prompt("queued behind the resumed run");
+    let behind_id = behind.id().clone();
+    rig.admit(behind).await;
+
+    rig.script.step(RunnerStep::FailKeepingImage);
+
+    assert!(
+        tail_closed(&restarted.store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    rig.wait_for_apply_calls(2).await;
+    assert_closed_once_with_its_rows_kept(
+        &committed_rows(&restarted.store, &rig.session_id).await,
+        &kept_rows,
+    );
+    rig.script.step(RunnerStep::Finish);
+    rig.wait_for_phase(&behind_id, InputLifecycleState::Consumed)
+        .await;
+    let later_id = a_later_input_runs(rig).await;
+
+    let dispatches = scripted_dispatches(rig);
+    assert_eq!(
+        kinds_and_inputs(&dispatches),
+        vec![
+            (
+                Some(RuntimeExecutionKind::ResumeRun),
+                vec![restarted.batch.clone()]
+            ),
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![behind_id.clone()]
+            ),
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![later_id.clone()]
+            ),
+        ],
+        "counted once a later input has ended: the queued input ran once, alone, after the \
+         failed run, and the failed run's input was never dispatched again"
+    );
+    assert_ne!(
+        dispatches[1].0, restarted.crashed_run,
+        "the queued input's run is a new run"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &behind_id).await,
+        consumed_row(),
+        "the queued input ran and is consumed"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
+    );
+    assert!(
+        !rig_executor_stopped(rig).await,
+        "the runtime is not stopped"
+    );
+}
+
+#[tokio::test]
+async fn an_input_queued_behind_a_failed_resumed_run_runs_once_after_it() {
+    an_input_queued_behind_runs_once_after_the_failed_resumed_run(Arc::new(
+        crate::store::InMemoryRuntimeStore::new(),
+    ))
+    .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn sqlite_an_input_queued_behind_a_failed_resumed_run_runs_once_after_it() {
+    let directory = tempfile::tempdir().unwrap();
+    an_input_queued_behind_runs_once_after_the_failed_resumed_run(Arc::new(
+        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+    ))
+    .await;
+}
+
+/// How a steer admitted before the restart stands when the resumed run
+/// fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerAtTheFailure {
+    /// It still waits for the run's next boundary.
+    Waiting,
+    /// It joined the run at a boundary after the run's last round commit,
+    /// and the failing executor reports the run's image discarded.
+    JoinedAndDiscarded,
+    /// It joined the run at a boundary after the run's last round commit,
+    /// and the failing executor keeps the run's image.
+    JoinedAndKept,
+}
+
+/// A resumed run fails beside one steer admitted before the restart.
+async fn a_failed_resumed_run_beside_a_steer(at: SteerAtTheFailure) -> (Restarted, InputId) {
+    let restarted = restart_with_waiting_steers(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        &["admitted before the restart E"],
+        true,
+    )
+    .await;
+    let steer = restarted.waiting[0].clone();
+    if at != SteerAtTheFailure::Waiting {
+        settle_live_boundary_work(&restarted.rig).await;
+        restarted
+            .rig
+            .script
+            .step_and_wait(RunnerStep::BoundaryThenToolCalls)
+            .await;
+        restarted.rig.wait_for_applied_durable(1).await;
+    }
+    restarted
+        .rig
+        .script
+        .step(if at == SteerAtTheFailure::JoinedAndDiscarded {
+            RunnerStep::FailDiscardingImage
+        } else {
+            RunnerStep::FailKeepingImage
+        });
+    (restarted, steer)
+}
+
+/// The steer of [`a_failed_resumed_run_beside_a_steer`] takes one follow-up
+/// turn of its own after the failed run is closed, and completes.
+async fn assert_the_steer_runs_once_after_the_closed_run(restarted: &Restarted, steer: &InputId) {
+    let rig = &restarted.rig;
+    assert!(
+        tail_closed(&restarted.store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    rig.wait_for_apply_calls(2).await;
+    rig.script.step(RunnerStep::Finish);
+    rig.wait_for_phase(steer, InputLifecycleState::Consumed)
+        .await;
+    let later_id = a_later_input_runs(rig).await;
+    assert_eq!(
+        rig.script.primitives(),
+        vec![
+            vec![restarted.batch.clone()],
+            vec![steer.clone()],
+            vec![later_id]
+        ],
+        "counted once a later input has ended: one follow-up turn carried the steer alone, \
+         and the failed run's input was never dispatched again"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
+    );
+    assert!(
+        !rig_executor_stopped(rig).await,
+        "the runtime is not stopped"
+    );
+}
+
+/// A steer that still waits for the resumed run's next boundary when the run
+/// fails joined nothing: it runs once after the run is closed, as a turn of
+/// its own. RED without the settlement: on main the follow-up dispatch
+/// carries the failed run's input again.
+#[tokio::test]
+async fn a_steer_waiting_on_a_failed_resumed_run_runs_once_after_it() {
+    let (restarted, steer) = a_failed_resumed_run_beside_a_steer(SteerAtTheFailure::Waiting).await;
+    assert!(
+        restarted.rig.script.applied_durable().is_empty(),
+        "the steer joined no boundary"
+    );
+    assert_the_steer_runs_once_after_the_closed_run(&restarted, &steer).await;
+}
+
+/// A steer that joined the resumed run after the run's last round commit,
+/// and whose append the failed run's executor reports discarded with the
+/// run's image, is not in what the run committed: it is put back in its lane
+/// and runs once after the run is closed. RED before: as the row above.
+#[tokio::test]
+async fn a_steer_a_failed_resumed_run_discarded_runs_once_after_it() {
+    let (restarted, steer) =
+        a_failed_resumed_run_beside_a_steer(SteerAtTheFailure::JoinedAndDiscarded).await;
+    assert_eq!(
+        restarted.rig.script.applied_durable(),
+        vec![steer.clone()],
+        "the steer joined the resumed run at one boundary"
+    );
+    assert_the_steer_runs_once_after_the_closed_run(&restarted, &steer).await;
+}
+
+// ---------------------------------------------------------------------------
+// Where the closure cannot be proved: the session reloads, nothing abandoned
+// ---------------------------------------------------------------------------
+
+/// A steer that joined the resumed run after the run's last round commit and
+/// that the failing executor keeps in the run's image is in that image but
+/// not in the tail a close would commit. The loop settles nothing of the
+/// run: no second dispatch follows, the tail stands, and the run's input and
+/// the steer keep the rows they had, neither ended, for the next start. RED
+/// without the settlement: on main a second dispatch follows.
+#[tokio::test]
+async fn a_steer_kept_in_the_image_of_a_failed_resumed_run_is_left_for_the_next_start() {
+    let (restarted, steer) =
+        a_failed_resumed_run_beside_a_steer(SteerAtTheFailure::JoinedAndKept).await;
+    let rig = &restarted.rig;
+    assert_eq!(
+        rig.script.applied_durable(),
+        vec![steer.clone()],
+        "the steer joined the resumed run at one boundary"
+    );
+    assert_eq!(
+        reload_asked_by(rig).await.as_deref(),
+        Some("failed_resumed_run_applied_join"),
+        "the loop asks for a reload of this registration, for the kept steer"
+    );
+    assert_a_later_admission_is_refused(rig, &restarted.store).await;
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()]],
+        "counted once the reload was asked and an admission refused: nothing is dispatched \
+         after the resumed run"
+    );
+    assert!(
+        !rig_executor_stopped(rig).await,
+        "the executor is asked for no stop: nothing is abandoned"
+    );
+    assert_eq!(
+        standing_tail_run(&restarted.store, &rig.session_id).await,
+        Some(restarted.crashed_run.clone()),
+        "the run's tail stands for the next start"
+    );
+    let batch_row = stored_row(&restarted.store, &rig.session_id, &restarted.batch).await;
+    let steer_row = stored_row(&restarted.store, &rig.session_id, &steer).await;
+    assert_eq!(
+        (&batch_row.1, &steer_row.1),
+        (&None, &None),
+        "neither the run's input nor the steer is ended: {batch_row:?} {steer_row:?}"
+    );
+}
+
+/// An input beside the failed resumed run that names another run keeps the
+/// run's tail held for reconciliation: the row is stood by the rig as a
+/// steer that was staged once for another run and came back to its lane.
+/// The failed run's own input ends with the run, the close holds the tail,
+/// and the loop asks for a reload instead of serving on: no second dispatch
+/// follows, the other run's input keeps its row, and the store's recovery
+/// answers that the tail is held. RED without the settlement: on main a
+/// second dispatch follows.
+#[tokio::test]
+async fn an_input_of_another_run_beside_a_failed_resumed_run_keeps_the_tail_held() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let abandoned =
+        abandon_with_waiting_steers(&store, &["staged once for another run E"], true).await;
+    let other_runs_input = abandoned.waiting[0].clone();
+    let runtime_id = MeerkatMachine::logical_runtime_id(&abandoned.session_id);
+    let mut row = store
+        .load_input_state(&runtime_id, &other_runs_input)
+        .await
+        .expect("load E's row")
+        .expect("E's row is stored");
+    row.seed.attempt_count = 1;
+    row.seed.last_run_id = Some(RunId::new());
+    store
+        .persist_input_state(
+            &runtime_id,
+            &crate::input_state::InputStatePersistenceRecord::from_machine_snapshot(row)
+                .expect("a queued row that names another run"),
+        )
+        .await
+        .expect("stand E's row as another run's input");
+    let before = stored_row(&store, &abandoned.session_id, &other_runs_input).await;
+
+    let restarted = restart_over(store, abandoned).await;
+    let rig = &restarted.rig;
+    rig.script.step(RunnerStep::FailKeepingImage);
+
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the failed run's own input ends with the run"
+    );
+    assert_eq!(
+        reload_asked_by(rig).await.as_deref(),
+        Some("failed_resumed_run_tail_close"),
+        "the loop asks for a reload of this registration, for the tail the close left"
+    );
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()]],
+        "nothing is dispatched after the resumed run"
+    );
+    assert_eq!(
+        standing_tail_run(&restarted.store, &rig.session_id).await,
+        Some(restarted.crashed_run.clone()),
+        "the run's tail stands, held"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &other_runs_input).await,
+        before,
+        "the other run's input keeps its row"
+    );
+    let recovery = crate::recovery::recover_durable_tail(restarted.store.as_ref(), &rig.session_id)
+        .await
+        .expect("the held tail's recovery answers");
+    assert!(
+        matches!(recovery, crate::recovery::DurableTailRecoveryOutcome::Held),
+        "the store's recovery holds the tail for reconciliation: {recovery:?}"
+    );
+    // NEGATIVE CASE, apart from work admitted before the failure: an input
+    // offered to this runtime after its loop asked for the reload is not
+    // admitted and not run, and the executor was asked for no stop.
+    let late = queued_prompt("admitted after the loop asked for a reload");
+    let late_id = late.id().clone();
+    let admitted = tokio::time::timeout(
+        Duration::from_secs(5),
+        rig.adapter
+            .accept_input_with_completion(&rig.session_id, late),
+    )
+    .await
+    .expect("the runtime answers the admission");
+    assert!(
+        matches!(
+            admitted,
+            Err(RuntimeDriverError::RecoveryRepairBlocked { .. })
+        ),
+        "the runtime refuses the admission until it reloads: {:?}",
+        admitted.map(|(outcome, _)| outcome.is_accepted())
+    );
+    assert!(
+        restarted
+            .store
+            .load_input_state(
+                &MeerkatMachine::logical_runtime_id(&rig.session_id),
+                &late_id
+            )
+            .await
+            .expect("the refused input's row reads")
+            .is_none(),
+        "the refused input has no stored row"
+    );
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()]],
+        "nothing is dispatched after the resumed run"
+    );
+    assert!(
+        !rig_executor_stopped(rig).await,
+        "the executor is asked for no stop: nothing is abandoned"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Routes that keep their own way
+// ---------------------------------------------------------------------------
+
+/// PIN, green before and after: a resumed dispatch that fails with a
+/// teardown-required failure (the session is unavailable) is not settled in
+/// the process. The executor is stopped, the run's input ends as stopped,
+/// nothing is dispatched again, and the tail still stands once that has
+/// committed, for the next start. The row reads that end state; it does not
+/// read how the teardown's route realized the run before its stop.
+#[tokio::test]
+async fn a_resumed_dispatch_that_requires_teardown_is_not_dispatched_again() {
+    let restart = restart_answering_the_resumed_dispatch(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        ResumedDispatchAnswer::SessionUnavailable,
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(10), restart.stopped.notified())
+        .await
+        .expect("the teardown stops the executor");
+    assert_eq!(
+        settled_row(&restart.store, &restart.session_id, &restart.batch).await,
+        stopped_row(),
+        "the run's input ends with the teardown's stop"
+    );
+    assert_eq!(
+        restart.dispatches.lock().unwrap().clone(),
+        vec![(
+            restart.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun),
+            vec![restart.batch.clone()],
+        )],
+        "the resumed run is dispatched once, and its input is never dispatched as another run"
+    );
+    assert_eq!(
+        standing_tail_run(&restart.store, &restart.session_id).await,
+        Some(restart.crashed_run.clone()),
+        "the teardown leaves the run's tail in the store"
+    );
+}
+
+/// CONTROL: an ordinary run keeps its replay. The restart finds no round
+/// commit of the crashed run, so its input runs again as a new run; when
+/// that run fails the same way, the input is queued again and dispatched
+/// once more, as before, and then completes.
+#[tokio::test]
+async fn an_ordinary_run_that_fails_is_still_replayed() {
+    let restarted = restart_with_waiting_steers(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        &[],
+        false,
+    )
+    .await;
+    let rig = &restarted.rig;
+
+    rig.script.step(RunnerStep::FailKeepingImage);
+    rig.wait_for_apply_calls(2).await;
+
+    let dispatches = scripted_dispatches(rig);
+    assert_eq!(
+        dispatches
+            .iter()
+            .map(|(_, _, inputs)| inputs.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![restarted.batch.clone()], vec![restarted.batch.clone()]],
+        "the failed ordinary run's input is dispatched again"
+    );
+    for (run_id, kind, _) in &dispatches {
+        assert_ne!(
+            run_id, &restarted.crashed_run,
+            "a run without a round commit starts again as a new run"
+        );
+        assert_ne!(
+            *kind,
+            Some(RuntimeExecutionKind::ResumeRun),
+            "an ordinary run is never dispatched as a resumed run"
+        );
+    }
+    assert_ne!(dispatches[0].0, dispatches[1].0, "the replay is a new run");
+    rig.script.step(RunnerStep::Finish);
+    rig.wait_for_phase(&restarted.batch, InputLifecycleState::Consumed)
+        .await;
+}
+
+/// CONTROL, green before and after: a cancelled resumed run is settled as
+/// cancelled. Its input ends as cancelled, its tail is closed in this
+/// process, and the runtime keeps serving: the next input runs as a new run
+/// that carries only itself.
+#[tokio::test]
+async fn a_cancelled_resumed_run_is_settled_as_cancelled_and_the_runtime_keeps_serving() {
+    let restarted = restart_with_waiting_steers(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        &[],
+        true,
+    )
+    .await;
+    let rig = &restarted.rig;
+
+    rig.script.step(RunnerStep::Cancel);
+
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        (InputLifecycleState::Abandoned, cancelled_terminal()),
+        "the cancelled run's input ends as cancelled"
+    );
+    assert!(
+        tail_closed(&restarted.store, &rig.session_id).await,
+        "the cancelled run's tail is closed in this process"
+    );
+    a_later_input_runs(rig).await;
+    assert_eq!(
+        scripted_dispatches(rig).len(),
+        2,
+        "counted once the later input has ended: the resumed run and the later input's run, \
+         nothing else"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The next start after the close
+// ---------------------------------------------------------------------------
+
+/// The next start after a failed resumed run was closed in the process finds
+/// nothing to close: the store's recovery answers that the committed
+/// document is already aligned, the document still holds the run's rows and
+/// one notice, a fresh runtime over that store marks no run resumable and
+/// dispatches nothing, and an input admitted to it runs once as a new
+/// ordinary run that carries only itself. RED before: the earlier runtime
+/// left the tail standing, so the first bound here was not met.
+async fn the_next_start_after_the_close_finds_nothing_to_close(
+    store: Arc<dyn crate::store::RuntimeStore>,
+) {
+    let restarted = restart_with_waiting_steers(Arc::clone(&store), &[], true).await;
+    let session_id = restarted.rig.session_id.clone();
+    let batch = restarted.batch.clone();
+    let kept_rows = standing_tail_rows(&store, &session_id).await;
+    restarted.rig.script.step(RunnerStep::FailKeepingImage);
+    assert!(
+        tail_closed(&store, &session_id).await,
+        "the failed resumed run's tail is closed in the earlier process"
+    );
+    assert_eq!(
+        settled_row(&store, &session_id, &batch).await,
+        ended_with_the_run_row(),
+        "the run's input ended with the run"
+    );
+    // The earlier runtime is brought to rest before the next start, as when
+    // its surface unregisters the session: a start in another runtime that
+    // raced its writes would not be what a restart meets.
+    restarted
+        .rig
+        .adapter
+        .unregister_session(&session_id)
+        .await
+        .expect("the earlier runtime unregisters");
+    let closed_rows = committed_rows(&store, &session_id).await;
+    assert_closed_once_with_its_rows_kept(&closed_rows, &kept_rows);
+    std::mem::forget(restarted);
+
+    let next = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let _bindings = next
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    assert_eq!(
+        next.resumable_run_id(&session_id).await,
+        None,
+        "the next start marks no run resumable"
+    );
+    let recovery = crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
+        .await
+        .expect("the next start's recovery answers");
+    assert!(
+        matches!(
+            recovery,
+            crate::recovery::DurableTailRecoveryOutcome::AlreadyAligned { .. }
+        ),
+        "nothing is left to close: {recovery:?}"
+    );
+    assert_eq!(
+        committed_rows(&store, &session_id).await,
+        closed_rows,
+        "the run is closed once: no second notice"
+    );
+
+    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    next.ensure_session_with_executor(
+        session_id.clone(),
+        Box::new(AnsweringExecutor {
+            answer: ResumedDispatchAnswer::RefusedBeforeItRan,
+            dispatches: Arc::clone(&dispatches),
+            stopped: Arc::new(Notify::new()),
+            stop_reasons: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+    )
+    .await
+    .expect("install the next start's executor");
+    let later = queued_prompt("admitted after the next start");
+    let later_id = later.id().clone();
+    let (outcome, _completion) = next
+        .accept_input_with_completion(&session_id, later)
+        .await
+        .expect("the fresh runtime admits the later input");
+    assert!(outcome.is_accepted());
+    assert_eq!(
+        settled_row(&store, &session_id, &later_id).await,
+        consumed_row(),
+        "the later input runs and is consumed"
+    );
+    assert_eq!(
+        kinds_and_inputs(&dispatches.lock().unwrap()),
+        vec![(
+            Some(RuntimeExecutionKind::ContentTurn),
+            vec![later_id.clone()]
+        )],
+        "counted once the later input has ended: one ordinary run, carrying only the later \
+         input; the failed run's input was never dispatched at the next start"
+    );
+    assert_eq!(
+        stored_row(&store, &session_id, &batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
+    );
+    assert_eq!(
+        standing_tail_run(&store, &session_id).await,
+        None,
+        "no tail stands after the later run"
+    );
+}
+
+#[tokio::test]
+async fn the_next_start_after_a_failed_resumed_run_was_closed_finds_nothing_to_close() {
+    the_next_start_after_the_close_finds_nothing_to_close(Arc::new(
+        crate::store::InMemoryRuntimeStore::new(),
+    ))
+    .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn sqlite_the_next_start_after_a_failed_resumed_run_was_closed_finds_nothing_to_close() {
+    let directory = tempfile::tempdir().unwrap();
+    the_next_start_after_the_close_finds_nothing_to_close(Arc::new(
+        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+    ))
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// A restart at the settlement boundary
+// ---------------------------------------------------------------------------
+
+/// The runtime dies at the settlement boundary: after the loop committed
+/// the resumed run's failure with the run's input ended, and before it
+/// closed the run's tail (a gate in the loop holds it there, and it is
+/// never let go). The store then holds the run's input ended, the tail
+/// standing and the input queued behind the run untouched. The next start
+/// closes the run once: the store's recovery commits the tail as an
+/// interrupted run with every row kept and one notice, a second recovery
+/// finds nothing to close, no run is resumable, the queued input runs once
+/// as a new ordinary run that carries only itself, and the failed run's
+/// input is never dispatched again. RED before: the loop never reached the
+/// boundary, because it stopped the executor instead of settling the run.
+async fn a_restart_at_the_settlement_boundary_closes_the_run_once(
+    store: Arc<dyn crate::store::RuntimeStore>,
+) {
+    let restarted = restart_with_waiting_steers(Arc::clone(&store), &[], true).await;
+    let session_id = restarted.rig.session_id.clone();
+    let batch = restarted.batch.clone();
+    let crashed_run = restarted.crashed_run.clone();
+    let kept_rows = standing_tail_rows(&store, &session_id).await;
+    let behind = queued_prompt("queued behind the resumed run");
+    let behind_id = behind.id().clone();
+    restarted.rig.admit(behind).await;
+    let (reached, release) = restarted
+        .rig
+        .adapter
+        .arm_runtime_loop_before_failed_resumed_run_tail_close_test_hook(session_id.clone());
+
+    restarted.rig.script.step(RunnerStep::FailKeepingImage);
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the loop reaches the settlement boundary")
+        .expect("the gate reports");
+
+    assert_eq!(
+        stored_row(&store, &session_id, &batch).await,
+        ended_with_the_run_row(),
+        "at the boundary the run's input is ended in the store"
+    );
+    assert_eq!(
+        standing_tail_run(&store, &session_id).await,
+        Some(crashed_run.clone()),
+        "at the boundary the run's tail still stands"
+    );
+    assert_eq!(
+        stored_row(&store, &session_id, &behind_id).await.1,
+        None,
+        "the input queued behind the run is not ended"
+    );
+    assert_eq!(
+        restarted.rig.script.primitives(),
+        vec![vec![batch.clone()]],
+        "nothing is dispatched after the resumed run"
+    );
+    // The runtime is never let past the gate and never driven again, as
+    // when its process dies there.
+    std::mem::forget(release);
+    std::mem::forget(restarted);
+
+    // The next start registers the session first: its registration replaces
+    // the dead runtime's row, which the recovery would read as not quiescent.
+    let next = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let _bindings = next
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    assert_eq!(
+        next.resumable_run_id(&session_id).await,
+        None,
+        "the next start marks no run resumable: the run is not resumed"
+    );
+    let recovery = crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
+        .await
+        .expect("the next start's recovery answers");
+    assert!(
+        matches!(
+            recovery,
+            crate::recovery::DurableTailRecoveryOutcome::Committed {
+                disposition:
+                    crate::meerkat_machine::dsl::DurableTailRecoveryDisposition::RepairAndCommitInterrupted,
+                ..
+            }
+        ),
+        "the next start closes the run as interrupted: {recovery:?}"
+    );
+    let closed_rows = committed_rows(&store, &session_id).await;
+    assert_closed_once_with_its_rows_kept(&closed_rows, &kept_rows);
+    assert_eq!(
+        standing_tail_run(&store, &session_id).await,
+        None,
+        "the close consumes the tail"
+    );
+    let again = crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
+        .await
+        .expect("a second recovery answers");
+    assert!(
+        matches!(
+            again,
+            crate::recovery::DurableTailRecoveryOutcome::AlreadyAligned { .. }
+        ),
+        "a second recovery finds nothing to close: {again:?}"
+    );
+    assert_eq!(
+        committed_rows(&store, &session_id).await,
+        closed_rows,
+        "the run is closed once: no second notice"
+    );
+
+    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    next.ensure_session_with_executor(
+        session_id.clone(),
+        Box::new(AnsweringExecutor {
+            answer: ResumedDispatchAnswer::RefusedBeforeItRan,
+            dispatches: Arc::clone(&dispatches),
+            stopped: Arc::new(Notify::new()),
+            stop_reasons: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+    )
+    .await
+    .expect("install the next start's executor");
+    assert_eq!(
+        settled_row(&store, &session_id, &behind_id).await,
+        consumed_row(),
+        "the input queued behind the run runs at the next start and is consumed"
+    );
+    let later = queued_prompt("admitted after the next start");
+    let later_id = later.id().clone();
+    let (outcome, _completion) = next
+        .accept_input_with_completion(&session_id, later)
+        .await
+        .expect("the fresh runtime admits the later input");
+    assert!(outcome.is_accepted());
+    assert_eq!(
+        settled_row(&store, &session_id, &later_id).await,
+        consumed_row(),
+        "a later input runs at the next start and is consumed"
+    );
+    assert_eq!(
+        kinds_and_inputs(&dispatches.lock().unwrap()),
+        vec![
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![behind_id.clone()]
+            ),
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![later_id.clone()]
+            ),
+        ],
+        "counted once the later input has ended: the queued input ran once, alone, then the \
+         later input; the failed run's input was never dispatched at the next start"
+    );
+    assert_eq!(
+        stored_row(&store, &session_id, &batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
+    );
+    assert_eq!(
+        standing_tail_run(&store, &session_id).await,
+        None,
+        "no tail stands after the queued input's run"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_at_the_settlement_boundary_of_a_failed_resumed_run_closes_it_once() {
+    a_restart_at_the_settlement_boundary_closes_the_run_once(Arc::new(
+        crate::store::InMemoryRuntimeStore::new(),
+    ))
+    .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn sqlite_a_restart_at_the_settlement_boundary_of_a_failed_resumed_run_closes_it_once() {
+    let directory = tempfile::tempdir().unwrap();
+    a_restart_at_the_settlement_boundary_closes_the_run_once(Arc::new(
+        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+    ))
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// The stored reason, its receipt, and the reload mark
+// ---------------------------------------------------------------------------
+
+/// What a reader of the settled input gets, in the shape Meta's
+/// announcements read it: the stored phase and terminal outcome, and the
+/// completion type of the final receipt. The receipt is the failed run's
+/// own, unchanged (`abandoned_with_error`); the reason beside it is what
+/// says the input may have been carried out and must not be delivered again
+/// on its own. The same stored row without its receipt is not read as an
+/// input that ended without one: that read fails closed.
+#[tokio::test]
+async fn the_input_of_a_failed_resumed_run_stores_its_reason_beside_the_failed_runs_receipt() {
+    use crate::SessionServiceRuntimeExt as _;
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let restarted = restart_with_waiting_steers(Arc::clone(&store), &[], true).await;
+    let rig = &restarted.rig;
+    rig.script.step(RunnerStep::FailKeepingImage);
+    assert!(
+        tail_closed(&store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    assert_eq!(
+        settled_row(&store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the run's input ends with the run"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let receipt = loop {
+        let read = rig
+            .adapter
+            .input_terminal_completion(&rig.session_id, &restarted.batch)
+            .await;
+        match read {
+            Ok(Some(receipt)) => break receipt,
+            other => assert!(
+                tokio::time::Instant::now() < deadline,
+                "the settled input's receipt becomes final: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let stored = store
+        .load_input_state(
+            &MeerkatMachine::logical_runtime_id(&rig.session_id),
+            &restarted.batch,
+        )
+        .await
+        .expect("the input's stored row reads")
+        .expect("the input keeps a stored row");
+    assert_eq!(
+        serde_json::json!({
+            "phase": serde_json::to_value(stored.seed.phase).unwrap(),
+            "terminal_outcome": serde_json::to_value(&stored.seed.terminal_outcome).unwrap(),
+            "completion": serde_json::to_value(&receipt).unwrap()["completion_type"],
+        }),
+        serde_json::json!({
+            "phase": "abandoned",
+            "terminal_outcome": { "outcome_type": "abandoned", "reason": "resumed_run_failed" },
+            "completion": "abandoned_with_error",
+        }),
+        "the reading of the settled input: the failed run's receipt, and the input's reason"
+    );
+
+    let mut without_receipt = stored.clone();
+    without_receipt.state.terminal_completion = None;
+    assert!(
+        crate::input_state::receipt_less_terminal(&without_receipt).is_err(),
+        "a row with this reason and no receipt is not read as an input that ended without one"
+    );
+}
+
+/// A stored reason no binary knows is not read as any reason: the terminal
+/// outcome does not decode, so nothing is concluded from it.
+#[test]
+fn a_stored_reason_no_binary_knows_does_not_decode() {
+    let unknown =
+        serde_json::from_value::<crate::input_state::InputTerminalOutcome>(serde_json::json!({
+            "outcome_type": "abandoned",
+            "reason": "a_reason_no_binary_knows",
+        }));
+    assert!(
+        unknown.is_err(),
+        "an unknown reason has no default: {unknown:?}"
+    );
+}
+
+/// PIN, green before and after: a reload mark set through a registration's
+/// own durability health reaches that registration only. The registration
+/// of the kept-steer row is marked; the session is then registered again in
+/// the same runtime, as a reload does; the successor is ready, and a mark
+/// set late through the earlier registration's health leaves it ready. The
+/// loop sets its marks through its own driver's health while it still holds
+/// its authority, so a successor cannot be reached by one. The row also
+/// reads what that reload dispatches: nothing of the run was settled, so the
+/// same run resumes from its tail and goes to an executor again.
+///
+/// Why no row fails on the earlier form of the mark (by the session's id,
+/// after the loop had released its authority): that form reaches a
+/// successor only when the successor registers between the release and the
+/// mark, a window inside one function of the loop that a test cannot open
+/// without a hook at that point in the product. This row therefore pins the
+/// property the present form relies on, and is green before and after.
+#[tokio::test]
+async fn a_reload_mark_of_a_failed_resumed_run_does_not_reach_a_successor_registration() {
+    let (restarted, _steer) =
+        a_failed_resumed_run_beside_a_steer(SteerAtTheFailure::JoinedAndKept).await;
+    let rig = &restarted.rig;
+    assert_eq!(
+        reload_asked_by(rig).await.as_deref(),
+        Some("failed_resumed_run_applied_join"),
+        "the earlier registration is marked for a reload"
+    );
+    let earlier_health = registration_health(rig).await;
+
+    // The reload: the machine discards the marked registration and
+    // publishes a cold successor from the store; the rig then attaches its
+    // executor to that successor.
+    let witness = rig
+        .adapter
+        .current_session_registration_witness(&rig.session_id)
+        .await
+        .expect("the marked registration has a witness");
+    let disposition = rig
+        .adapter
+        .recover_or_discard_reload_required_registration_if_current(&witness)
+        .await
+        .expect("the reload of the marked registration");
+    assert!(
+        matches!(
+            disposition,
+            crate::meerkat_machine::ReloadRequiredRegistrationDisposition::Discarded
+        ),
+        "the reload replaces the marked registration: {disposition:?}"
+    );
+    let successor =
+        DurableSteerRig::with_adapter_for_session(Arc::clone(&rig.adapter), rig.session_id.clone())
+            .await;
+    successor.wait_for_apply_calls(1).await;
+    assert_eq!(
+        scripted_dispatches(&successor),
+        vec![(
+            restarted.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun),
+            vec![restarted.batch.clone()],
+        )],
+        "nothing of the run was settled, so the reload resumes the same run from its tail: \
+         the run goes to an executor again"
+    );
+    let successor_health = registration_health(&successor).await;
+    assert!(
+        successor_health.require_ready().is_ok(),
+        "the successor registration starts ready"
+    );
+    earlier_health.mark_reload_required(
+        "late_mark_of_the_earlier_registration",
+        "a mark set after the successor registered",
+    );
+    assert!(
+        earlier_health.require_ready().is_err(),
+        "the earlier registration stays marked"
+    );
+    assert!(
+        successor_health.require_ready().is_ok(),
+        "a mark of the earlier registration does not reach its successor"
+    );
+}
+
+/// Refuses its first dispatch with a request refused with nothing applied
+/// (a refused reasoning effort level) and completes every later one.
+struct RefusesItsFirstRequest {
+    refused: bool,
+    dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
+}
+
+#[async_trait::async_trait]
+impl CoreExecutor for RefusesItsFirstRequest {
+    async fn apply(
+        &mut self,
+        run_id: RunId,
+        primitive: RunPrimitive,
+    ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        let kind = primitive
+            .turn_metadata()
+            .and_then(|metadata| metadata.execution_kind);
+        let inputs = primitive.contributing_input_ids().to_vec();
+        self.dispatches
+            .lock()
+            .unwrap()
+            .push((run_id.clone(), kind, inputs.clone()));
+        if !std::mem::replace(&mut self.refused, true) {
+            let refusal = refused_reasoning_effort();
+            return Err(CoreExecutorError::apply_failed(
+                meerkat_core::lifecycle::core_executor::CoreApplyFailureCause::runtime_turn(
+                    refusal.to_string(),
+                )
+                .with_reason(
+                    meerkat_core::event::AgentErrorReason::ReasoningEffortRefused {
+                        refusal: Box::new(refusal),
+                    },
+                ),
+            ));
+        }
+        Ok(CoreApplyOutput::with_untyped_snapshot(
+            RunBoundaryReceiptDraft {
+                run_id,
+                boundary: primitive.apply_boundary(),
+                contributing_input_ids: inputs,
+                conversation_digest: None,
+                message_count: 0,
+            },
+            None,
+            None,
+        ))
+    }
+
+    async fn cancel_after_boundary(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+
+    async fn stop_runtime_executor(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        Ok(())
+    }
+}
+
+/// CONTROL, green before and after, beside the row with both facts
+/// ([`the_input_of_a_failed_resumed_run_stores_its_reason_beside_the_failed_runs_receipt`]):
+/// an ordinary run, with no restart and no committed round, whose request is
+/// refused with nothing applied. Its input's reading has the same kind of
+/// receipt, the failed run's (`abandoned_with_error`), and no such reason:
+/// it ends `never_executed`, which is true of it. So a reader that holds
+/// the input of a failed resumed run can tell the two apart by the reason
+/// alone, and the ordinary case keeps the reading it had. The refused input
+/// is not dispatched again by the runtime either way; whether a consumer
+/// offers its content again is that consumer's policy, and this reading is
+/// the one it may act on.
+#[tokio::test]
+async fn an_ordinary_refused_request_keeps_its_own_reading_beside_a_failed_resumed_run() {
+    use crate::SessionServiceRuntimeExt as _;
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let session_id = SessionId::new();
+    let machine = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let _bindings = machine
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    machine
+        .ensure_session_with_executor(
+            session_id.clone(),
+            Box::new(RefusesItsFirstRequest {
+                refused: false,
+                dispatches: Arc::clone(&dispatches),
+            }),
+        )
+        .await
+        .expect("install the executor");
+
+    let refused = queued_prompt("an ordinary request that is refused");
+    let refused_id = refused.id().clone();
+    let (outcome, _completion) = machine
+        .accept_input_with_completion(&session_id, refused)
+        .await
+        .expect("the runtime admits the request");
+    assert!(outcome.is_accepted());
+    let ordinary_end = settled_row(&store, &session_id, &refused_id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let receipt = loop {
+        let read = machine
+            .input_terminal_completion(&session_id, &refused_id)
+            .await;
+        match read {
+            Ok(Some(receipt)) => break receipt,
+            other => assert!(
+                tokio::time::Instant::now() < deadline,
+                "the refused input's receipt becomes final: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let ordinary_reading = serde_json::json!({
+        "phase": serde_json::to_value(ordinary_end.0).unwrap(),
+        "terminal_outcome": serde_json::to_value(&ordinary_end.1).unwrap(),
+        "completion": serde_json::to_value(&receipt).unwrap()["completion_type"],
+    });
+    assert_eq!(
+        ordinary_reading,
+        serde_json::json!({
+            "phase": "abandoned",
+            "terminal_outcome": { "outcome_type": "abandoned", "reason": "never_executed" },
+            "completion": "abandoned_with_error",
+        }),
+        "an ordinary refused request: the failed run's receipt, and `never_executed`"
+    );
+    let resumed_reading = serde_json::json!({
+        "phase": "abandoned",
+        "terminal_outcome": { "outcome_type": "abandoned", "reason": "resumed_run_failed" },
+        "completion": "abandoned_with_error",
+    });
+    assert_eq!(
+        (
+            ordinary_reading["phase"] == resumed_reading["phase"],
+            ordinary_reading["completion"] == resumed_reading["completion"],
+            ordinary_reading["terminal_outcome"]["reason"].clone(),
+            resumed_reading["terminal_outcome"]["reason"].clone(),
+        ),
+        (
+            true,
+            true,
+            serde_json::json!("never_executed"),
+            serde_json::json!("resumed_run_failed"),
+        ),
+        "the reading of an ordinary refused request and of a failed resumed run's input differ \
+         in the reason alone"
+    );
+
+    let later = queued_prompt("admitted after the refusal");
+    let later_id = later.id().clone();
+    let (outcome, _completion) = machine
+        .accept_input_with_completion(&session_id, later)
+        .await
+        .expect("the runtime admits the later input");
+    assert!(outcome.is_accepted());
+    assert_eq!(
+        settled_row(&store, &session_id, &later_id).await,
+        consumed_row(),
+        "a later input runs and is consumed"
+    );
+    assert_eq!(
+        kinds_and_inputs(&dispatches.lock().unwrap()),
+        vec![
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![refused_id.clone()]
+            ),
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![later_id.clone()]
+            ),
+        ],
+        "counted once the later input has ended: the refused request was dispatched once, \
+         then the later input alone"
+    );
+}
+
+/// An input a committed round of the run had already applied ends with the
+/// failed resumed run as its staged input does: abandoned with the reason
+/// `resumed_run_failed`, never as consumed. A consumed terminal would carry
+/// no reason, and the reason is what tells a reader that the run may have
+/// carried the input out. The applied input is stood by the rig: a steer
+/// admitted before the restart whose stored row is set to `Applied` and
+/// bound to the run, and which the run's stood tail lists in its cursor
+/// beside the batch input. RED with the applied inputs put back to
+/// consumed: the row reads (Consumed, Consumed).
+#[tokio::test]
+async fn an_input_a_committed_round_applied_ends_with_the_failed_resumed_run() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let abandoned =
+        abandon_with_waiting_steers(&store, &["applied by a committed round E"], false).await;
+    let applied = abandoned.waiting[0].clone();
+    let runtime_id = MeerkatMachine::logical_runtime_id(&abandoned.session_id);
+    let mut row = store
+        .load_input_state(&runtime_id, &applied)
+        .await
+        .expect("load E's row")
+        .expect("E's row is stored");
+    row.seed.phase = InputLifecycleState::Applied;
+    row.seed.last_run_id = Some(abandoned.crashed_run.clone());
+    store
+        .persist_input_state(
+            &runtime_id,
+            &crate::input_state::InputStatePersistenceRecord::from_machine_snapshot(row)
+                .expect("an applied row bound to the run"),
+        )
+        .await
+        .expect("stand E's row as applied by the run");
+    super::next_request_recovery::observed_today::stand_continuable_run_tail(
+        &store,
+        &abandoned.session_id,
+        &abandoned.crashed_run,
+        &[abandoned.batch.clone(), applied.clone()],
+    )
+    .await;
+
+    let restarted = restart_over(Arc::clone(&store), abandoned).await;
+    let rig = &restarted.rig;
+    let resumed = scripted_dispatches(rig);
+    assert_eq!(
+        resumed
+            .iter()
+            .map(|(run_id, kind, _)| (run_id.clone(), *kind))
+            .collect::<Vec<_>>(),
+        vec![(
+            restarted.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun)
+        )],
+        "the restart resumes the same run"
+    );
+    let mut bound = resumed[0].2.clone();
+    bound.sort_by_key(ToString::to_string);
+    let mut expected = vec![restarted.batch.clone(), applied.clone()];
+    expected.sort_by_key(ToString::to_string);
+    assert_eq!(
+        bound, expected,
+        "the resumed run carries both bound inputs, the staged one and the applied one"
+    );
+
+    rig.script.step(RunnerStep::FailKeepingImage);
+    assert!(
+        tail_closed(&store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    assert_eq!(
+        settled_row(&store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the staged input ends with the run"
+    );
+    assert_eq!(
+        settled_row(&store, &rig.session_id, &applied).await,
+        ended_with_the_run_row(),
+        "the applied input ends with the run under the same reason, not as consumed"
+    );
+    assert_eq!(
+        (
+            final_completion_type(rig, &restarted.batch).await,
+            final_completion_type(rig, &applied).await,
+        ),
+        (
+            serde_json::json!("abandoned_with_error"),
+            serde_json::json!("abandoned_with_error"),
+        ),
+        "each bound input keeps the failed run's receipt: the reason never stands without one"
+    );
+
+    let later_id = a_later_input_runs(rig).await;
+    assert_eq!(
+        rig.script.primitives().len(),
+        2,
+        "counted once a later input has ended: the resumed run and the later input's run"
+    );
+    assert_eq!(
+        rig.script.primitives()[1],
+        vec![later_id],
+        "the later input runs alone: neither bound input is dispatched again"
+    );
+}
+
+/// A terminal peer response of the kind that starts a run of its own: the
+/// runtime appends its notice and runs a content turn.
+fn terminal_peer_response() -> Input {
+    Input::Peer(crate::input::PeerInput {
+        directed_interaction_id: None,
+        objective_id: None,
+        system_prompts: Vec::new(),
+        injected_context: Vec::new(),
+        sender_taint: None,
+        header: steer_header(crate::input::InputOrigin::Peer {
+            peer_id: "11111111-1111-4111-8111-111111111111".into(),
+            display_identity: Some("analyst-rt".into()),
+            runtime_id: None,
+        }),
+        convention: Some(crate::input::PeerConvention::ResponseTerminal {
+            request_id: "22222222-2222-4222-8222-222222222222".into(),
+            status: crate::input::ResponseTerminalStatus::Completed,
+        }),
+        content: String::new().into(),
+        payload: Some(serde_json::json!({
+            "request_intent": "checksum_token",
+            "request_subject": "alpha beta gamma",
+            "token": "birch seventeen"
+        })),
+        handling_mode: None,
+        in_reply_to: None,
+    })
+}
+
+/// The turn-state site. A run started by a terminal peer response carries
+/// the intent "append the notice and run", which the loop's turn-state
+/// preparation accepts only for a content turn. When such a run resumes
+/// from its tail the resumed dispatch is stamped as a resumed run, so the
+/// preparation fails before the executor is asked, at every resume. That
+/// failure is one the loop hands over as replayable, so the run is settled
+/// as any failed resumed run is: its input ends with the run and is not
+/// dispatched again, the tail is closed, and a later input runs.
+///
+/// The tail is stood by the rig, as in the rows above; the first dispatch
+/// and the resume are the runtime's own.
+#[tokio::test]
+async fn a_resumed_run_of_a_terminal_peer_response_is_settled_at_its_turn_state_preparation() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let crashed = DurableSteerRig::persistent(Arc::clone(&store)).await;
+    let session_id = crashed.session_id.clone();
+    let response = terminal_peer_response();
+    let batch = response.id().clone();
+    crashed.admit(response).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crashed.script.apply_started.notified(),
+    )
+    .await
+    .expect("the response's own run starts");
+    let first = scripted_dispatches(&crashed);
+    assert_eq!(
+        first
+            .iter()
+            .map(|(_, kind, inputs)| (*kind, inputs.clone()))
+            .collect::<Vec<_>>(),
+        vec![(Some(RuntimeExecutionKind::ContentTurn), vec![batch.clone()])],
+        "the response starts a content turn of its own"
+    );
+    let crashed_run = crashed
+        .script
+        .active_run
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("active run");
+    super::next_request_recovery::observed_today::stand_continuable_run_tail(
+        &store,
+        &session_id,
+        &crashed_run,
+        std::slice::from_ref(&batch),
+    )
+    .await;
+    // The first runtime is never driven again, as when its process dies with
+    // the run open.
+    std::mem::forget(crashed);
+
+    let rig = DurableSteerRig::with_adapter_for_session(
+        Arc::new(
+            MeerkatMachine::persistent_without_blobs(Arc::clone(&store))
+                .expect("persistent machine"),
+        ),
+        session_id,
+    )
+    .await;
+    let end = settled_row(&store, &rig.session_id, &batch).await;
+    let resumed = scripted_dispatches(&rig);
+    assert_eq!(
+        (
+            end,
+            resumed
+                .iter()
+                .map(|(run_id, kind, _)| (run_id.clone(), *kind))
+                .collect::<Vec<_>>(),
+        ),
+        (ended_with_the_run_row(), Vec::new()),
+        "the resumed run's preparation fails before the executor is asked, and the input ends \
+         with the run"
+    );
+    assert!(
+        tail_closed(&store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    assert_eq!(
+        final_completion_type(&rig, &batch).await,
+        serde_json::json!("abandoned_with_error"),
+        "the input keeps the failed run's receipt"
+    );
+    let later_id = a_later_input_runs(&rig).await;
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![later_id]],
+        "counted once a later input has ended: the response was never handed to the executor \
+         after the restart, and the later input runs alone"
+    );
+}

@@ -951,7 +951,13 @@ pub enum ContinuationKind {
 /// Explicit continuation request that asks the runtime to keep draining
 /// ordinary work after a boundary-local event (for example, terminal peer
 /// responses injected into session state).
+///
+/// It is stored and read back through a private stored form with the same
+/// members, except that a job-end continuation is stored with the kind
+/// `ordinary` and the fact in a member of its own (`starter_job_ended`), so
+/// a release whose kind does not know it still reads the row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StoredContinuationInput", into = "StoredContinuationInput")]
 pub struct ContinuationInput {
     pub header: InputHeader,
     /// Stable reason for the continuation request.
@@ -959,25 +965,94 @@ pub struct ContinuationInput {
     /// Typed continuation discriminant owned by the producer. Admission threads
     /// it into `MeerkatMachine::ResolveAdmissionPlan` so the machine owns the
     /// lane and run-apply semantics for WorkGraph attention re-entry.
-    #[serde(default)]
     pub continuation_kind: ContinuationKind,
     /// Ordinary-work handling mode for the continuation.
-    #[serde(default)]
     pub handling_mode: HandlingMode,
     /// Optional request/correlation handle tied to the continuation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     /// Optional per-turn tool visibility overlay for scoped continuations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_tool_overlay: Option<TurnToolOverlay>,
     /// Optional runtime-owned turn append used to force a continuation turn.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_append: Option<ConversationAppend>,
     /// Further runtime-owned turn appends, applied after `turn_append` in
     /// order: the continuation of several ended jobs carries one record per
     /// job. Empty unless `turn_append` is set.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_turn_appends: Vec<ConversationAppend>,
+}
+
+/// The stored form of a [`ContinuationInput`].
+///
+/// The runtime stores every admitted input until its turn ends, so a
+/// continuation is read by whichever release opens the state next. The
+/// previous release's [`ContinuationKind`] has two values (`ordinary`,
+/// `workgraph_attention`) and no fallback: a stored kind it does not know
+/// fails its parse of the row, and it refuses to recover a runtime that
+/// holds such an unfinished row. So a job-end continuation is stored with
+/// the kind `ordinary` and carries its fact in `starter_job_ended`, the
+/// last member, written only when set. That release reads an ordinary
+/// continuation and ignores the member; this one reads the member back as
+/// [`ContinuationKind::StarterJobEnded`]. A row that names that kind itself
+/// still reads as it.
+#[derive(Serialize, Deserialize)]
+struct StoredContinuationInput {
+    header: InputHeader,
+    reason: String,
+    #[serde(default)]
+    continuation_kind: ContinuationKind,
+    #[serde(default)]
+    handling_mode: HandlingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_tool_overlay: Option<TurnToolOverlay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_append: Option<ConversationAppend>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_turn_appends: Vec<ConversationAppend>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    starter_job_ended: bool,
+}
+
+impl From<ContinuationInput> for StoredContinuationInput {
+    fn from(input: ContinuationInput) -> Self {
+        let starter_job_ended = input.continuation_kind == ContinuationKind::StarterJobEnded;
+        Self {
+            header: input.header,
+            reason: input.reason,
+            continuation_kind: if starter_job_ended {
+                ContinuationKind::Ordinary
+            } else {
+                input.continuation_kind
+            },
+            handling_mode: input.handling_mode,
+            request_id: input.request_id,
+            turn_tool_overlay: input.turn_tool_overlay,
+            turn_append: input.turn_append,
+            additional_turn_appends: input.additional_turn_appends,
+            starter_job_ended,
+        }
+    }
+}
+
+impl From<StoredContinuationInput> for ContinuationInput {
+    fn from(stored: StoredContinuationInput) -> Self {
+        Self {
+            header: stored.header,
+            reason: stored.reason,
+            continuation_kind: if stored.starter_job_ended
+                && stored.continuation_kind == ContinuationKind::Ordinary
+            {
+                ContinuationKind::StarterJobEnded
+            } else {
+                stored.continuation_kind
+            },
+            handling_mode: stored.handling_mode,
+            request_id: stored.request_id,
+            turn_tool_overlay: stored.turn_tool_overlay,
+            turn_append: stored.turn_append,
+            additional_turn_appends: stored.additional_turn_appends,
+        }
+    }
 }
 
 impl ContinuationInput {

@@ -15378,6 +15378,7 @@ impl MeerkatMachine {
             | MeerkatMachineCommand::InteractionTerminalStatus { .. }
             | MeerkatMachineCommand::RunTerminalStatus { .. }
             | MeerkatMachineCommand::ListActiveInputs { .. }
+            | MeerkatMachineCommand::ListSessionInputs { .. }
             | MeerkatMachineCommand::ReconfigureSessionLlmIdentity { .. }
             | MeerkatMachineCommand::StagePersistentFilter { .. }
             | MeerkatMachineCommand::RequestDeferredTools { .. }

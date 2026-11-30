@@ -723,6 +723,14 @@ pub(crate) enum MeerkatMachineCommand {
     ListActiveInputs {
         session_id: SessionId,
     },
+    // The whole session's inputs as rows without content: the same witness
+    // read as the terminal-status reads (live snapshot when registered,
+    // durable rows otherwise), listed and counted. A runtime read riding the
+    // `ListActiveInputs` catalog input; it adds no machine input.
+    ListSessionInputs {
+        session_id: SessionId,
+        ended_tail: usize,
+    },
     ReconfigureSessionLlmIdentity {
         session_id: SessionId,
         previous_identity: Box<meerkat_core::SessionLlmIdentity>,
@@ -938,6 +946,7 @@ pub(crate) enum MeerkatMachineCommandResult {
     ),
     RunTerminalStatus(crate::terminal_status::Sourced<crate::terminal_status::RunTerminalReport>),
     ActiveInputs(Vec<InputId>),
+    SessionInputs(crate::session_inputs::SessionInputsRead),
     LlmReconfigured(SessionLlmReconfigureReport),
     VisibilityRevision(meerkat_core::ToolScopeRevision),
     VisibilityPublished(meerkat_core::SessionToolVisibilityState),
@@ -2375,6 +2384,7 @@ impl MeerkatMachineCommandVariant {
             Self::InteractionTerminalStatus => Some(MeerkatMachineCatalogInput::InputState),
             Self::RunTerminalStatus => Some(MeerkatMachineCatalogInput::InputState),
             Self::ListActiveInputs => Some(MeerkatMachineCatalogInput::ListActiveInputs),
+            Self::ListSessionInputs => Some(MeerkatMachineCatalogInput::ListActiveInputs),
             Self::ReconfigureSessionLlmIdentity => {
                 Some(MeerkatMachineCatalogInput::ReconfigureSessionLlmIdentity)
             }
@@ -2567,7 +2577,8 @@ const fn meerkat_machine_command_classification(
                 MeerkatMachineCatalogInput::InputState,
             )
         }
-        MeerkatMachineCommandVariant::ListActiveInputs => {
+        MeerkatMachineCommandVariant::ListActiveInputs
+        | MeerkatMachineCommandVariant::ListSessionInputs => {
             MeerkatMachineCommandClassification::CatalogInput(
                 MeerkatMachineCatalogInput::ListActiveInputs,
             )

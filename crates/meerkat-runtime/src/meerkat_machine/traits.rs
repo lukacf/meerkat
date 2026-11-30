@@ -366,6 +366,30 @@ impl SessionServiceRuntimeExt for MeerkatMachine {
         )
     }
 
+    async fn list_session_inputs(
+        &self,
+        session_id: &SessionId,
+        ended_tail: usize,
+    ) -> Result<crate::session_inputs::SessionInputsRead, RuntimeDriverError> {
+        let result = self
+            .execute_meerkat_machine_command(
+                None,
+                MeerkatMachineCommand::ListSessionInputs {
+                    session_id: session_id.clone(),
+                    ended_tail,
+                },
+            )
+            .await;
+        MeerkatMachine::driver_command_answer(
+            result,
+            "SessionServiceRuntimeExt::list_session_inputs",
+            |result| match result {
+                MeerkatMachineCommandResult::SessionInputs(read) => Ok(read),
+                other => Err(Box::new(other)),
+            },
+        )
+    }
+
     async fn reconfigure_session_llm_identity(
         &self,
         session_id: &SessionId,

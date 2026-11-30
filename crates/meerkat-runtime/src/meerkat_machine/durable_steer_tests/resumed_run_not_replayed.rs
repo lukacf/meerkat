@@ -1201,3 +1201,173 @@ async fn sqlite_the_next_start_after_a_failed_resumed_run_was_closed_finds_nothi
     ))
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// A restart at the settlement boundary
+// ---------------------------------------------------------------------------
+
+/// The runtime dies at the settlement boundary: after the loop committed
+/// the resumed run's failure with the run's input ended, and before it
+/// closed the run's tail (a gate in the loop holds it there, and it is
+/// never let go). The store then holds the run's input ended, the tail
+/// standing and the input queued behind the run untouched. The next start
+/// closes the run once: the store's recovery commits the tail as an
+/// interrupted run with every row kept and one notice, a second recovery
+/// finds nothing to close, no run is resumable, the queued input runs once
+/// as a new ordinary run that carries only itself, and the failed run's
+/// input is never dispatched again. RED before: the loop never reached the
+/// boundary, because it stopped the executor instead of settling the run.
+async fn a_restart_at_the_settlement_boundary_closes_the_run_once(
+    store: Arc<dyn crate::store::RuntimeStore>,
+) {
+    let restarted = restart_with_waiting_steers(Arc::clone(&store), &[], true).await;
+    let session_id = restarted.rig.session_id.clone();
+    let batch = restarted.batch.clone();
+    let crashed_run = restarted.crashed_run.clone();
+    let kept_rows = standing_tail_rows(&store, &session_id).await;
+    let behind = queued_prompt("queued behind the resumed run");
+    let behind_id = behind.id().clone();
+    restarted.rig.admit(behind).await;
+    let (reached, release) = restarted
+        .rig
+        .adapter
+        .arm_runtime_loop_before_failed_resumed_run_tail_close_test_hook(session_id.clone());
+
+    restarted.rig.script.step(RunnerStep::FailKeepingImage);
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the loop reaches the settlement boundary")
+        .expect("the gate reports");
+
+    assert_eq!(
+        stored_row(&store, &session_id, &batch).await,
+        ended_with_the_run_row(),
+        "at the boundary the run's input is ended in the store"
+    );
+    assert_eq!(
+        standing_tail_run(&store, &session_id).await,
+        Some(crashed_run.clone()),
+        "at the boundary the run's tail still stands"
+    );
+    assert_eq!(
+        stored_row(&store, &session_id, &behind_id).await.1,
+        None,
+        "the input queued behind the run is not ended"
+    );
+    assert_eq!(
+        restarted.rig.script.primitives(),
+        vec![vec![batch.clone()]],
+        "nothing is dispatched after the resumed run"
+    );
+    // The runtime is never let past the gate and never driven again, as
+    // when its process dies there.
+    std::mem::forget(release);
+    std::mem::forget(restarted);
+
+    // The next start registers the session first: its registration replaces
+    // the dead runtime's row, which the recovery would read as not quiescent.
+    let next = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let _bindings = next
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    assert_eq!(
+        next.resumable_run_id(&session_id).await,
+        None,
+        "the next start marks no run resumable: the run is not resumed"
+    );
+    let recovery = crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
+        .await
+        .expect("the next start's recovery answers");
+    assert!(
+        matches!(
+            recovery,
+            crate::recovery::DurableTailRecoveryOutcome::Committed {
+                disposition:
+                    crate::meerkat_machine::dsl::DurableTailRecoveryDisposition::RepairAndCommitInterrupted,
+                ..
+            }
+        ),
+        "the next start closes the run as interrupted: {recovery:?}"
+    );
+    let closed_rows = committed_rows(&store, &session_id).await;
+    assert_closed_once_with_its_rows_kept(&closed_rows, &kept_rows);
+    assert_eq!(
+        standing_tail_run(&store, &session_id).await,
+        None,
+        "the close consumes the tail"
+    );
+    let again = crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
+        .await
+        .expect("a second recovery answers");
+    assert!(
+        matches!(
+            again,
+            crate::recovery::DurableTailRecoveryOutcome::AlreadyAligned { .. }
+        ),
+        "a second recovery finds nothing to close: {again:?}"
+    );
+    assert_eq!(
+        committed_rows(&store, &session_id).await,
+        closed_rows,
+        "the run is closed once: no second notice"
+    );
+
+    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    next.ensure_session_with_executor(
+        session_id.clone(),
+        Box::new(AnsweringExecutor {
+            answer: ResumedDispatchAnswer::RefusedBeforeItRan,
+            dispatches: Arc::clone(&dispatches),
+            stopped: Arc::new(Notify::new()),
+            stop_reasons: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+    )
+    .await
+    .expect("install the next start's executor");
+    assert_eq!(
+        settled_row(&store, &session_id, &behind_id).await,
+        consumed_row(),
+        "the input queued behind the run runs at the next start and is consumed"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        kinds_and_inputs(&dispatches.lock().unwrap()),
+        vec![(
+            Some(RuntimeExecutionKind::ContentTurn),
+            vec![behind_id.clone()]
+        )],
+        "one ordinary run, carrying only the queued input: the failed run's input is never \
+         dispatched again"
+    );
+    assert_eq!(
+        stored_row(&store, &session_id, &batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
+    );
+    assert_eq!(
+        standing_tail_run(&store, &session_id).await,
+        None,
+        "no tail stands after the queued input's run"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_at_the_settlement_boundary_of_a_failed_resumed_run_closes_it_once() {
+    a_restart_at_the_settlement_boundary_closes_the_run_once(Arc::new(
+        crate::store::InMemoryRuntimeStore::new(),
+    ))
+    .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn sqlite_a_restart_at_the_settlement_boundary_of_a_failed_resumed_run_closes_it_once() {
+    let directory = tempfile::tempdir().unwrap();
+    a_restart_at_the_settlement_boundary_closes_the_run_once(Arc::new(
+        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+    ))
+    .await;
+}

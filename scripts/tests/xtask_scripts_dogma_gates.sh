@@ -365,9 +365,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # starter_continuation_chain_audit.sh requires its twelve witnesses violated,
 # and with --mutants each of its twenty-nine seeded defects' invariant or action
 # property violated.
-# operation_starter_job_audit.sh requires its ten witnesses violated (four
+# operation_starter_job_audit.sh requires its fifteen witnesses violated (nine
 # as action properties, six as invariants), and with --mutants each of its
-# twenty-six seeded defects' invariant or action property violated.
+# forty seeded defects' invariant or action property violated.
 # switch_turn_withdrawal_audit.sh requires its seven witnesses violated, and
 # with --mutants each seeded defect's property or invariant violated.
 # durable_tail_classification_audit.sh requires its Ready witness violated,

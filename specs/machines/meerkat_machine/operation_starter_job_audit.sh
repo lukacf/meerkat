@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Bounded TLC audit of the starter fact of a background job (op_starter_jobs,
-# op_starter_work) and of the three classifiers that answer from it.
+# op_starter_work), of the three classifiers that answer from it and of the
+# hold on the eviction of an owed end (op_starter_delivery_refused).
 #
 # usage: operation_starter_job_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
-# generated constant and invariant, unchanged), then adds the audit's eight
-# invariants, its six action properties and its step bound, and checks them
+# generated constant and invariant, unchanged), then adds the audit's eleven
+# invariants, its eleven action properties and its step bound, and checks them
 # over the whole bounded space (AuditSpec, two operation ids), comparing
 # states by the machine's variables alone (VIEW AuditMachineView; refused
 # when the module reads one of its own variables unprimed). It then runs
@@ -14,7 +15,7 @@
 # steps of the whole space) once per reachability witness, with that
 # witness's negation as an extra action property (a step goal) or invariant
 # (a state goal), and requires TLC to report exactly that violation, so the
-# properties are not vacuous. With --mutants it then seeds twenty-six
+# properties are not vacuous. With --mutants it then seeds forty
 # defects into a copy of the generated model:
 # a declaration without its kind guard, without its status guard or
 # without its job guard; a settlement that withdraws after the end, one
@@ -31,10 +32,20 @@
 # classifier that answers yes for Unbound work and one that still answers
 # yes after the boundary took the end; a
 # recovered feed entry that keeps the fact and a declaration over a feed
-# entry. It checks each with the one audit property it breaks (and every
-# generated invariant), in the narrow space but for the last two, which
-# need a second operation id, and requires TLC to refuse it with that
-# property. An anchor this script expects but cannot find fails the run.
+# entry; for the hold: an eviction without its hold guard and one that
+# keeps the mark, a Held arm that answers for a refused end, for Unbound
+# work or after the boundary took the end, a release that marks before the
+# end or without the fact, one with a guard and one that drops the work, an
+# end that marks, a collect that drops the mark and one that drops the
+# work, and a registration and a recovered record that keep the mark. It
+# checks each with the one audit property it breaks
+# (and every generated invariant), in the narrow space but for two (a
+# recovered feed entry that keeps the fact, a declaration over a feed
+# entry), which need a second operation id, and requires TLC to refuse it
+# with that property. The two defects that keep the mark need one step
+# more than the bound (an end, a release, a collect and then the step under
+# test) and are checked at the bound plus one. An anchor this script expects
+# but cannot find fails the run.
 # Each TLC run is held to the canonical lane's per-run cap (tlc_run_cap.sh)
 # and fails closed as TLC INCOMPLETE.
 set -euo pipefail
@@ -65,7 +76,10 @@ AuditContinuationAnswersExactly
 AuditContinuesOnlyForAnEndedOperation
 AuditOutstandingAnswersExactly
 AuditWorkFollowsTheFact
-AuditResumeAnswersExactly"
+AuditResumeAnswersExactly
+AuditEvictionAnswersExactly
+AuditARefusedMarkNamesAnEndedStarter
+AuditReleaseAnswersForEveryOperation"
 
 # The whole-space run compares states by the machine's variables alone
 # (AuditMachineView). That is sound only while the audit's own variables are
@@ -84,7 +98,12 @@ AuditOnlyADeclarationWritesAFact
 AuditFactGoesOnlyWithItsOperation
 AuditWithdrawRemovesOnlyBeforeTheEnd
 AuditEvictRemovesTheFact
-AuditOperationBeginsWithoutAFact"
+AuditOperationBeginsWithoutAFact
+AuditNoEvictionOfAnOwedEnd
+AuditOnlyTheReleaseMarks
+AuditTheReleaseOnlyMarks
+AuditAMarkGoesOnlyWithItsOperation
+AuditAnOwedEndStaysResumable"
 
 replace_exact_line() {
   local from="$1" to="$2" file="$3"
@@ -109,13 +128,15 @@ indented_lines() {
 }
 
 # usage: write_cfg <file> <AuditSpec|AuditPathSpec> <property names> <invariant names> [view]
-# (names one per line)
+# (names one per line). The step bound is ${cfg_steps}: the run's bound, but
+# for the seeded defects that say they need one step more.
+cfg_steps="${max_steps}"
 write_cfg() {
   local cfg="$1" spec="$2" properties="$3" invariants="$4" view="${5:-}"
   cp "${ci_cfg}" "${cfg}"
   replace_exact_line "SPECIFICATION Spec" "SPECIFICATION ${spec}" "${cfg}"
   replace_exact_line "CONSTANTS" "CONSTANTS
-  AuditMaxSteps = ${max_steps}" "${cfg}"
+  AuditMaxSteps = ${cfg_steps}" "${cfg}"
   replace_exact_line "INVARIANTS" "PROPERTIES$(indented_lines "${properties}")
 INVARIANTS$(indented_lines "${invariants}")" "${cfg}"
   replace_exact_line "  CiStateConstraint" "  AuditStateConstraint" "${cfg}"
@@ -189,7 +210,9 @@ NotAuditWitness${name}" "${audit_invariants}"
   echo "witness ${name} reached in ${depth} states"
 }
 
-for name in FactDeclared FactWithdrawn FactEvicted FactKeptThroughCollect; do
+for name in FactDeclared FactWithdrawn FactEvicted FactKeptThroughCollect \
+  EvictionHeldForAnOwedEnd RefusalMarked RefusalBeforeTheEndMarksNothing \
+  RefusedEndEvicted TakenEndEvicted; do
   witness "Action property" "${name}" "$@"
 done
 for name in ContinuesForADeclaredEnd OwedBeforeTheEnd OwedUntilTheEndIsTaken \
@@ -213,7 +236,15 @@ AFTER_END = "SettleOperationStarterJobAfterEndIdle"
 CONTINUES = "ClassifyOperationStarterContinuationContinuesIdle"
 OWED = "ClassifyOperationStarterOutstandingOwedIdle"
 RESUME = "ClassifyOperationStarterResumeAdmissibleIdle"
+EVICT = "EvictCompletedOpIdle"
+HELD = "EvictCompletedOpHeldIdle"
+RELEASE = "ReleaseOperationStarterDeliveryIdle"
+COLLECT = "CollectCompletedOpIdle"
+MARK = "op_starter_delivery_refused"
 HOLDS_FACT = "(operation_id \\in DOMAIN op_starter_jobs)"
+HAS_FEED_ENTRY = "(operation_id \\in DOMAIN completion_feed_sequences)"
+MARKED = "(op_starter_delivery_refused \\cup {operation_id})"
+UNMARKED = "(op_starter_delivery_refused \\ {operation_id})"
 
 def _replace_body(arm, edit):
     global text
@@ -276,6 +307,16 @@ def drop_exact_guard(arm, guard):
         hits = [i for i, line in enumerate(lines) if line == "    /\\ " + guard]
         assert len(hits) == 1, f"expected one guard {guard!r} in {arm}, found {len(hits)}"
         del lines[hits[0]]
+        return "\n".join(lines)
+    _replace_body(arm, edit)
+
+def add_guard(arm, guard):
+    # Give the arm one more guard, after its phase guard.
+    def edit(body):
+        lines = body.split("\n")
+        hits = [i for i, line in enumerate(lines) if line == "    /\\ phase = \"Idle\""]
+        assert len(hits) == 1, f"expected one phase guard in {arm}, found {len(hits)}"
+        lines.insert(hits[0] + 1, "    /\\ " + guard)
         return "\n".join(lines)
     _replace_body(arm, edit)
 
@@ -417,6 +458,67 @@ PY
   # agent's own boundary has taken would resume the work once more.
   mutate resume_after_the_boundary_took_the_end "Invariant" AuditResumeAnswersExactly \
     'replace_in_guard(RESUME, "completion_agent_applied_cursor", "> completion_agent_applied_cursor", "> 0")' "$@"
+  # The hold on the eviction of an owed end.
+  # An eviction without its hold guard: an end whose resume is owed would
+  # be evicted, and its turn lost.
+  mutate evict_ignores_the_hold "Action property" AuditNoEvictionOfAnOwedEnd \
+    'drop_guard(EVICT, MARK)' "$@"
+  # An eviction that keeps the mark: a later operation of the same id
+  # would begin refused.
+  mutate evict_keeps_the_mark "Action property" AuditNoEvictionOfAnOwedEnd \
+    'keep_var(EVICT, MARK)' "$@"
+  # A Held arm that answers for a refused end: both arms would answer.
+  mutate held_arm_for_a_refused_end "Invariant" AuditEvictionAnswersExactly \
+    'drop_exact_guard(HELD, "~((operation_id \\in op_starter_delivery_refused))")' "$@"
+  # A Held arm without its work guard: an end that resumes nothing would be
+  # reported held while it is evicted.
+  mutate held_arm_for_unbound_work "Invariant" AuditEvictionAnswersExactly \
+    'drop_guard(HELD, "Some(\"Retained\")")' "$@"
+  # A Held arm that ignores the boundary's cursor: an end the agent's own
+  # boundary has taken would be reported held.
+  mutate held_arm_after_the_boundary_took_the_end "Invariant" AuditEvictionAnswersExactly \
+    'replace_in_guard(HELD, "completion_agent_applied_cursor", "> completion_agent_applied_cursor", "> 0")' "$@"
+  # A release that marks before the end: a refusal said early would free
+  # the end's hold before the end exists.
+  mutate release_marks_before_the_end "Invariant" AuditARefusedMarkNamesAnEndedStarter \
+    'set_update(RELEASE, MARK, "IF " + HOLDS_FACT + " THEN " + MARKED + " ELSE " + MARK)' "$@"
+  # A release that marks an operation nobody declared.
+  mutate release_marks_without_the_fact "Invariant" AuditARefusedMarkNamesAnEndedStarter \
+    'set_update(RELEASE, MARK, "IF " + HAS_FEED_ENTRY + " THEN " + MARKED + " ELSE " + MARK)' "$@"
+  # A release with a guard: a refusal the machine does not answer.
+  mutate release_refuses_an_undeclared_operation "Invariant" AuditReleaseAnswersForEveryOperation \
+    'add_guard(RELEASE, HOLDS_FACT)' "$@"
+  # A release that drops the starter's work: the refusal would change what
+  # the classifiers answer.
+  mutate release_drops_the_work "Action property" AuditTheReleaseOnlyMarks \
+    'frame_with(RELEASE, "op_starter_work", "MapRemove(op_starter_work, operation_id)")' "$@"
+  # An end that marks: an end would arrive refused, and never be held.
+  mutate end_marks_the_delivery_refused "Action property" AuditOnlyTheReleaseMarks \
+    'frame_with("CompleteOpIdle", MARK, MARKED)' "$@"
+  # A collect that drops the mark: a refusal would be forgotten.
+  mutate collect_drops_the_mark "Action property" AuditAMarkGoesOnlyWithItsOperation \
+    'frame_with(COLLECT, MARK, UNMARKED)' "$@"
+  # A collect that drops the work: an owed end would stop being resumable
+  # while it is still held.
+  mutate collect_drops_the_work "Action property" AuditAnOwedEndStaysResumable \
+    'frame_with(COLLECT, "op_starter_work", "MapRemove(op_starter_work, operation_id)")' "$@"
+  # The next two defects keep a mark for an operation that begins again.
+  # A mark needs an end and a release, and the operation must be collected
+  # before its id is used again: one step more than the bound.
+  cfg_steps="$((max_steps + 1))"
+  # A registration that keeps the mark: a later operation of the same id
+  # would begin refused.
+  mutate registration_keeps_the_mark "Invariant" AuditARefusedMarkNamesAnEndedStarter \
+    'keep_var("RegisterOpAcceptedIdle", MARK)' "$@"
+  # A recovered record that keeps the mark.
+  mutate recovery_keeps_the_mark "Invariant" AuditARefusedMarkNamesAnEndedStarter \
+    'keep_var("RecoverOpRecordIdle", MARK)' "$@"
+  cfg_steps="${max_steps}"
+  # No defect is seeded for the three other arms that remove a mark: a
+  # withdrawal and a rollback are taken only before the end and a recovered
+  # feed entry only for an operation without a feed entry, and a mark names
+  # an ended operation with a feed entry (AuditARefusedMarkNamesAnEndedStarter),
+  # so none of them ever meets one.
   # The next two defects need a completion sequence that another operation
   # raised, so they are checked in the whole space.
   mutant_spec=AuditSpec

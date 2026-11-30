@@ -20,7 +20,11 @@ function Harness() {
     <>
       <div ref={bodyRef} data-testid="body">
         {TURNS.map((turn) => (
-          <div key={turn.id} data-conversation-turn-id={turn.id}><p>{`The text of turn ${turn.id}`}</p></div>
+          <div key={turn.id} data-conversation-turn-id={turn.id}>
+            <p>{`The text of turn ${turn.id}`}</p>
+            {/* A text field of a turn's own, as a question's reply field is. */}
+            {turn.id === "t2" ? <textarea data-testid="reply" /> : null}
+          </div>
         ))}
       </div>
       <textarea data-testid="composer" />
@@ -49,6 +53,9 @@ describe("the turn window and the document's selection", () => {
     const read = vi.spyOn(document, "getSelection");
     caretMoves(screen.getByTestId("composer"));
     caretMoves(screen.getByTestId("composer"));
+    expect(read).not.toHaveBeenCalled();
+    // A text field inside a turn is a text field as well: its caret selects none of the transcript's text.
+    caretMoves(screen.getByTestId("reply"));
     expect(read).not.toHaveBeenCalled();
     // A change of the document's own selection is read as before.
     fireEvent(document, new Event("selectionchange"));

@@ -299,3 +299,115 @@ describe("a work card folds a mutation's receipt", () => {
     });
   });
 });
+
+// A WorkGraph list tool answers one short row for each item, as `rows`, not
+// the items. The work card folds a row onto the row of its item.
+
+function summaryRow(revision: number, more: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: ITEM,
+    title: "Review the rollout",
+    status: "open",
+    priority: "high",
+    revision,
+    evidence_count: 0,
+    created_at: "2026-11-30T09:00:00Z",
+    updated_at: `2026-11-30T10:00:0${revision}Z`,
+    ...more,
+  };
+}
+
+function listed(rows: Array<Record<string, unknown>>): Call {
+  return {
+    name: "workgraph_list",
+    args: {},
+    result: { rows, total_items: rows.length, truncated: false },
+  };
+}
+
+describe("a work card folds a list's summary rows", () => {
+  test("a later row moves the short facts of the item's row", () => {
+    const row = rowAfter([
+      CREATE,
+      listed([
+        summaryRow(4, {
+          title: "Review the staged rollout",
+          status: "in_progress",
+          priority: "low",
+          owner: OWNER,
+          due_at: DUE,
+          labels: ["notes", "release"],
+        }),
+      ]),
+    ]);
+    expect(row).toMatchObject({
+      title: "Review the staged rollout",
+      status: "in_progress",
+      priority: "low",
+      ownerLabel: "Review worker",
+      dueAt: DUE,
+      revision: 4,
+      createdAt: "2026-11-30T09:00:00Z",
+      updatedAt: "2026-11-30T10:00:04Z",
+    });
+    expect(row.labels).toEqual(["notes", "release"]);
+  });
+
+  test("a row of the revision the item's row already shows only fills what it lacks", () => {
+    // The create's receipt left the row at revision 1 without labels.
+    const row = rowAfter([
+      CREATE,
+      listed([summaryRow(1, { title: "Another title for the same revision", labels: ["release"] })]),
+    ]);
+    expect(row).toMatchObject({ title: "Review the rollout", revision: 1, priority: "high" });
+    expect(row.labels).toEqual(["release"]);
+  });
+
+  test("a row keeps the description and the evidence a read of the item knew", () => {
+    const read: Call = {
+      name: "workgraph_get",
+      args: { id: ITEM },
+      result: {
+        item: {
+          id: ITEM,
+          title: "Review the rollout",
+          description: "The description a read of the item carried.",
+          status: "open",
+          priority: "high",
+          labels: ["release", "notes", "a third label"],
+          revision: 1,
+          created_at: "2026-11-30T09:00:00Z",
+          updated_at: "2026-11-30T09:00:00Z",
+          evidence_refs: [{ kind: "note", id: "n1", summary: "an earlier note" }],
+        },
+      },
+    };
+    const row = rowAfter([
+      read,
+      // The row says the item has more labels than it carries.
+      listed([summaryRow(3, { status: "blocked", labels: ["release"], labels_total: 3, evidence_count: 1 })]),
+    ]);
+    expect(row).toMatchObject({
+      status: "blocked",
+      blocked: true,
+      revision: 3,
+      description: "The description a read of the item carried.",
+    });
+    expect(row.evidence).toEqual(["note: an earlier note"]);
+    expect(row.labels).toEqual(["release", "notes", "a third label"]);
+  });
+
+  test("a row of an earlier revision never rolls a later receipt back", () => {
+    const row = rowAfter([
+      CREATE,
+      CLAIM,
+      listed([summaryRow(1, { title: "An earlier title", status: "open" })]),
+    ]);
+    expect(row).toMatchObject({
+      title: "Review the rollout",
+      status: "in_progress",
+      ownerLabel: "Review worker",
+      revision: 2,
+    });
+  });
+});

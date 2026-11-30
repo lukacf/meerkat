@@ -233,7 +233,7 @@ fn barrier_turn(plan: &BarrierPlan, messages: &[Message]) -> Result<Turn, String
         {
             let value: Value =
                 serde_json::from_str(&result.text_content()).map_err(|error| error.to_string())?;
-            if result.is_error || !value.get("items").is_some_and(Value::is_array) {
+            if result.is_error || listed(&value).is_none() {
                 return Err(format!("barrier peer ready tool failed: {value}"));
             }
             return Ok(Turn::Text(plan.source.clone()));
@@ -622,7 +622,7 @@ const ASSISTANT_IDENTITY_SOURCE: &str = "## Release evidence\n\nKeep A\u{030a}, 
 fn assistant_identity_turn(recorded: &RecordedTurn<'_>) -> Result<Turn, String> {
     for step in ["identity-first", "identity-second"] {
         match recorded.result(step)? {
-            Some(value) if value.get("items").is_some_and(Value::is_array) => {}
+            Some(value) if listed(&value).is_some() => {}
             Some(_) => return Err(format!("{step}: runtime ready result has no items array")),
             None => {
                 return Ok(Turn::TextAndTools {
@@ -994,10 +994,18 @@ fn workgraph_event_watermark(value: &Value, item_id: &str) -> Result<i64, String
         .ok_or_else(|| "first event poll has no watermark".into())
 }
 
-fn item_ids(value: &Value) -> Result<Vec<&str>, String> {
+/// The entries of a WorkGraph list tool's result: an agent's call answers
+/// one short row for each item as `rows`; a call that asked for the whole
+/// items answers `items`. Both carry each item's id.
+fn listed(value: &Value) -> Option<&Vec<Value>> {
     value
-        .get("items")
+        .get("rows")
+        .or_else(|| value.get("items"))
         .and_then(Value::as_array)
+}
+
+fn item_ids(value: &Value) -> Result<Vec<&str>, String> {
+    listed(value)
         .ok_or_else(|| format!("ready result has no items: {value}"))?
         .iter()
         .map(|item| {
@@ -1608,7 +1616,7 @@ mod tests {
             assert_eq!(calls[0].id, scenario.call_id(step));
             assert_eq!(calls[0].name, "workgraph_ready");
             assert_eq!(calls[0].args, json!({"labels": [scenario.label()]}));
-            messages.push(result(&scenario, step, json!({"items": []})));
+            messages.push(result(&scenario, step, json!({"rows": []})));
         }
         assert!(matches!(scenario_turn(&scenario, &messages).unwrap(),
             Turn::Text(text) if text == ASSISTANT_IDENTITY_SOURCE));
@@ -1670,7 +1678,7 @@ mod tests {
         messages.push(result(
             scenario,
             "ready-before",
-            json!({"items": [
+            json!({"rows": [
                 {"id": "review-id"}, {"id": "render-id"},
             ]}),
         ));
@@ -1871,7 +1879,7 @@ mod tests {
         messages.push(result(
             &scenario,
             "ready-before",
-            json!({"items": [
+            json!({"rows": [
                 {"id": "review-id"}, {"id": "render-id"}, {"id": "publish-id"},
             ]}),
         ));
@@ -2050,7 +2058,7 @@ mod tests {
         messages.push(result(
             &scenario,
             "ready-after",
-            json!({"items": [{"id": "publish-id"}]}),
+            json!({"rows": [{"id": "publish-id"}]}),
         ));
         messages.push(result(
             &scenario,

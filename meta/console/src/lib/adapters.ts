@@ -1750,6 +1750,77 @@ function foldWorkGraphReceipt(
   return itemId;
 }
 
+// A list answers one short row for each item (`rows`), not the items: the
+// item's id, title, status, priority, owner, revision, due time, labels (the
+// first eight, with `labels_total` when more exist), evidence count and its
+// two times. A row is the item's short facts at its revision and nothing of
+// its text. At a later revision than the draft's it moves those facts and
+// keeps the description and the evidence lines a read of the item left; at
+// the draft's own revision it only fills what the draft lacks (a draft made
+// from a receipt has no labels and no creation time); an earlier row changes
+// nothing.
+function foldWorkGraphSummaryRow(
+  state: WorkGraphFoldState,
+  value: unknown,
+  frameIso: string | undefined,
+): string | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const itemId = workGraphString(record.id);
+  if (!itemId) return null;
+  const revision = typeof record.revision === "number" ? record.revision : undefined;
+  const existing = state.items.get(itemId);
+  const owner = record.owner && typeof record.owner === "object"
+    ? record.owner as Record<string, unknown>
+    : null;
+  const rowLabels = Array.isArray(record.labels)
+    ? record.labels.filter((label): label is string => typeof label === "string")
+    : [];
+  // A row that says more labels exist than it carries does not replace a
+  // complete list a read left.
+  const labelsCut = typeof record.labels_total === "number";
+  const row = {
+    title: workGraphString(record.title),
+    status: workGraphString(record.status),
+    priority: workGraphString(record.priority),
+    ownerLabel: owner ? workGraphString(owner.display_name) || workGraphString(owner.id) : undefined,
+    dueAt: workGraphString(record.due_at),
+    labels: rowLabels.length > 0 ? rowLabels : undefined,
+    createdAt: workGraphString(record.created_at),
+    updatedAt: workGraphString(record.updated_at),
+  };
+  if (existing && existing.revision !== undefined) {
+    if (revision === undefined || existing.revision > revision) {
+      if (frameIso) existing.lastEventAt = frameIso;
+      return itemId;
+    }
+    if (existing.revision === revision) {
+      existing.priority = existing.priority ?? row.priority;
+      existing.labels = existing.labels ?? row.labels;
+      existing.createdAt = existing.createdAt ?? row.createdAt;
+      existing.updatedAt = existing.updatedAt ?? row.updatedAt;
+      if (frameIso) existing.lastEventAt = frameIso;
+      return itemId;
+    }
+  }
+  state.items.set(itemId, {
+    itemId,
+    title: row.title || existing?.title || itemId,
+    status: row.status || existing?.status || "open",
+    priority: row.priority ?? existing?.priority,
+    ownerLabel: row.ownerLabel,
+    revision,
+    dueAt: row.dueAt,
+    description: existing?.description,
+    labels: labelsCut ? existing?.labels ?? row.labels : row.labels,
+    evidence: existing?.evidence,
+    createdAt: row.createdAt ?? existing?.createdAt,
+    updatedAt: row.updatedAt ?? existing?.updatedAt,
+    lastEventAt: frameIso || existing?.lastEventAt,
+  });
+  return itemId;
+}
+
 function workGraphBindingStatus(value: unknown): { label: string; active: boolean } {
   const record = value && typeof value === "object" ? value as Record<string, unknown> : null;
   const state = workGraphString(record?.state) || "active";
@@ -2305,6 +2376,15 @@ function buildWorkGraphEntries(
         }
         if (Array.isArray(result.items)) {
           for (const value of result.items) foldItem(value, true);
+        }
+        // A list's summary rows. Like listed items they fold state and never
+        // mark a tree as directly worked.
+        if (Array.isArray(result.rows)) {
+          for (const value of result.rows) {
+            if (isRefresh && !knownItem(value)) continue;
+            const rowItemId = foldWorkGraphSummaryRow(state, value, frameIso);
+            if (rowItemId) contribution.itemIds.push(rowItemId);
+          }
         }
         foldBinding(result.attention);
         foldBinding(result.previous);

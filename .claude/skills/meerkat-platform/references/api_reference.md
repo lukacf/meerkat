@@ -585,7 +585,8 @@ Lifecycle and identity:
   or `unknown` with `causes`, or why it is not served; `idle` only when every piece of
   evidence was read; console owner). For a mob whose members own mobs on the same host,
   the host reads those mobs too and, when it read every one of them and their members
-  account for exactly what the mob did not match, answers `idle` (all quiet) or `busy`
+  account for exactly what the mob did not match, answers `idle` (all quiet, and nothing
+  moved while they were read) or `busy`
   (one of them working) in place of the mob's own `unknown` with
   `owned_mob_members_unread`; that answer carries `composed` (the mob's own
   `own_standing` and `own_causes`), still the mob's own `counts`, and no `causes` of its

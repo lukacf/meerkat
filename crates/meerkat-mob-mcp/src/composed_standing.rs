@@ -91,9 +91,13 @@
 //! read: its roster is read, for the accounting of the mob above it, and
 //! nothing below it is. The mob that was asked about answers for itself by
 //! its FIRST observation only: its second observation is compared with the
-//! first and is no answer of its own, so a mob that turned busy, idle or
-//! anything else between the rounds composes nothing in that read and
-//! answers its first observation; the next read says what it turned into.
+//! first and is no answer of its own. A mob that turned busy, idle or
+//! anything else between the rounds therefore composes no `idle` in that
+//! read and no `busy` from its own change: it answers its first
+//! observation, and the next read says what it turned into. One answer is
+//! composed all the same: a mob below that was seen busy in a round that
+//! was read is a witness whatever the asked mob's second observation says,
+//! and the read answers `busy`.
 //!
 //! A mob met twice in one read (its owner session is on two rosters of the
 //! tree, or the ownership runs in a circle) ends the read with the mob's
@@ -751,29 +755,36 @@ mod test_seam {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use meerkat_mob::MobId;
+    use tokio::sync::Notify;
 
-    static HOLDS: Mutex<Vec<(MobId, Arc<crate::InsertHold>)>> = Mutex::new(Vec::new());
+    static HOLDS: Mutex<Vec<(MobId, Arc<crate::InsertHold>, Arc<Notify>)>> = Mutex::new(Vec::new());
 
     /// Park the next composed read of `mob_id` after its first round, until
-    /// `hold` is released.
-    pub(super) fn hold_between_rounds(mob_id: &MobId, hold: Arc<crate::InsertHold>) {
-        HOLDS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((mob_id.clone(), hold));
+    /// `hold` is released. The signal that is returned is given once, when
+    /// that read is parked in the gap between its rounds: a row waits on
+    /// it instead of asking `hold.reached` again and again.
+    pub(super) fn hold_between_rounds(mob_id: &MobId, hold: Arc<crate::InsertHold>) -> Arc<Notify> {
+        let arrived = Arc::new(Notify::new());
+        HOLDS.lock().unwrap_or_else(PoisonError::into_inner).push((
+            mob_id.clone(),
+            hold,
+            Arc::clone(&arrived),
+        ));
+        arrived
     }
 
     pub(super) async fn between_rounds(mob_id: &MobId) {
-        let hold = {
+        let held = {
             let mut holds = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
             holds
                 .iter()
-                .position(|(held, _)| held == mob_id)
-                .map(|at| holds.swap_remove(at).1)
+                .position(|(held, _, _)| held == mob_id)
+                .map(|at| holds.swap_remove(at))
         };
-        if let Some(hold) = hold {
+        if let Some((_, hold, arrived)) = held {
             hold.reached
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            arrived.notify_one();
             hold.release.notified().await;
         }
     }
@@ -987,19 +998,15 @@ mod tests {
 
         // One read, parked between its rounds.
         let hold = Arc::new(crate::InsertHold::default());
-        test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
+        let arrived = test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
         let parked = tokio::spawn({
             let state = Arc::clone(&state);
             let launch = launch.clone();
             async move { composed_words(&state, &launch).await }
         });
-        tokio::time::timeout(Duration::from_mins(1), async {
-            while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the read reaches the gap between its rounds");
+        tokio::time::timeout(Duration::from_mins(1), arrived.notified())
+            .await
+            .expect("the read reaches the gap between its rounds");
 
         // A whole turn of the helper mob's member, and the helper mob idle
         // again by its own observation.
@@ -1247,19 +1254,15 @@ mod tests {
         // One read of the tool, parked between its rounds; the view is
         // withdrawn while it is parked.
         let hold = Arc::new(crate::InsertHold::default());
-        test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
+        let arrived = test_seam::hold_between_rounds(&launch, Arc::clone(&hold));
         let parked = tokio::spawn({
             let tools = Arc::clone(&tools);
             let asks = asks.clone();
             async move { call_json(&tools, "mob_list_members", asks).await }
         });
-        tokio::time::timeout(Duration::from_secs(4), async {
-            while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the tool's read reaches the gap between its rounds");
+        tokio::time::timeout(Duration::from_secs(4), arrived.notified())
+            .await
+            .expect("the tool's read reaches the gap between its rounds");
         hides.store(true, std::sync::atomic::Ordering::SeqCst);
         hold.release.notify_one();
         let listed = parked.await.expect("the parked read ends");
@@ -1826,8 +1829,12 @@ mod tests {
         assert_eq!(compose(&both), None);
     }
 
+    /// A mob that did not hold still between the rounds never composes
+    /// `idle`. Beside quiet mobs nothing is composed at all; the one answer
+    /// such a read can still compose is `busy`, on a mob below that was seen
+    /// busy in a round that was read.
     #[tokio::test]
-    async fn a_mob_that_did_not_hold_still_between_the_rounds_composes_nothing() {
+    async fn a_mob_that_did_not_hold_still_between_the_rounds_composes_no_idle() {
         let quiet = &quiet().await;
         let s = Sessions::new();
         for mob in 0..2 {
@@ -1855,7 +1862,8 @@ mod tests {
 
         // The mob that was asked about turned busy, or idle, between the
         // rounds. Its second observation is compared with the first and is
-        // no answer of its own: nothing is composed, not busy either.
+        // no answer of its own: beside a quiet helper mob nothing is
+        // composed, not busy either.
         for turned_into in [busy(quiet), *quiet] {
             let mut asked_moved = planner_and_quiet_helper(quiet, &s);
             asked_moved[0].second = Some(turned_into);
@@ -1865,6 +1873,24 @@ mod tests {
                 compose(&asked_moved)
             );
             assert_eq!(compose(&asked_moved), None);
+        }
+
+        // The same change of the asked mob beside a helper mob that reads
+        // busy in the second round. The busy mob below is a witness of
+        // work in a round that was read, whatever the asked mob's second
+        // observation says: the read answers busy, and never idle.
+        for turned_into in [busy(quiet), *quiet, owned_unread(quiet, 2)] {
+            let mut beside_busy = planner_and_quiet_helper(quiet, &s);
+            beside_busy[0].second = Some(turned_into);
+            beside_busy[0].held_still = false;
+            beside_busy[1].second = Some(busy(quiet));
+            beside_busy[1].held_still = false;
+            println!(
+                "ROW the asked mob's second observation {} beside a busy helper mob: {:?}",
+                turned_into.standing().as_str(),
+                compose(&beside_busy)
+            );
+            assert_eq!(compose(&beside_busy), Some(ComposedStanding::Busy));
         }
     }
 

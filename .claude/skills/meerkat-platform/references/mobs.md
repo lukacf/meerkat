@@ -318,7 +318,8 @@ reads was read, found nothing and held still; a quiet mob it could not read
 to the end is `unknown` with the causes that stand. A mob whose member owns a
 mob with members reads `unknown` with `owned_mob_members_unread` by itself;
 the host that serves both reads them together and answers `idle` (all
-quiet) or `busy` (one of them working) in its place, with `composed` holding
+quiet, and nothing moved while they were read) or `busy` (one of them
+working) in its place, with `composed` holding
 the mob's own answer and `counts` still the mob's own; a composed answer has
 no `causes` of its own. It composes only when it read every mob below and
 their members account for exactly what the mob did not match; otherwise the

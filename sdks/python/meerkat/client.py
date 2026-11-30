@@ -3750,8 +3750,9 @@ class MeerkatClient:
         with members of its own, the mob by itself answers ``"unknown"``
         with the cause ``"owned_mob_members_unread"``; a host that serves
         those mobs too reads them together and, when it could read them
-        all, answers ``"idle"`` when they are all quiet or ``"busy"``
-        when one of them is working. Such an answer carries ``composed``,
+        all, answers ``"idle"`` when they are all quiet and nothing moved
+        while they were read, or ``"busy"`` when one of them is working.
+        Such an answer carries ``composed``,
         with what the mob said by itself (``own_standing``,
         ``own_causes``), and its ``counts`` are still the mob's own; an
         answer without ``composed`` is the mob's own. Read the causes of

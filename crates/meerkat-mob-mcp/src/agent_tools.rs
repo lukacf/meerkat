@@ -4608,7 +4608,8 @@ fn build_tool_defs_with_profile_support(
              member of the mob owns a mob of its own with members, the mob by itself reads \
              unknown with the cause owned_mob_members_unread. If you manage every one of \
              those mobs too, the host reads them together and answers for all of them: idle \
-             when they are all quiet, busy when one of them is working. Such an answer \
+             when they are all quiet and nothing moved while they were read, busy when one \
+             of them is working. Such an answer \
              carries `composed`, with what the mob said by itself (own_standing, \
              own_causes), and its counts are still the mob's own. If you do not manage them \
              all, or one of them could not be read, the answer is the mob's own unknown. \

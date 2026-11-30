@@ -33,7 +33,8 @@
 //!
 //! A mob reaches a member's session through these places. Its retirement of
 //! a member is named in the mob crate's rows
-//! (`runtime::tests::peer_input_ended_unrun`).
+//! (`runtime::tests::peer_input_ended_unrun`), and the retirement a respawn
+//! starts in that module's `respawn` rows.
 //!
 //! Not ends (the session lives on, the marked record and its mark stand, and
 //! nothing is owed or sent for that record):

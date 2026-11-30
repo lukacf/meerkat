@@ -725,3 +725,6 @@ async fn a_message_queued_behind_a_held_one_when_the_mob_retires_the_member_is_r
         "nothing the sender was shown names an id of a send: {shown}"
     );
 }
+
+/// What a sender reads at a respawn of the member that accepted its input.
+mod respawn;

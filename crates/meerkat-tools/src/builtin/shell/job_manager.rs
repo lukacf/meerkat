@@ -3059,6 +3059,9 @@ pub struct SessionShellJobsEnd {
     /// Jobs whose request the store refused, each with the store's error.
     /// Nothing was requested for these.
     pub unanswered: Vec<(meerkat_jobs::JobId, String)>,
+    /// Jobs that were not asked because the caller's deadline had passed
+    /// before their turn came. They are untouched.
+    pub not_reached: Vec<meerkat_jobs::JobId>,
 }
 
 /// Request the end of every shell job and monitor whose origin is the
@@ -3080,11 +3083,13 @@ pub struct SessionShellJobsEnd {
 /// be built again, so no later recovery would. One job's refused request
 /// does not stop the others: it is listed and the rest are still asked.
 ///
-/// A caller may drop this future at any await (an archive bounds it by its
-/// deadline). It yields before each job, whatever the store, so such a bound
-/// is examined between the store calls: a call in progress finishes first.
-/// Every request is one atomic write, so a job is then either asked or
-/// untouched.
+/// `ask_until` is the caller's deadline (an archive's own). It is read before
+/// each job's request: once it has passed no further job is asked, and the
+/// jobs left are listed as not reached and untouched. A request in flight
+/// ends first, bounded by the store's own waits, and the listing is made
+/// whatever the deadline. A job store's calls may never yield (the SQLite
+/// store runs its statements where it is called), so a timeout around this
+/// future could not stop it between jobs; the deadline is checked here.
 ///
 /// # Errors
 ///
@@ -3093,6 +3098,7 @@ pub async fn end_session_shell_jobs(
     job_store: Arc<dyn DetachedJobStore>,
     realm_id: &str,
     origin_session_id: &SessionId,
+    ask_until: Option<Instant>,
 ) -> Result<SessionShellJobsEnd, ShellError> {
     let jobs = job_store
         .list_for_origin(realm_id, origin_session_id, usize::MAX)
@@ -3102,18 +3108,16 @@ pub async fn end_session_shell_jobs(
     let now = unix_time_ms();
     let mut end = SessionShellJobsEnd::default();
     for job in jobs {
-        // A job store's calls may never yield (the SQLite store runs its
-        // statements where it is called), and a caller's bound is examined
-        // only where this future yields. Yield before each job, so the bound
-        // is examined between the store calls and a job is then either asked
-        // or untouched.
-        tokio::task::yield_now().await;
         if job.terminal_result.is_some()
             || !matches!(
                 job.spec.runner.name(),
                 SHELL_RUNNER_NAME | MONITOR_RUNNER_NAME
             )
         {
+            continue;
+        }
+        if ask_until.is_some_and(|deadline| Instant::now() >= deadline) {
+            end.not_reached.push(job.job_id);
             continue;
         }
         // A job whose worker stopped renewing its lease has no attempt to
@@ -7780,17 +7784,15 @@ mod durable_tests {
         }
     }
 
-    /// The end of a session's shell jobs yields before each job, so a caller
-    /// that bounds it (an archive, by its deadline) can stop it between its
-    /// store calls even over a store whose calls never yield, as the SQLite
-    /// job store's do not. The row drives the step one poll at a time, as a
-    /// bound examines it: the first poll lists the jobs and asks none, each
-    /// later poll asks one more, and a step dropped there leaves the jobs it
-    /// did not reach untouched.
+    /// The end of a session's shell jobs reads its caller's deadline before
+    /// each job's request and asks no further job once it has passed. The
+    /// SQLite job store runs its statements where it is called, so a timeout
+    /// around the step could not stop it between jobs: without the check a
+    /// step whose deadline had passed still asked every job. With a deadline
+    /// that has passed no job is asked and each is listed as not reached;
+    /// with one that holds, and with none, every job is asked.
     #[tokio::test]
-    async fn the_end_of_a_sessions_jobs_can_be_bounded_between_its_store_calls() {
-        use std::future::Future;
-
+    async fn the_end_of_a_sessions_jobs_asks_no_job_once_its_deadline_has_passed() {
         let temp = TempDir::new().expect("tempdir");
         let store: Arc<dyn DetachedJobStore> = Arc::new(
             SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
@@ -7802,67 +7804,62 @@ mod durable_tests {
         for index in 0..3 {
             let mut spec = test_job_spec(session.clone());
             spec.execution_intent_id =
-                ExecutionIntentId::from_string(format!("bounded-intent-{index}")).expect("intent");
+                ExecutionIntentId::from_string(format!("deadline-intent-{index}")).expect("intent");
             spec.submission_key =
-                JobSubmissionKey::new(format!("bounded-submission-{index}")).expect("submission");
+                JobSubmissionKey::new(format!("deadline-submission-{index}")).expect("submission");
             job_ids.push(service.submit(spec).await.expect("submit").job_id);
         }
-        let asked = || async {
-            let mut asked = 0;
-            for job_id in &job_ids {
-                let job = service.get(job_id).await.expect("read").expect("job");
-                if job.cancel_requested || job.terminal_result.is_some() {
-                    asked += 1;
-                }
-            }
-            asked
-        };
 
-        {
-            let mut step = std::pin::pin!(end_session_shell_jobs(
-                store.clone(),
-                "test-realm",
-                &session
-            ));
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(
-                step.as_mut().poll(&mut context).is_pending(),
-                "the step yields once it has listed the jobs, before its first request"
-            );
-            assert_eq!(
-                asked().await,
-                0,
-                "a step stopped at its first yield has asked no job"
-            );
-            assert!(
-                step.as_mut().poll(&mut context).is_pending(),
-                "the step yields again before its second request"
-            );
-            assert_eq!(
-                asked().await,
-                1,
-                "a step stopped at its second yield has asked one job"
-            );
-            // The step is dropped here, as a bound that has ended drops it.
-        }
+        let passed = Instant::now();
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, Some(passed))
+            .await
+            .expect("the step answers");
+        let mut not_reached = end.not_reached.clone();
+        not_reached.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        let mut expected = job_ids.clone();
+        expected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         assert_eq!(
-            asked().await,
-            1,
-            "the jobs a dropped step did not reach are untouched"
+            (
+                end.cancelled.len(),
+                end.cancel_requested.len(),
+                end.unanswered.len(),
+                not_reached
+            ),
+            (0, 0, 0, expected),
+            "a step whose deadline has passed asks no job and lists each as not reached"
         );
+        for job_id in &job_ids {
+            let job = service.get(job_id).await.expect("read").expect("job");
+            assert!(
+                job.terminal_result.is_none() && !job.cancel_requested,
+                "a job that was not reached is untouched: terminal {:?}, cancel requested: {}",
+                job.terminal_result,
+                job.cancel_requested
+            );
+        }
 
-        let end = end_session_shell_jobs(store, "test-realm", &session)
+        let holds = Instant::now() + Duration::from_secs(60);
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, Some(holds))
             .await
             .expect("end the session's jobs");
         assert_eq!(
             (
                 end.cancelled.len(),
                 end.cancel_requested.len(),
-                end.unanswered.len()
+                end.unanswered.len(),
+                end.not_reached.len()
             ),
-            (2, 0, 0),
-            "without a bound the two jobs left are cancelled: {end:?}"
+            (3, 0, 0, 0),
+            "under a deadline that holds every unclaimed job of the session is cancelled: {end:?}"
         );
-        assert_eq!(asked().await, 3, "every job of the session is ended");
+
+        let again = end_session_shell_jobs(store, "test-realm", &session, None)
+            .await
+            .expect("ask again");
+        assert_eq!(
+            again,
+            SessionShellJobsEnd::default(),
+            "a second step finds nothing left to ask"
+        );
     }
 }

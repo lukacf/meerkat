@@ -2654,20 +2654,11 @@ mod shell_family_monitor {
 
     /// A command that records its own process id in `marker` and then stays
     /// alive for `secs` seconds with a child in its process group, as a
-    /// background job that outlives its session's turn does. With
-    /// `ignores_termination` it and its child ignore the termination signal,
-    /// so only a kill ends the group. The command runs in `sh`, whichever
-    /// shell program the tool launches it with: the shells differ in whether
-    /// an ignored signal stays ignored in their children.
+    /// background job that outlives its session's turn does.
     #[cfg(unix)]
-    fn a_command_that_stays_alive(marker: &Path, secs: u32, ignores_termination: bool) -> String {
-        let trap = if ignores_termination {
-            "trap \"\" TERM; "
-        } else {
-            ""
-        };
+    fn a_command_that_stays_alive(marker: &Path, secs: u32) -> String {
         format!(
-            "sh -c '{trap}printf \"%s\\n\" \"$$\" > \"{}\"; sleep {secs} & wait'",
+            "printf '%s\\n' \"$$\" > '{}'; sleep {secs} & wait",
             marker.display()
         )
     }
@@ -2769,12 +2760,11 @@ mod shell_family_monitor {
     /// onto a fresh one), the job is cancelled and its process group is
     /// gone.
     ///
-    /// The archive asks and does not wait, and the job's record tells the
-    /// two apart: when the archive answers the job is asked and not ended,
-    /// and its process group still runs; later it is ended, and the group
-    /// is gone. The job's command ignores the termination signal, so its
-    /// worker has to kill the group after its grace; that grace is what
-    /// keeps the first state there to be read.
+    /// The row waits on facts, not on time. When the archive answers, the
+    /// job's record holds the request to end it. The job's end is then read
+    /// from its record, and only after that end is recorded is the process
+    /// group required to be gone, by its own signal check and not by the
+    /// record's word.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_archived_sessions_background_shell_job_is_ended() {
@@ -2783,7 +2773,7 @@ mod shell_family_monitor {
         let (lifetime, session_id, job_id, group) = a_session_with_a_running_background_job(
             temp.path(),
             &marker,
-            a_command_that_stays_alive(&marker, 120, true),
+            a_command_that_stays_alive(&marker, 120),
         )
         .await;
 
@@ -2798,16 +2788,10 @@ mod shell_family_monitor {
 
         let asked = ended(&lifetime.job_store, &job_id, std::time::Duration::ZERO).await;
         assert!(
-            asked.cancel_requested && asked.terminal_result.is_none(),
-            "when the archive answers, the job is asked to end and has not ended \
-             (phase {:?}, cancel requested: {}, terminal {:?})",
-            asked.phase,
             asked.cancel_requested,
-            asked.terminal_result
-        );
-        assert!(
-            group_alive(group),
-            "a job that is asked and has not ended still runs: its process group {group} is alive"
+            "when the archive answers, the job's record holds the request to end it \
+             (phase {:?}, terminal {:?})",
+            asked.phase, asked.terminal_result
         );
 
         let after = ended(&lifetime.job_store, &job_id, SETTLE).await;
@@ -2840,8 +2824,9 @@ mod shell_family_monitor {
 
     /// The control: a session that is kept keeps its job. Its runtime
     /// registration is torn down without an archive, as a host stop tears
-    /// it down; nothing asks the job to end, its process group runs on, and
-    /// the job ends by itself with its own result.
+    /// it down; nothing asks the job to end and its process group runs on.
+    /// The row then ends the job itself, by the request a host's cancel
+    /// makes, so that it leaves no process behind.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_kept_sessions_background_shell_job_keeps_running() {
@@ -2850,7 +2835,7 @@ mod shell_family_monitor {
         let (lifetime, _session_id, job_id, group) = a_session_with_a_running_background_job(
             temp.path(),
             &marker,
-            a_command_that_stays_alive(&marker, 10, false),
+            a_command_that_stays_alive(&marker, 120),
         )
         .await;
 
@@ -2881,16 +2866,97 @@ mod shell_family_monitor {
             "a kept session's job runs on: its process group {group} is alive"
         );
 
-        let finished = ended(&lifetime.job_store, &job_id, SETTLE).await;
+        // Not part of what the row shows: end the job so no process is left.
+        DetachedJobService::new(lifetime.job_store.clone())
+            .request_cancel(&job_id)
+            .await
+            .expect("the row's own cancel of the kept job");
+        let cleaned = ended(&lifetime.job_store, &job_id, SETTLE).await;
+        assert_eq!(
+            cleaned.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "the row's own cancel ends the kept job"
+        );
+    }
+
+    /// A job whose worker is gone while its lease still holds (a host that
+    /// stopped; the lease runs on from the worker's last heartbeat) has no
+    /// attempt to read a request, and its lease is not yet a lost one. The
+    /// archive asks it, and it stays asked and not ended: this is the state
+    /// a reader tells from an ended job, and it lasts until the lease has
+    /// ended and an archive is asked for the session again.
+    #[tokio::test]
+    async fn an_archived_sessions_job_whose_lease_still_holds_stays_asked_and_not_ended() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (lifetime, session_id, recorded) = a_session_whose_own_job_ended(temp.path()).await;
+
+        let held =
+            an_unclaimed_copy_of(&lifetime, &recorded, &session_id, "held-lease", None).await;
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is past the epoch")
+                .as_millis(),
+        )
+        .expect("the time in milliseconds fits");
+        let jobs = DetachedJobService::new(lifetime.job_store.clone());
+        jobs.claim_attempt(
+            &held,
+            meerkat::AttemptClaim::new(
+                meerkat::WorkerId::new("shell-worker:stopped").expect("worker"),
+                now_ms,
+                now_ms + 3_600_000,
+                meerkat::RunnerHandleRef::new("inproc-shell:stopped").expect("handle"),
+            ),
+        )
+        .await
+        .expect("the stopped worker's claim");
+
+        lifetime
+            .service
+            .archive_with_machine_protocol(
+                &session_id,
+                meerkat::MachineSessionArchiveProtocol::from_machine(lifetime.adapter.as_ref()),
+            )
+            .await
+            .expect("archive the session through machine authority");
+
+        let asked = ended(&lifetime.job_store, &held, std::time::Duration::ZERO).await;
+        assert!(
+            asked.cancel_requested && asked.terminal_result.is_none(),
+            "the job is asked and not ended (phase {:?}, cancel requested: {}, terminal {:?})",
+            asked.phase,
+            asked.cancel_requested,
+            asked.terminal_result
+        );
+
+        // A second archive call finds the session archived and asks again;
+        // the lease still holds, so the job stays as it is.
+        let again = lifetime
+            .service
+            .archive_with_machine_protocol(
+                &session_id,
+                meerkat::MachineSessionArchiveProtocol::from_machine(lifetime.adapter.as_ref()),
+            )
+            .await;
         assert!(
             matches!(
-                finished.terminal_result,
-                Some(JobTerminalResult::Succeeded { .. })
-            ) && !finished.cancel_requested,
-            "a kept session's job ends by itself with its own result \
-             (terminal {:?}, cancel requested: {})",
-            finished.terminal_result,
-            finished.cancel_requested
+                again,
+                Err(meerkat_core::service::SessionError::NotFound { .. })
+            ),
+            "a second archive answers not found: {again:?}"
+        );
+        let still = ended(&lifetime.job_store, &held, std::time::Duration::ZERO).await;
+        assert!(
+            still.cancel_requested
+                && still.terminal_result.is_none()
+                && still.phase == asked.phase
+                && still.attempt_count == asked.attempt_count,
+            "while its lease holds the job stays asked and not ended \
+             (phase {:?}, attempts {}, terminal {:?})",
+            still.phase,
+            still.attempt_count,
+            still.terminal_result
         );
     }
 

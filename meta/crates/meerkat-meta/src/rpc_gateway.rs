@@ -9561,7 +9561,10 @@ comms = true
             .expect("submit the session's shell job");
 
         builder
-            .end_archived_session_background_work(&session)
+            .end_archived_session_background_work(
+                &session,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
             .await
             .expect(
                 "the callback wrapper ends the archived session's jobs through its inner builder",
@@ -16655,9 +16658,10 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     async fn end_archived_session_background_work(
         &self,
         session: &meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
     ) -> Result<(), SessionError> {
         self.inner
-            .end_archived_session_background_work(session)
+            .end_archived_session_background_work(session, deadline)
             .await
     }
 

@@ -2039,6 +2039,7 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
     async fn end_archived_session_background_work(
         &self,
         session: &Session,
+        deadline: meerkat_core::time_compat::Instant,
     ) -> Result<(), SessionError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2060,6 +2061,7 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
                 job_store,
                 realm_id.as_str(),
                 session_id,
+                Some(deadline),
             )
             .await
             .map_err(|error| {
@@ -2075,23 +2077,34 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
                     "the background shell jobs an archived session left running were asked to end"
                 );
             }
-            if !end.unanswered.is_empty() {
+            if !end.unanswered.is_empty() || !end.not_reached.is_empty() {
+                // Job ids and the store's error only: never a job's command
+                // or environment.
                 let refused = end
                     .unanswered
                     .iter()
                     .map(|(job_id, error)| format!("{job_id}: {error}"))
                     .collect::<Vec<_>>()
                     .join("; ");
+                let not_reached = end
+                    .not_reached
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(SessionError::Agent(
                     meerkat_core::error::AgentError::InternalError(format!(
-                        "{} background shell jobs of archived session {session_id} could not be asked to end ({refused})",
-                        end.unanswered.len()
+                        "background shell jobs of archived session {session_id} were left running: \
+                         {} could not be asked to end ({refused}); {} were not asked before the \
+                         archive's deadline ({not_reached})",
+                        end.unanswered.len(),
+                        end.not_reached.len()
                     )),
                 ));
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = session;
+        let _ = (session, deadline);
         Ok(())
     }
 }

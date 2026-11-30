@@ -3689,15 +3689,18 @@ pub trait SessionAgentBuilder: Send + Sync {
     /// is the default; a builder that wraps another forwards it.
     ///
     /// The archive stands whatever this answers: an error says the work
-    /// could not be asked to end, and is the caller's to report. The call
-    /// is made under the archive's own deadline and is dropped when that
-    /// ends, so each step of an implementation must leave the work either
-    /// asked or untouched.
+    /// could not be asked to end, and is the caller's to report. `deadline`
+    /// is the archive's own: an implementation asks no further work once it
+    /// has passed and leaves the rest untouched, since the archive must not
+    /// be held past its budget. The call is also dropped when the deadline
+    /// ends at one of its awaits, so each step of an implementation must
+    /// leave the work either asked or untouched.
     async fn end_archived_session_background_work(
         &self,
         session: &meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
     ) -> Result<(), SessionError> {
-        let _ = session;
+        let _ = (session, deadline);
         Ok(())
     }
 }
@@ -4960,9 +4963,10 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
     pub(crate) async fn end_archived_session_background_work(
         &self,
         session: &meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
     ) -> Result<(), SessionError> {
         self.builder
-            .end_archived_session_background_work(session)
+            .end_archived_session_background_work(session, deadline)
             .await
     }
 

@@ -2629,9 +2629,20 @@ pub enum SendError {
 /// its media type, and the bytes of its encoded form. It says nothing of what
 /// the attachment holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InlineAttachmentSize {
     pub media_type: String,
     pub bytes: u64,
+}
+
+impl InlineAttachmentSize {
+    /// The size `bytes` of an inline attachment the sender named `media_type`.
+    pub fn new(media_type: impl Into<String>, bytes: u64) -> Self {
+        Self {
+            media_type: media_type.into(),
+            bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]

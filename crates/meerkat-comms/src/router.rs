@@ -212,12 +212,12 @@ fn largest_inline_attachment(
             _ => None,
         })
         .max_by_key(|(_, bytes)| *bytes)
-        .map(
-            |(media_type, bytes)| meerkat_core::comms::InlineAttachmentSize {
-                media_type: media_type.clone(),
-                bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
-            },
-        )
+        .map(|(media_type, bytes)| {
+            meerkat_core::comms::InlineAttachmentSize::new(
+                media_type.clone(),
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+            )
+        })
 }
 
 /// Outcome of a successful router send.

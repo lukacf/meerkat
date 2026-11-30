@@ -26,9 +26,11 @@ pub const MAX_PEER_ATTACHMENTS: usize = 16;
 /// id.
 pub const MAX_PEER_ATTACHMENT_TEXT_BYTES: usize = 255;
 
-/// One attachment a peer message names.
+/// One attachment a peer message names. Built with [`Self::blob`] or
+/// [`Self::too_large`]; a later release may add members.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PeerAttachment {
     /// What the sender calls the attachment, for display. Never a path
     /// anyone opens.

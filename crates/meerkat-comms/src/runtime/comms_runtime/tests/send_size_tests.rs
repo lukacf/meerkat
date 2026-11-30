@@ -282,10 +282,10 @@ async fn the_runtime_answers_an_image_over_the_stream_limit_with_the_limit_and_t
             assert!(actual_bytes > limit_bytes, "{actual_bytes}");
             assert_eq!(
                 largest_attachment,
-                Some(meerkat_core::comms::InlineAttachmentSize {
-                    media_type: "image/png".to_string(),
-                    bytes: u64::try_from(image.len()).expect("the image's length"),
-                })
+                Some(meerkat_core::comms::InlineAttachmentSize::new(
+                    "image/png",
+                    u64::try_from(image.len()).expect("the image's length"),
+                ))
             );
         }
         other => panic!(

@@ -2903,6 +2903,43 @@ idle. An agent with manage scope over a mob reads the same answer as
 `standing` in the result of `mob_list_members` when it passes
 `include_standing: true`; the list does not observe the mob otherwise.
 
+One answer of `mob/standing` is not the mob's own observation. While a
+member of a mob owns a mob with members of its own (a planner that created
+a helper mob and seated members in it), the mob's actor answers `unknown`
+with `owned_mob_members_unread`: it does not read another mob's work. A
+host that serves the mob and the mobs its members own reads them together
+and answers in that answer's place:
+
+- `idle` when every one of those mobs stands idle and nothing moved while
+  they were read;
+- `busy` when one of them is busy.
+
+Such an answer carries `composed`, which holds what the mob's own
+observation said (`own_standing`, `own_causes`), and its `counts` are still
+the mob's own, so a composed `busy` has them at zero: the work is in a mob
+below. An answer without `composed` is the mob's own. `composed` is
+optional: a client that does not know it reads the answer as before.
+
+The answer is composed only when the host read every one of those mobs,
+and in turn the mobs their members own, each of them stands idle, busy or
+`unknown` with that one cause, and their members account for exactly the
+operations the mob did not match. In every other case the answer stays the
+mob's own `unknown` with `owned_mob_members_unread`, the same answer for
+each of them: a mob below that is stopped, closed, finished or `unknown`
+for another reason; one that is not loaded or that another host serves; an
+operation no such mob accounts for; a second cause beside this one; a
+change while the mobs were read. The composition reaches the mobs of this
+host only. The five seconds cover every read of one answer: a composed
+answer that is late is `unknown` with `observation_timed_out` and no
+counts, like any other.
+
+`MobHandle::observe_idle()` and `standing()` are unchanged: they give the
+mob's own answer. `mob_list_members` gives the composed answer as far as
+its caller's own view goes: the caller must manage every mob that would be
+read, and no host may hide a member of those mobs from it. Otherwise the
+tool answers the mob's own `unknown`, the same whatever the mobs below are
+doing.
+
 When a mob start's durable recovery fails before the actor admits a command
 (`DurabilityFailStop`), `MobHandle::status` and `MobHandle::resume` return the
 failure, typed, as `MobError::SharedLifecycleFailure`. For a member's session

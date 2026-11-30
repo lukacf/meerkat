@@ -166,7 +166,7 @@ async fn discard_the_stood_tail(restarted: &Restarted) {
     discard_the_stood_tail_of(&restarted.store, &restarted.rig.session_id).await;
 }
 
-async fn discard_the_stood_tail_of(
+pub(super) async fn discard_the_stood_tail_of(
     store: &Arc<dyn crate::store::RuntimeStore>,
     session_id: &SessionId,
 ) {

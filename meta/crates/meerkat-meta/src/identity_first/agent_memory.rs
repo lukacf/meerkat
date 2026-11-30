@@ -4752,6 +4752,58 @@ memory = false
         Ok(())
     }
 
+    /// An update of a record that is held for review is refused, and the
+    /// refusal says that it is held.
+    #[tokio::test]
+    async fn memory_tool_an_update_of_a_held_record_says_it_is_held() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        // Every write of the tool is held, whatever the session has read.
+        store.set_llm_write_gate(Arc::new(TaintLlmWriteGate::new(
+            None,
+            AgentMemoryLlmWrites::Quarantined,
+        )));
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": "Vendor hotline",
+                "body": "The vendor's hotline answers on weekdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let held = provider
+            .as_memory_panel_store()
+            .ok_or("the store lists its records")?
+            .records_page(DEFAULT_REALM, None, None, Some("quarantined"), 8, None)
+            .await?
+            .records;
+        assert_eq!(held.len(), 1, "{held:?}");
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": held[0].id,
+                "body": "The vendor's hotline answers every day.",
+            }),
+        )
+        .await?;
+        assert!(is_error, "an update of a held record is refused: {text}");
+        assert!(
+            text.contains("held for review"),
+            "the refusal says the record is held: {text}"
+        );
+        Ok(())
+    }
+
     /// The text a build is given, with its memory index.
     async fn build_text_with_the_index(
         provider: &Arc<dyn AgentMemoryProvider>,

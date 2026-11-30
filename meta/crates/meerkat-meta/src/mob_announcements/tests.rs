@@ -18002,6 +18002,39 @@ async fn an_unknown_outcome_holds_its_item_beside_an_abandon_reason_this_meta_do
     );
 }
 
+/// An input abandoned for a reason this Meta does not know, beside a
+/// receipt that says the turn completed, leaves its batch `unknown` under
+/// the default source policy: its item is neither held nor redelivered, it
+/// escalates nothing, and it is not read as handled.
+#[tokio::test]
+async fn an_abandon_reason_this_meta_does_not_know_leaves_its_batch_unknown() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(
+        &harness,
+        abandoned_with_receipt("a_reason_of_a_later_runtime", "completed"),
+    )
+    .await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unknown"),
+        "{handling}"
+    );
+    assert_eq!(handling["held"], serde_json::json!(0), "{handling}");
+    assert_eq!(handling["redelivered"], serde_json::json!(0), "{handling}");
+    let unhandled = open_escalations_of(service, "unhandled").await;
+    assert!(unhandled.is_empty(), "{unhandled:?}");
+    for _ in 0..3 {
+        harness.round_after_pause().await;
+    }
+    assert_eq!(
+        batches_of_a(service).await.len(),
+        1,
+        "neither held nor redelivered"
+    );
+}
+
 /// Automatic redeliveries stop at their bound: an item whose turn ends
 /// unhandled a third time is held for an operator.
 #[tokio::test]

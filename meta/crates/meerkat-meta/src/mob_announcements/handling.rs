@@ -219,16 +219,18 @@ pub(crate) enum Classified {
 /// that reason, and the reading is unknown.
 ///
 /// An abandon reason this Meta does not know is a typed fact it does not
-/// have, so no receipt that says how the turn ended is read beside it: the
-/// reading is unknown, as that reason is without a receipt. A receipt that
-/// says the run's outcome is unknown holds the item for every reason, that
-/// one included, and a receipt that waits on a callback is read again.
+/// have, and so is an outcome type it does not know. No receipt that says
+/// how the turn ended is read beside either: the reading is unknown, as it
+/// is without a receipt. A receipt that says the run's outcome is unknown
+/// holds the item whatever stands beside it, and a receipt that waits on a
+/// callback is read again.
 pub(crate) fn classify(reading: &Value) -> Classified {
     if reading.get("unavailable").is_some() {
         return Classified::Unreadable;
     }
     let abandon = abandoned_for(reading);
     let failed_on_resume = abandon == Abandoned::For(RESUMED_RUN_FAILED);
+    let not_known = abandon == Abandoned::ForAReasonNotKnown || outcome_type_not_known(reading);
     match reading.get("completion") {
         Some(Value::String(completion)) => {
             return match completion.as_str() {
@@ -239,7 +241,7 @@ pub(crate) fn classify(reading: &Value) -> Classified {
                 | "cancelled"
                 | "runtime_terminated"
                 | "completed_with_finalization_failure"
-                    if abandon == Abandoned::ForAReasonNotKnown =>
+                    if not_known =>
                 {
                     Classified::Unknown
                 }
@@ -330,6 +332,22 @@ fn follow(input_id: Option<&Value>) -> Classified {
         },
         None => Classified::Unknown,
     }
+}
+
+/// Every outcome type this Meta knows, by the name each serializes under:
+/// the runtime's. A reading whose outcome names another is read closed, as
+/// unknown.
+const KNOWN_OUTCOME_TYPES: [&str; 4] = ["consumed", "superseded", "coalesced", "abandoned"];
+
+/// Whether a reading's terminal outcome names an outcome type this Meta
+/// does not know. An outcome that is not there, or that names no type, is
+/// not one: the receipt and the phase read it.
+fn outcome_type_not_known(reading: &Value) -> bool {
+    reading
+        .get("terminal_outcome")
+        .and_then(|outcome| outcome.get("outcome_type"))
+        .and_then(Value::as_str)
+        .is_some_and(|outcome_type| !KNOWN_OUTCOME_TYPES.contains(&outcome_type))
 }
 
 /// What a reading's terminal outcome says of an abandon.
@@ -725,6 +743,16 @@ mod tests {
                 "{receipt}"
             );
         }
+        // An abandon with no reason to read is a reason this Meta does not
+        // know.
+        assert_eq!(
+            classify(&reading(
+                "abandoned",
+                json!({ "outcome_type": "abandoned" }),
+                json!("completed")
+            )),
+            Classified::Unknown
+        );
     }
 
     /// A receipt that says the run's outcome is unknown holds its item
@@ -785,6 +813,90 @@ mod tests {
                 "{reason}, outcome_unknown"
             );
         }
+    }
+
+    /// An outcome type this Meta does not know is a typed fact it cannot
+    /// classify, as an abandon reason it does not know is: no receipt that
+    /// says how the turn ended is read beside it, and without a receipt the
+    /// reading is unknown too. A receipt that says the run's outcome is
+    /// unknown still holds the item, and a receipt that waits on a callback
+    /// is read again.
+    #[test]
+    fn an_outcome_type_this_meta_does_not_know_is_unknown_beside_a_receipt() {
+        let outcome = json!({ "outcome_type": "an_outcome_of_a_later_runtime" });
+        for receipt in ["completed", "completed_without_result"] {
+            assert_eq!(
+                classify(&reading("consumed", outcome.clone(), json!(receipt))),
+                Classified::Unknown,
+                "{receipt}"
+            );
+        }
+        for receipt in FAILURE_RECEIPTS {
+            assert_eq!(
+                classify(&reading("consumed", outcome.clone(), json!(receipt))),
+                Classified::Unknown,
+                "{receipt}"
+            );
+        }
+        assert_eq!(
+            classify(&reading("consumed", outcome.clone(), Value::Null)),
+            Classified::Unknown,
+            "without a receipt"
+        );
+        assert_eq!(
+            classify(&reading(
+                "consumed",
+                outcome.clone(),
+                json!("outcome_unknown")
+            )),
+            Classified::Unhandled {
+                cause: "outcome_unknown".into(),
+                held: true
+            }
+        );
+        for receipt in ["callback_pending", "callback_batch_pending"] {
+            assert_eq!(
+                classify(&reading("consumed", outcome.clone(), json!(receipt))),
+                Classified::Pending,
+                "{receipt}"
+            );
+        }
+    }
+
+    /// The control beside it: the outcome types the runtime has today
+    /// beside a receipt read by that receipt, as before. (An abandoned
+    /// outcome reads with its reason: the rows above.)
+    #[test]
+    fn a_receipt_beside_a_known_outcome_type_reads_as_before() {
+        let known = [
+            json!({ "outcome_type": "consumed" }),
+            json!({ "outcome_type": "superseded", "superseded_by": "input-2" }),
+            json!({ "outcome_type": "coalesced", "aggregate_id": "input-2" }),
+        ];
+        for outcome in &known {
+            assert_eq!(
+                classify(&reading("consumed", outcome.clone(), json!("completed"))),
+                Classified::Handled,
+                "{outcome}"
+            );
+            assert_eq!(
+                classify(&reading(
+                    "consumed",
+                    outcome.clone(),
+                    json!("abandoned_with_error")
+                )),
+                Classified::Unhandled {
+                    cause: "abandoned_with_error".into(),
+                    held: false
+                },
+                "{outcome}"
+            );
+        }
+        // An outcome that is not there names no type: the receipt reads it.
+        assert_eq!(
+            classify(&reading("consumed", Value::Null, json!("completed"))),
+            Classified::Handled
+        );
     }
 
     /// Only a pending handling moves, and a final read settles it.

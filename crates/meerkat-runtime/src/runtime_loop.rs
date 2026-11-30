@@ -5430,10 +5430,19 @@ fn failed_run_contributor_disposition(
 /// Whether the loop dispatches `primitive` as a resumed run: it carries the
 /// `ResumeRun` kind [`resumed_run_primitive`] stamps on a run that continues
 /// from its provisional tail. A call of such a run's committed rounds may
-/// already have run, so the run never replays its inputs: a failure for
-/// which an ordinary run's inputs are queued again stops the executor
-/// instead, with the run's round commits kept, and the next start repairs
-/// the run as interrupted or resumes it. A run without a tail keeps its
+/// already have run. So where the session keeps serving after a failure of
+/// the run and the loop would hand that failure to the failed-run
+/// realization as replayable, the loop stops the executor instead: the
+/// run's tail is kept, and the next start repairs the run as interrupted or
+/// resumes it. That covers a failure for which an ordinary run's inputs are
+/// queued again, and a request refused with nothing applied, for which that
+/// realization ends an ordinary run's inputs and keeps the runtime.
+///
+/// Not covered, each on its own route: a cancellation and a suspension; a
+/// failure that requires the runtime's teardown, a lost store fence
+/// included, whose failed-run realization still hands the run's inputs back
+/// before the teardown ends them or the store keeps them as last committed;
+/// and a registration that must reload. A run without a tail keeps its
 /// batch's own kind and is not such a dispatch.
 fn primitive_dispatched_as_resumed_run(primitive: &RunPrimitive) -> bool {
     primitive

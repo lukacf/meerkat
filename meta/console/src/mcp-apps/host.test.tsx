@@ -43,6 +43,11 @@ async function closed(frame: HTMLIFrameElement, app: Window, sent) {
   // The view drops the frame in the step in which it closes the transport, and
   // the answer alone brings that step: nothing here waits for the view's half
   // second, so an answer that was not taken fails the row.
+  // That holds by order, not by time: only promise steps lie between the
+  // answer and that step, and the awaited act lets them run. Should a change
+  // of a dependency add steps, this fails every time, never sometimes; the
+  // cure then is a bounded wait well under the half second, never the default
+  // wait, which is longer than the view's own timer.
   expect(frame.parentNode).toBeNull();
 }
 

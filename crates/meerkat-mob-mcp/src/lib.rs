@@ -5,6 +5,11 @@
     clippy::redundant_clone
 )]
 
+// The crate under its own name, in its own unit tests only: the test support
+// files shared with the integration tests name it so.
+#[cfg(test)]
+extern crate self as meerkat_mob_mcp;
+
 mod agent_input;
 mod agent_tools;
 mod child_mcp_servers;
@@ -18,6 +23,9 @@ pub(crate) mod detached_completion_sink;
 pub(crate) mod detached_completion_sink;
 pub mod detached_delivery;
 pub mod fork_relink;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod fork_relink_test_door_rows;
 mod hosted_set;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod identity_entry_doors_tests;
@@ -32,6 +40,12 @@ mod schedule_host;
 mod state_tasks;
 mod surface;
 pub mod temporary_council;
+/// The fixtures of the integration tests (`tests/support`), for the unit
+/// rows that drive a door only a test build has.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 mod workgraph_flow;
 pub use agent_tools::{
     AgentMobToolSurface, AgentMobToolSurfaceFactory, archive_session_with_mob_cleanup,
@@ -3255,7 +3269,8 @@ pub struct MobMcpState {
     fork_relinked_mobs: std::sync::Mutex<std::collections::BTreeSet<MobId>>,
     /// Set by [`Self::fail_next_store_restore_for_tests`] and taken by the
     /// next restore of a mob store, which then answers that the store could
-    /// not serve.
+    /// not serve. A test build's state only.
+    #[cfg(test)]
     #[cfg(not(target_arch = "wasm32"))]
     fail_next_store_restore: std::sync::atomic::AtomicBool,
     /// Set once the realm-local capability expiry/cleanup driver is running.
@@ -3463,6 +3478,7 @@ impl MobMcpState {
             .unwrap_or(u64::MAX),
             fork_relink_scheduled: std::sync::atomic::AtomicBool::new(false),
             fork_relinked_mobs: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            #[cfg(test)]
             #[cfg(not(target_arch = "wasm32"))]
             fail_next_store_restore: std::sync::atomic::AtomicBool::new(false),
             local_forked_participant_sweeper_started: std::sync::atomic::AtomicBool::new(false),
@@ -5998,10 +6014,11 @@ impl MobMcpState {
     /// Make the next restore of a mob store answer that the store could not
     /// serve, once: that store is quarantined as `store_unavailable`, as it
     /// is when the store it reads meets an outage, and nothing else changes.
-    /// The restore after it is not failed. Tests only.
-    #[doc(hidden)]
+    /// The restore after it is not failed. A test build's door: only this
+    /// crate's unit tests can call it.
+    #[cfg(test)]
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn fail_next_store_restore_for_tests(&self) {
+    pub(crate) fn fail_next_store_restore_for_tests(&self) {
         self.fail_next_store_restore
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -6949,17 +6966,21 @@ impl MobMcpState {
         // here. A store this state already manages, and the store of a mob
         // it destroyed whose cleanup is owed, admit neither: the census does
         // not list them again.
-        if self
-            .fail_next_store_restore
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+
+        // The test door, in a test build only: this one restore meets a
+        // store that could not serve, before anything of the store is read.
+        #[cfg(test)]
         {
-            // The test door: this one restore meets a store that could not
-            // serve, before anything of the store is read.
-            return Err(StoreQuarantine::store_read(
-                meerkat_mob::store::MobStoreError::Unavailable(
-                    "the restore of this store was failed once for a test".to_string(),
-                ),
-            ));
+            if self
+                .fail_next_store_restore
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(StoreQuarantine::store_read(
+                    meerkat_mob::store::MobStoreError::Unavailable(
+                        "the restore of this store was failed once for a test".to_string(),
+                    ),
+                ));
+            }
         }
         // The default mob's store is opened as it is (the store the
         // launch's read kept, when it read): it keeps the realm profiles of

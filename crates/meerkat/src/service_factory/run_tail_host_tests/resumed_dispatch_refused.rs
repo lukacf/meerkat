@@ -37,6 +37,9 @@ use std::sync::atomic::AtomicUsize;
 struct RefusesTheResumedDispatch {
     inner: Box<dyn CoreExecutor>,
     resumed_dispatches: Arc<AtomicUsize>,
+    /// Take the resumed dispatch and never answer it, instead of refusing
+    /// it: the host then commits nothing about the dispatch.
+    holds_instead: bool,
 }
 
 #[async_trait::async_trait]
@@ -94,6 +97,9 @@ impl CoreExecutor for RefusesTheResumedDispatch {
             == Some(RuntimeExecutionKind::ResumeRun);
         if resumed {
             self.resumed_dispatches.fetch_add(1, Ordering::SeqCst);
+            if self.holds_instead {
+                return std::future::pending().await;
+            }
             return Err(CoreExecutorError::apply_failed_primitive_rejected(
                 "the resumed dispatch is refused ahead of the session service",
             ));
@@ -171,6 +177,17 @@ async fn materialize_refusing_the_resumed_dispatch(
     start: &Start,
     session: meerkat_core::Session,
 ) -> Arc<AtomicUsize> {
+    materialize_behind_the_step(start, session, false).await
+}
+
+/// Materialize `session` with the surface's executor behind the step, which
+/// refuses the resumed dispatch, or with `holds_instead` takes it and never
+/// answers. Returns how many resumed dispatches the step received.
+async fn materialize_behind_the_step(
+    start: &Start,
+    session: meerkat_core::Session,
+    holds_instead: bool,
+) -> Arc<AtomicUsize> {
     let resumed_dispatches = Arc::new(AtomicUsize::new(0));
     let request = CreateSessionRequest {
         model: "claude-sonnet-4-5".into(),
@@ -197,6 +214,7 @@ async fn materialize_refusing_the_resumed_dispatch(
                 Box::new(RefusesTheResumedDispatch {
                     inner: crate::surface::default_persistent_executor(service, machine, id),
                     resumed_dispatches,
+                    holds_instead,
                 }) as Box<dyn CoreExecutor>
             }
         },
@@ -264,17 +282,71 @@ type StoredEnd = (
     Option<meerkat_runtime::input_state::InputTerminalOutcome>,
 );
 
-/// The row the settlement leaves for run A's input: it was staged for the
-/// resumed dispatch and ends with the run, never queued again.
+/// The row the settlement leaves for run A's input, read from the
+/// serialized form a reader of the stored row meets: abandoned with the
+/// reason `resumed_run_failed`. Run A's committed rounds hold the input's
+/// content and may have carried it out; the input is never queued again.
 fn run_a_input_ended_with_the_run() -> StoredEnd {
-    (
-        InputLifecycleState::Abandoned,
-        Some(
-            meerkat_runtime::input_state::InputTerminalOutcome::Abandoned {
-                reason: meerkat_runtime::input_state::InputAbandonReason::NeverExecuted,
-            },
-        ),
-    )
+    let terminal = serde_json::from_value(serde_json::json!({
+        "outcome_type": "abandoned",
+        "reason": "resumed_run_failed",
+    }))
+    .expect("`resumed_run_failed` is a stored reason this binary reads");
+    (InputLifecycleState::Abandoned, Some(terminal))
+}
+
+/// What a reader of run A's input gets, in the shape Meta's announcements
+/// read it: the stored phase and terminal outcome, and the completion type
+/// of the input's final receipt, which this waits for.
+async fn reading_of_run_a_input(start: &Start, id: &SessionId) -> serde_json::Value {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+    let stored = start
+        .runtime_store
+        .load_input_states(&LogicalRuntimeId::for_session(id))
+        .await
+        .expect("read the input rows")
+        .into_iter()
+        .find_map(|row| match row {
+            InputStateRow::Decoded(stored)
+                if stored.seed.phase == InputLifecycleState::Abandoned =>
+            {
+                Some(stored)
+            }
+            _ => None,
+        })
+        .expect("run A's input is the abandoned row");
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    let receipt = loop {
+        let read = start
+            .machine
+            .input_terminal_completion(id, &stored.state.input_id)
+            .await;
+        match read {
+            Ok(Some(receipt)) => break receipt,
+            other => assert!(
+                tokio::time::Instant::now() < deadline,
+                "the receipt of run A's input becomes final: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    serde_json::json!({
+        "phase": serde_json::to_value(stored.seed.phase).expect("the phase serializes"),
+        "terminal_outcome": serde_json::to_value(&stored.seed.terminal_outcome)
+            .expect("the terminal outcome serializes"),
+        "completion": serde_json::to_value(&receipt).expect("the receipt serializes")
+            ["completion_type"],
+    })
+}
+
+/// The reading of the settled input: the failed run's own receipt, and
+/// beside it the reason that says the input may have been carried out.
+fn the_reading_of_a_failed_resumed_runs_input() -> serde_json::Value {
+    serde_json::json!({
+        "phase": "abandoned",
+        "terminal_outcome": { "outcome_type": "abandoned", "reason": "resumed_run_failed" },
+        "completion": "abandoned_with_error",
+    })
 }
 
 /// The row of an input that ran.
@@ -386,6 +458,11 @@ async fn a_refused_resumed_dispatch_is_settled_and_the_work_behind_it_runs_once(
         (2, true, true),
         "run A's input ended with run A, and the prompt queued behind it ran: {ends:?}"
     );
+    assert_eq!(
+        reading_of_run_a_input(&start, &id).await,
+        the_reading_of_a_failed_resumed_runs_input(),
+        "what a reader of run A's input gets: the failed run's receipt, and the input's reason"
+    );
 
     assert_a_later_prompt_completes(&start, &client, &id).await;
     assert_eq!(
@@ -488,6 +565,12 @@ async fn a_restart_at_the_settlement_boundary_closes_the_run_once(head_canonical
         "run A's input stays as the second host ended it, and the prompt queued behind it ran: \
          {ends:?}"
     );
+    assert_eq!(
+        reading_of_run_a_input(&start, &id).await,
+        the_reading_of_a_failed_resumed_runs_input(),
+        "what a reader of run A's input gets after the restart: the failed run's receipt, made \
+         final by the next start, and the input's reason"
+    );
     assert_a_later_prompt_completes(&start, &client, &id).await;
     drop(release);
 }
@@ -500,4 +583,254 @@ async fn a_restart_at_the_settlement_boundary_closes_the_run_once_head_canonical
 #[tokio::test]
 async fn a_restart_at_the_settlement_boundary_closes_the_run_once_whole_blob() {
     a_restart_at_the_settlement_boundary_closes_the_run_once(false).await;
+}
+
+/// PIN, green before and after: a restart BEFORE the settlement's commit.
+/// The second host's step takes the resumed dispatch and never answers it,
+/// so that host commits nothing about a failure, and the power goes out
+/// there. Nothing of run A is ended. A third host opens what is on disk
+/// with the surface's own executor: its registration finds run A open and
+/// resumes it once from its tail, under the same run id; run A's input is
+/// not written again; run A completes; the prompt queued behind it runs
+/// once; and a later prompt completes. This is the unsettled case: the run
+/// is dispatched to an executor again at the next start, as after any
+/// crash inside a resumed run.
+async fn a_restart_before_the_settlement_commits_resumes_the_run_once(head_canonical: bool) {
+    let root = TempDir::new().expect("temp");
+    let after_the_cut = TempDir::new().expect("temp");
+    let (restarted, id, run_a) =
+        power_cut_with_a_prompt_queued_behind_run_a(head_canonical, &root, &after_the_cut).await;
+
+    let second_client = Arc::new(ScriptedModel::new());
+    let second = restarted.open(&after_the_cut, &second_client);
+    let resumed_dispatches =
+        materialize_behind_the_step(&second, restarted.stored_session(&second, &id).await, true)
+            .await;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while resumed_dispatches.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the second host dispatches run A as a resumed run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        tail_run(&second, &id).await,
+        Some(run_a.clone()),
+        "run A's tail stands while its resumed dispatch is unanswered"
+    );
+    let ends = stored_input_ends(&second, &id).await;
+    assert!(
+        ends.iter().all(|(_, terminal)| terminal.is_none()),
+        "nothing is ended before a settlement commits: {ends:?}"
+    );
+    let after_the_second_cut = TempDir::new().expect("temp");
+    let left_before_the_commit = restarted.power_cut_copy(&after_the_second_cut);
+
+    let client = Arc::new(ScriptedModel::new());
+    client.push(Step::Text("answer of run A"));
+    client.push(Step::Text("answer to behind"));
+    let start = left_before_the_commit.open(&after_the_second_cut, &client);
+    assert_eq!(
+        tail_run(&start, &id).await,
+        Some(run_a),
+        "the cut left run A's tail"
+    );
+    materialize_session(
+        &start,
+        left_before_the_commit.stored_session(&start, &id).await,
+    )
+    .await;
+    let mut expected = vec![
+        "user first".to_string(),
+        "assistant tool use".to_string(),
+        "tool results".to_string(),
+        "assistant answer of run A".to_string(),
+        "user behind".to_string(),
+        "assistant answer to behind".to_string(),
+    ];
+    wait_for_committed_rows(
+        &start,
+        &id,
+        &expected,
+        "the next start resumes run A once from its tail, and the prompt queued behind it runs once",
+    )
+    .await;
+    assert_eq!(
+        client.requests.load(Ordering::SeqCst),
+        2,
+        "run A's one remaining model call, then the queued prompt's"
+    );
+    let ends = stored_input_ends(&start, &id).await;
+    assert_eq!(
+        ends,
+        vec![ran_and_consumed(), ran_and_consumed()],
+        "run A's input and the queued prompt both ran"
+    );
+
+    client.push(Step::Text("after the recovery"));
+    let outcome = turn(&start, &id, "again").await;
+    assert!(
+        matches!(outcome, Some(CompletionOutcome::Completed(ref run)) if run.text == "after the recovery"),
+        "a later ordinary prompt completes: {outcome:?}"
+    );
+    assert_eq!(
+        client.requests.load(Ordering::SeqCst),
+        3,
+        "only the later prompt's turn calls the model"
+    );
+    expected.push("user again".to_string());
+    expected.push("assistant after the recovery".to_string());
+    assert_eq!(
+        committed_rows(&start, &id).await,
+        expected,
+        "run A's input is in the transcript once"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_before_the_settlement_commits_resumes_the_run_once_head_canonical() {
+    a_restart_before_the_settlement_commits_resumes_the_run_once(true).await;
+}
+
+#[tokio::test]
+async fn a_restart_before_the_settlement_commits_resumes_the_run_once_whole_blob() {
+    a_restart_before_the_settlement_commits_resumes_the_run_once(false).await;
+}
+
+/// Run A is inside a tool call when the power goes out: its tail is the
+/// first commit of that round, which saved the model's response with the
+/// call and no result. The next host refuses the resumed dispatch ahead of
+/// the session service, and run A is settled in that process with what it
+/// committed kept: the saved response is in the transcript with its call
+/// answered as outcome unknown (the call may have run), then the
+/// interrupted notice. The call is not run again and the model is not asked
+/// again for run A; a later ordinary prompt completes over that transcript.
+async fn a_refused_resumed_dispatch_keeps_a_call_whose_outcome_is_unknown(head_canonical: bool) {
+    let root = TempDir::new().expect("temp");
+    let stores = DiskStores::new(head_canonical, &root);
+    let first_client = Arc::new(ScriptedModel::new());
+    let first = stores.open(&root, &first_client);
+    let id = materialize_session(&first, meerkat_core::Session::new()).await;
+    first_client.hold_next_tool_call();
+    first_client.push(Step::Tool);
+    let (admitted, _first_waiter) = first
+        .machine
+        .accept_input_with_completion(&id, Input::Prompt(PromptInput::new("first", None)))
+        .await
+        .expect("the runtime accepts run A's prompt");
+    assert!(admitted.is_accepted());
+    tokio::time::timeout(DEADLINE, first_client.tool_entered.acquire())
+        .await
+        .expect("run A runs its tool")
+        .expect("tool gate")
+        .forget();
+    let run_a = tail_run(&first, &id)
+        .await
+        .expect("the first commit of run A's round stands as the provisional tail");
+    // The power goes out while run A's tool call runs.
+    let after_the_cut = TempDir::new().expect("temp");
+    let restarted = stores.power_cut_copy(&after_the_cut);
+
+    let client = Arc::new(ScriptedModel::new());
+    let start = restarted.open(&after_the_cut, &client);
+    assert_eq!(
+        tail_run(&start, &id).await,
+        Some(run_a),
+        "the power cut left run A's tail"
+    );
+    let resumed_dispatches = materialize_refusing_the_resumed_dispatch(
+        &start,
+        restarted.stored_session(&start, &id).await,
+    )
+    .await;
+    wait_for_committed_rows(
+        &start,
+        &id,
+        &[
+            "user first".to_string(),
+            "assistant tool use".to_string(),
+            "tool results".to_string(),
+            "notice Generic".to_string(),
+        ],
+        "run A is closed once with the response its round saved",
+    )
+    .await;
+    let session = start
+        .service
+        .load_authoritative_session(&id)
+        .await
+        .expect("read the committed session")
+        .expect("the session is committed");
+    let results: Vec<_> = session
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResults { results, .. } => Some(results.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        results.len(),
+        1,
+        "the saved response's one call is answered"
+    );
+    assert!(results[0].is_error, "the call is answered with an error");
+    let payload: serde_json::Value =
+        serde_json::from_str(&results[0].text_content()).expect("a typed tool error payload");
+    assert_eq!(
+        payload["error"], "outcome_uncertain",
+        "the call's outcome is told as unknown: {payload}"
+    );
+    assert_eq!(
+        resumed_dispatches.load(Ordering::SeqCst),
+        1,
+        "run A is dispatched as a resumed run once, and refused"
+    );
+    assert_eq!(
+        client.requests.load(Ordering::SeqCst),
+        0,
+        "the model is not asked again for run A"
+    );
+    assert_eq!(
+        stored_input_ends(&start, &id).await,
+        vec![run_a_input_ended_with_the_run()],
+        "run A's input ended with run A"
+    );
+
+    client.push(Step::Text("after the recovery"));
+    let outcome = turn(&start, &id, "again").await;
+    assert!(
+        matches!(outcome, Some(CompletionOutcome::Completed(ref run)) if run.text == "after the recovery"),
+        "a later ordinary prompt completes: {outcome:?}"
+    );
+    assert_eq!(
+        client.requests.load(Ordering::SeqCst),
+        1,
+        "only the later prompt's turn calls the model"
+    );
+    assert_eq!(
+        committed_rows(&start, &id).await,
+        vec![
+            "user first".to_string(),
+            "assistant tool use".to_string(),
+            "tool results".to_string(),
+            "notice Generic".to_string(),
+            "user again".to_string(),
+            "assistant after the recovery".to_string(),
+        ],
+        "run A stays closed once, with its saved response and the unknown outcome kept"
+    );
+    assert_eq!(tail_run(&start, &id).await, None, "no tail stands");
+}
+
+#[tokio::test]
+async fn a_refused_resumed_dispatch_keeps_a_call_whose_outcome_is_unknown_head_canonical() {
+    a_refused_resumed_dispatch_keeps_a_call_whose_outcome_is_unknown(true).await;
+}
+
+#[tokio::test]
+async fn a_refused_resumed_dispatch_keeps_a_call_whose_outcome_is_unknown_whole_blob() {
+    a_refused_resumed_dispatch_keeps_a_call_whose_outcome_is_unknown(false).await;
 }

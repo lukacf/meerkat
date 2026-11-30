@@ -143,7 +143,9 @@ the offline gate on the result:
   the result, and its closing lines say only what is true of that outcome,
   which the gate's exit status tells it (the statuses are listed below).
   Status 4, the module lock does not record the workspace as it is: two
-  passes did not settle that, and another run will not change it. Without
+  passes did not settle that, and since the gate's advice for it is this
+  refresh, the closing says that the refresh has just run and that this is
+  its result. Without
   the gate such a result would be refused only at the next push, by a gate
   whose advice is to run the command again. Status 3, generated rows that
   the Cargo lockfiles do not account for while the workspace is recorded as

@@ -442,8 +442,11 @@ fi
 
 # 14. Two passes that leave the module lock recording the lockfile as it was
 #     before the first: the files are out of step. The offline gate at the
-#     end of the command refuses it there, and says that another run of the
-#     command will not help.
+#     end of the command refuses it there (status 4). The gate's advice for
+#     that status is to run this command, so the closing says that it has
+#     just run and that this is its result. It says what was done and what
+#     the gate judged, and nothing about what another run would do: the
+#     command judges no other run.
 status="$(run_refresh out-of-step)"
 if [[ "$status" -eq 0 ]]; then
   fail "a refresh that left MODULE.bazel.lock and the dedicated lockfile out of step was accepted"
@@ -451,8 +454,15 @@ fi
 if ! grep -q "tools/bazel/meerkat_live_crates.Cargo.lock: recorded " \
   "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
   ! grep -q "does not record the workspace as" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
-  ! grep -q "Two passes did not settle that" "${TEST_ROOT}/refresh-out-of-step/refresh.log"; then
-  fail "the out-of-step failure does not name the file and say that two passes did not settle it" \
+  ! grep -q "Two passes did not settle that" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
+  ! grep -q "it has just run, and this is its result" "${TEST_ROOT}/refresh-out-of-step/refresh.log"; then
+  fail "the out-of-step failure does not name the file and say that two passes, just run, did not settle it" \
+    "$(cat "${TEST_ROOT}/refresh-out-of-step/refresh.log")"
+fi
+if grep -q "will not" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
+  grep -q "running the refresh again" "${TEST_ROOT}/refresh-out-of-step/refresh.log" ||
+  grep -q "another run" "${TEST_ROOT}/refresh-out-of-step/refresh.log"; then
+  fail "the out-of-step closing says what another run would do, which the command does not judge" \
     "$(cat "${TEST_ROOT}/refresh-out-of-step/refresh.log")"
 fi
 

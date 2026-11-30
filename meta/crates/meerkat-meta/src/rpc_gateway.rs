@@ -9495,6 +9495,93 @@ comms = true
             .expect("callback wrapper must preserve the inner factory's durable-memory seam");
     }
 
+    /// The gateway's wrapping builder ends an archived session's background
+    /// shell jobs as the factory builder it wraps ends them. The trait's
+    /// default ends nothing, so without the forward the shell jobs of a
+    /// retired member of a gateway's mob would run on.
+    #[tokio::test]
+    async fn callback_builder_forwards_the_end_of_an_archived_sessions_background_work() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let job_store: Arc<dyn meerkat::DetachedJobStore> =
+            Arc::new(meerkat::MemoryDetachedJobStore::new());
+        let mut inner = FactoryAgentBuilder::new(AgentFactory::new(tmp.path()), Config::default());
+        inner.default_detached_job_store = Some(Arc::clone(&job_store));
+        let (stdout_tx, _stdout_rx) = mpsc::channel(1);
+        let builder = StdioCallbackAgentBuilder {
+            inner,
+            bridge: StdioCallbackBridge::new(stdout_tx),
+            has_session_builder: false,
+            session_store: None,
+            detached_jobs: None,
+            installed_artifacts: None,
+            member_build_guard: None,
+        };
+
+        // A session built under a mob's realm tag, as a member's is, with one
+        // shell job of its own that no worker has claimed.
+        let realm = meerkat_core::mob_realm_id("gateway-team").expect("mob realm id");
+        let mut session = meerkat_core::Session::new();
+        session
+            .set_session_metadata(meerkat_core::SessionMetadata {
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: "gpt-5.5".to_string(),
+                model_fallback: None,
+                max_tokens: 1024,
+                structured_output_retries: meerkat_core::config::default_structured_output_retries(
+                ),
+                provider: meerkat_core::Provider::OpenAI,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: Some(realm.clone()),
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: None,
+            })
+            .expect("record the session's realm");
+        let jobs = meerkat::DetachedJobService::new(Arc::clone(&job_store));
+        let receipt = jobs
+            .submit(meerkat::JobSpec::new(
+                realm.as_str(),
+                session.id().clone(),
+                meerkat::ExecutionIntentId::new(),
+                meerkat::InteractionLineageId::new(),
+                meerkat::ToolIdentity::new("shell", "1").expect("tool"),
+                meerkat::RunnerIdentity::new("meerkat.shell", "1").expect("runner"),
+                meerkat::RestartClass::Adoptable,
+                meerkat::CanonicalArgumentsHash::new("hash-archived-session").expect("hash"),
+                meerkat::JobSubmissionKey::new("archived-session").expect("submission key"),
+            ))
+            .await
+            .expect("submit the session's shell job");
+
+        builder
+            .end_archived_session_background_work(&session)
+            .await
+            .expect(
+                "the callback wrapper ends the archived session's jobs through its inner builder",
+            );
+
+        let after = jobs
+            .get(&receipt.job_id)
+            .await
+            .expect("read the job")
+            .expect("the job");
+        assert_eq!(
+            after.terminal_result,
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "the archived session's shell job is cancelled through the gateway's builder \
+             (phase {:?}, cancel requested: {})",
+            after.phase,
+            after.cancel_requested
+        );
+    }
+
     /// `cleanup_completed` is a four-way conjunction, and the response used to
     /// carry only its result, so a blocked shutdown named no phase. These pin
     /// that each blocking phase is now distinguishable ON THE WIRE, which is
@@ -16559,6 +16646,18 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
         // owed compaction projections finalizes into.
         self.inner
             .finalize_absent_session_compaction_stages(session_id, projections)
+            .await
+    }
+
+    // Forwarded: the inner factory builder holds the detached-job store its
+    // builds record a session's background shell jobs in. The trait's
+    // default ends nothing, and a retired member's jobs would then run on.
+    async fn end_archived_session_background_work(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<(), SessionError> {
+        self.inner
+            .end_archived_session_background_work(session)
             .await
     }
 

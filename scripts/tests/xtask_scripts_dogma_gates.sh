@@ -1766,10 +1766,14 @@ rm -rf "$shard_outputs"
 # form "<names joined by |>) return 0 ;;" whose names each begin with
 # "audits-", at any indentation: today that is the one arm of audit_shard().
 # The read is not tied to that function, so a second line of that form would
-# add its names to the list. It requires of each place that the set of
-# `audits-<name>` words in it is exactly the set of the two ends of every run
-# of consecutive shard names, and of the docs row and the CLAUDE.md entry
-# also the fixed phrase "the <count in words> hand-written TLC".
+# add its names to the list. A name is whatever that line writes between two
+# "|", whatever its characters. In a place, a name is what stands from
+# "audits-" to the place's next separator (a blank, a backtick, a quote, a
+# comma, a semicolon, a parenthesis or ".."), without a full stop or colon
+# at its end. The check requires of each place that the set of names in it
+# is exactly the set of the two ends of every run of consecutive shard
+# names, and of the docs row and the CLAUDE.md entry also the fixed phrase
+# "the <count in words> hand-written TLC".
 #
 # What it catches: a place whose named run ends are not the lane's and, in
 # the docs row and CLAUDE.md, a count that is not the lane's. What it does
@@ -1778,15 +1782,17 @@ rm -rf "$shard_outputs"
 # lane that leaves every run end where it was (the middle name of a run of
 # exactly three taken away, or the one name between two single shards added)
 # changes only the count, which the docs row and CLAUDE.md then fail and the
-# Makefile comment, which gives no count, does not.
+# Makefile comment, which gives no count, does not. A lane name that itself
+# holds one of a place's separators, or ends in a full stop or colon, cannot
+# be read back from a place and fails as a name the place lacks.
 #
 # A shard name follows another when the two differ only in the last
-# character, both are letters and the second is one step on (audits-o, then
-# audits-q, starts a new run). A name is whatever the lane writes, letters or
-# digits: one that ends in a digit follows nothing and nothing follows it,
-# so it is a run of one, and each place must name it like any other run end.
+# character, both are lower-case letters and the second is one step on
+# (audits-o, then audits-q, starts a new run). A name that ends in anything
+# else (a digit, say) follows nothing and nothing follows it, so it is a run
+# of one, and each place must name it like any other run end.
 lane_shard_names() {
-  sed -nE 's/^[[:space:]]*((audits-[a-z0-9]+\|)*audits-[a-z0-9]+)\) return 0 ;;$/\1/p' "$1" | tr '|' '\n' || true
+  sed -nE 's/^[[:space:]]*((audits-[^|)[:space:]]+\|)*audits-[^|)[:space:]]+)\) return 0 ;;$/\1/p' "$1" | tr '|' '\n' || true
 }
 lane_shard_run_ends() {
   awk '
@@ -1798,6 +1804,21 @@ lane_shard_run_ends() {
     NR > 1 && !follows(before, $0) { print first; if (before != first) print before; first = $0 }
     { before = $0 }
     END { if (NR > 0) { print first; if (before != first) print before } }'
+}
+place_shard_names() {
+  awk '{
+    line = $0
+    gsub(/\.\./, " ", line)
+    gsub(/[`,;()"\047]/, " ", line)
+    words = split(line, word, /[ \t]+/)
+    for (i = 1; i <= words; i++) {
+      at = index(word[i], "audits-")
+      if (at == 0) continue
+      name = substr(word[i], at)
+      sub(/[.:]+$/, "", name)
+      if (name != "audits-") print name
+    }
+  }' | sort -u
 }
 count_in_words() {
   local tens ones
@@ -1821,14 +1842,16 @@ count_in_words() {
   esac
   echo "${tens}${ones}"
 }
+# on_one_line: the lines of its input, joined by one blank.
+on_one_line() { paste -sd ' ' -; }
 # shard_list_disagreement <place> <its text> <counted: yes|no> <run ends>
 # <count in words> <count>: what the place says that the lane's list does
 # not; nothing when they agree.
 shard_list_disagreement() {
   local place="$1" text="$2" counted="$3" ends="$4" word="$5" count="$6" named
-  named="$(printf '%s\n' "$text" | grep -oE 'audits-[a-z0-9]+' | sort -u || true)"
+  named="$(printf '%s\n' "$text" | place_shard_names)"
   if [ "$named" != "$(printf '%s\n' "$ends" | sort -u)" ]; then
-    echo "${place} names the shards$(printf ' %s' ${named:-none}), the lane's runs end at$(printf ' %s' $ends);"
+    echo "${place} names the shards $(printf '%s\n' "${named:-none}" | on_one_line), the lane's runs end at $(printf '%s\n' "$ends" | on_one_line);"
   fi
   if [ "$counted" = yes ] && ! printf '%s\n' "$text" | grep -Fq "the ${word} hand-written TLC"; then
     echo "${place} does not say \"the ${word} hand-written TLC\" audit shards, the lane has ${count};"
@@ -1864,57 +1887,82 @@ tlc_lane_file=crates/xtask/tests/machine_verify_all_tlc_test.sh
 shard_lists_refused="$(shard_lists_refusal "$tlc_lane_file" Makefile docs/reference/build-and-ci.mdx CLAUDE.md)"
 if [ -z "$shard_lists_refused" ]; then
   lane_shard_count="$(lane_shard_names "$tlc_lane_file" | grep -c 'audits-' || true)"
-  ok "TLC lane shard lists: the Makefile comment, the build-and-ci table row and CLAUDE.md name the lane's ${lane_shard_count} audit shards (in words $(count_in_words "$lane_shard_count"); runs end at$(printf ' %s' $(lane_shard_names "$tlc_lane_file" | lane_shard_run_ends)))"
+  ok "TLC lane shard lists: the Makefile comment, the build-and-ci table row and CLAUDE.md name the lane's ${lane_shard_count} audit shards (in words $(count_in_words "$lane_shard_count"); runs end at $(lane_shard_names "$tlc_lane_file" | lane_shard_run_ends | on_one_line))"
 else
   bad "TLC lane shard lists: ${shard_lists_refused}"
 fi
 
-# A name with a digit is compared like any other. On a made-up lane and
-# three made-up places (twenty-two names: audits-a to audits-s, then
-# audits-s2, audits-sa and audits-sb, where audits-sa must not be taken to
-# follow audits-s2): places that carry every run end pass, and a Makefile
-# comment that lacks the name with the digit fails with the ordinary line
-# that names that place and no other.
-digit_dir="$tlc_env_tmp/shard-lists-digit"
-mkdir "$digit_dir"
-printf '%s\n' \
-  'audit_shard() {' \
-  '  case "$1" in' \
-  '    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-p|audits-q|audits-r|audits-s|audits-s2|audits-sa|audits-sb) return 0 ;;' \
-  '    *) return 1 ;;' \
-  '  esac' \
-  '}' \
-  > "$digit_dir/lane.sh"
-printf '%s\n' \
-  '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
-  '# (audits-a..audits-s, audits-s2, audits-sa, audits-sb).' \
-  'machine-verify: xtask-build' \
-  > "$digit_dir/Makefile"
-printf '%s\n' \
-  '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
-  '# (audits-a..audits-s, audits-sa, audits-sb).' \
-  'machine-verify: xtask-build' \
-  > "$digit_dir/Makefile-without-the-digit-name"
-printf '%s\n' \
-  '| `tlc-audits`: the twenty-two hand-written TLC audit shards (`audits-a` through `audits-s`, `audits-s2`, `audits-sa` and `audits-sb`) | yes |' \
-  > "$digit_dir/build-and-ci.mdx"
-printf '%s\n' \
-  '- `tlc-audits`: the twenty-two hand-written TLC' \
-  '  audit shards (`--part audits-a` through `audits-s`, `audits-s2`, `audits-sa` and `audits-sb`) in parallel' \
-  '- `clippy`: one lane per shard' \
-  > "$digit_dir/CLAUDE.md"
-digit_carried="$(shard_lists_refusal "$digit_dir/lane.sh" "$digit_dir/Makefile" "$digit_dir/build-and-ci.mdx" "$digit_dir/CLAUDE.md")"
-if [ -z "$digit_carried" ]; then
-  ok "TLC lane shard lists: a shard name with a digit that the three places carry passes"
+# A name with a digit, or with any other character the lane writes, is
+# compared like any other. On a made-up lane and made-up places
+# (twenty-three names: audits-a to audits-s, then audits-s2, audits-sa and
+# audits-sb, where audits-sa must not be taken to follow audits-s2, and
+# audits-z_Z-9): places that carry every run end pass, and each place in
+# turn without audits-s2 fails with the ordinary line that names that place
+# and no other. A step of this setup that fails leaves made-up files missing
+# or empty: the rows below then fail, and the script still reaches its
+# summary.
+made_up="$tlc_env_tmp/shard-lists-made-up"
+write_made_up_shard_lists() {
+  mkdir "$made_up" \
+    && printf '%s\n' \
+      'audit_shard() {' \
+      '  case "$1" in' \
+      '    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-p|audits-q|audits-r|audits-s|audits-s2|audits-sa|audits-sb|audits-z_Z-9) return 0 ;;' \
+      '    *) return 1 ;;' \
+      '  esac' \
+      '}' \
+      > "$made_up/lane.sh" \
+    && printf '%s\n' \
+      '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
+      '# (audits-a..audits-s, audits-s2, audits-sa, audits-sb, audits-z_Z-9).' \
+      'machine-verify: xtask-build' \
+      > "$made_up/Makefile" \
+    && printf '%s\n' \
+      '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
+      '# (audits-a..audits-s, audits-sa, audits-sb, audits-z_Z-9).' \
+      'machine-verify: xtask-build' \
+      > "$made_up/Makefile-without" \
+    && printf '%s\n' \
+      '| `tlc-audits`: the twenty-three hand-written TLC audit shards (`audits-a` through `audits-s`, `audits-s2`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) | yes |' \
+      > "$made_up/build-and-ci.mdx" \
+    && printf '%s\n' \
+      '| `tlc-audits`: the twenty-three hand-written TLC audit shards (`audits-a` through `audits-s`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) | yes |' \
+      > "$made_up/build-and-ci-without.mdx" \
+    && printf '%s\n' \
+      '- `tlc-audits`: the twenty-three hand-written TLC' \
+      '  audit shards (`--part audits-a` through `audits-s`, `audits-s2`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) in parallel' \
+      '- `clippy`: one lane per shard' \
+      > "$made_up/CLAUDE.md" \
+    && printf '%s\n' \
+      '- `tlc-audits`: the twenty-three hand-written TLC' \
+      '  audit shards (`--part audits-a` through `audits-s`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) in parallel' \
+      '- `clippy`: one lane per shard' \
+      > "$made_up/CLAUDE-without.md"
+}
+write_made_up_shard_lists || true
+made_up_carried="$(shard_lists_refusal "$made_up/lane.sh" "$made_up/Makefile" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE.md")"
+if [ -z "$made_up_carried" ]; then
+  ok "TLC lane shard lists: shard names with a digit and with other characters that the three places carry pass"
 else
-  bad "TLC lane shard lists: a shard name with a digit that the three places carry was refused (answer: ${digit_carried})"
+  bad "TLC lane shard lists: shard names with a digit and with other characters that the three places carry were refused (answer: ${made_up_carried})"
 fi
-digit_lacked="$(shard_lists_refusal "$digit_dir/lane.sh" "$digit_dir/Makefile-without-the-digit-name" "$digit_dir/build-and-ci.mdx" "$digit_dir/CLAUDE.md")"
-if [ "$digit_lacked" = "the Makefile comment at machine-verify names the shards audits-a audits-s audits-sa audits-sb, the lane's runs end at audits-a audits-s audits-s2 audits-sa audits-sb; " ]; then
-  ok "TLC lane shard lists: a shard name with a digit that one place lacks fails with the line that names that place"
-else
-  bad "TLC lane shard lists: a Makefile comment without the lane's name with a digit did not fail with its own line alone (answer: ${digit_lacked:-none})"
-fi
+# made_up_lacking_row <what lacks the name> <Makefile> <page> <CLAUDE.md>
+# <the place as its finding names it>
+made_up_lacking_row() {
+  local answer
+  answer="$(shard_lists_refusal "$made_up/lane.sh" "$2" "$3" "$4")"
+  if [ "$answer" = "$5 names the shards audits-a audits-s audits-sa audits-sb audits-z_Z-9, the lane's runs end at audits-a audits-s audits-s2 audits-sa audits-sb audits-z_Z-9; " ]; then
+    ok "TLC lane shard lists: a shard name with a digit that $1 lacks fails with the line that names that place alone"
+  else
+    bad "TLC lane shard lists: $1 without the lane's name with a digit did not fail with its own line alone (answer: ${answer:-none})"
+  fi
+}
+made_up_lacking_row "the Makefile comment" "$made_up/Makefile-without" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE.md" \
+  "the Makefile comment at machine-verify"
+made_up_lacking_row "the build-and-ci table row" "$made_up/Makefile" "$made_up/build-and-ci-without.mdx" "$made_up/CLAUDE.md" \
+  "the tlc-audits row of docs/reference/build-and-ci.mdx"
+made_up_lacking_row "the CLAUDE.md entry" "$made_up/Makefile" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE-without.md" \
+  "the tlc-audits entry of CLAUDE.md"
 
 # setup-tlc-ci is the one TLC install: the repository's immutable mirror of
 # the tlaplus v1.8.0 build (tlaplus rebuilds that pre-release in place),

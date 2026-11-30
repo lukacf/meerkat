@@ -7780,13 +7780,17 @@ mod durable_tests {
         }
     }
 
-    /// The end of a session's shell jobs yields between its store calls, so
-    /// a caller that bounds it (an archive, by its deadline) can stop it
-    /// there even over a store whose calls never yield, as the SQLite job
-    /// store's do not. A bound that has already ended stops it before its
-    /// first request: no job is asked. Without a bound every job is asked.
+    /// The end of a session's shell jobs yields before each job, so a caller
+    /// that bounds it (an archive, by its deadline) can stop it between its
+    /// store calls even over a store whose calls never yield, as the SQLite
+    /// job store's do not. The row drives the step one poll at a time, as a
+    /// bound examines it: the first poll lists the jobs and asks none, each
+    /// later poll asks one more, and a step dropped there leaves the jobs it
+    /// did not reach untouched.
     #[tokio::test]
     async fn the_end_of_a_sessions_jobs_can_be_bounded_between_its_store_calls() {
+        use std::future::Future;
+
         let temp = TempDir::new().expect("tempdir");
         let store: Arc<dyn DetachedJobStore> = Arc::new(
             SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
@@ -7803,25 +7807,49 @@ mod durable_tests {
                 JobSubmissionKey::new(format!("bounded-submission-{index}")).expect("submission");
             job_ids.push(service.submit(spec).await.expect("submit").job_id);
         }
+        let asked = || async {
+            let mut asked = 0;
+            for job_id in &job_ids {
+                let job = service.get(job_id).await.expect("read").expect("job");
+                if job.cancel_requested || job.terminal_result.is_some() {
+                    asked += 1;
+                }
+            }
+            asked
+        };
 
-        let bounded = tokio::time::timeout(
-            Duration::ZERO,
-            end_session_shell_jobs(store.clone(), "test-realm", &session),
-        )
-        .await;
-        assert!(
-            bounded.is_err(),
-            "a bound that has ended stops the step between its store calls: {bounded:?}"
-        );
-        for job_id in &job_ids {
-            let job = service.get(job_id).await.expect("read").expect("job");
+        {
+            let mut step = std::pin::pin!(end_session_shell_jobs(
+                store.clone(),
+                "test-realm",
+                &session
+            ));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(
-                job.terminal_result.is_none() && !job.cancel_requested,
-                "a job the bound cut off is untouched: terminal {:?}, cancel requested: {}",
-                job.terminal_result,
-                job.cancel_requested
+                step.as_mut().poll(&mut context).is_pending(),
+                "the step yields once it has listed the jobs, before its first request"
             );
+            assert_eq!(
+                asked().await,
+                0,
+                "a step stopped at its first yield has asked no job"
+            );
+            assert!(
+                step.as_mut().poll(&mut context).is_pending(),
+                "the step yields again before its second request"
+            );
+            assert_eq!(
+                asked().await,
+                1,
+                "a step stopped at its second yield has asked one job"
+            );
+            // The step is dropped here, as a bound that has ended drops it.
         }
+        assert_eq!(
+            asked().await,
+            1,
+            "the jobs a dropped step did not reach are untouched"
+        );
 
         let end = end_session_shell_jobs(store, "test-realm", &session)
             .await
@@ -7832,8 +7860,9 @@ mod durable_tests {
                 end.cancel_requested.len(),
                 end.unanswered.len()
             ),
-            (3, 0, 0),
-            "without a bound every unclaimed job of the session is cancelled: {end:?}"
+            (2, 0, 0),
+            "without a bound the two jobs left are cancelled: {end:?}"
         );
+        assert_eq!(asked().await, 3, "every job of the session is ended");
     }
 }

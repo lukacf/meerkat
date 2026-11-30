@@ -497,6 +497,75 @@ pub trait WorkGraphStore: Send + Sync {
             .filter_map(|event| event.seq)
             .max())
     }
+
+    /// The sequence of the event that the write of `item_id` to `revision`
+    /// appended, or `None` when the ledger holds no such event.
+    ///
+    /// Every write of an item appends one event whose payload carries the
+    /// item as the write left it, so an item's revision names that event:
+    /// the oldest event of the item that carries the revision. A mutation's
+    /// receipt hands this sequence to its caller as the place to continue
+    /// the event feed from.
+    ///
+    /// The default reads the scope's whole history through
+    /// [`Self::list_events`]. Every receipt reads it, so a store that serves
+    /// writes should override it with a read from the newest event
+    /// backwards, as the built-in stores do.
+    async fn item_revision_event_seq(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        revision: u64,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        let events = self
+            .list_events(WorkGraphEventFilter {
+                realm_id: Some(realm_id.to_string()),
+                namespace: Some(namespace.clone()),
+                all_namespaces: false,
+                after_seq: None,
+                limit: None,
+            })
+            .await?;
+        Ok(item_revision_event_seq_in(
+            events.iter().rev(),
+            item_id,
+            revision,
+        ))
+    }
+}
+
+/// The revision of the item an item event carries in its payload, when it
+/// carries one.
+fn event_item_revision(event: &WorkGraphEvent) -> Option<u64> {
+    event
+        .payload
+        .get("item")
+        .and_then(|item| item.get("revision"))
+        .and_then(serde_json::Value::as_u64)
+}
+
+/// Walk an item's events from the newest backwards and answer the sequence
+/// of the oldest one that carries `revision`: the event the write to that
+/// revision appended. The walk ends at the first event of an earlier
+/// revision. Events of other items are passed over.
+fn item_revision_event_seq_in<'a>(
+    newest_first: impl Iterator<Item = &'a WorkGraphEvent>,
+    item_id: &WorkItemId,
+    revision: u64,
+) -> Option<i64> {
+    let mut found = None;
+    for event in newest_first {
+        if event.item_id.as_ref() != Some(item_id) {
+            continue;
+        }
+        match event_item_revision(event) {
+            Some(at) if at == revision => found = event.seq,
+            Some(at) if at < revision => break,
+            Some(_) | None => {}
+        }
+    }
+    found
 }
 
 #[derive(Default)]
@@ -2044,6 +2113,25 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .filter(|event| event_matches_filter(event, &filter))
             .filter_map(|event| event.seq)
             .max())
+    }
+
+    async fn item_revision_event_seq(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        revision: u64,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        Ok(item_revision_event_seq_in(
+            guard
+                .events
+                .iter()
+                .rev()
+                .filter(|event| event.realm_id == realm_id && event.namespace == *namespace),
+            item_id,
+            revision,
+        ))
     }
 }
 
@@ -4052,6 +4140,57 @@ impl WorkGraphStore for SqliteWorkGraphStore {
     ) -> Result<Option<i64>, WorkGraphError> {
         self.with_observation(|conn| latest_sqlite_event_seq(conn, &filter))
     }
+
+    async fn item_revision_event_seq(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        revision: u64,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        self.with_observation(|conn| {
+            sqlite_item_revision_event_seq(conn, realm_id, namespace, item_id, revision)
+        })
+    }
+}
+
+/// The SQLite read of [`WorkGraphStore::item_revision_event_seq`]: the
+/// item's events from the newest backwards, one row at a time, until the
+/// walk passes the revision.
+#[cfg(not(target_arch = "wasm32"))]
+fn sqlite_item_revision_event_seq(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    item_id: &WorkItemId,
+    revision: u64,
+) -> Result<Option<i64>, WorkGraphError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, event_json FROM workgraph_events \
+             WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3 ORDER BY seq DESC",
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut rows = stmt
+        .query(params![realm_id, namespace.as_str(), item_id.as_str()])
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut found = None;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?
+    {
+        let seq = row
+            .get::<_, i64>(0)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        let event = row_json::<WorkGraphEvent>(row, 1)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        match event_item_revision(&event) {
+            Some(at) if at == revision => found = Some(seq),
+            Some(at) if at < revision => break,
+            Some(_) | None => {}
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6822,6 +6961,146 @@ mod tests {
             before,
             "read must preserve old schema bytes and journal mode"
         );
+    }
+
+    /// Every write of an item names its own event: for each revision the
+    /// item went through, the store answers the sequence of the event that
+    /// revision's write appended, as the event feed holds it, and nothing
+    /// for a revision the item never had, for another scope, or for an item
+    /// the ledger does not hold.
+    async fn an_item_revision_names_the_event_of_its_write(
+        store: std::sync::Arc<dyn WorkGraphStore>,
+    ) {
+        let namespace = WorkNamespace::default();
+        let service = WorkGraphService::with_scope(store.clone(), "realm", namespace.clone());
+        let retitle = |item: &crate::WorkItem, title: &str| crate::types::UpdateWorkItemRequest {
+            id: item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: item.revision,
+            title: Some(title.to_string()),
+            description: None,
+            priority: None,
+            completion_policy: None,
+            labels: None,
+            due_at: None,
+            not_before: None,
+            snoozed_until: None,
+            external_refs: Vec::new(),
+        };
+        let mut other = service
+            .create(CreateWorkItemRequest {
+                title: "another item".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("another item");
+        let mut item = service
+            .create(CreateWorkItemRequest {
+                title: "written three times".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("create");
+        let mut revisions = vec![item.revision];
+        for title in ["second title", "third title"] {
+            // A write of another item lies between two writes of this one,
+            // so the read has to pass over events that are not the item's.
+            other = service
+                .update(retitle(&other, title))
+                .await
+                .expect("update another item");
+            item = service.update(retitle(&item, title)).await.expect("update");
+            revisions.push(item.revision);
+        }
+
+        let events = store
+            .list_events(WorkGraphEventFilter {
+                realm_id: Some("realm".to_string()),
+                namespace: Some(namespace.clone()),
+                all_namespaces: false,
+                after_seq: None,
+                limit: None,
+            })
+            .await
+            .expect("events");
+        let mut answered_seqs = Vec::new();
+        for revision in &revisions {
+            let in_the_feed = events
+                .iter()
+                .find(|event| {
+                    event.item_id.as_ref() == Some(&item.id)
+                        && event.payload["item"]["revision"] == json!(revision)
+                })
+                .and_then(|event| event.seq);
+            assert!(
+                in_the_feed.is_some(),
+                "the feed holds an event of the write to revision {revision}"
+            );
+            let answered = store
+                .item_revision_event_seq("realm", &namespace, &item.id, *revision)
+                .await
+                .expect("the event of a revision");
+            assert_eq!(
+                answered, in_the_feed,
+                "revision {revision} names the event its write appended"
+            );
+            assert_eq!(
+                super::item_revision_event_seq_in(events.iter().rev(), &item.id, *revision),
+                in_the_feed,
+                "the trait's own read over the listed events agrees at revision {revision}"
+            );
+            answered_seqs.push(answered);
+        }
+        assert!(
+            answered_seqs.windows(2).all(|pair| pair[0] < pair[1]),
+            "a later write's event follows an earlier one's: {answered_seqs:?}"
+        );
+
+        assert_eq!(
+            store
+                .item_revision_event_seq("realm", &namespace, &item.id, item.revision + 1)
+                .await
+                .expect("a revision the item never had"),
+            None
+        );
+        assert_eq!(
+            store
+                .item_revision_event_seq("another-realm", &namespace, &item.id, item.revision)
+                .await
+                .expect("another realm"),
+            None
+        );
+        assert_eq!(
+            store
+                .item_revision_event_seq(
+                    "realm",
+                    &namespace,
+                    &WorkItemId::generated(),
+                    item.revision
+                )
+                .await
+                .expect("an item the ledger does not hold"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_item_revision_names_the_event_of_its_write() {
+        an_item_revision_names_the_event_of_its_write(std::sync::Arc::new(
+            MemoryWorkGraphStore::new(),
+        ))
+        .await;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn sqlite_item_revision_names_the_event_of_its_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        an_item_revision_names_the_event_of_its_write(std::sync::Arc::new(
+            crate::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3")).expect("open"),
+        ))
+        .await;
     }
 
     #[cfg(not(target_arch = "wasm32"))]

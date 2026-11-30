@@ -12,6 +12,9 @@ use crate::types::{
 use crate::{CreateWorkItemRequest, WorkGraphError, WorkGraphService};
 
 mod evidence_page;
+mod receipt;
+
+pub(crate) use receipt::{Change, MutationAnswer, mutation_answer};
 
 /// Typed tool-facing error class for WorkGraph operations.
 ///
@@ -119,8 +122,17 @@ impl WorkGraphToolContract {
     }
 
     pub const fn description(self) -> &'static str {
+        // What every tool that writes an item says of its answer.
+        macro_rules! with_receipt {
+            ($what:literal) => {
+                concat!(
+                    $what,
+                    " Answers a short receipt: the item's id, its revision, status and owner after the write (pass the revision as the next write's expected_revision), when it was written, what changed, and seq, the sequence of the write's event (workgraph_events after it reads what happened since). The whole item is one workgraph_get away; answer: \"full\" answers it here instead."
+                )
+            };
+        }
         match self {
-            Self::Create => "Create a durable WorkGraph item.",
+            Self::Create => with_receipt!("Create a durable WorkGraph item."),
             Self::Get => {
                 "Read one WorkGraph item in full. An explicit evidence_limit instead returns a page of its newest evidence; pass evidence_page.next_cursor as evidence_cursor with evidence_limit to continue to older entries."
             }
@@ -136,15 +148,21 @@ impl WorkGraphToolContract {
             Self::Events => {
                 "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`."
             }
-            Self::Claim => "Claim a ready WorkGraph item with CAS revision checking.",
-            Self::Release => "Release a claimed WorkGraph item.",
-            Self::Update => "Update non-terminal WorkGraph item fields.",
-            Self::PolicyEscalate => "Monotonically tighten a WorkGraph completion policy.",
-            Self::Block => "Mark a WorkGraph item blocked.",
-            Self::Close => "Close a WorkGraph item with a terminal status.",
+            Self::Claim => {
+                with_receipt!("Claim a ready WorkGraph item with CAS revision checking.")
+            }
+            Self::Release => with_receipt!("Release a claimed WorkGraph item."),
+            Self::Update => with_receipt!("Update non-terminal WorkGraph item fields."),
+            Self::PolicyEscalate => {
+                with_receipt!("Monotonically tighten a WorkGraph completion policy.")
+            }
+            Self::Block => with_receipt!("Mark a WorkGraph item blocked."),
+            Self::Close => with_receipt!("Close a WorkGraph item with a terminal status."),
             Self::Link => "Create a dependency or relationship edge.",
             Self::AddEvidence => {
-                "Attach a typed evidence reference to a WorkGraph item. To withdraw earlier evidence on the same item, list its ids in `evidence.withdraws`: a ref whose id a later ref lists in `withdraws` is withdrawn and stays on the item."
+                with_receipt!(
+                    "Attach a typed evidence reference to a WorkGraph item. To withdraw earlier evidence on the same item, list its ids in `evidence.withdraws`: a ref whose id a later ref lists in `withdraws` is withdrawn and stays on the item."
+                )
             }
             Self::AttentionReassign => "Reassign a WorkGraph attention binding.",
         }
@@ -302,12 +320,11 @@ pub(crate) async fn handle_workgraph_tools_call(
 ) -> Result<Value, WorkGraphToolError> {
     match WorkGraphToolContract::parse(name)? {
         WorkGraphToolContract::Create => {
+            let answer = MutationAnswer::of(arguments)?;
             let request: CreateWorkItemRequest = parse(arguments)?;
-            service
-                .create(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            let item = service.create(request).await.map_err(map_error)?;
+            let changed = Change::created(&item);
+            mutation_answer(service, answer, item, changed).await
         }
         WorkGraphToolContract::Get => {
             let request: IdParams = parse(arguments)?;
@@ -338,40 +355,35 @@ pub(crate) async fn handle_workgraph_tools_call(
                 .map_err(map_error)
         }
         WorkGraphToolContract::Claim => {
+            let answer = MutationAnswer::of(arguments)?;
             let request: ClaimWorkItemRequest = parse(arguments)?;
-            service
-                .claim(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            let item = service.claim(request).await.map_err(map_error)?;
+            let changed = Change::claimed(&item);
+            mutation_answer(service, answer, item, changed).await
         }
         WorkGraphToolContract::Release => {
+            let answer = MutationAnswer::of(arguments)?;
             let request: ReleaseWorkItemRequest = parse(arguments)?;
-            service
-                .release(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            let item = service.release(request).await.map_err(map_error)?;
+            mutation_answer(service, answer, item, Change::Released).await
         }
         WorkGraphToolContract::Update => {
+            let answer = MutationAnswer::of(arguments)?;
             let request: UpdateWorkItemRequest = parse(arguments)?;
-            service
-                .update(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            let item = service.update(request.clone()).await.map_err(map_error)?;
+            let changed = Change::updated(&request, &item);
+            mutation_answer(service, answer, item, changed).await
         }
         WorkGraphToolContract::PolicyEscalate => {
+            let answer = MutationAnswer::of(arguments)?;
             let request: PolicyEscalateRequest = parse(arguments)?;
-            service
-                .escalate_policy(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            let item = service.escalate_policy(request).await.map_err(map_error)?;
+            mutation_answer(service, answer, item, Change::PolicyEscalated).await
         }
         WorkGraphToolContract::Block => {
+            let answer = MutationAnswer::of(arguments)?;
             let request: RevisionIdParams = parse(arguments)?;
-            service
+            let item = service
                 .block(
                     request.realm_id,
                     request.namespace,
@@ -379,16 +391,14 @@ pub(crate) async fn handle_workgraph_tools_call(
                     request.expected_revision,
                 )
                 .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+                .map_err(map_error)?;
+            mutation_answer(service, answer, item, Change::Blocked).await
         }
         WorkGraphToolContract::Close => {
+            let answer = MutationAnswer::of(arguments)?;
             let request: CloseWorkItemRequest = parse(arguments)?;
-            service
-                .close(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            let item = service.close(request).await.map_err(map_error)?;
+            mutation_answer(service, answer, item, Change::Closed).await
         }
         WorkGraphToolContract::Link => {
             let request: LinkWorkItemsRequest = parse(arguments)?;
@@ -399,12 +409,12 @@ pub(crate) async fn handle_workgraph_tools_call(
                 .map_err(map_error)
         }
         WorkGraphToolContract::AddEvidence => {
+            let answer = MutationAnswer::of(arguments)?;
             let request: AddEvidenceRequest = parse(arguments)?;
-            service
-                .add_evidence(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            let evidence = request.evidence.clone();
+            let item = service.add_evidence(request).await.map_err(map_error)?;
+            let changed = Change::evidence_added(&evidence, &item);
+            mutation_answer(service, answer, item, changed).await
         }
         WorkGraphToolContract::AttentionReassign => {
             let request: AttentionReassignRequest = parse(arguments)?;
@@ -529,6 +539,21 @@ fn base_properties() -> serde_json::Map<String, Value> {
     ])
 }
 
+/// [`base_properties`] with the `answer` option every tool that writes an
+/// item takes.
+fn mutation_properties() -> serde_json::Map<String, Value> {
+    let mut properties = base_properties();
+    properties.insert(
+        "answer".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["receipt", "full"],
+            "description": "What the call answers. `receipt` (the default): the item's id, its revision, status and owner after the write, when it was written, what changed, and the sequence of the write's event. `full`: the whole item, as workgraph_get reads it."
+        }),
+    );
+    properties
+}
+
 fn external_ref_schema() -> Value {
     json!({
         "type": "object",
@@ -621,7 +646,12 @@ fn object(properties: serde_json::Map<String, Value>, required: &[&str]) -> Valu
 }
 
 fn id_schema(include_revision: bool) -> Value {
-    let mut properties = base_properties();
+    // The two tools that take an id and a revision write the item.
+    let mut properties = if include_revision {
+        mutation_properties()
+    } else {
+        base_properties()
+    };
     properties.insert("id".to_string(), json!({ "type": "string" }));
     if include_revision {
         properties.insert(
@@ -676,7 +706,7 @@ fn attention_reassign_schema() -> Value {
 }
 
 fn create_schema() -> Value {
-    let mut properties = base_properties();
+    let mut properties = mutation_properties();
     properties.extend([
         ("title".to_string(), json!({ "type": "string" })),
         ("description".to_string(), json!({ "type": "string" })),
@@ -783,7 +813,7 @@ fn events_schema() -> Value {
 }
 
 fn claim_schema() -> Value {
-    let mut properties = base_properties();
+    let mut properties = mutation_properties();
     properties.extend([
         ("id".to_string(), json!({ "type": "string" })),
         (
@@ -831,7 +861,7 @@ fn claim_schema() -> Value {
 }
 
 fn update_schema() -> Value {
-    let mut properties = base_properties();
+    let mut properties = mutation_properties();
     properties.extend([
         ("id".to_string(), json!({ "type": "string" })),
         (
@@ -912,7 +942,7 @@ fn completion_policy_schema() -> Value {
 }
 
 fn policy_escalate_schema() -> Value {
-    let mut properties = base_properties();
+    let mut properties = mutation_properties();
     properties.extend([
         ("id".to_string(), json!({ "type": "string" })),
         (
@@ -928,7 +958,7 @@ fn policy_escalate_schema() -> Value {
 }
 
 fn close_schema() -> Value {
-    let mut properties = base_properties();
+    let mut properties = mutation_properties();
     properties.extend([
         ("id".to_string(), json!({ "type": "string" })),
         (
@@ -960,7 +990,7 @@ fn link_schema() -> Value {
 }
 
 fn evidence_schema() -> Value {
-    let mut properties = base_properties();
+    let mut properties = mutation_properties();
     properties.extend([
         ("id".to_string(), json!({ "type": "string" })),
         (
@@ -1007,7 +1037,7 @@ mod tests {
         )
         .await
         .expect("create");
-        let id = created["item"]["id"].as_str().expect("id").to_string();
+        let id = created["receipt"]["id"].as_str().expect("id").to_string();
         let ready =
             handle_workgraph_tools_call(&service, "workgraph_ready", &json!({ "labels": ["a"] }))
                 .await
@@ -1131,10 +1161,13 @@ mod tests {
             )
             .await
             .expect("create");
+            // The row reads the claim's lease, which only the whole item
+            // carries with its claim time: it asks for the whole item.
             let mut arguments = json!({
-                "id": created["item"]["id"],
-                "expected_revision": created["item"]["revision"],
-                "owner": { "key": { "kind": "agent", "id": "review-worker" } }
+                "id": created["receipt"]["id"],
+                "expected_revision": created["receipt"]["revision"],
+                "owner": { "key": { "kind": "agent", "id": "review-worker" } },
+                "answer": "full"
             });
             if let Some(seconds) = seconds {
                 arguments["lease_seconds"] = json!(seconds);
@@ -1147,7 +1180,7 @@ mod tests {
                 serde_json::from_value(result["item"].clone()).expect("claimed item");
             assert_eq!(
                 item.revision,
-                created["item"]["revision"].as_u64().expect("revision") + 1
+                created["receipt"]["revision"].as_u64().expect("revision") + 1
             );
             let claim = item.claim.expect("claim");
             assert_eq!(
@@ -1169,10 +1202,12 @@ mod tests {
             "realm",
             WorkNamespace::default(),
         );
+        // Asked for the whole item, a create answers what the read of the
+        // item answers, as it did before it answered receipts.
         let created = handle_unscoped_workgraph_tools_call(
             &service,
             "workgraph_create",
-            &json!({ "title": "legacy absolute lease" }),
+            &json!({ "title": "legacy absolute lease", "answer": "full" }),
         )
         .await
         .expect("create");
@@ -1182,7 +1217,8 @@ mod tests {
             "expected_revision": created["item"]["revision"],
             "owner": { "key": { "kind": "agent", "id": "review-worker" } },
             "lease_seconds": 3600,
-            "lease_expires_at": expiry
+            "lease_expires_at": expiry,
+            "answer": "full"
         });
         let error = handle_unscoped_workgraph_tools_call(&service, "workgraph_claim", &arguments)
             .await
@@ -1415,7 +1451,7 @@ mod tests {
     }
 
     /// An item with one evidence ref, `e1`, created and evidenced through the
-    /// tools.
+    /// tools: the whole item, which the evidencing call is asked for.
     async fn tool_item_with_evidence(service: &WorkGraphService) -> Value {
         let created = handle_workgraph_tools_call(
             service,
@@ -1428,9 +1464,10 @@ mod tests {
             service,
             "workgraph_add_evidence",
             &json!({
-                "id": created["item"]["id"],
-                "expected_revision": created["item"]["revision"],
-                "evidence": { "kind": "finding", "id": "e1", "summary": "first reading" }
+                "id": created["receipt"]["id"],
+                "expected_revision": created["receipt"]["revision"],
+                "evidence": { "kind": "finding", "id": "e1", "summary": "first reading" },
+                "answer": "full"
             }),
         )
         .await
@@ -1457,7 +1494,8 @@ mod tests {
                     "id": "e2",
                     "summary": "corrected reading",
                     "withdraws": ["e1"]
-                }
+                },
+                "answer": "full"
             }),
         )
         .await

@@ -32,6 +32,8 @@ async fn create(service: &WorkGraphService, evidence: Value) -> Value {
             "description": "The complete description remains unchanged.",
             "labels": ["review"],
             "evidence_refs": evidence,
+            // These rows compare whole items: the write is asked for one.
+            "answer": "full",
         }),
     )
     .await
@@ -47,6 +49,7 @@ async fn append(service: &WorkGraphService, item: &Value, evidence: Value) -> Va
             "id": item["id"],
             "expected_revision": item["revision"],
             "evidence": evidence,
+            "answer": "full",
         }),
     )
     .await

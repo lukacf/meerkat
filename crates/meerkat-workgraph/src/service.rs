@@ -2117,6 +2117,18 @@ impl WorkGraphService {
             .await
     }
 
+    /// The sequence of the event that the write which left `item` at its
+    /// revision appended, as the store holds it: `None` when the ledger
+    /// holds no event for that write.
+    pub async fn item_write_event_seq(
+        &self,
+        item: &WorkItem,
+    ) -> Result<Option<i64>, WorkGraphError> {
+        self.store
+            .item_revision_event_seq(&item.realm_id, &item.namespace, &item.id, item.revision)
+            .await
+    }
+
     fn scope(
         &self,
         realm_id: Option<String>,

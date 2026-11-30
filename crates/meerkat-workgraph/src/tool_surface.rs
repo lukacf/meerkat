@@ -363,14 +363,29 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             }
         }
         if let Some(request) = scoped_close {
-            let result = self
+            // The scoped close writes through the goal's own entry and
+            // answers what every close answers: its receipt, or the whole
+            // item when the call asked for it. The option is read before the
+            // write, so a call that names another answer writes nothing.
+            let answer = crate::tools::MutationAnswer::of(&args)
+                .map_err(|error| ToolError::invalid_arguments(call.name, error.message))?;
+            let closed = self
                 .service
                 .goal_request_close(request)
                 .await
-                .map(|result| serde_json::json!({ "item": result.item }))
                 .map_err(|error| ToolError::ExecutionFailed {
                     message: error.to_string(),
                 })?;
+            let result = crate::tools::mutation_answer(
+                &self.service,
+                answer,
+                closed.item,
+                crate::tools::Change::Closed,
+            )
+            .await
+            .map_err(|error| ToolError::ExecutionFailed {
+                message: format!("{} (code {})", error.message, error.code),
+            })?;
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
         let result = handle_workgraph_tools_call(&self.service, call.name, &args)
@@ -665,7 +680,7 @@ fn validate_attention_scope_coordinates(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -928,7 +943,288 @@ mod tests {
             .await
             .expect("dispatch");
         let value: Value = serde_json::from_str(&outcome.result.text_content()).unwrap();
-        assert_eq!(value["item"]["title"].as_str(), Some("surface item"));
+        assert_eq!(
+            value["receipt"]["changed"]["title"].as_str(),
+            Some("surface item")
+        );
+    }
+
+    /// One call through the tool surface: the answer's text, as the model
+    /// receives it.
+    async fn surface_text(surface: &WorkGraphToolSurface, name: &str, args: Value) -> String {
+        let raw = serde_json::value::RawValue::from_string(args.to_string()).unwrap();
+        surface
+            .dispatch(ToolCallView {
+                id: "call-receipt",
+                name,
+                args: &raw,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"))
+            .result
+            .text_content()
+    }
+
+    /// One call through the tool surface: the answer as JSON and its size in
+    /// bytes as the model receives it.
+    async fn surface_call(
+        surface: &WorkGraphToolSurface,
+        name: &str,
+        args: Value,
+    ) -> (Value, usize) {
+        let text = surface_text(surface, name, args).await;
+        let value = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{name}: {error}"));
+        (value, text.len())
+    }
+
+    /// ASKED FOR THE WHOLE ITEM, A MUTATION ANSWERS IT AS IT DID. With
+    /// `answer: "full"` every tool that writes an item answers the whole
+    /// item, byte for byte what `workgraph_get` reads right after the
+    /// write, which is what these tools answered before they answered
+    /// receipts. An `answer` that is neither word is refused and nothing is
+    /// written.
+    #[tokio::test]
+    async fn a_workgraph_mutation_asked_for_the_whole_item_answers_it_as_the_read_does() {
+        let surface =
+            WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
+        let calls = [
+            (
+                "workgraph_add_evidence",
+                json!({ "evidence": { "kind": "finding", "id": "e1", "summary": "a finding" } }),
+            ),
+            (
+                "workgraph_claim",
+                json!({ "owner": { "key": { "kind": "agent", "id": "review-worker" } } }),
+            ),
+            ("workgraph_update", json!({ "title": "a renamed item" })),
+            ("workgraph_release", json!({})),
+            ("workgraph_block", json!({})),
+        ];
+        let mut answered = surface_text(
+            &surface,
+            "workgraph_create",
+            json!({ "title": "an item", "description": "kept whole", "answer": "full" }),
+        )
+        .await;
+        let mut name = "workgraph_create";
+        let mut rest = calls.into_iter();
+        let (id, revision) = loop {
+            let answer: Value = serde_json::from_str(&answered).unwrap();
+            let id = answer["item"]["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} answers no whole item: {answered}"))
+                .to_string();
+            let revision = answer["item"]["revision"].as_u64().expect("the revision");
+            assert!(
+                answer.get("receipt").is_none(),
+                "{name}: the whole item stands alone: {answered}"
+            );
+            let read = surface_text(&surface, "workgraph_get", json!({ "id": id })).await;
+            assert_eq!(
+                answered, read,
+                "{name}: the whole item is byte for byte the read's answer"
+            );
+            let Some((next, mut args)) = rest.next() else {
+                break (id, revision);
+            };
+            args["id"] = json!(id);
+            args["expected_revision"] = json!(revision);
+            args["answer"] = json!("full");
+            answered = surface_text(&surface, next, args).await;
+            name = next;
+        };
+
+        // Another word for the answer is refused before anything is written.
+        let raw = serde_json::value::RawValue::from_string(
+            json!({
+                "id": id,
+                "expected_revision": revision,
+                "status": "cancelled",
+                "answer": "brief",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let refused = surface
+            .dispatch(ToolCallView {
+                id: "call-unknown-answer",
+                name: "workgraph_close",
+                args: &raw,
+            })
+            .await
+            .expect_err("an unknown answer is refused");
+        assert!(refused.to_string().contains("answer must be"), "{refused}");
+        let (read, _) = surface_call(&surface, "workgraph_get", json!({ "id": id })).await;
+        assert_eq!(
+            read["item"]["revision"], revision,
+            "a refused answer writes nothing"
+        );
+        assert_eq!(read["item"]["status"], "blocked");
+    }
+
+    /// A MUTATION ANSWERS A SHORT RECEIPT, NOT THE ITEM. Through the tool
+    /// surface an agent calls, an item with a long description collects
+    /// twelve evidence references and is then claimed, renamed, released and
+    /// closed. Every one of those calls answers a receipt: the item's id,
+    /// its revision after the write, its status, what the write changed, and
+    /// the sequence of the event the write appended. It never answers the
+    /// item: the answer stays under a fixed size however much the item
+    /// holds, and it repeats neither the description nor a reference.
+    ///
+    /// The receipt is enough to go on: the next call's `expected_revision`
+    /// is the receipt's `revision`, and `workgraph_events` after the
+    /// receipt's `seq` answers what happened since. The whole item is one
+    /// `workgraph_get` away.
+    #[tokio::test]
+    async fn a_workgraph_mutation_answers_a_short_receipt_and_not_the_item() {
+        /// The most bytes a receipt's answer takes.
+        const RECEIPT_BYTES: usize = 512;
+
+        let surface =
+            WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
+        let description = "a long description of the work. ".repeat(120);
+        let mut calls: Vec<(&str, Value, &str)> = Vec::new();
+        for n in 1..=12 {
+            calls.push((
+                "workgraph_add_evidence",
+                json!({ "evidence": {
+                    "kind": "finding",
+                    "id": format!("e{n}"),
+                    "summary": format!("finding {n}: {}", "what was found. ".repeat(20)),
+                } }),
+                "evidence_added",
+            ));
+        }
+        calls.push((
+            "workgraph_claim",
+            json!({ "owner": { "key": { "kind": "agent", "id": "review-worker" } } }),
+            "claimed",
+        ));
+        calls.push((
+            "workgraph_update",
+            json!({ "title": "a renamed item" }),
+            "updated",
+        ));
+        calls.push(("workgraph_release", json!({}), "released"));
+        calls.push((
+            "workgraph_close",
+            json!({ "status": "cancelled" }),
+            "closed",
+        ));
+
+        // Each answer is judged as it arrives: the next call is made from
+        // the receipt before it and from nothing else.
+        let mut last_seq = 0;
+        let mut last_revision = 0;
+        let mut item_id: Option<String> = None;
+        let mut receipts: Vec<Value> = Vec::new();
+        let mut next_args = Some((
+            "workgraph_create",
+            json!({ "title": "an item", "description": description }),
+            "created",
+        ));
+        let mut rest = calls.into_iter();
+        while let Some((name, args, kind)) = next_args.take() {
+            let (answer, bytes) = surface_call(&surface, name, args).await;
+            assert!(
+                answer.get("item").is_none(),
+                "{name} answers the item, not a receipt: {bytes} bytes"
+            );
+            let receipt = &answer["receipt"];
+            assert!(receipt.is_object(), "{name} answers no receipt: {answer}");
+            assert!(
+                bytes <= RECEIPT_BYTES,
+                "{name}: the receipt takes {bytes} bytes, more than {RECEIPT_BYTES}: {answer}"
+            );
+            let text = answer.to_string();
+            assert!(
+                !text.contains("a long description") && !text.contains("what was found"),
+                "{name}: the receipt repeats the item's text: {answer}"
+            );
+            let id = receipt["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name}: the receipt's id: {answer}"))
+                .to_string();
+            assert_eq!(item_id.get_or_insert_with(|| id.clone()), &id, "{name}");
+            let revision = receipt["revision"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{name}: the receipt's revision: {answer}"));
+            assert!(
+                revision > last_revision || kind == "created",
+                "{name}: the revision after the write: {answer}"
+            );
+            last_revision = revision;
+            assert!(
+                receipt["status"].is_string(),
+                "{name}: the item's status after the write: {answer}"
+            );
+            assert_eq!(
+                receipt["changed"]["kind"], kind,
+                "{name}: what the write changed: {answer}"
+            );
+            let seq = receipt["seq"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("{name}: the receipt's event sequence: {answer}"));
+            assert!(seq > last_seq, "{name}: a later sequence: {answer}");
+            last_seq = seq;
+
+            // The sequence is the write's own event: the feed just before it
+            // begins with that event, of this item.
+            let (feed, _) = surface_call(
+                &surface,
+                "workgraph_events",
+                json!({ "after_seq": seq - 1, "limit": 1 }),
+            )
+            .await;
+            assert_eq!(feed["events"][0]["seq"], seq, "{name}: {feed}");
+            assert_eq!(feed["events"][0]["item_id"], id.as_str(), "{name}: {feed}");
+
+            receipts.push(receipt.clone());
+            next_args = rest.next().map(|(name, mut args, kind)| {
+                args["id"] = json!(id);
+                args["expected_revision"] = json!(revision);
+                (name, args, kind)
+            });
+        }
+        assert_eq!(receipts.len(), 17, "create, twelve references, four more");
+        assert_eq!(receipts[12]["changed"]["evidence_count"], 12);
+        assert_eq!(
+            receipts[13]["owner"]["id"], "review-worker",
+            "a claim names who holds the item now"
+        );
+        assert_eq!(receipts[14]["owner"]["id"], "review-worker");
+        assert!(
+            receipts[12].get("owner").is_none() && receipts[15].get("owner").is_none(),
+            "before the claim and after the release nobody holds the item"
+        );
+        assert_eq!(
+            receipts[14]["changed"]["fields"],
+            json!(["title"]),
+            "an update names the fields it changed"
+        );
+
+        // The whole item is one read away, as it was.
+        let id = item_id.expect("the item's id");
+        let (read, read_bytes) = surface_call(&surface, "workgraph_get", json!({ "id": id })).await;
+        assert_eq!(read["item"]["revision"], last_revision);
+        assert_eq!(read["item"]["title"], "a renamed item");
+        assert_eq!(read["item"]["description"], description);
+        assert_eq!(
+            receipts[0]["updated_at"], read["item"]["created_at"],
+            "a create's receipt carries the time the item was created"
+        );
+        assert_eq!(
+            receipts[16]["updated_at"], read["item"]["updated_at"],
+            "a receipt carries the time of its write"
+        );
+        assert_eq!(
+            read["item"]["evidence_refs"].as_array().map(Vec::len),
+            Some(12)
+        );
+        assert!(
+            read_bytes > 10 * RECEIPT_BYTES,
+            "the item itself is large: {read_bytes} bytes"
+        );
     }
 
     #[tokio::test]
@@ -1385,8 +1681,10 @@ mod tests {
             .expect("projection")
             .projection;
         let surface = WorkGraphToolSurface::with_attention_projection(service, projection);
+        // The row reads the item's scope, which a receipt does not repeat:
+        // it asks the scoped create for the whole item.
         let args = serde_json::value::RawValue::from_string(
-            json!({ "title": "child from scoped coordinate" }).to_string(),
+            json!({ "title": "child from scoped coordinate", "answer": "full" }).to_string(),
         )
         .unwrap();
         let outcome = surface
@@ -1522,7 +1820,7 @@ mod tests {
             .await
             .expect("first scoped evidence");
         let first_value: Value = serde_json::from_str(&first.result.text_content()).unwrap();
-        let next_revision = first_value["item"]["revision"]
+        let next_revision = first_value["receipt"]["revision"]
             .as_u64()
             .expect("updated item revision");
         let second_args = serde_json::value::RawValue::from_string(

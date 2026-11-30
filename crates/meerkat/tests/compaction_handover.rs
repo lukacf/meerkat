@@ -9,8 +9,8 @@
 //! compaction carries it on without asking anyone to write it again.
 //!
 //! The last row is about the search tool beside it: what a compaction
-//! discards is indexed with the offset it had, and after two compactions
-//! a search answers those offsets.
+//! discards is indexed with the offset it had and the compaction's time,
+//! and after two compactions a search names each message by that pair.
 
 #![allow(
     clippy::expect_used,
@@ -705,10 +705,15 @@ mod tests {
             .and_then(|offset| u64::try_from(offset).ok())
     }
 
+    /// What names the message a search result was indexed from: its source
+    /// range and the index time the tool answers beside it, where it answers
+    /// one.
+    type SourceHandle = ((u64, u64), Option<String>);
+
     /// What the search tool answered the search for `word` in `messages`:
-    /// the source range of each result whose content holds the word, or what
-    /// went wrong.
-    fn ranges_answered(messages: &[Message], word: &str) -> Result<Vec<(u64, u64)>, String> {
+    /// the source handle of each result whose content holds the word, or
+    /// what went wrong.
+    fn handles_answered(messages: &[Message], word: &str) -> Result<Vec<SourceHandle>, String> {
         let call = format!("toolu_search_{word}");
         let result = messages
             .iter()
@@ -736,8 +741,9 @@ mod tests {
             })
             .map(|entry| {
                 let range = &entry["source_range"];
+                let indexed_at = entry["indexed_at"].as_str().map(str::to_string);
                 match (range["start"].as_u64(), range["end"].as_u64()) {
-                    (Some(start), Some(end)) => Ok((start, end)),
+                    (Some(start), Some(end)) => Ok(((start, end), indexed_at)),
                     _ => Err(format!(
                         "the result for `{word}` holds no source range: {entry}"
                     )),
@@ -747,15 +753,17 @@ mod tests {
     }
 
     /// What a compaction discards is indexed with the offset it had in the
-    /// transcript it was discarded from. After two compactions a search for
-    /// a message of each answers that offset, and one answered range belongs
-    /// to one message: two messages that different compactions discarded do
-    /// not share a range. The row searches for prompts and for replies: a
-    /// transcript after a compaction starts one row later (its summary), so
-    /// a prompt of the first cycle and a reply of the second can sit at one
-    /// offset. Every unmet fact is reported, so one run shows all of them.
+    /// transcript it was discarded from, and with the time of that
+    /// compaction. The offset alone names no message once a second
+    /// compaction ran: a transcript after a compaction starts one row later
+    /// (its summary), so a prompt of the first cycle and a reply of the
+    /// second sit at one offset. After two compactions a search for every
+    /// discarded message, prompt or reply, finds it, answers the offset it
+    /// had and an index time, and no two messages are answered with the same
+    /// pair of range and time. Every unmet fact is reported, so one run
+    /// shows all of them.
     #[tokio::test]
-    async fn a_search_after_two_compactions_answers_one_source_range_per_message() {
+    async fn a_search_after_two_compactions_names_each_message_by_its_range_and_index_time() {
         let temp = tempfile::tempdir().expect("tempdir");
         let client = Arc::new(ScriptedClient::new());
         let host = Host::open(temp.path(), Arc::clone(&client)).await;
@@ -798,22 +806,28 @@ mod tests {
         }
 
         let mut unmet: Vec<String> = Vec::new();
-        let mut answered: Vec<(&str, usize, (u64, u64))> = Vec::new();
+        let mut answered: Vec<(&str, usize, SourceHandle)> = Vec::new();
         for (word, round, offset) in &discarded {
             host.run_prompt(&id, &format!("{SEARCH_PROMPT}{word}"))
                 .await;
             let stored = host.stored_messages(&id).await;
-            match ranges_answered(&stored, word) {
+            match handles_answered(&stored, word) {
                 Err(refusal) => unmet.push(refusal),
-                Ok(ranges) => match ranges.as_slice() {
-                    [range] => {
+                Ok(handles) => match handles.as_slice() {
+                    [(range, indexed_at)] => {
                         if *range != (*offset, offset + 1) {
                             unmet.push(format!(
                                 "`{word}` was row {offset} of the transcript compaction {round} \
                                  discarded it from, and the search answers the range {range:?}"
                             ));
                         }
-                        answered.push((*word, *round, *range));
+                        if indexed_at.is_none() {
+                            unmet.push(format!(
+                                "the result for `{word}` (discarded by compaction {round}) \
+                                 holds no index time beside its range {range:?}"
+                            ));
+                        }
+                        answered.push((*word, *round, (*range, indexed_at.clone())));
                     }
                     other => unmet.push(format!(
                         "the search for `{word}` answers {} results that hold it: {other:?}",
@@ -824,19 +838,35 @@ mod tests {
         }
         assert_eq!(client.compactions(), 2, "a search compacts nothing");
 
-        // One answered range, one message.
-        let mut by_range: std::collections::BTreeMap<(u64, u64), Vec<String>> =
+        // The ranges alone do meet: the pair has something to tell apart.
+        let ranges_of = |by: usize| -> std::collections::BTreeSet<(u64, u64)> {
+            answered
+                .iter()
+                .filter(|(_, round, _)| *round == by)
+                .map(|(_, _, (range, _))| *range)
+                .collect()
+        };
+        if ranges_of(1).is_disjoint(&ranges_of(2)) {
+            unmet.push(format!(
+                "no message of one compaction is answered with the range of a message of the \
+                 other, so the index time had nothing to tell apart: {answered:?}"
+            ));
+        }
+
+        // One answered pair of range and index time, one message.
+        let mut by_handle: std::collections::BTreeMap<SourceHandle, Vec<String>> =
             std::collections::BTreeMap::new();
-        for (word, round, range) in &answered {
-            by_range
-                .entry(*range)
+        for (word, round, handle) in &answered {
+            by_handle
+                .entry(handle.clone())
                 .or_default()
                 .push(format!("`{word}` (discarded by compaction {round})"));
         }
-        for (range, messages) in by_range {
+        for ((range, indexed_at), messages) in by_handle {
             if messages.len() > 1 {
                 unmet.push(format!(
-                    "the range {range:?} is answered for {}: one range, {} messages",
+                    "the range {range:?} with the index time {indexed_at:?} is answered for {}: \
+                     one pair, {} messages",
                     messages.join(" and for "),
                     messages.len()
                 ));

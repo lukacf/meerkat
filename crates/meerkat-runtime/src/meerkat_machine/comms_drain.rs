@@ -377,6 +377,9 @@ impl DrainAuthorityState {
 /// transport within it is not sent.
 /// The same bound holds for the pass of a retire, a destroy, a stop and the
 /// sweep of a retired runtime.
+/// At the bound an answer the pass had not reached stays owed, and one whose
+/// send is in flight is already claimed: it is not owed any more, and this
+/// runtime does not learn whether it reached the peer.
 const OWED_PEER_END_ANSWER_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl MeerkatMachine {

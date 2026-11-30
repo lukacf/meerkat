@@ -1572,6 +1572,19 @@ meerkat_machine_runtime_internal_inputs!(
     InputQueueLifecycle => [
         AbandonQueuedInput,
     ],
+    // The outcome of an accepted peer input that ended unfinished: the
+    // session's peer interaction handle applies the sender's and the
+    // receiver's records, the claim and the settlement; the session's
+    // driver reports the end where it abandons the input.
+    PeerRequestLifecycle => [
+        PeerMessageSent,
+        PeerMessageEndAnswerArrived,
+        PeerMessageReceived,
+        PeerInputEnded,
+        PeerEndAnswerClaimed,
+        PeerMessageInputSettled,
+        PeerMarkedInputSessionEnded,
+    ],
     // The replay a live channel's close started: begun by the close's own
     // task before its first await (`MeerkatMachine::begin_live_close_replay`)
     // and ended by that replay's custody, on every way out.

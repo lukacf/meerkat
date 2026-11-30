@@ -12060,18 +12060,29 @@ fn record_inbound_request(
         return false;
     };
     let corr_id = meerkat_core::PeerCorrelationId::from_uuid(candidate.interaction.id.0);
-    // Only the outstanding request's own requester may send its id again.
-    // Another peer's bridge request under the id is dropped before decode
-    // or dispatch, and the outstanding request's interaction stays open.
-    match handle.inbound_id_claim(candidate) {
-        meerkat_core::InboundIdClaim::Unclaimed => {}
-        meerkat_core::InboundIdClaim::ClaimedBySender => return true,
-        _ => {
+    // Only an outstanding request's own requester may send its id again.
+    // Any other bridge request under an id that is held on this side is
+    // dropped before decode or dispatch, and the holder's interaction
+    // stays open. A classification the machine could not make holds
+    // nothing open: the request is rejected and its interaction completed.
+    match handle.resolve_inbound_id_claim(candidate) {
+        Ok(meerkat_core::InboundIdClaim::Unclaimed) => {}
+        Ok(meerkat_core::InboundIdClaim::ClaimedBySender) => return true,
+        Ok(_) => {
             tracing::warn!(
                 corr_id = %corr_id,
                 sender = ?candidate.from_peer_id(),
-                "mob host: dropped a bridge request under another requester's outstanding id"
+                "mob host: dropped a bridge request under an interaction id that another outstanding interaction holds"
             );
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                corr_id = %corr_id,
+                "mob host: the holder of a bridge request's interaction id could not be classified; the request is rejected"
+            );
+            host_comms.mark_interaction_complete(&candidate.interaction.id);
             return false;
         }
     }

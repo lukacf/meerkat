@@ -58,11 +58,13 @@ import {
   rowKey,
   waveOf,
   compiledInDocKeys,
+  readerLibraryParts,
   readerRows,
   touchesGuardLane,
   withTestFeatures,
 } from "./ci-cargo-lanes.mjs";
 import { readMetadata, workspacePackages } from "./rust-test-selector.mjs";
+import { loadNonRustReaders } from "./ci-non-rust-readers.mjs";
 import { CORE, loadProducts } from "./ci-products.mjs";
 
 const PRODUCTS = loadProducts();
@@ -1088,7 +1090,7 @@ function assertArchivedLanes(plan, label) {
       [".github/workflows/ci.yml", "    # Native dependency changes must retain", "    # Native dependency changes keep", []],
       [".github/workflows/ci.yml", "          # No --nocapture: libtest captures", "          # Without --nocapture libtest captures", []],
       [".github/workflows/ci.yml", "    # step before the tests prints the restriction", "\n    # step before the tests prints its restriction", []],
-      ["Makefile", "CONFINEMENT_SHELL_POSITIVE_COUNT := 4\n", "CONFINEMENT_SHELL_POSITIVE_COUNT := 3\n", ["mcp_confinement_positive"]],
+      ["Makefile", "CONFINEMENT_SHELL_POSITIVE_COUNT := 5\n", "CONFINEMENT_SHELL_POSITIVE_COUNT := 4\n", ["mcp_confinement_positive"]],
       ["Makefile", "--no-tests=fail --no-fail-fast -E", "--no-tests=fail -E", ["mcp_confinement_positive"]],
       ["Makefile", "test-mob-dense-topology:\n", "test-mob-dense-topology: build\n", []],
       [".config/nextest.toml", "[profile.default]\n", "[profile.default]\ndefault-filter = 'not test(/confinement/)'\n", ["mcp_confinement_positive"]],
@@ -3363,11 +3365,11 @@ for (const path of [
   const github = run(["--format", "github", "--event", "push", "--", "meta/console/vite.config.ts"]);
   assert.equal(github.status, 0, github.stderr);
   const lines = Object.fromEntries(github.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
-  const readers = JSON.parse(lines.integration_matrix).include.filter((row) => row.name === "reader meta:lib");
-  // The row runs the tests that read the file, but it builds the whole
-  // library test binary for them.
+  const readers = JSON.parse(lines.integration_matrix).include.filter((row) => row.name.startsWith("reader meta:lib"));
+  // The row runs the tests that read the file, in the part of the library
+  // test binary that holds them (the next block).
   assert.deepEqual(
-    readers.map((row) => [row.packages, row.tests.split(" ")[0]]),
+    readers.map((row) => [row.packages.split(" ").slice(0, 2).join(" "), row.tests.split(" ")[0]]),
     [["-p meerkat-meta", "--lib"]],
     "a push that changes only the Console's Vite configuration runs Meta's library target as a reader row of the integration job",
   );
@@ -3414,6 +3416,179 @@ for (const path of [
       "Upload sccache server log",
     ],
     "swap, the tests, the memory readings, then the diagnostics upload",
+  );
+}
+
+// A reader row of a package whose library test binary compiles in parts
+// (UNIT_SPLIT_PACKAGES) builds the part that holds its tests, never the
+// whole binary: the row adds the split feature and the part's feature, as
+// the unit rows of that package do. The part is read from the reader
+// inventory's sources (the module each file stands for) and the part list.
+// A reader with no named tests becomes the unit lane's own part rows.
+{
+  const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === "meerkat-meta");
+  const list = unitPartList(split);
+  const partFlags = (part) => `-p meerkat-meta --features ${split.split},${split.part}${part}`;
+  const named = (names) => `--lib -E test(/(^|::)(${names.join("|")})$/)`;
+  const buildsLibrary = (row) => row.packages[0] === "meerkat-meta" && row.test_flags.split(" ").includes("--lib");
+  const libraryRows = (plan) => plan.reader_rows.filter(buildsLibrary).map((row) => [row.name, row.package_flags, row.test_flags]);
+  const push = (paths) => planFor(paths, ["--event", "push"]);
+  // The module of a source holds a listed module of one part.
+  const vite = push(["meta/console/vite.config.ts"]);
+  assert.deepEqual(
+    libraryRows(vite),
+    [["reader meta:lib part 1 of 3", partFlags(1), named(["writes_the_console_sandbox_sources_over_stale_copies"])]],
+    "the Console's Vite configuration is read by a test of part 1: the reader row builds part 1",
+  );
+  assert.deepEqual(vite.reader_whole_library, [], "and no row of that plan builds the whole library test binary");
+  assert.deepEqual(
+    libraryRows(push(["meta/tests/memory-evals/prompts/hygienist-v0.md"])),
+    [["reader meta:lib part 3 of 3", partFlags(3), named(["embedded_prompt_matches_calibration_bundle"])]],
+    "a reader whose source holds a module of part 3 builds part 3",
+  );
+  // A source with no listed module at or under it, or over it, holds only
+  // ungated tests: every part compiles them and the first part's rows run
+  // them.
+  assert.ok(
+    !Object.values(list.modules).flat().some((module) => module === "memory::steward" || module.startsWith("memory::steward::")),
+    "fixture: memory::steward holds no listed module",
+  );
+  assert.deepEqual(
+    libraryRows(push(["meta/tests/memory-evals/prompts/steward-v0.md"])),
+    [["reader meta:lib part 1 of 3", partFlags(1), named(["embedded_prompt_matches_calibration_bundle"])]],
+    "a reader whose source holds only ungated tests builds part 1",
+  );
+  // Readers of several parts are one row per part, each with the tests of
+  // the entries placed there: no row names a test its part compiles out.
+  assert.deepEqual(
+    libraryRows(push(["meta/console/vite.config.ts", "meta/tests/memory-evals/profiles/distiller-v0.toml", "meta/tests/memory-evals/prompts/hygienist-v0.md"])),
+    [
+      ["reader meta:lib part 1 of 3", partFlags(1), named(["writes_the_console_sandbox_sources_over_stale_copies"])],
+      ["reader meta:lib part 2 of 3", partFlags(2), named(["external_profile_loads_from_evals_layout"])],
+      ["reader meta:lib part 3 of 3", partFlags(3), named(["embedded_prompt_matches_calibration_bundle"])],
+    ],
+    "one row per part, each with its own entries' tests",
+  );
+  // A reader with no named tests (library code every test can reach) needs
+  // its whole target: the unit lane's own part rows, the bins in the first
+  // part and each later part's own modules.
+  const skill = push(["meta/.claude/skills/meerkat-meta/SKILL.md"]);
+  assert.deepEqual(
+    libraryRows(skill),
+    Array.from({ length: split.parts }, (_, index) => [
+      `reader meta:package part ${index + 1} of ${split.parts}`,
+      partFlags(index + 1),
+      index === 0 ? "--lib --bins" : `--lib -E test(/^(${list.modules[String(index + 1)].join("|")})::/)`,
+    ]),
+    "a reader in Meta's library code runs the library's tests as the unit lane's part rows",
+  );
+  assert.deepEqual(skill.reader_whole_library, []);
+  for (const plan of [vite, skill]) {
+    for (const row of plan.reader_rows.filter(buildsLibrary)) {
+      assert.ok(row.package_flags.includes(split.split), `${row.name} does not compile the whole library test binary`);
+      assert.ok(!/\s/.test(row.test_flags.split(" -E ")[1] ?? ""), `${row.name}: the integration job splits the row's tests at spaces, and its filter holds none`);
+    }
+  }
+
+  // Every reader entry of a split package's library is placed in parts. An
+  // entry whose source lies outside the library's source directory cannot
+  // be placed: its row keeps the whole binary, and the plan names it
+  // (reader_whole_library, also in the plan's summary line). The count over
+  // the real inventory is pinned here, so an entry that cannot be placed
+  // shows in the change that adds it.
+  const inventory = loadNonRustReaders();
+  const meta = WORKSPACE_BY_NAME.get("meerkat-meta");
+  const rowsFor = (selection, entries) => {
+    const result = { main_unit_shards: [], unit_packages: [], unit_shards: [], integration_suites: [] };
+    const rows = readerRows({
+      selections: [selection],
+      result,
+      byName: WORKSPACE_BY_NAME,
+      heavyChain: new Set(),
+      deferToPush: false,
+      deferred: { reader_rows: [] },
+      compiledInDocs: new Set(),
+      unified: new Map([["meerkat-meta", new Set()]]),
+      entries,
+    });
+    return { rows: rows.map((row) => `${row.package_flags} | ${row.test_flags}`), whole: result.reader_whole_library };
+  };
+  const census = { entries: 0, whole: [], parts: {} };
+  for (const entry of inventory.entries) {
+    if (entry.package !== split.package || entry.target !== "lib" || entry.path === "./") continue;
+    census.entries += 1;
+    const selection = { package: entry.package, target: entry.target, scope: entry.scope, tests: entry.tests, features: entry.features, paths: [entry.path], reads: [entry.path] };
+    const { rows, whole } = rowsFor(selection, inventory.entries);
+    census.whole.push(...whole);
+    assert.ok(rows.length > 0, `${entry.path}: the reader plans a row`);
+    for (const row of rows) {
+      const part = row.match(/--features \S*unit-part-(\d+)/)?.[1] ?? "whole";
+      census.parts[part] = (census.parts[part] ?? 0) + 1;
+    }
+    const placed = readerLibraryParts(split, meta, entry.sources);
+    assert.ok(placed.parts, `${entry.path}: its sources are placed in parts`);
+    if (entry.tests !== null && entry.scope === "target") {
+      assert.equal(rows.length, placed.parts.length, `${entry.path}: one row per part that holds its sources`);
+    }
+  }
+  assert.ok(census.entries >= 13, `the inventory lists Meta's library readers (${census.entries})`);
+  assert.deepEqual(census.whole, [], "no reader entry of Meta's library keeps the whole library test binary");
+  assert.equal(census.parts.whole ?? 0, 0, "reader rows of Meta's library that build the whole binary: 0");
+  // The fallback, on an entry the real inventory does not hold.
+  const outside = "meta/crates/meerkat-meta/tests/outside_reader.rs";
+  const unplaced = rowsFor(
+    { package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], paths: ["meta/x.txt"], reads: ["meta/x.txt"] },
+    [{ path: "meta/x.txt", package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], sources: [outside] }],
+  );
+  assert.deepEqual(unplaced.rows, ["-p meerkat-meta | --lib -E test(/(^|::)(reads_a_file)$/)"], "a source outside the library's sources keeps the whole binary");
+  assert.deepEqual(unplaced.whole, [`meta:lib (${outside} is outside meta/crates/meerkat-meta/src)`], "and the plan names the row and the source");
+  assert.deepEqual(readerLibraryParts(split, meta, [outside]), { whole: `${outside} is outside meta/crates/meerkat-meta/src` });
+  // A selection whose entries are not known is not guessed at.
+  const unknown = rowsFor(
+    { package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], paths: ["meta/x.txt"], reads: ["meta/x.txt"] },
+    [],
+  );
+  assert.deepEqual(unknown.rows, ["-p meerkat-meta | --lib -E test(/(^|::)(reads_a_file)$/)"]);
+  assert.deepEqual(unknown.whole, ["meta:lib (no inventory entry names the test reads_a_file)"]);
+  // The module a source stands for: src/a/b.rs and src/a/b/mod.rs are a::b,
+  // and a listed module over the file gates all of it.
+  const some = Object.entries(list.modules).map(([part, modules]) => [Number(part), modules.find((module) => module.includes("::"))]);
+  for (const [part, module] of some) {
+    const words = module.split("::");
+    const file = `meta/crates/meerkat-meta/src/${words.slice(0, -1).join("/")}`;
+    assert.deepEqual(readerLibraryParts(split, meta, [`${file}.rs`]).parts.includes(part), true, `${file}.rs holds ${module} of part ${part}`);
+    assert.deepEqual(readerLibraryParts(split, meta, [`${file}/mod.rs`]).parts.includes(part), true, `${file}/mod.rs holds ${module} of part ${part}`);
+    assert.deepEqual(readerLibraryParts(split, meta, [`meta/crates/meerkat-meta/src/${words.join("/")}/inner.rs`]).parts, [part], `a file under ${module} is of part ${part}`);
+  }
+  assert.deepEqual(
+    readerLibraryParts(split, meta, ["meta/crates/meerkat-meta/src/lib.rs"]).parts,
+    Array.from({ length: split.parts }, (_, index) => index + 1),
+    "the library's root file holds every part",
+  );
+  // A module declared elsewhere with #[path] is listed under the module that
+  // declares it and keeps its file's name: a source with no listed module at,
+  // under or over the module its path stands for takes the part of a listed
+  // module that carries the file's name. (The reader guard checks the real
+  // inventory's rows of this kind against the gates.)
+  const everyListed = Object.entries(list.modules).flatMap(([part, modules]) => modules.map((module) => [Number(part), module]));
+  const elsewhere = everyListed.find(([, module]) => {
+    const leaf = module.split("::").at(-1);
+    return (
+      module.includes("::") &&
+      !everyListed.some(([, other]) => other === leaf || other.startsWith(`${leaf}::`)) &&
+      new Set(everyListed.filter(([, other]) => other.split("::").includes(leaf)).map(([part]) => part)).size === 1
+    );
+  });
+  assert.ok(elsewhere, "fixture: a listed module whose own name is no top-level module and is of one part");
+  assert.deepEqual(
+    readerLibraryParts(split, meta, [`meta/crates/meerkat-meta/src/${elsewhere[1].split("::").at(-1)}.rs`]).parts,
+    [elsewhere[0]],
+    `a top-level file named after ${elsewhere[1]} is of part ${elsewhere[0]}`,
+  );
+  assert.deepEqual(
+    readerLibraryParts(split, meta, ["meta/crates/meerkat-meta/src/no_listed_module_has_this_name.rs"]).parts,
+    [1],
+    "a source no listed module is at, under, over or named after builds part 1",
   );
 }
 

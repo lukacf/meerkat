@@ -738,7 +738,7 @@ async fn standing_tail_rows(
 /// never runs again.
 async fn the_next_start_repairs_the_stopped_run_as_interrupted(
     store: Arc<dyn crate::store::RuntimeStore>,
-) {
+) -> NextStart {
     let restarted = restart_with_waiting_steers(Arc::clone(&store), &[], true).await;
     let session_id = restarted.rig.session_id.clone();
     let batch = restarted.batch.clone();
@@ -866,6 +866,23 @@ async fn the_next_start_repairs_the_stopped_run_as_interrupted(
         stopped_row(),
         "the run's input stays ended as stopped"
     );
+    NextStart {
+        store,
+        machine: next,
+        session_id,
+        stopped_input: batch,
+        dispatches,
+    }
+}
+
+/// The fresh runtime of a next start, after it repaired the stopped run.
+struct NextStart {
+    store: Arc<dyn crate::store::RuntimeStore>,
+    machine: Arc<MeerkatMachine>,
+    session_id: SessionId,
+    /// The input of the run the earlier runtime's stop ended.
+    stopped_input: InputId,
+    dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
 }
 
 #[tokio::test]
@@ -884,4 +901,144 @@ async fn sqlite_the_next_start_after_a_failed_resumed_run_repairs_it_as_interrup
         crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
     ))
     .await;
+}
+
+/// Safe later use after the next start: an input admitted to the fresh
+/// runtime, once it repaired the stopped run, runs once as a new ordinary
+/// run that carries only itself, and completes. The input the stop ended is
+/// still not dispatched and still reads as stopped, and no tail stands. The
+/// executors of these rows have no model behind them: the row reads what is
+/// dispatched and stored, not a session's turn over the repaired transcript.
+async fn a_later_input_runs_once_after_the_next_start(store: Arc<dyn crate::store::RuntimeStore>) {
+    let start = the_next_start_repairs_the_stopped_run_as_interrupted(store).await;
+    let later = queued_prompt("admitted after the next start");
+    let later_id = later.id().clone();
+    let (outcome, _completion) = start
+        .machine
+        .accept_input_with_completion(&start.session_id, later)
+        .await
+        .expect("the fresh runtime admits the later input");
+    assert!(outcome.is_accepted());
+
+    assert_eq!(
+        settled_row(&start.store, &start.session_id, &later_id).await,
+        (
+            InputLifecycleState::Consumed,
+            Some(crate::input_state::InputTerminalOutcome::Consumed),
+        ),
+        "the later input runs and is consumed"
+    );
+    let dispatches = start.dispatches.lock().unwrap().clone();
+    assert_eq!(
+        dispatches
+            .iter()
+            .map(|(_, kind, inputs)| (*kind, inputs.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            Some(RuntimeExecutionKind::ContentTurn),
+            vec![later_id.clone()]
+        )],
+        "one ordinary run, carrying only the later input"
+    );
+    assert_eq!(
+        settled_row(&start.store, &start.session_id, &start.stopped_input).await,
+        stopped_row(),
+        "the input the stop ended stays ended"
+    );
+    assert_eq!(
+        standing_tail_run(&start.store, &start.session_id).await,
+        None,
+        "no tail stands after the later run"
+    );
+}
+
+#[tokio::test]
+async fn a_later_input_after_the_next_start_runs_once_as_a_new_run() {
+    a_later_input_runs_once_after_the_next_start(Arc::new(
+        crate::store::InMemoryRuntimeStore::new(),
+    ))
+    .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn sqlite_a_later_input_after_the_next_start_runs_once_as_a_new_run() {
+    let directory = tempfile::tempdir().unwrap();
+    a_later_input_runs_once_after_the_next_start(Arc::new(
+        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+    ))
+    .await;
+}
+
+/// NEGATIVE CASE, apart from work admitted before the stop: an input offered
+/// to the runtime only after it stopped is not admitted and not run. The
+/// admission is refused with the typed `NotReady { state: Stopped }`, no
+/// row is stored for the input, nothing is dispatched, and the stopped run's
+/// tail still stands for the next start. RED before: the runtime did not
+/// stop.
+#[tokio::test]
+async fn an_input_admitted_to_the_stopped_runtime_is_not_run() {
+    let restarted = restart_with_waiting_steers(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        &[],
+        true,
+    )
+    .await;
+    let rig = &restarted.rig;
+    rig.script.step(RunnerStep::FailKeepingImage);
+    assert!(
+        executor_stopped_before_a_second_dispatch(&rig.script.runtime_stopped, || {
+            rig.script.apply_calls.load(Ordering::SeqCst)
+        })
+        .await,
+        "the failure of a resumed run stops the executor"
+    );
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        stopped_row(),
+        "the stop ends the run's input"
+    );
+
+    let late = queued_prompt("admitted after the runtime stopped");
+    let late_id = late.id().clone();
+    let admitted = tokio::time::timeout(
+        Duration::from_secs(5),
+        rig.adapter
+            .accept_input_with_completion(&rig.session_id, late),
+    )
+    .await
+    .expect("the stopped runtime answers the admission");
+    assert!(
+        matches!(
+            admitted,
+            Err(RuntimeDriverError::NotReady {
+                state: crate::runtime_state::RuntimeState::Stopped
+            })
+        ),
+        "the stopped runtime refuses the admission as not ready: {:?}",
+        admitted.map(|(outcome, _)| outcome.is_accepted())
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()]],
+        "nothing is dispatched after the resumed run"
+    );
+    assert!(
+        restarted
+            .store
+            .load_input_state(
+                &MeerkatMachine::logical_runtime_id(&rig.session_id),
+                &late_id
+            )
+            .await
+            .expect("the refused input's row reads")
+            .is_none(),
+        "the refused input has no stored row"
+    );
+    assert_eq!(
+        standing_tail_run(&restarted.store, &rig.session_id).await,
+        Some(restarted.crashed_run.clone()),
+        "the stopped run's tail still stands"
+    );
 }

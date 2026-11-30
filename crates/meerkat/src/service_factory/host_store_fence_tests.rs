@@ -1028,6 +1028,8 @@ struct FenceRow {
     service: Arc<PersistentSessionService<FenceBuilder>>,
     /// A direct row's initial turn, until it runs.
     initial_turn: Option<crate::surface::RuntimeBackedInitialTurn>,
+    /// Whether the row's queued prompt is ephemeral.
+    ephemeral_prompt: bool,
     _temp: TempDir,
 }
 
@@ -1163,8 +1165,19 @@ impl FenceRow {
             session_id: created.session_id,
             service,
             initial_turn,
+            ephemeral_prompt: false,
             _temp: temp,
         }
+    }
+
+    /// The row's queued prompt: durable, or one a restart discards when the
+    /// row asked for it.
+    fn prompt(&self) -> Input {
+        let mut prompt = PromptInput::new("probe once", None);
+        if self.ephemeral_prompt {
+            prompt.header.durability = meerkat_runtime::input::InputDurability::Ephemeral;
+        }
+        Input::Prompt(prompt)
     }
 
     /// Run the row's turn, waiting at most `deadline` for its answer: a
@@ -1187,12 +1200,10 @@ impl FenceRow {
                 TurnAnswer::Direct(turn.map(|_| ()).map_err(|error| format!("{error:?}")))
             }
             None => {
+                let prompt = self.prompt();
                 let (_, completion) = self
                     .machine
-                    .accept_input_with_completion(
-                        &self.session_id,
-                        Input::Prompt(PromptInput::new("probe once", None)),
-                    )
+                    .accept_input_with_completion(&self.session_id, prompt)
                     .await
                     .expect("the runtime accepts the prompt");
                 let completion = completion.expect("a completion waiter");
@@ -2003,8 +2014,81 @@ async fn an_ordinary_runs_fence_gap_after_a_round_suspends_it_and_it_resumes_onc
     );
 }
 
-/// A resumed run is suspended for a fence gap the same way. The run of the
-/// row above resumes once the first gap ends, and its first model call stops
+/// What is read of an ephemeral input's run that a fence gap suspended
+/// after a round and that the same process resumed.
+#[derive(Debug, PartialEq, Eq)]
+struct EphemeralRunThroughTheGap {
+    /// Whether the suspended run's waiter was told its input stays queued.
+    waiter_told_the_input_stays_queued: bool,
+    /// Whether the input's stored row read a pending phase in the gap.
+    pending_in_the_gap: bool,
+    /// The stored phases once the fence is back and the run has ended.
+    phases_after_the_gap: Option<Vec<Option<InputLifecycleState>>>,
+    /// The model requests of the whole row.
+    model_requests: usize,
+    /// The tool calls of the whole row.
+    dispatched: usize,
+    /// The session's committed rows.
+    rows: Vec<String>,
+}
+
+/// The run of the row above with an ephemeral prompt, an input a restart
+/// discards. The store never holds such an input as bound to its run, so
+/// the store alone cannot say that the suspended run's cursor still binds
+/// it; the process that suspended the run still holds the input, and it
+/// resumes the run from its round commit all the same: the tool round is
+/// kept, the call does not run again, and the next model call completes the
+/// run with its input consumed once.
+#[tokio::test]
+async fn an_ephemeral_inputs_run_suspended_for_a_fence_gap_after_a_round_resumes_once_the_fence_is_back()
+ {
+    let mut row = FenceRow::open(
+        ClosesDuring::SecondCommit,
+        Stop::TimedOutRenew(Reacquire::FailsFor(FENCE_GAP)),
+        Turn::Queued,
+    )
+    .await;
+    row.ephemeral_prompt = true;
+    let answer = row.run_turn(ANSWER_DEADLINE).await;
+    let waiter_told_the_input_stays_queued = matches!(
+        answer,
+        TurnAnswer::Queued(Err(CompletionWaitError::RequeuedAcrossStop { .. }))
+    );
+    let pending_in_the_gap = all_pending(&row.input_phases().await);
+    let phases_after_the_gap = row
+        .wait_for_input_phases(&[InputLifecycleState::Consumed], TURN_DEADLINE)
+        .await;
+    let read = EphemeralRunThroughTheGap {
+        waiter_told_the_input_stays_queued,
+        pending_in_the_gap,
+        phases_after_the_gap,
+        model_requests: row.model_requests(),
+        dispatched: row.dispatched(),
+        rows: row.committed_rows().await,
+    };
+    assert_eq!(
+        read,
+        EphemeralRunThroughTheGap {
+            waiter_told_the_input_stays_queued: true,
+            pending_in_the_gap: true,
+            phases_after_the_gap: Some(vec![Some(InputLifecycleState::Consumed)]),
+            model_requests: 2,
+            dispatched: 1,
+            rows: vec![
+                "user probe once".to_string(),
+                "assistant tool use".to_string(),
+                "tool results".to_string(),
+                "assistant probed".to_string(),
+            ],
+        },
+        "an ephemeral input's run resumes from its round commit once the fence is back, like \
+         a durable input's: one more model request, no tool again, the input consumed once \
+         (the waiter was answered {answer:?})"
+    );
+}
+
+/// A resumed run is suspended for a fence gap the same way. The ordinary run
+/// of the durable row above resumes once the first gap ends, and its first model call stops
 /// the writer again, with acquires failing for another 18 s: the resumed run
 /// is suspended in its turn, keeps its round, and resumes again once the
 /// fence is back, without running its call again. Before, a resumed run's

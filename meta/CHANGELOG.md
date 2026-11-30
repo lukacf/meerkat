@@ -171,6 +171,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
 
+- Console: a key typed into the composer while a reply streams no longer
+  reads the document's selection, in a browser that announces a text
+  field's selection change at the field itself (Chromium does). A typed
+  key moves the caret, and three listeners of the transcript (the scroll
+  position, the window of mounted turns and the quote button) read the
+  selection for every such change; just after a streamed token had changed
+  the page, that read made the browser lay the page out at once, inside
+  the key's own event. They now leave a text field's own selection change
+  unread, unless they hold something it could release (a pinned selection,
+  a shown quote button). A selection made in the transcript is read as
+  before, and so is every change in a browser that announces all of them
+  at the document. What differs is seen only in a browser that keeps the
+  page's selection while a text field has focus: there a typed key no
+  longer puts the transcript back into reading mode, no longer brings back
+  a quote button that was dismissed, and no longer picks up a selection
+  kept from before a listener started (windowing turned on, the quote
+  action enabled again), which now waits for the next change of the
+  document's selection. The browser typing bench
+  (`npm run perf:typing:browser`) prints what it judged: the number of
+  layouts that ran inside script, the tokens streamed and their quotient
+  with four decimals, where it printed the quotient with two and said that
+  a streamed token read geometry.
+
 ### Security
 
 - The dependency audit of Meta's feature sets passes again. `meta/deny.toml`

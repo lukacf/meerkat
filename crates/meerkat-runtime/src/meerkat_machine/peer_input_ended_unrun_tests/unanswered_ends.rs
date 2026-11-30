@@ -29,6 +29,33 @@
 //!
 //! A process that restarts or dies holds none of these records afterwards:
 //! that is the same loss as the first, without a successor in the process.
+//!
+//! Stated from the source alone. These sentences of the contract's
+//! definition, the guide and the changelog's limits have no row: no row
+//! reaches them without a hook the product does not have, or the form is
+//! not run here. The list is complete for those texts:
+//!
+//! - a process that restarts or dies answers nothing;
+//! - an input that a graceful unregister kept queued for the next start is
+//!   not answered when that start ends it (the like case with a row is the
+//!   degraded reload above: a registration loaded from the store holds no
+//!   record);
+//! - a stop whose cleanup fails runs no pass, and what is still owed then
+//!   is sent only at a retry of the stop or at the registration's next end,
+//!   if one comes;
+//! - an unregister that fails after it has stopped the session's comms
+//!   drain has no runtime left to send through, also at its retry;
+//! - a sweep of a retired runtime whose durable step fails, or whose
+//!   publication cannot be prepared, runs no pass;
+//! - an archive that retires a registration it loaded from the store
+//!   removes it before the pass, which then sends nothing;
+//! - the replacement of the runtime's executor is no end: the row in
+//!   `session_ends` runs that replacement's sweep through the driver, with
+//!   its reason, and no replacement;
+//! - a respawn that keeps the member's session starts the same retirement
+//!   as one that seats the successor on a new session: the mob crate's rows
+//!   run the second form only;
+//! - whether a send that the pass's bound cuts reached the peer.
 
 use super::*;
 

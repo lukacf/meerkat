@@ -95,7 +95,8 @@ the module lock is accepted treats every nonzero status as a refusal.
      missing, is not JSON, writes a key twice, has another shape, or records
      a path that cannot be one; MODULE.bazel, the root Cargo.toml, a recorded
      input or a Cargo lockfile cannot be read, the members of the workspace
-     cannot be found (a directory that may not be listed or searched), or a
+     cannot be found (a directory that may not be listed or searched, a
+     member pattern this check does not read), or a
      lockfile's `package` is no array of tables. Or a crate repository in
      MODULE.bazel names no lockfile, or its call cannot be read. Or the
      module lock records no workspace file. Each prints its own line and
@@ -105,12 +106,16 @@ file and directory it reads is read under a handler, so one that is missing,
 is a directory where a file is read, may not be read or searched, is not
 UTF-8 text or is not of its format is a refusal with its line. That does not
 show that no such error is left: an error in the logic below would still end
-that way. One limit of the handlers: the members a `workspace.members`
-pattern matches are found by pathlib's glob. The directory before the
-pattern's first wildcard is listed under a handler, and so is each member
-directory found. A directory between the two that may not be listed (only a
-pattern with a wildcard in more than one place has one) is passed over by the
-glob as a directory that holds no member.
+that way.
+
+Which `workspace.members` patterns it reads. An entry with a wildcard (`*`,
+`?`, `[`) is a pattern. The members a pattern matches are found by pathlib's
+glob, which passes over a directory it may not list. So a pattern is read
+only with one wildcard part, its last (`crates/*`, the form this repository
+writes): the directory before it is listed under a handler, and so is each
+member directory found. A pattern with a wildcard in an earlier part, or
+with `**`, would be matched through directories that no handler reads; it is
+refused (status 1), not matched in part.
 
 Four callers run this script: `make verify-bazel-module-lock-inputs`,
 scripts/pre-push-bazel-locks.sh, scripts/buildbuddy-module-lock-update and
@@ -122,7 +127,6 @@ them apart, to end with a sentence that is true of the outcome it follows.
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import os
 import pathlib
@@ -322,9 +326,13 @@ def generated_crate_repositories(
     row of a crate scope that is under none).
 
     crate_universe names the repository of one crate `<hub>__<crate>-<version>`.
-    Each scope is read on its own: an extension that depends on the platform
-    records one scope per platform with the same names in each, and no row of
-    one scope may stand in for a row of another.
+    Each scope is read on its own, and no row of one scope may stand in for a
+    row of another. This repository's module lock holds one scope per
+    extension, `general`. That an extension can have more is Bazel's lockfile
+    format, not this repository's lock: an extension declared to depend on
+    the operating system or the architecture (`os_dependent`,
+    `arch_dependent`) is recorded once per platform, under a key that names
+    the platform, and the same repository names can then be in each.
     """
 
     rows: list[tuple[str, str, str, str | None]] = []
@@ -465,17 +473,31 @@ class MembersUnreadable(Exception):
     """The members a `workspace.members` pattern names cannot be found; the message says why."""
 
 
+def is_member_pattern(text: str) -> bool:
+    """Whether a `workspace.members` entry, or one part of it, holds a wildcard (`*`, `?`, `[`)."""
+
+    return any(character in text for character in "*?[")
+
+
 def member_manifests(root: pathlib.Path, pattern: str) -> list[str]:
     """The manifests of the members that a `workspace.members` pattern matches."""
 
+    parts = pathlib.PurePosixPath(pattern).parts
     if pathlib.PurePosixPath(pattern).is_absolute():
         raise MembersUnreadable(f"the member pattern {pattern!r} is not relative")
-    literal = itertools.takewhile(lambda part: "*" not in part, pathlib.PurePosixPath(pattern).parts)
+    wildcard_parts = [index for index, part in enumerate(parts) if is_member_pattern(part)]
+    if wildcard_parts != [len(parts) - 1] or "**" in parts[-1]:
+        # Such a pattern is matched through directories no handler here
+        # reads: matching it in part would call unread members checked.
+        raise MembersUnreadable(
+            f"the member pattern {pattern!r} has a wildcard before its last part, or `**`; "
+            "this check reads a pattern with one wildcard part, its last"
+        )
     try:
         # pathlib's glob passes over a directory it may not list without a
         # word, and the members under it with it. Ask for the listing here,
         # so that such a directory is a refusal.
-        os.listdir(root.joinpath(*literal))
+        os.listdir(root.joinpath(*parts[:-1]))
         matches = sorted(root.glob(pattern))
     except (FileNotFoundError, NotADirectoryError):
         return []
@@ -526,7 +548,7 @@ def workspace_input_files(root: pathlib.Path) -> list[str]:
         raise WorkspaceUnreadable("`workspace.members` is not a list of strings")
     required = ["Cargo.toml", "Cargo.lock"]
     for member in members:
-        if "*" in member:
+        if is_member_pattern(member):
             required.extend(member_manifests(root, member))
         else:
             required.append(f"{member}/Cargo.toml")
@@ -633,8 +655,8 @@ def main() -> int:
         not_read.append(
             f"{root / 'Cargo.toml'}: the members of the workspace cannot be found ({error}), so "
             "the member manifests the module lock has to record were not checked.\n"
-            "  Each `workspace.members` pattern has to be relative, and each directory it names "
-            "one this check can list and search."
+            "  Each `workspace.members` pattern has to be relative with one wildcard part, its "
+            "last, and each directory it names one this check can list and search."
         )
 
     # The crate repositories MODULE.bazel declares.
@@ -730,7 +752,8 @@ def main() -> int:
             print("can hold them. Put back a module lock that an evaluation wrote, then refresh:", file=sys.stderr)
             print("  git restore --source=<commit> MODULE.bazel.lock", file=sys.stderr)
             print("  make buildbuddy-lock-update", file=sys.stderr)
-            print("<commit>: the commit this branch started from, a parent of the merge, or origin/main.", file=sys.stderr)
+            print("<commit>: one whose module lock an evaluation wrote, such as the commit this branch", file=sys.stderr)
+            print("started from, a parent of a merge that changed the file, or origin/main.", file=sys.stderr)
             print("The recorded inputs that differ from that commit make the crate extension evaluate", file=sys.stderr)
             print("on this tree; if none differs, that commit's module lock is already the right one.", file=sys.stderr)
 

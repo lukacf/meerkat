@@ -183,11 +183,13 @@ The offline gate (`make verify-bazel-module-lock-inputs`,
 - what it cannot read: a module lock that is missing, is not JSON, writes a
   key twice in one object, has another shape (as far as the gate reads it:
   the attributes of another extension's repositories are not its business)
-  or records a path that cannot be one; and `MODULE.bazel`, the root
+  or records a path that cannot be one; `MODULE.bazel`, the root
   `Cargo.toml`, a member directory, a recorded input or a Cargo lockfile
-  that cannot be read. Each scope is read on its own and each record of a
-  file is held to the file, so the same name in a second scope, or a second
-  record of a file, does not stand in for the first.
+  that cannot be read; and a `workspace.members` pattern with a wildcard
+  anywhere but in its last part, or with `**` (it reads `crates/*`, and
+  does not match a pattern in part). Each scope is read on its own and each
+  record of a file is held to the file, so the same name in a second scope,
+  or a second record of a file, does not stand in for the first.
 
 Each exit status of the gate has one meaning. Every caller treats a nonzero
 status as a refusal; only `make buildbuddy-lock-update` tells them apart.

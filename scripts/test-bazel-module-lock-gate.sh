@@ -843,6 +843,15 @@ rm "${root}/MODULE.bazel"
 pair_refused "a missing MODULE.bazel beside an unrecorded member manifest" 4 "$root" \
   "crates/extra/Cargo.toml: workspace file is not recorded as an extension input" \
   "module file is missing, so no crate repository was checked"
+#     A member found through a wildcard other than `*` has to be recorded
+#     like any other: `?` and `[` make a pattern too.
+root="$(pair_root member-by-one-character)"
+mkdir -p "${root}/crates/extra"
+printf '[package]\nname = "extra"\n' > "${root}/crates/extra/Cargo.toml"
+printf '[workspace]\nmembers = ["crates/extr?"]\n' > "${root}/Cargo.toml"
+"$PYTHON" "$RERECORD" "$root"
+pair_refused "a member that a one-character wildcard matches and the lock does not record" 4 "$root" \
+  "crates/extra/Cargo.toml: workspace file is not recorded as an extension input"
 
 # 27. The same files alone, every record matching: status 1. A file that is
 #     missing is told to be restored; one that is there and cannot be read
@@ -882,6 +891,20 @@ printf '[workspace]\nmembers = ["/nowhere/*"]\n' > "${root}/Cargo.toml"
 "$PYTHON" "$RERECORD" "$root"
 pair_refused "a member pattern that is not relative, alone" 1 "$root" \
   "the members of the workspace cannot be found (the member pattern '/nowhere/*' is not relative)"
+#     A member pattern is read with one wildcard part, its last. One with a
+#     wildcard in an earlier part, or with `**`, is matched through
+#     directories that no handler reads: it is refused, not matched in part.
+member_pattern_refused() {
+  local label="$1" pattern="$2"
+  root="$(pair_root "members-${label}")"
+  printf '[workspace]\nmembers = ["%s"]\n' "$pattern" > "${root}/Cargo.toml"
+  "$PYTHON" "$RERECORD" "$root"
+  pair_refused "a member pattern with ${label}, alone" 1 "$root" \
+    "the members of the workspace cannot be found (the member pattern '${pattern}' has a wildcard before its last part, or \`**\`"
+}
+member_pattern_refused "two wildcard parts" 'crates/*/sub/*'
+member_pattern_refused "a one-character wildcard before its last part" 'cr?tes/*'
+member_pattern_refused "a recursive wildcard" 'crates/**'
 root="$(pair_root lock-directory)"
 rm "${root}/MODULE.bazel.lock"
 mkdir "${root}/MODULE.bazel.lock"
@@ -1167,10 +1190,12 @@ if [[ "$status" -ne 3 ]]; then
   fail "a row under no crate repository, with every recorded input matching, does not exit 3 (got ${status})"
 fi
 
-# 34. The same name in two scopes. That is allowed (an extension that depends
-#     on the platform records one scope per platform), so each scope is read
-#     on its own: a row of the second scope that its lockfile does not hold
-#     is refused though the row of that name in the first scope is intact.
+# 34. The same name in two scopes. The committed module lock holds one scope
+#     per extension, `general`; that an extension can have more, one per
+#     operating system or architecture, is Bazel's lockfile format. So each
+#     scope is read on its own: a row of the second scope (made here, named
+#     `os:linux`) that its lockfile does not hold is refused though the row
+#     of that name in the first scope is intact.
 second_scope_lock="${TEST_ROOT}/second-scope-MODULE.bazel.lock"
 named="$("$PYTHON" "$SHAPE_MUTATOR" "${REPO_ROOT}/MODULE.bazel.lock" "$second_scope_lock" second-scope-foreign)"
 status="$(run_checker "$second_scope_lock" "${TEST_ROOT}/second-scope.log")"

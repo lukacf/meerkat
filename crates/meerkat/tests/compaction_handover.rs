@@ -38,7 +38,9 @@ mod tests {
     };
     use meerkat_client::types::LlmStream;
     use meerkat_client::{LlmClient, LlmDoneOutcome, LlmError, LlmEvent, LlmRequest};
-    use meerkat_core::types::{AssistantBlock, SystemNoticeBlock, TranscriptUserRole};
+    use meerkat_core::types::{
+        AssistantBlock, MemoryIndexableContent, SystemNoticeBlock, TranscriptUserRole,
+    };
     use meerkat_core::{Message, SessionBuildOptions};
     use meerkat_runtime::completion::CompletionOutcome;
     use meerkat_runtime::{CompactionRequestReceipt, Input, MeerkatMachine, PromptInput};
@@ -94,9 +96,10 @@ mod tests {
     /// Scripted model. A compaction's summary request answers
     /// [`SUMMARY_PROSE`]; a request that opens a turn on [`WRITE_PROMPT`] or
     /// [`EDIT_PROMPT`] asks for one call of the handover tool, and one on
-    /// [`SEARCH_PROMPT`] for one call of the search tool; every other
-    /// request answers `ok`. Keeps the messages of every request that is not
-    /// a summary request, and counts the summary requests.
+    /// [`SEARCH_PROMPT`] for one call of the search tool; a request that
+    /// opens a fact turn of the search row answers that turn's reply, and
+    /// every other request answers `ok`. Keeps the messages of every request
+    /// that is not a summary request, and counts the summary requests.
     struct ScriptedClient {
         contexts: Mutex<Vec<Vec<Message>>>,
         compactions: Mutex<usize>,
@@ -208,18 +211,20 @@ mod tests {
                 let search_word = prompt
                     .as_deref()
                     .and_then(|prompt| prompt.strip_prefix(SEARCH_PROMPT));
-                match (prompt.as_deref(), search_word) {
-                    (Some(WRITE_PROMPT), _) => {
+                let fact_reply = prompt.as_deref().and_then(reply_to_fact_prompt);
+                match (prompt.as_deref(), search_word, fact_reply) {
+                    (Some(WRITE_PROMPT), _, _) => {
                         tool_call("toolu_handover_write", HANDOVER_TOOL, written_handover())
                     }
-                    (Some(EDIT_PROMPT), _) => {
+                    (Some(EDIT_PROMPT), _, _) => {
                         tool_call("toolu_handover_edit", HANDOVER_TOOL, edited_field())
                     }
-                    (_, Some(word)) => tool_call(
+                    (_, Some(word), _) => tool_call(
                         &format!("toolu_search_{word}"),
                         SEARCH_TOOL,
                         serde_json::json!({"query": word, "limit": 20}),
                     ),
+                    (_, _, Some(reply)) => text(&reply),
                     _ => text("ok"),
                 }
             };
@@ -631,15 +636,29 @@ mod tests {
         host.stand_down().await;
     }
 
-    /// The word each turn of the search row is about: one word per turn, and
-    /// no word in two turns. The first list's turns run before the first
-    /// compaction, the second list's between the two.
-    const WORDS_BEFORE_THE_FIRST: [&str; 10] = [
-        "amber", "basalt", "cobalt", "dahlia", "ember", "fjord", "garnet", "heron", "ivory",
-        "juniper",
+    /// The turns of the search row: the word of each turn's prompt and the
+    /// word of the model's reply to it. No word is in two messages. The first
+    /// list's turns run before the first compaction, the second list's
+    /// between the two.
+    const TURNS_BEFORE_THE_FIRST: [(&str, &str); 8] = [
+        ("amber", "anvil"),
+        ("basalt", "bellows"),
+        ("cobalt", "chisel"),
+        ("dahlia", "dowel"),
+        ("ember", "easel"),
+        ("fjord", "flange"),
+        ("garnet", "gasket"),
+        ("heron", "hinge"),
     ];
-    const WORDS_BEFORE_THE_SECOND: [&str; 10] = [
-        "kelp", "lotus", "marble", "nectar", "onyx", "pearl", "quartz", "russet", "sorrel", "topaz",
+    const TURNS_BEFORE_THE_SECOND: [(&str, &str); 8] = [
+        ("kelp", "kiln"),
+        ("lotus", "lathe"),
+        ("marble", "mallet"),
+        ("nectar", "nozzle"),
+        ("onyx", "oarlock"),
+        ("pearl", "pulley"),
+        ("quartz", "quoin"),
+        ("russet", "ratchet"),
     ];
 
     /// The prompt of the turn about `word`.
@@ -647,13 +666,42 @@ mod tests {
         format!("the {word} fact")
     }
 
-    /// The offset of the user row that is exactly `prompt` in `messages`.
-    fn offset_of_prompt(messages: &[Message], prompt: &str) -> Option<u64> {
+    /// The model's reply that holds `word`.
+    fn fact_reply(word: &str) -> String {
+        format!("the {word} reply")
+    }
+
+    /// What the scripted model answers `prompt` with when it opens a fact
+    /// turn of the search row.
+    fn reply_to_fact_prompt(prompt: &str) -> Option<String> {
+        TURNS_BEFORE_THE_FIRST
+            .into_iter()
+            .chain(TURNS_BEFORE_THE_SECOND)
+            .find(|(word, _)| fact_prompt(word) == prompt)
+            .map(|(_, reply)| fact_reply(reply))
+    }
+
+    /// Every message of the search row's fact turns: its word and its text,
+    /// prompts and replies alike.
+    fn fact_messages() -> Vec<(&'static str, String)> {
+        TURNS_BEFORE_THE_FIRST
+            .into_iter()
+            .chain(TURNS_BEFORE_THE_SECOND)
+            .flat_map(|(word, reply)| [(word, fact_prompt(word)), (reply, fact_reply(reply))])
+            .collect()
+    }
+
+    /// The offset of the row whose indexed text is exactly `text` in
+    /// `messages`.
+    fn offset_of_text(messages: &[Message], text: &str) -> Option<u64> {
         messages
             .iter()
-            .position(
-                |message| matches!(message, Message::User(user) if user.text_content() == prompt),
-            )
+            .position(|message| {
+                matches!(
+                    message.indexable_content(),
+                    MemoryIndexableContent::Indexable(indexed) if indexed == text
+                )
+            })
             .and_then(|offset| u64::try_from(offset).ok())
     }
 
@@ -702,8 +750,10 @@ mod tests {
     /// transcript it was discarded from. After two compactions a search for
     /// a message of each answers that offset, and one answered range belongs
     /// to one message: two messages that different compactions discarded do
-    /// not share a range. Every unmet fact is reported, so one run shows all
-    /// of them.
+    /// not share a range. The row searches for prompts and for replies: a
+    /// transcript after a compaction starts one row later (its summary), so
+    /// a prompt of the first cycle and a reply of the second can sit at one
+    /// offset. Every unmet fact is reported, so one run shows all of them.
     #[tokio::test]
     async fn a_search_after_two_compactions_answers_one_source_range_per_message() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -711,15 +761,15 @@ mod tests {
         let host = Host::open(temp.path(), Arc::clone(&client)).await;
         let id = host.create().await;
 
-        // Each cycle's turns, then a compaction. A prompt a compaction
+        // Each cycle's turns, then a compaction. A message a compaction
         // discarded is one the transcript held before it and not after it;
         // its offset is the one it had before.
         let mut discarded: Vec<(&str, usize, u64)> = Vec::new();
-        for (round, words) in [
-            (1_usize, WORDS_BEFORE_THE_FIRST),
-            (2_usize, WORDS_BEFORE_THE_SECOND),
+        for (round, turns) in [
+            (1_usize, TURNS_BEFORE_THE_FIRST),
+            (2_usize, TURNS_BEFORE_THE_SECOND),
         ] {
-            for word in words {
+            for (word, _) in turns {
                 host.run_prompt(&id, &fact_prompt(word)).await;
             }
             let before = host.stored_messages(&id).await;
@@ -731,14 +781,10 @@ mod tests {
                 "compaction {round} ran before the turn's first model request"
             );
             let after = host.stored_messages(&id).await;
-            for word in WORDS_BEFORE_THE_FIRST
-                .into_iter()
-                .chain(WORDS_BEFORE_THE_SECOND)
-            {
-                let prompt = fact_prompt(word);
+            for (word, text) in fact_messages() {
                 if let (Some(offset), None) = (
-                    offset_of_prompt(&before, &prompt),
-                    offset_of_prompt(&after, &prompt),
+                    offset_of_text(&before, &text),
+                    offset_of_text(&after, &text),
                 ) {
                     discarded.push((word, round, offset));
                 }
@@ -747,7 +793,7 @@ mod tests {
         for round in [1_usize, 2] {
             assert!(
                 discarded.iter().any(|(_, by, _)| *by == round),
-                "setup: compaction {round} discarded a turn's prompt: {discarded:?}"
+                "setup: compaction {round} discarded a message of a fact turn: {discarded:?}"
             );
         }
 
